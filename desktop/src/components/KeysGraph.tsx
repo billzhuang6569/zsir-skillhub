@@ -1,15 +1,30 @@
 import { useEffect, useRef, useState } from 'react'
 import { useStore } from '../store/index.js'
 import { declareSkillEnv, readSkillEnvDeclaration, selectSkillKey, type UnifiedKeyContext, type UnifiedKey, type KeyResolution } from '../lib/tauri.js'
-import { canManageKeyPurpose, graphPurpose, eligibleKeyTarget, graphHasMissing, graphKeys, graphSkillId, graphSkillRef, groupKeyValues, missingKeyTargets, type KeyGraphTarget } from '../lib/key-graph.js'
+import { canManageKeyPurpose, graphPurpose, eligibleKeyTarget, declarableKeyTarget, graphHasMissing, graphKeys, graphSkillId, graphSkillRef, groupKeyValues, missingKeyTargets, pendingPlacements, pendingRemovals, searchKeyTargets, withPlacements, withRemovals, type KeyGraphConnection, type KeyGraphTarget, type KeyPlacement, type KeyRemoval } from '../lib/key-graph.js'
 import { keyError } from '../lib/unified-keys.js'
+import { toast } from './Toast.js'
 import { KeySelectionDialog, openKeySkill } from './UnifiedKeys.js'
-import { KeyPurpose, keyContextCurrent, KeyNewVariableCard, KeyValueRow, KeyVariableCard, KeySkillCard, KeySkillColumn, KeyLines, KeyHandleHint, useKeyConnections, useKeyHandleHint, useGraphConnections } from './KeyValuePanel.js'
+import { KeyPurpose, keyContextCurrent, KeyNewVariableCard, KeyValueRow, KeyVariableCard, KeySkillCard, KeySkillColumn, KeyLines, KeyHandleHint, removeKeyDeclaration, restoreKeyDeclaration, useKeyConnections, useKeyHandleHint, useGraphConnections, useLineSelection } from './KeyValuePanel.js'
 import { EmptyState } from './StateViews.js'
 import { Icon } from './Icon.js'
 
-export function KeysGraph({ context, targets, search, source, disabled, onRefresh, onRetry, onAdd, onAction, newVariables = [], onRemoveNew }: { context: UnifiedKeyContext; targets: KeyGraphTarget[]; search: string; source: string; disabled: boolean; onRefresh: () => void; onRetry: () => void; onAdd: () => void; newVariables?: string[]; onRemoveNew?: (id: string) => void; onAction: (action: 'share' | 'delete', key: UnifiedKey) => void }) {
+export function KeysGraph({ context, targets: loadedTargets, search, source, disabled, onRefresh, onRetry, onAdd, onAction, newVariables = [], onRemoveNew }: { context: UnifiedKeyContext; targets: KeyGraphTarget[]; search: string; source: string; disabled: boolean; onRefresh: () => void; onRetry: () => void; onAdd: () => void; newVariables?: string[]; onRemoveNew?: (id: string) => void; onAction: (action: 'share' | 'delete', key: UnifiedKey) => void }) {
   const area = useRef<HTMLDivElement>(null), column = useRef<HTMLDivElement>(null), skillColumn = useRef<HTMLDivElement>(null)
+  // Connections made here show immediately; each placement drops once the reloaded relations include it.
+  const [placements, setPlacements] = useState<KeyPlacement[]>([])
+  useEffect(() => { setPlacements(current => { const next = pendingPlacements(current, loadedTargets); return next.length === current.length ? current : next }) }, [loadedTargets])
+  const [removals, setRemovals] = useState<KeyRemoval[]>([])
+  useEffect(() => { setRemovals(current => { const next = pendingRemovals(current, loadedTargets); return next.length === current.length ? current : next }) }, [loadedTargets])
+  const targets = withRemovals(withPlacements(loadedTargets, placements), removals)
+  const place = (targetId: string, envName: string, keyId: string | null): void => setPlacements(current => [...current.filter(item => item.targetId !== targetId || item.envName !== envName), ...(keyId ? [{ targetId, envName, keyId }] : [])])
+  // The two columns run to the bottom of the window instead of a fixed canvas height.
+  const [canvasHeight, setCanvasHeight] = useState<number | null>(null)
+  useEffect(() => {
+    const measure = (): void => { const top = area.current?.getBoundingClientRect().top; if (top !== undefined) setCanvasHeight(Math.max(0, Math.round(window.innerHeight - top))) }
+    measure(); window.addEventListener('resize', measure)
+    return () => window.removeEventListener('resize', measure)
+  }, [])
   const [drafts, setDrafts] = useState<string[]>([])
   const [error, setError] = useState('')
   const [consents, setConsents] = useState<Array<{ skillId: string; row: KeyResolution; keyId: string; key?: UnifiedKey }>>([])
@@ -35,9 +50,41 @@ export function KeysGraph({ context, targets, search, source, disabled, onRefres
   const [pendingKeys, setPendingKeys] = useState<UnifiedKey[]>([])
   useEffect(() => { setPendingKeys(current => current.filter(key => !context.keys.some(item => item.keyId === key.keyId))) }, [context.keys])
   const keys = graphKeys([...context.keys, ...pendingKeys.filter(key => !context.keys.some(item => item.keyId === key.keyId))], targets.flatMap(target => target.rows))
-  const groups = groupKeyValues(keys, targets.flatMap(target => target.envNames), search, source)
+  const searching = Boolean(search.trim())
+  const groups = groupKeyValues(keys, targets.flatMap(target => target.envNames), '', source)
+  const shownTargets = searchKeyTargets(targets, search)
   const visibleKeys = groups.flatMap(group => group.values)
-  const connections = useGraphConnections(targets, keys)
+  const connections = useGraphConnections(shownTargets, keys)
+  // Delete on a selected line removes the variable from that Skill's declaration; the line goes at once, undo restores it.
+  const removeLine = (line: KeyGraphConnection): void => {
+    const target = targets.find(item => graphSkillId(item.skill) === line.targetId)
+    if (!target) return
+    if (!canManageKeyPurpose(target.skill)) { toast('由作者维护，无法移除声明', 'error'); return }
+    const removal = { targetId: line.targetId, envName: line.envName }
+    setRemovals(current => [...current, removal]); place(line.targetId, line.envName, null); setError('')
+    void removeKeyDeclaration(context, line.targetId, line.envName).then(result => {
+      if (result && result.updated.id === target.skill.id) useStore.getState().replaceSkill(target.skill.id, result.updated)
+      if (result) toast(`已从 ${target.skill.name} 的 SKILL.md 移除 ${line.envName}`, 'default', async () => {
+        const restored = await restoreKeyDeclaration(context, line.targetId, result.entry, line.keyId)
+        if (restored && restored.id === target.skill.id) useStore.getState().replaceSkill(target.skill.id, restored)
+        onRefresh()
+      })
+      onRefresh()
+    }).catch((e: unknown) => { setRemovals(current => current.filter(item => item !== removal)); setError(keyError(e)) })
+  }
+  const { selectedLine, selectLine } = useLineSelection(connections, removeLine)
+  const declareVariable = async (target: KeyGraphTarget, envName: string): Promise<void> => {
+    const id = graphSkillId(target.skill)
+    const requireCurrent = (): void => { if (!keyContextCurrent(context)) throw new Error('账号或空间已切换，请返回原空间重试') }
+    requireCurrent()
+    const snapshot = await readSkillEnvDeclaration(id)
+    requireCurrent()
+    if (snapshot.state === 'invalid') throw new Error('该 Skill 的钥匙声明格式有误，请先修正后再连接')
+    if (snapshot.entries.some(entry => entry.key === envName)) return
+    const updated = await declareSkillEnv(id, [...snapshot.entries, { key: envName, required: true }], snapshot.contentSha256)
+    requireCurrent()
+    if (updated.id === target.skill.id) useStore.getState().replaceSkill(target.skill.id, updated)
+  }
   const enqueueConsent = (items: typeof consents): void => { if (items.length) { consentPending.current = true; setConsents(current => [...current, ...items]) } }
   const scheduleFocus = (focus: () => void): void => { cancelAnimationFrame(focusFrame.current); focusFrame.current = requestAnimationFrame(focus) }
   useEffect(() => () => cancelAnimationFrame(focusFrame.current), [])
@@ -45,10 +92,11 @@ export function KeysGraph({ context, targets, search, source, disabled, onRefres
     restoreKey.current = keyId
     if (!consentPending.current) scheduleFocus(() => Array.from(column.current?.querySelectorAll<HTMLButtonElement>('.key-row-handle') ?? []).find(handle => handle.dataset.keyId === keyId)?.focus())
   }
-  const connection = useKeyConnections({ context, keys: visibleKeys, targets, mode: 'assign', disabled: disabled || batchBusy || purposeBusy, onChanged: onRefresh, onError: error => { retry.current = null; setError(error) }, onConsent: (target, row, keyId) => enqueueConsent([{ skillId: graphSkillId(target.skill), row, keyId }]), onSettled: returnFocus, onPicked: (keyId, keyboard) => {
+  const connection = useKeyConnections({ context, keys: visibleKeys, targets, mode: 'assign', disabled: disabled || batchBusy || purposeBusy, onChanged: onRefresh, onDeclare: declareVariable, onPlace: place,
+    onAssigned: (target, envName, declared) => { if (declared) toast(`已在 ${target.skill.name} 的 SKILL.md 声明 ${envName}，并改用这个值`) }, onError: error => { retry.current = null; setError(error) }, onConsent: (target, row, keyId) => enqueueConsent([{ skillId: graphSkillId(target.skill), row, keyId }]), onSettled: returnFocus, onPicked: (keyId, keyboard) => {
     if (!keyboard) return
     setAnnouncement('已选中值，选择 Skill 完成切换')
-    const target = targets.find(target => eligibleKeyTarget(keyId, target, visibleKeys))
+    const target = shownTargets.find(target => eligibleKeyTarget(keyId, target, visibleKeys)) ?? shownTargets.find(target => declarableKeyTarget(keyId, target, visibleKeys))
     if (target) scheduleFocus(() => Array.from(skillColumn.current?.querySelectorAll<HTMLElement>('[data-key-skill-id]') ?? []).find(card => card.dataset.keySkillId === graphSkillId(target.skill))?.querySelector<HTMLButtonElement>('.key-skill-pick')?.focus())
   } })
   useEffect(() => { if (!connection.picked) setAnnouncement('') }, [connection.picked])
@@ -56,8 +104,16 @@ export function KeysGraph({ context, targets, search, source, disabled, onRefres
   const busy = disabled || connection.busy || batchBusy || purposeBusy
   const selected = connection.drag?.keyId ?? connection.picked
   const pinnedEnv = visibleKeys.find(key => key.keyId === selected)?.envName ?? edits[edits.length - 1]?.envName
-  const focusedEnv = [pinnedEnv, keyboardEnv, hoverEnv].find(env => groups.some(group => group.envName === env)) ?? null
-  const signature = JSON.stringify([groups.map(group => [group.envName, group.values.map(key => key.keyId), connections.some(line => line.envName === group.envName && !line.keyId) || !group.values.length]), targets.map(target => graphSkillId(target.skill)), drafts, newVariables])
+  // While searching, the found Skills stay put so values can be dragged onto them: no highlight filtering.
+  const focusedEnv = searching ? null : [pinnedEnv, keyboardEnv, hoverEnv].find(env => groups.some(group => group.envName === env)) ?? null
+  const signature = JSON.stringify([groups.map(group => [group.envName, group.values.map(key => key.keyId), connections.some(line => line.envName === group.envName && !line.keyId) || !group.values.length]), shownTargets.map(target => [graphSkillId(target.skill), target.envNames]), drafts, newVariables])
+  const selectedKey = visibleKeys.find(key => key.keyId === selected)
+  const cardState = (target: KeyGraphTarget): { onPick?: () => void; hint?: string; blocked: boolean } => {
+    if (!selectedKey) return { blocked: false }
+    if (eligibleKeyTarget(selectedKey.keyId, target, visibleKeys)) return { onPick: busy ? undefined : () => connection.assign(graphSkillId(target.skill)), blocked: false }
+    if (declarableKeyTarget(selectedKey.keyId, target, visibleKeys)) return { onPick: busy ? undefined : () => connection.assign(graphSkillId(target.skill)), hint: `点击声明 ${selectedKey.envName} 并改用`, blocked: false }
+    return { blocked: true, hint: !target.envNames.includes(selectedKey.envName) && !canManageKeyPurpose(target.skill) ? '由作者维护，无法添加钥匙声明' : undefined }
+  }
   const savePurpose = async (envName: string, description: string): Promise<boolean> => {
     if (busy || purposeFlight.current || batchFlight.current) throw new Error('正在处理其他操作，请稍后重试')
     const declaring = graphPurpose(envName, targets).declaring
@@ -131,9 +187,8 @@ export function KeysGraph({ context, targets, search, source, disabled, onRefres
   return <section className="skill-key-graph keys-page-graph" aria-label="全部钥匙与 Skill 的关系" aria-busy={connection.busy || batchBusy || purposeBusy}>
     {error && <div className="banner banner-error" role="alert">{error}<button type="button" className="btn btn-soft" disabled={busy} onClick={() => { if (retry.current) void retry.current().catch((e: unknown) => setError(keyError(e))); else { setError(''); onRetry() } }}>重试</button><button type="button" className="btn btn-ghost" onClick={() => setError('')}>关闭</button></div>}
     <span className="key-graph-announcement" role="status" aria-live="polite">{announcement}</span>
-    <div className="key-graph-columns" ref={area} data-focused-env={focusedEnv}>
-      <div className="key-column-heading">钥匙值</div><div className="key-column-heading">Skill</div>
-      <KeyLines area={area} column={column} skillColumn={skillColumn} connections={connections} signature={signature} drag={connection.drag} picked={selected} focusedEnv={focusedEnv} />
+    <div className="key-graph-columns" ref={area} data-focused-env={focusedEnv} style={canvasHeight ? { height: canvasHeight } : undefined}>
+      <KeyLines area={area} column={column} skillColumn={skillColumn} connections={connections} signature={signature} drag={connection.drag} picked={selected} focusedEnv={focusedEnv} selectedLine={selectedLine} onSelectLine={busy ? undefined : selectLine} />
       {hint && !connection.drag && !busy && visibleKeys.some(key => key.keyId === hint.keyId) && <KeyHandleHint point={hint}>拖到 Skill 上改用这个值</KeyHandleHint>}
       <div className="key-value-column" ref={column} onScroll={hideHint}>
         {groups.map(({ envName, values }) => {
@@ -153,7 +208,8 @@ export function KeysGraph({ context, targets, search, source, disabled, onRefres
         {newVariables.map(id => <KeyNewVariableCard key={id} context={context} disabled={busy} onCancel={() => onRemoveNew?.(id)} onDone={key => { setPendingKeys(current => [...current.filter(item => item.keyId !== key.keyId), key]); onRemoveNew?.(id); onRefresh(); returnFocus(key.keyId) }} />)}
         <button type="button" className="key-add-card" disabled={busy} onClick={onAdd}><Icon name="plus" size={14} />添加新钥匙</button>
       </div>
-      <KeySkillColumn column={skillColumn} spread signature={signature} focusedEnv={focusedEnv} events={{ onPointerEnter: () => { rightHovered.current = true; keepHover() }, onPointerLeave: () => { rightHovered.current = false; leave() } }}>{targets.map(target => <KeySkillCard key={graphSkillId(target.skill)} target={target} missing={graphHasMissing(target.envNames, target.rows, keys)} onOpen={() => { connection.cancel(); cancelAnimationFrame(focusFrame.current); setAnnouncement(''); openKeySkill(graphSkillRef(target.skill)) }} onPick={!busy && selected && eligibleKeyTarget(selected, target, visibleKeys) ? () => connection.assign(graphSkillId(target.skill)) : undefined} onRetry={onRetry} />)}</KeySkillColumn>
+      <KeySkillColumn column={skillColumn} spread signature={signature} focusedEnv={focusedEnv} showAll={Boolean(selectedKey)} events={{ onPointerEnter: () => { rightHovered.current = true; keepHover() }, onPointerLeave: () => { rightHovered.current = false; leave() } }}>{shownTargets.map(target => { const state = cardState(target); return <KeySkillCard key={graphSkillId(target.skill)} target={target} missing={graphHasMissing(target.envNames, target.rows, keys)} hint={state.hint} blocked={state.blocked} onOpen={() => { connection.cancel(); cancelAnimationFrame(focusFrame.current); setAnnouncement(''); openKeySkill(graphSkillRef(target.skill)) }} onPick={state.onPick} onRetry={onRetry} /> })}</KeySkillColumn>
+      {searching && !shownTargets.length && <p className="key-skill-empty">没有匹配的 Skill</p>}
     </div>
     {consent && <KeySelectionDialog key={`${consent.skillId}:${consent.row.envName}:${consent.keyId}`} context={consent.key && !context.keys.some(key => key.keyId === consent.keyId) ? { ...context, keys: [...context.keys, consent.key] } : context} skillId={consent.skillId} row={consent.row} initialKeyId={consent.keyId} onClose={advanceConsent} onDone={advanceConsent} />}
   </section>

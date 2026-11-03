@@ -18,6 +18,17 @@ test('run failures navigate to the log and key failures retain the key action', 
   assert.match(notifications, /openSkillSheet\(record\.skillId, 'logs', `run:\$\{record\.at\}`\)/)
 })
 
+test('log tab typography uses design tokens only and loads with a skeleton', () => {
+  const css = source('components/RunLogTab.css'), log = source('components/RunLogTab.tsx')
+  assert.doesNotMatch(css, /font-size:\s*\d/)
+  for (const [selector, token] of [['.run-log-summary', '--font-size-description'], ['.run-log-outcome', '--font-size-description'], ['.run-log-meta', '--font-size-caption'], ['.run-log-reason', '--font-size-description'], ['.run-log-stderr', '--font-size-code']]) {
+    assert.match(css, new RegExp(`${selector.replace('.', '\\.')} \\{[^}]*font-size: var\\(${token}\\)`))
+  }
+  assert.match(css, /\.run-log-stderr \{[^}]*overflow: auto[^}]*font-family: var\(--font-code\)/)
+  assert.match(log, /<SkeletonBlock layout="text" compact label=\{LOADING_COPY\.runLog\} \/>/)
+  assert.match(log, /<pre className="run-log-stderr">/)
+})
+
 test('log tab is available for local and system skills and delegates rendering', () => {
   const detail = source('components/SkillDetailSheet.tsx')
   assert.match(detail, /skill\.localPath \|\| skill\.isSystem/)

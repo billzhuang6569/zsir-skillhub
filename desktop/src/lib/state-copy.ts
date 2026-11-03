@@ -77,6 +77,7 @@ export const LOADING_COPY = {
   sheetSource: '正在读取 SKILL.md…',
   sheetFile: '正在读取文件…',
   sheetVersions: '正在读取版本记录…',
+  runLog: '正在读取运行记录…',
   sheetDiff: '正在读取版本区别…',
   sheetTree: '正在读取文件结构…',
   sheetDiscussion: '正在读取讨论…',

@@ -64,6 +64,48 @@ test('page targets require exact declared variables and a ready local Skill; slo
   assert.equal(keySkillSlotHeight([60, 72, 60], 200), 84)
   assert.equal(keySkillSlotHeight([], 400), 0)
 })
+test('an editable undeclared Skill accepts a value by declaring it; authors and unready Skills do not', () => {
+  const own = { ...props().skill, isOwn: true }
+  const undeclared = { skill: own, envNames: [] as string[], rows: [] as KeyResolution[] }
+  assert.equal(graphHelpers.declarableKeyTarget('c', undeclared, context().keys), true)
+  assert.equal(graphHelpers.acceptsKeyTarget('c', undeclared, context().keys), true)
+  assert.equal(graphHelpers.declarableKeyTarget('a', { ...undeclared, envNames: ['API_KEY'] }, context().keys), false)
+  for (const changed of [{ skill: { ...own, isOwn: false, acquisitionSource: 'team' } }, { skill: { ...own, localPath: undefined } }, { skill: { ...own, isSystem: true } }, { loading: true }, { error: '读取失败' }]) assert.equal(graphHelpers.declarableKeyTarget('c', { ...undeclared, ...changed } as typeof undeclared, context().keys), false)
+  assert.equal(graphHelpers.declarableKeyTarget('unknown', undeclared, context().keys), false)
+  assert.equal(graphHelpers.declarableKeyTarget('legacy-team:old', undeclared, [key('legacy-team:old', 'OTHER_KEY', false)]), false)
+})
+test('keys page search narrows only Skills by name or friendly name', () => {
+  const skill = (id: string, name: string, displayName = ''): LocalSkill => ({ ...props().skill, id, name, displayName })
+  const targets = [{ skill: skill('bill', 'bill-api-toolbox', 'Bill媒体工具箱'), envNames: ['BILL_API_KEY'], rows: [] }, { skill: skill('doubao', '豆包编导'), envNames: ['DOUBAO_KEY'], rows: [] }, { skill: skill('empty', '客户证言导演'), envNames: [], rows: [] }]
+  const ids = (search: string): string[] => graphHelpers.searchKeyTargets(targets, search).map(target => target.skill.id)
+  assert.deepEqual(ids(''), ['bill', 'doubao', 'empty'])
+  assert.deepEqual(ids(' BILL '), ['bill'])
+  assert.deepEqual(ids('媒体'), ['bill'])
+  assert.deepEqual(ids('客户'), ['empty'])
+  // Variable names are not searched any more.
+  assert.deepEqual(ids('doubao_key'), [])
+})
+test('removals hide a connection at once and drop once the declaration no longer has it', () => {
+  const loaded = [{ skill: { ...props().skill, id: 'own' }, envNames: ['API_KEY', 'OTHER_KEY'], rows: [row('API_KEY', 'a'), row('OTHER_KEY', 'c')] }]
+  const removal = { targetId: 'own', envName: 'API_KEY' }
+  const hidden = graphHelpers.withRemovals(loaded, [removal])[0]
+  assert.deepEqual([hidden.envNames, hidden.rows.map(item => item.envName)], [['OTHER_KEY'], ['OTHER_KEY']])
+  assert.deepEqual(graphHelpers.pendingRemovals([removal], loaded), [removal])
+  assert.deepEqual(graphHelpers.pendingRemovals([removal], [{ ...loaded[0], envNames: ['OTHER_KEY'] }]), [])
+})
+test('placements draw a connection at once and drop once the loaded relation matches', () => {
+  const own = { ...props().skill, id: 'fresh' }
+  const loaded = [{ skill: own, envNames: [] as string[], rows: [] as KeyResolution[] }]
+  const placed = graphHelpers.withPlacements(loaded, [{ targetId: 'fresh', envName: 'API_KEY', keyId: 'a' }])
+  assert.deepEqual(placed[0].envNames, ['API_KEY'])
+  assert.equal(graphConnectionKeyId(placed[0].rows[0]), 'a')
+  assert.deepEqual(graphConnections(placed, context().keys).map(line => [line.targetId, line.keyId]), [['fresh', 'a']])
+  assert.equal(graphHelpers.withPlacements(loaded, [])[0], loaded[0])
+  const placement = { targetId: 'fresh', envName: 'API_KEY', keyId: 'a' }
+  assert.deepEqual(graphHelpers.pendingPlacements([placement], loaded), [placement])
+  assert.deepEqual(graphHelpers.pendingPlacements([placement], [{ ...loaded[0], envNames: ['API_KEY'], rows: [row('API_KEY', 'a')] }]), [])
+  assert.deepEqual(graphHelpers.pendingPlacements([placement], [{ ...loaded[0], envNames: ['API_KEY'], rows: [row('API_KEY', 'b')] }]), [placement])
+})
 test('page connections cover every Skill declaration and distinguish consent, missing and unavailable selections', () => {
   const target = { skill: props().skill, envNames: ['API_KEY', 'OTHER_KEY', 'MISSING'], rows: [{ ...row('API_KEY', 'a'), state: 'needs_consent' } as KeyResolution, row('OTHER_KEY', 'gone')] }
   const lines = graphConnections([target, { ...target, skill: { ...target.skill, id: 'second' }, envNames: ['API_KEY'], rows: [row('API_KEY', 'a')] }], context().keys)
@@ -165,6 +207,7 @@ function harness() {
     '../lib/env-readiness.js': { notifyEnvReadinessChanged: () => undefined, envReadinessSignature: () => '' },
     '../store/index.js': { useStore: Object.assign(() => store, { getState: () => store }) },
     './Icon.js': { Icon: 'icon' }, './SkillAvatarIcon.js': { SkillAvatarIcon: 'skill-avatar' },
+    './Toast.js': { toast: (...args: unknown[]): void => { calls.push({ method: 'toast', args }) } },
     './UnifiedKeys.js': { KeyProvider: 'key-provider', KeyDialog: 'key-dialog', KeySelectionDialog: 'key-selection-dialog', KeyTagsDialog: 'key-tags-dialog', KeyShareDialog: 'key-share-dialog', KeyDeleteDialog: 'key-delete-dialog', KeyValueDialog: 'key-value-dialog', openKeySkill: (ref: unknown): void => { calls.push({ method: 'openKeySkill', args: [ref] }) } },
     '../lib/tauri.js': Object.fromEntries(['createUnifiedKey', 'updateUnifiedKey', 'selectSkillKey', 'syncUnifiedKeys', 'setUnifiedKeyTags', 'readSkillEnvDeclaration', 'getSkillEnvSourcePolicy', 'detectEnvVarSuggestions', 'declareSkillEnv'].map(method => [method, async (...args: unknown[]): Promise<unknown> => {
       calls.push({ method, args })
@@ -576,6 +619,59 @@ test('all-page click picks a value, cancels by click or Escape, and assigns only
   invoke(card(tree, 'skill'), 'onPick'); await tick()
   assert.deepEqual(h.calls.find(call => call.method === 'selectSkillKey')!.args.slice(2), ['skill', 'API_KEY', 'b'])
 })
+test('all-page picks keep every Skill, declare on an editable undeclared Skill, and explain author-maintained ones', async () => {
+  const h = harness(), input = pageProps()
+  const fresh = { skill: { ...props().skill, id: 'fresh', name: 'fresh', isOwn: true }, envNames: [] as string[], rows: [] as KeyResolution[] }
+  const team = { skill: { ...props().skill, id: 'team', name: 'team', isOwn: false, acquisitionSource: 'team' }, envNames: [] as string[], rows: [] as KeyResolution[] }
+  input.targets.push(fresh, team as typeof fresh)
+  h.store.skills = input.targets.map(target => target.skill)
+  h.declarationFor('fresh', { state: 'undeclared', contentSha256: 'fresh-hash', entries: [] })
+  const card = (tree: Element[], id: string): Element => tree.find(node => typeof node.type === 'function' && node.type.name === 'KeySkillCard' && (node.props.target as graphHelpers.KeyGraphTarget).skill.id === id)!
+  let tree = h.render(h.Page, input)
+  assert.equal(card(tree, 'fresh').props.hint, undefined)
+  const value = tree.find(node => typeof node.type === 'function' && node.type.name === 'KeyValueRow' && (node.props.item as UnifiedKey | undefined)?.keyId === 'b')!
+  invoke(value, 'onSelect', true); tree = h.render(h.Page, input)
+  assert.equal(named(tree, 'KeySkillColumn').props.showAll, true)
+  assert.equal(card(tree, 'fresh').props.hint, '点击声明 API_KEY 并改用')
+  assert.deepEqual([card(tree, 'team').props.blocked, card(tree, 'team').props.hint, card(tree, 'team').props.onPick], [true, '由作者维护，无法添加钥匙声明', undefined])
+  invoke(card(tree, 'fresh'), 'onPick')
+  // The line is drawn before the declaration write and selection finish.
+  const pending = named(h.render(h.Page, input), 'KeyLines').props.connections as graphHelpers.KeyGraphConnection[]
+  assert.ok(pending.some(line => line.targetId === 'fresh' && line.keyId === 'b'))
+  await tick(); await tick()
+  const order = h.calls.filter(call => ['readSkillEnvDeclaration', 'declareSkillEnv', 'selectSkillKey', 'toast'].includes(call.method))
+  assert.deepEqual(order.map(call => call.method), ['readSkillEnvDeclaration', 'declareSkillEnv', 'selectSkillKey', 'toast'])
+  assert.deepEqual(order[1].args, ['fresh', [{ key: 'API_KEY', required: true }], 'fresh-hash'])
+  assert.deepEqual(order[2].args.slice(2), ['fresh', 'API_KEY', 'b'])
+  assert.equal(order[3].args[0], '已在 fresh 的 SKILL.md 声明 API_KEY，并改用这个值')
+})
+test('a selected line is removed with Delete from the Skill declaration, with undo; author Skills refuse', async () => {
+  const h = harness(), input = pageProps()
+  input.targets[0].skill = { ...input.targets[0].skill, isOwn: true }
+  h.store.skills = input.targets.map(target => target.skill)
+  h.declarationFor('skill', { state: 'declared', contentSha256: 'own-hash', entries: [{ key: 'API_KEY', required: true, description: '生成视频' }, { key: 'KEEP', required: false }] })
+  const lines = (): { selectedLine: string | null; onSelectLine?: (id: string) => void; connections: graphHelpers.KeyGraphConnection[] } => named(h.render(h.Page, input), 'KeyLines').props as never
+  const line = lines().connections.find(item => item.targetId === 'skill')!
+  lines().onSelectLine!(line.id)
+  assert.equal(lines().selectedLine, line.id); h.flush()
+  h.emit('keydown', { key: 'Delete', preventDefault: () => undefined })
+  // Gone at once, before the declaration write resolves.
+  assert.equal(lines().connections.some(item => item.targetId === 'skill'), false)
+  await tick(); await tick()
+  const write = h.calls.find(call => call.method === 'declareSkillEnv')!
+  assert.deepEqual(write.args, ['skill', [{ key: 'KEEP', required: false }], 'own-hash'])
+  const toastCall = h.calls.find(call => call.method === 'toast')!
+  assert.equal(toastCall.args[0], '已从 skill 的 SKILL.md 移除 API_KEY')
+  assert.equal(typeof toastCall.args[2], 'function')
+  // Author-maintained Skill: nothing is written.
+  const before = h.calls.length
+  const other = lines().connections.find(item => item.targetId === 'second')!
+  lines().onSelectLine!(other.id); lines(); h.flush()
+  h.emit('keydown', { key: 'Backspace', preventDefault: () => undefined }); await tick()
+  const later = h.calls.slice(before)
+  assert.equal(later.some(call => call.method === 'declareSkillEnv'), false)
+  assert.deepEqual(later.find(call => call.method === 'toast')!.args.slice(0, 2), ['由作者维护，无法移除声明', 'error'])
+})
 test('all-page drag accepts only matching local targets, including a value unused by any Skill', async () => {
   for (const destination of ['other', 'skill', null]) {
     const h = harness(), input = pageProps()
@@ -602,8 +698,17 @@ test('all-page consent is per Skill, filters drop rows, and actions delegate ins
   invoke(value, 'onAction', 'delete', key('b'))
   assert.deepEqual(actions, [['delete', key('b')]])
   assert.equal(h.calls.some(call => call.method === 'deleteUnifiedKey'), false)
-  input.search = 'c'; tree = h.render(h.Page, input)
-  assert.deepEqual(tree.filter(node => typeof node.type === 'function' && node.type.name === 'KeyValueRow' && node.props.item).map(node => (node.props.item as UnifiedKey).keyId), ['c'])
+  const shown = (): string[] => tree.filter(node => typeof node.type === 'function' && node.type.name === 'KeyValueRow' && node.props.item).map(node => (node.props.item as UnifiedKey).keyId)
+  const skills = (): string[] => tree.filter(node => typeof node.type === 'function' && node.type.name === 'KeySkillCard').map(node => (node.props.target as graphHelpers.KeyGraphTarget).skill.id)
+  // Search narrows only the Skill column; every value stays available to drag onto the hits.
+  input.search = 'second'; tree = h.render(h.Page, input)
+  assert.deepEqual([shown(), skills()], [['a', 'b', 'c'], ['second']])
+  // While searching, hovering a variable does not hide the found Skills.
+  cardEvent(tree, 'OTHER_KEY', 'onPointerEnter'); tree = h.render(h.Page, input)
+  assert.equal(named(tree, 'KeySkillColumn').props.focusedEnv, null)
+  input.search = 'zzz'; tree = h.render(h.Page, input)
+  assert.deepEqual([shown(), skills()], [['a', 'b', 'c'], []])
+  assert.ok(tree.some(node => node.props.className === 'key-skill-empty'))
 })
 test('all-page genuine failures remain on their own Skill card with retry and no selectable target', () => {
   const h = harness(), input = pageProps(); let retried = 0
@@ -665,13 +770,17 @@ test('page declaration preflight avoids resolver calls for normal no-relations c
   const output = ts.transpileModule(loader.getText(source), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText
   let declaration: unknown = { state: 'undeclared', entries: [] }, failure: string | null = null, reads = 0, policies = 0
   const exported: { loadKeyGraphTarget?: (skill: LocalSkill, account: string) => Promise<graphHelpers.KeyGraphTarget | null> } = {}
-  const globals = { ...graphHelpers, keyError: String, readSkillEnvDeclaration: async () => { reads++; if (failure === 'scope') throw new Error('此 Skill 属于其他空间或账号，请创建本机副本后再操作'); return declaration }, getSkillEnvSourcePolicy: async () => { policies++; if (failure) throw new Error(failure); return [{ resolution: row('API_KEY', 'a') }] } }
+  const globals = { ...graphHelpers, keyError: String, keyErrorCode: keyHelpers.keyErrorCode, readSkillEnvDeclaration: async () => { reads++; if (failure === 'scope') throw new Error('此 Skill 属于其他空间或账号，请创建本机副本后再操作'); return declaration }, getSkillEnvSourcePolicy: async () => { policies++; if (failure) throw new Error(failure); return [{ resolution: row('API_KEY', 'a') }] } }
   new Function('exports', ...Object.keys(globals), output)(exported, ...Object.values(globals))
   const load = exported.loadKeyGraphTarget!
   assert.equal(await load({ ...props().skill, isSystem: true }, 'owner'), null)
   assert.equal(reads, 0)
-  for (const state of ['undeclared', 'declared_empty', 'invalid']) { declaration = { state, entries: [] }; assert.equal(await load(props().skill, 'owner'), null) }
+  // Undeclared Skills still list (so a value can be wired to them); invalid declarations stay out.
+  for (const state of ['undeclared', 'declared_empty']) { declaration = { state, entries: [] }; assert.deepEqual(await load(props().skill, 'owner'), { skill: props().skill, envNames: [], rows: [] }) }
+  declaration = { state: 'invalid', entries: [] }; assert.equal(await load(props().skill, 'owner'), null)
   assert.equal(policies, 0)
+  declaration = { state: 'declared', entries: [{ key: 'API_KEY', required: true }] }
+  failure = 'ENV_UNDECLARED'; assert.deepEqual(await load(props().skill, 'owner'), { skill: props().skill, envNames: [], rows: [] })
   declaration = { state: 'declared', entries: [{ key: 'API_KEY', required: true }] }
   failure = 'scope'; assert.equal(await load(props().skill, 'owner'), null)
   failure = 'SOURCE_BASELINE_UNVERIFIED'
@@ -679,6 +788,43 @@ test('page declaration preflight avoids resolver calls for normal no-relations c
   assert.deepEqual(failed?.envNames, ['API_KEY']); assert.match(failed!.error!, /SOURCE_BASELINE_UNVERIFIED/)
   failure = null; const ready = await load(props().skill, 'owner')
   assert.deepEqual(ready?.rows, [row('API_KEY', 'a')])
+})
+test('existing key choices are unique names minus declarations, filtered by name, without legacy entries', () => {
+  const keys = [key('a', 'FAL_KEY'), key('b', 'FAL_KEY'), key('c', 'BILL_API_KEY'), key('legacy-team:x', 'OLD_KEY'), key('d', 'API_KEY')]
+  assert.deepEqual(graphHelpers.existingKeyChoices(keys, ['API_KEY']), ['BILL_API_KEY', 'FAL_KEY'])
+  assert.deepEqual(graphHelpers.existingKeyChoices(keys, ['API_KEY'], ' fal'), ['FAL_KEY'])
+  assert.deepEqual(graphHelpers.existingKeyChoices(keys, ['API_KEY', 'FAL_KEY', 'BILL_API_KEY']), [])
+})
+test('choosing an existing key declares it, connects a single value, and leaves several values to the user', async () => {
+  const h = harness(), input = props()
+  input.context = { ...context(), keys: [...context().keys, key('d', 'NEW_KEY'), key('e', 'MULTI_KEY'), key('f', 'MULTI_KEY')] }
+  h.store.skills = [input.skill]
+  h.declarationFor('skill', { state: 'declared', contentSha256: 'fresh-hash', entries: input.snapshot.entries })
+  const trigger = (tree: Element[]): Element => tree.find(node => node.props['aria-haspopup'] === 'menu')!
+  let tree = h.render(h.Graph, input)
+  assert.equal(trigger(tree).props['aria-expanded'], false)
+  invoke(trigger(tree), 'onClick'); tree = h.render(h.Graph, input)
+  const items = (): string[] => tree.filter(node => node.props.role === 'menuitem').map(node => String((node.props.children as ReactNode[])[1] && ((node.props.children as ReactElement[])[1].props as { children: string }).children))
+  assert.deepEqual(items(), ['MULTI_KEY', 'NEW_KEY'])
+  invoke(tree.find(node => node.props['aria-label'] === '搜索变量名')!, 'onChange', { target: { value: 'new' } }); tree = h.render(h.Graph, input)
+  assert.deepEqual(items(), ['NEW_KEY'])
+  // Enter in the search box picks the first match.
+  invoke(tree.find(node => node.props['aria-label'] === '搜索变量名')!, 'onKeyDown', { key: 'Enter', nativeEvent: {}, keyCode: 13, preventDefault: () => undefined }); await tick(); await tick()
+  const steps = h.calls.filter(call => ['readSkillEnvDeclaration', 'declareSkillEnv', 'selectSkillKey', 'toast'].includes(call.method))
+  assert.deepEqual(steps.map(call => call.method), ['readSkillEnvDeclaration', 'declareSkillEnv', 'selectSkillKey', 'toast'])
+  assert.deepEqual(steps[1].args, ['skill', [...input.snapshot.entries, { key: 'NEW_KEY', required: true }], 'fresh-hash'])
+  assert.deepEqual(steps[2].args.slice(2), ['skill', 'NEW_KEY', 'd'])
+  assert.equal(steps[3].args[0], '已声明 NEW_KEY，并连上唯一的值')
+  h.reset(); tree = h.render(h.Graph, input)
+  invoke(trigger(tree), 'onClick'); tree = h.render(h.Graph, input)
+  const before = h.calls.length
+  invoke(tree.find(node => node.props.role === 'menuitem')!, 'onClick'); await tick(); await tick()
+  const later = h.calls.slice(before)
+  assert.equal(later.some(call => call.method === 'selectSkillKey'), false)
+  assert.equal(later.find(call => call.method === 'toast')!.args[0], '已声明 MULTI_KEY，有 2 个值，请选一个')
+  invoke(trigger(h.render(h.Graph, input)), 'onClick'); h.render(h.Graph, input)
+  const authored = { ...input, canManage: false }; h.render(h.Graph, authored); h.flush(); tree = h.render(h.Graph, authored)
+  assert.deepEqual([trigger(tree).props.disabled, trigger(tree).props.title, trigger(tree).props['aria-expanded']], [true, '由作者维护', false])
 })
 test('two columns retain every candidate, inline missing rows, and the dashed add card', () => {
   const h = harness(), tree = h.render(h.Graph, props())
@@ -1446,7 +1592,7 @@ test('SVG measures handles, coalesces scroll frames, and cleans up observers', (
   const target = { dataset: { keySkillId: 'skill' }, querySelector: () => ({ getBoundingClientRect: () => ({ left: 500, top: endY, width: 16, height: 16 }) }) }
   const input = { ...node.props, area: { current: { getBoundingClientRect: () => ({ left: 10, top: 20 }) } }, column: { current: { getBoundingClientRect: () => ({ top: 40, bottom: 300 }), querySelectorAll: () => [handle], children: [], addEventListener: (name: string, cb: () => void) => { scroll = cb }, removeEventListener: () => undefined } }, skillColumn: { current: { getBoundingClientRect: () => ({ top: 40, bottom: 300 }), querySelectorAll: () => [target], getAnimations: () => animations, addEventListener: (name: string, cb: (event?: unknown) => void) => { rightListeners.set(name, cb) }, removeEventListener: () => undefined } } }
   h.render(component, input); h.flush(); h.frames()
-  assert.equal(h.render(component, input).filter(node => node.type === 'path').length, 1, 'connections without a visible value handle draw no line')
+  assert.equal(h.render(component, input).filter(node => node.type === 'path' && node.props.className !== 'key-edge-hit').length, 1, 'connections without a visible value handle draw no line')
   let path = h.render(component, input).find(node => node.type === 'path')!
   assert.match(String(path.props.d), /^M 98 68 C/)
   const rerender = { ...input, picked: 'a', drag: { keyId: 'a', envName: 'API_KEY', x: 250, y: 200 } }

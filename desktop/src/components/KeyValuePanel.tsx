@@ -1,7 +1,7 @@
 import { Children, isValidElement, useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject, type PointerEvent } from 'react'
 import { useStore, type LocalSkill } from '../store/index.js'
-import { createUnifiedKey, updateUnifiedKey, selectSkillKey, syncUnifiedKeys, setUnifiedKeyTags, declareSkillEnv, readSkillEnvDeclaration, detectEnvVarSuggestions, type UnifiedKey, type UnifiedKeyContext, type KeyResolution, type EnvDeclarationSnapshot, type EnvSuggestion } from '../lib/tauri.js'
-import { canEditKey, maskedValueLabel, graphConnectionKeyId, graphConnectionSignature, graphConnections, graphHasMissing, graphSkillId, eligibleKeyTarget, keySkillLayout, type KeyGraphConnection, type KeyGraphTarget } from '../lib/key-graph.js'
+import { createUnifiedKey, updateUnifiedKey, selectSkillKey, syncUnifiedKeys, setUnifiedKeyTags, declareSkillEnv, readSkillEnvDeclaration, detectEnvVarSuggestions, type UnifiedKey, type UnifiedKeyContext, type KeyResolution, type EnvDeclaration, type EnvDeclarationSnapshot, type EnvSuggestion } from '../lib/tauri.js'
+import { canEditKey, maskedValueLabel, graphConnectionKeyId, graphConnectionSignature, graphConnections, graphHasMissing, graphSkillId, eligibleKeyTarget, declarableKeyTarget, editableKeyTarget, keySkillLayout, type KeyGraphConnection, type KeyGraphTarget } from '../lib/key-graph.js'
 import { keyError, keyErrorNeedsSync } from '../lib/unified-keys.js'
 import { notifyEnvReadinessChanged } from '../lib/env-readiness.js'
 import { KeyProvider, KeySelectionDialog } from './UnifiedKeys.js'
@@ -37,6 +37,29 @@ export function KeyPurpose({ envName, purpose, disabled, title, note, onEditingC
     if (event.key === 'Enter') { event.preventDefault(); void save() }
     if (event.key === 'Escape') { event.stopPropagation(); cancelled.current = true; setValue(purpose); setEditing(false) }
   }} />{error && <span className="banner banner-error" role="alert">{error}</span>}</> : <button type="button" className="key-purpose" title={title} aria-label={`${envName} 的用途：${purpose || '未填写'}`} aria-disabled={disabled} onClick={event => { if (event.detail === 0) startEditing() }} onDoubleClick={startEditing}><span>用于 {purpose || '…'}</span>{!disabled && <Icon name="pencil" size={12} />}</button>}{note && <span className="key-purpose-note" role="status">{note}</span>}</>
+}
+
+// Disconnecting a line removes that variable from the Skill's real SKILL.md declaration; undo puts the entry and value back.
+export async function removeKeyDeclaration(context: UnifiedKeyContext, skillId: string, envName: string): Promise<{ updated: LocalSkill; entry: EnvDeclaration } | null> {
+  const requireCurrent = (): void => { if (!keyContextCurrent(context)) throw new Error('账号或空间已切换，请返回原空间重试') }
+  requireCurrent()
+  const snapshot = await readSkillEnvDeclaration(skillId)
+  requireCurrent()
+  if (snapshot.state === 'invalid') throw new Error('该 Skill 的钥匙声明格式有误，请先修正后再取消连接')
+  const entry = snapshot.entries.find(item => item.key === envName)
+  if (!entry) return null
+  const updated = await declareSkillEnv(skillId, snapshot.entries.filter(item => item.key !== envName), snapshot.contentSha256)
+  requireCurrent()
+  return { updated, entry }
+}
+export async function restoreKeyDeclaration(context: UnifiedKeyContext, skillId: string, entry: EnvDeclaration, keyId?: string): Promise<LocalSkill | null> {
+  if (!keyContextCurrent(context)) throw new Error('账号或空间已切换，无法撤销')
+  const snapshot = await readSkillEnvDeclaration(skillId)
+  let updated: LocalSkill | null = null
+  if (!snapshot.entries.some(item => item.key === entry.key)) updated = await declareSkillEnv(skillId, [...snapshot.entries, entry], snapshot.contentSha256)
+  if (keyId) await selectSkillKey(context.space, context.accountUserId, skillId, entry.key, keyId)
+  notifyEnvReadinessChanged()
+  return updated
 }
 
 export function keyContextCurrent(context: UnifiedKeyContext): boolean {
@@ -334,7 +357,29 @@ function curve(x: number, y: number, endX: number, endY: number): string {
   const bend = Math.max(0, (endX - x) / 2)
   return `M ${x} ${y} C ${x + bend} ${y}, ${endX - bend} ${endY}, ${endX} ${endY}`
 }
-export function KeyLines({ area, column, skillColumn, connections, signature, drag, picked, focusedEnv }: { area: RefObject<HTMLDivElement>; column: RefObject<HTMLDivElement>; skillColumn: RefObject<HTMLDivElement>; connections: KeyGraphConnection[]; signature: string; drag: KeyDrag | null; picked?: string | null; focusedEnv?: string | null }) {
+// Click a line to select it; Delete/Backspace removes that connection, Escape or any other click deselects.
+export function useLineSelection(connections: KeyGraphConnection[], onDelete: (line: KeyGraphConnection) => void) {
+  const [selected, setSelected] = useState<string | null>(null)
+  const latest = useRef({ connections, onDelete }); latest.current = { connections, onDelete }
+  useEffect(() => { if (selected && !connections.some(line => line.id === selected)) setSelected(null) }, [connections, selected])
+  useEffect(() => {
+    if (!selected) return
+    const key = (event: globalThis.KeyboardEvent): void => {
+      if (editableKeyTarget(document.activeElement)) return
+      if (event.key === 'Escape') { event.preventDefault(); setSelected(null) }
+      if (event.key !== 'Delete' && event.key !== 'Backspace') return
+      event.preventDefault()
+      const line = latest.current.connections.find(line => line.id === selected)
+      setSelected(null)
+      if (line) latest.current.onDelete(line)
+    }
+    const down = (event: globalThis.PointerEvent): void => { if (!(event.target as { closest?: (selector: string) => unknown } | null)?.closest?.('.key-edge-hit')) setSelected(null) }
+    document.addEventListener('keydown', key); document.addEventListener('pointerdown', down)
+    return () => { document.removeEventListener('keydown', key); document.removeEventListener('pointerdown', down) }
+  }, [selected])
+  return { selectedLine: selected, selectLine: setSelected }
+}
+export function KeyLines({ area, column, skillColumn, connections, signature, drag, picked, focusedEnv, selectedLine, onSelectLine }: { area: RefObject<HTMLDivElement>; column: RefObject<HTMLDivElement>; skillColumn: RefObject<HTMLDivElement>; connections: KeyGraphConnection[]; signature: string; drag: KeyDrag | null; picked?: string | null; focusedEnv?: string | null; selectedLine?: string | null; onSelectLine?: (id: string) => void }) {
   const [lines, setLines] = useState<MeasuredLine[]>([])
   const [revealed, setRevealed] = useState(true)
   const lastFocus = useRef(focusedEnv)
@@ -400,29 +445,38 @@ export function KeyLines({ area, column, skillColumn, connections, signature, dr
   const from = handle && handle.getBoundingClientRect()
   const bounds = drag && column.current?.getBoundingClientRect()
   return <svg className="key-graph-lines" aria-hidden="true">
-    {lines.map(line => <path key={line.id} d={curve(line.x, line.y, line.endX, line.endY)} className={`key-edge-${line.state}${picked && line.keyId !== picked ? ' dimmed' : ''}${!revealed || focusedEnv && line.envName !== focusedEnv ? ' hidden' : ''}`} />)}
+    {lines.map(line => {
+      const d = curve(line.x, line.y, line.endX, line.endY), hidden = !revealed || Boolean(focusedEnv && line.envName !== focusedEnv)
+      return <g key={line.id}>
+        <path d={d} className={`key-edge-${line.state}${picked && line.keyId !== picked ? ' dimmed' : ''}${hidden ? ' hidden' : ''}${selectedLine === line.id ? ' selected' : ''}`} />
+        {onSelectLine && !hidden && !drag && <path d={d} className="key-edge-hit" data-line-id={line.id} onPointerDown={event => { event.stopPropagation(); onSelectLine(line.id) }}><title>点击选中，按 Delete 取消连接</title></path>}
+      </g>
+    })}
     {drag && rootBox && from && bounds && <path className="key-edge-consent" d={curve(from.left + from.width / 2 - rootBox.left, Math.min(bounds.bottom, Math.max(bounds.top, from.top + from.height / 2)) - rootBox.top, drag.x - rootBox.left, Math.min(bounds.bottom, Math.max(bounds.top, drag.y)) - rootBox.top)} />}
   </svg>
 }
 
-export function KeySkillCard({ target, missing = graphHasMissing(target.envNames, target.rows), onOpen, onPick, onRetry }: { target: KeyGraphTarget; missing?: boolean; onOpen?: () => void; onPick?: () => void; onRetry?: () => void }) {
-  const className = `key-skill-card${missing ? ' missing' : ''}${onPick ? ' eligible' : ''}`
-  const label = `${target.skill.name}，${target.error ? '钥匙关系读取失败' : missing ? '有变量未配置' : target.rows.some(row => row.state === 'needs_consent') ? '待允许' : '已配置'}`
+export function KeySkillCard({ target, missing = graphHasMissing(target.envNames, target.rows), hint, blocked = false, onOpen, onPick, onRetry }: { target: KeyGraphTarget; missing?: boolean; hint?: string; blocked?: boolean; onOpen?: () => void; onPick?: () => void; onRetry?: () => void }) {
+  const undeclared = !target.envNames.length && !target.error
+  const className = `key-skill-card${missing ? ' missing' : ''}${onPick ? ' eligible' : ''}${blocked ? ' blocked' : ''}${undeclared ? ' undeclared' : ''}`
+  const label = `${target.skill.name}，${target.error ? '钥匙关系读取失败' : undeclared ? '未声明钥匙' : missing ? '有变量未配置' : target.rows.some(row => row.state === 'needs_consent') ? '待允许' : '已配置'}`
+  const subtitle = hint ?? (undeclared ? [target.skill.displayName, '未声明钥匙'].filter(Boolean).join(' · ') : target.skill.displayName)
   return <div data-key-skill-id={graphSkillId(target.skill)} className={className} role="group" aria-label={label} aria-busy={target.loading}>
-    {onOpen && <button type="button" className="key-skill-pick" aria-label={onPick ? `${label}，点击改用选中的值` : label} aria-disabled={!onPick} tabIndex={onPick ? 0 : -1} onClick={onPick} />}
+    {onOpen && <button type="button" className="key-skill-pick" aria-label={onPick ? `${label}，${hint ?? '点击改用选中的值'}` : hint ? `${label}，${hint}` : label} aria-disabled={!onPick} tabIndex={onPick ? 0 : -1} onClick={onPick} />}
     <span className="key-skill-handle" aria-hidden="true" /><SkillAvatarIcon avatarUrl={target.skill.avatarUrl} size={32} /><div>
       {onOpen ? <button type="button" className="key-skill-name" onClick={onOpen}><code>{target.skill.name}</code></button> : <code>{target.skill.name}</code>}
-      <span>{target.skill.displayName}</span>
+      <span className={hint && onPick ? 'key-skill-hint' : undefined}>{subtitle}</span>
       {target.error && <><span className="key-skill-error" title={target.error}>钥匙关系读取失败</span><button type="button" className="link-button" onClick={onRetry}>重试</button></>}
     </div>
   </div>
 }
 
-export function KeySkillColumn({ column, spread = false, signature, focusedEnv, events, children }: { column: RefObject<HTMLDivElement>; spread?: boolean; signature: string; focusedEnv?: string | null; events?: Pick<HTMLAttributes<HTMLDivElement>, 'onPointerEnter' | 'onPointerLeave'>; children: ReactNode }) {
+export function KeySkillColumn({ column, spread = false, signature, focusedEnv, showAll = false, events, children }: { column: RefObject<HTMLDivElement>; spread?: boolean; signature: string; focusedEnv?: string | null; showAll?: boolean; events?: Pick<HTMLAttributes<HTMLDivElement>, 'onPointerEnter' | 'onPointerLeave'>; children: ReactNode }) {
   const [layout, setLayout] = useState<{ height: number; positions: Record<string, number> }>({ height: 0, positions: {} })
+  // While a value is being placed every Skill stays, so undeclared ones can take it too.
   const items = Children.toArray(children).map((child, index) => {
     const target = isValidElement<{ target?: KeyGraphTarget }>(child) ? child.props.target : undefined
-    return { child, id: target ? graphSkillId(target.skill) : String(index), hidden: Boolean(focusedEnv && target && !target.envNames.includes(focusedEnv)) }
+    return { child, id: target ? graphSkillId(target.skill) : String(index), hidden: Boolean(!showAll && focusedEnv && target && !target.envNames.includes(focusedEnv)) }
   })
   const visibility = useRef(items); visibility.current = items
   const visibilitySignature = JSON.stringify(items.map(item => [item.id, item.hidden]))
@@ -445,13 +499,13 @@ export function KeySkillColumn({ column, spread = false, signature, focusedEnv, 
     schedule()
     return () => { observer.disconnect(); cancelAnimationFrame(frame) }
   }, [column, spread, signature, visibilitySignature])
-  useEffect(() => { if (spread && column.current) column.current.scrollTop = 0 }, [column, spread, focusedEnv])
+  useEffect(() => { if (spread && column.current && !showAll) column.current.scrollTop = 0 }, [column, spread, focusedEnv, showAll])
   // Transforms do not trigger ResizeObserver; notify the overlay after layout commits.
   useEffect(() => { if (spread) column.current?.dispatchEvent(new Event('key-graph-layout')) }, [column, spread, layout])
   return <div className={`key-skill-column${spread ? ' spread' : ''}`} ref={column} {...events}>{spread ? <div className="key-skill-stack" style={{ height: layout.height || undefined }}>{items.map(({ child, id, hidden }, index) => <div key={id} className={`key-skill-slot${hidden ? ' hidden' : ''}`} aria-hidden={hidden || undefined} ref={element => { if (element) element.inert = hidden }} style={{ transform: `translateY(${layout.positions[id] ?? index * 84}px)` }}>{child}</div>)}</div> : children}</div>
 }
 
-type ConnectionOptions = { context: UnifiedKeyContext; keys: UnifiedKey[]; targets: KeyGraphTarget[]; mode: 'switch' | 'assign'; disabled: boolean; onChanged: () => void | Promise<unknown>; onError: (error: string) => void; onConsent: (target: KeyGraphTarget, row: KeyResolution, keyId: string) => void; onPicked?: (keyId: string, keyboard: boolean) => void; onSettled?: (keyId: string) => void }
+type ConnectionOptions = { context: UnifiedKeyContext; keys: UnifiedKey[]; targets: KeyGraphTarget[]; mode: 'switch' | 'assign'; disabled: boolean; onChanged: () => void | Promise<unknown>; onError: (error: string) => void; onConsent: (target: KeyGraphTarget, row: KeyResolution, keyId: string) => void; onPicked?: (keyId: string, keyboard: boolean) => void; onSettled?: (keyId: string) => void; onDeclare?: (target: KeyGraphTarget, envName: string) => Promise<void>; onAssigned?: (target: KeyGraphTarget, envName: string, declared: boolean) => void; onPlace?: (targetId: string, envName: string, keyId: string | null) => void }
 export function useKeyConnections(options: ConnectionOptions) {
   const latest = useRef(options); latest.current = options
   const flight = useRef(false), dragged = useRef(false), start = useRef<KeyDrag | null>(null)
@@ -459,20 +513,27 @@ export function useKeyConnections(options: ConnectionOptions) {
   const pickedRef = useRef(picked); pickedRef.current = picked
   const select = async (targetId: string, keyId: string): Promise<void> => {
     const current = latest.current, target = current.targets.find(target => graphSkillId(target.skill) === targetId)
-    if (flight.current || current.disabled || !target || !eligibleKeyTarget(keyId, target, current.keys)) return
+    if (flight.current || current.disabled || !target) return
+    const declare = Boolean(current.onDeclare && current.mode === 'assign' && declarableKeyTarget(keyId, target, current.keys))
+    if (!declare && !eligibleKeyTarget(keyId, target, current.keys)) return
     const key = current.keys.find(key => key.keyId === keyId)!
     const row = target.rows.find(row => row.envName === key.envName)
-    if (graphConnectionKeyId(row) === keyId) {
+    if (!declare && graphConnectionKeyId(row) === keyId) {
       if (row?.state === 'needs_consent') current.onConsent(target, row, keyId)
       setPicked(null); current.onSettled?.(keyId); return
     }
     flight.current = true; setBusy(true); current.onError('')
+    // Draw the new line before any write; the reload afterwards runs in the background.
+    current.onPlace?.(targetId, key.envName, keyId); setPicked(null)
     try {
+      if (declare) await current.onDeclare!(target, key.envName)
       const next = await selectSkillKey(current.context.space, current.context.accountUserId, targetId, key.envName, keyId)
       const permission = next.find(row => row.envName === key.envName)
       if (permission?.state === 'needs_consent') current.onConsent(target, permission, keyId)
-      setPicked(null); await current.onChanged()
+      current.onAssigned?.(target, key.envName, declare)
+      void Promise.resolve(current.onChanged()).catch((refreshError: unknown) => current.onError(keyError(refreshError)))
     } catch (e: unknown) {
+      current.onPlace?.(targetId, key.envName, null)
       current.onError(keyError(e))
       if (keyErrorNeedsSync(e)) { try { await syncUnifiedKeys(current.context.space, current.context.accountUserId) } catch { /* Keep the selected value until a successful refresh. */ }; try { await current.onChanged() } catch (refreshError: unknown) { current.onError(keyError(refreshError)) } }
     } finally { flight.current = false; setBusy(false); current.onSettled?.(keyId) }

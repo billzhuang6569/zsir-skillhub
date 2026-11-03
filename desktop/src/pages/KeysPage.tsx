@@ -14,7 +14,7 @@ import { mergeApiSkill } from '../lib/skills.js'
 import { getSkillEnvSourcePolicy, readSkillEnvDeclaration, listTeamKeys, syncUnifiedKeys, type TeamKey, type KeyResolution, type UnifiedKey, type UnifiedKeyContext, type VaultKey } from '../lib/tauri.js'
 import { canReadKeyRelations, declaredGraphVariables, emptyKeyRelationError, graphSkillId, type KeyGraphTarget } from '../lib/key-graph.js'
 import { useUnifiedKeys } from '../lib/use-unified-keys.js'
-import { matchesKeyFilter, affectedKeySkills, keyError, keyRelationsRevision, keysForTeam, keySkillRefs, uniqueKeys } from '../lib/unified-keys.js'
+import { matchesKeyFilter, affectedKeySkills, keyError, keyErrorCode, keyRelationsRevision, keysForTeam, keySkillRefs, uniqueKeys } from '../lib/unified-keys.js'
 import { envReadinessSignature } from '../lib/env-readiness.js'
 import { notifyEnvReadinessChanged } from '../lib/env-readiness.js'
 import { LOADING_COPY, RETRY_LABEL } from '../lib/state-copy.js'
@@ -38,15 +38,19 @@ function LegacyKeys({ keys, notice, reload, reason }: KeysPageProps & { reason: 
 export async function loadKeyGraphTarget(skill: LocalSkill, account: string): Promise<KeyGraphTarget | null> {
   if (!canReadKeyRelations(skill, account)) return null
   let envNames = declaredGraphVariables(skill)
+  // Skills without declarations still show, so a value can be wired to them; system Skills stay out.
+  const undeclared = skill.isSystem ? null : { skill, envNames: [], rows: [] }
   try {
     const snapshot = await readSkillEnvDeclaration(graphSkillId(skill))
-    if (snapshot.state !== 'declared' || !snapshot.entries.length) return null
+    if (snapshot.state === 'invalid') return null
+    if (snapshot.state !== 'declared' || !snapshot.entries.length) return undeclared
     envNames = snapshot.entries.map(entry => entry.key)
     skill = { ...skill, envDeps: snapshot.entries.map(entry => ({ ...entry, configured: false, sharePolicy: 'none' as const, origin: 'declared' as const })) }
     const policies = await getSkillEnvSourcePolicy(graphSkillId(skill), account)
     return { skill, envNames, rows: policies.flatMap(policy => policy.resolution ? [policy.resolution] : []) }
   } catch (error: unknown) {
-    return emptyKeyRelationError(error) ? null : { skill, envNames, rows: [], error: keyError(error) }
+    if (emptyKeyRelationError(error)) return keyErrorCode(error) === 'ENV_UNDECLARED' ? undeclared : null
+    return { skill, envNames, rows: [], error: keyError(error) }
   }
 }
 
@@ -130,7 +134,7 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
     <button type="button" className={`ico-btn header-refresh${syncing ? ' refreshing' : ''}`} title="刷新钥匙" aria-label="刷新钥匙" aria-busy={syncing} disabled={syncing} onClick={() => { if (context.local) reloadRelations(); else void sync() }}><Icon name="refresh" size={15} /></button>
     <button type="button" id="unified-add-key" className="btn btn-primary" disabled={!canAdd} onClick={addVariable}><Icon name="plus" size={14} />添加钥匙</button>
   </>}>
-    <div className="toolbar skills-filter-row"><label className="search-bar"><Icon name="search" size={14} /><input aria-label="搜索钥匙" placeholder="搜索变量名、备注或标签" value={search} onChange={event => setSearch(event.target.value)} /></label>
+    <div className="toolbar skills-filter-row"><label className="search-bar"><Icon name="search" size={14} /><input aria-label={view === 'all' ? '搜索 Skill' : '搜索钥匙'} placeholder={view === 'all' ? '搜索 Skill' : '搜索变量名、备注或标签'} value={search} onChange={event => setSearch(event.target.value)} /></label>
       <div className="category-scroll" aria-label={view === 'all' ? '钥匙来源' : '团队筛选'}>{(view === 'all' ? [{ id: 'all', name: '全部' }, { id: 'owner', name: '我创建的' }, { id: 'shared', name: '共享给我' }, { id: 'team', name: '团队共享' }, { id: 'local', name: '仅本机' }] : [{ id: 'all', name: '全部团队' }, ...state.teams]).map(filter => <button type="button" className={`filter-btn${(view === 'all' ? source : selectedTeam) === filter.id ? ' active' : ''}`} key={filter.id} aria-pressed={(view === 'all' ? source : selectedTeam) === filter.id} onClick={() => view === 'all' ? setSource(filter.id) : setSelectedTeam(filter.id)}>{filter.name}</button>)}</div>
     </div>
   </PageHeading><div className="page-body unified-key-page">

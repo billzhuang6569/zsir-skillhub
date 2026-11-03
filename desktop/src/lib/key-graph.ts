@@ -47,6 +47,65 @@ export function eligibleKeyTarget(keyId: string, target: KeyGraphTarget, keys: r
   const key = keys.find(key => key.keyId === keyId)
   return Boolean(key && target.skill.localPath && !target.loading && !target.error && target.envNames.includes(key.envName) && target.rows.find(row => row.envName === key.envName)?.state !== 'syncing')
 }
+// An undeclared but editable Skill accepts a value by first declaring the variable in its SKILL.md.
+export function declarableKeyTarget(keyId: string, target: KeyGraphTarget, keys: readonly UnifiedKey[]): boolean {
+  const key = keys.find(key => key.keyId === keyId)
+  // Legacy team values only resolve inside their original team, so they never trigger a declaration write.
+  return Boolean(key && !key.keyId.startsWith('legacy-team:') && !target.loading && !target.error && !target.envNames.includes(key.envName) && canManageKeyPurpose(target.skill))
+}
+export function acceptsKeyTarget(keyId: string, target: KeyGraphTarget, keys: readonly UnifiedKey[]): boolean {
+  return eligibleKeyTarget(keyId, target, keys) || declarableKeyTarget(keyId, target, keys)
+}
+// The keys page search only narrows the Skill column; variable cards stay so values can be dragged to the hits.
+export function searchKeyTargets(targets: readonly KeyGraphTarget[], search: string): KeyGraphTarget[] {
+  const query = search.trim().toLocaleLowerCase()
+  return query ? targets.filter(target => `${target.skill.name} ${target.skill.displayName ?? ''}`.toLocaleLowerCase().includes(query)) : [...targets]
+}
+// A connection the user just made is drawn at once; the background write and reload replace it with the real resolution.
+export type KeyPlacement = { targetId: string; envName: string; keyId: string }
+export function withPlacements(targets: readonly KeyGraphTarget[], placements: readonly KeyPlacement[]): KeyGraphTarget[] {
+  if (!placements.length) return [...targets]
+  return targets.map(target => {
+    const id = graphSkillId(target.skill)
+    const mine = placements.filter(placement => placement.targetId === id)
+    if (!mine.length) return target
+    const rows = target.rows.filter(row => !mine.some(placement => placement.envName === row.envName))
+    for (const placement of mine) {
+      const base = target.rows.find(row => row.envName === placement.envName)
+      rows.push({ envName: placement.envName, selectedKeyId: placement.keyId, required: base?.required ?? true, reasonCode: '', nextAction: '', appLocation: base?.appLocation ?? { skillId: id, tab: 'keys', envName: placement.envName }, state: 'configured', keyId: placement.keyId, source: 'pending' })
+    }
+    return { ...target, envNames: [...new Set([...target.envNames, ...mine.map(placement => placement.envName)])], rows }
+  })
+}
+// A connection removed with Delete disappears at once; the declaration write runs behind it.
+export type KeyRemoval = { targetId: string; envName: string }
+export function withRemovals(targets: readonly KeyGraphTarget[], removals: readonly KeyRemoval[]): KeyGraphTarget[] {
+  if (!removals.length) return [...targets]
+  return targets.map(target => {
+    const gone = removals.filter(removal => removal.targetId === graphSkillId(target.skill)).map(removal => removal.envName)
+    return gone.length ? { ...target, envNames: target.envNames.filter(env => !gone.includes(env)), rows: target.rows.filter(row => !gone.includes(row.envName)) } : target
+  })
+}
+export function pendingRemovals(removals: readonly KeyRemoval[], targets: readonly KeyGraphTarget[]): KeyRemoval[] {
+  return removals.filter(removal => targets.find(target => graphSkillId(target.skill) === removal.targetId)?.envNames.includes(removal.envName))
+}
+// Typing in a field must never delete a connection.
+export function editableKeyTarget(element: Element | null): boolean {
+  return Boolean(element && (element.matches('input, textarea, select, [contenteditable=""], [contenteditable="true"]')))
+}
+export function pendingPlacements(placements: readonly KeyPlacement[], targets: readonly KeyGraphTarget[]): KeyPlacement[] {
+  return placements.filter(placement => {
+    const target = targets.find(target => graphSkillId(target.skill) === placement.targetId)
+    return !target || graphConnectionKeyId(target.rows.find(row => row.envName === placement.envName)) !== placement.keyId
+  })
+}
+// Variable names the account already has values for, minus this Skill's declarations, filtered by name.
+export function existingKeyChoices(keys: readonly Pick<UnifiedKey, 'keyId' | 'envName'>[], declared: readonly string[], query = ''): string[] {
+  const search = query.trim().toLocaleLowerCase()
+  return [...new Set(keys.filter(key => !key.keyId.startsWith('legacy-team:')).map(key => key.envName))]
+    .filter(envName => !declared.includes(envName) && envName.toLocaleLowerCase().includes(search))
+    .sort((a, b) => a.localeCompare(b))
+}
 export function graphConnections(targets: readonly KeyGraphTarget[], keys: readonly UnifiedKey[]): KeyGraphConnection[] {
   return targets.flatMap(target => target.error ? [] : target.envNames.map(envName => {
     const row = target.rows.find(row => row.envName === envName)
