@@ -160,25 +160,17 @@ test('「共享给团队」 from a Skill picks the vault keys it declares, by ma
   assert.equal(skillInitials('  '), '?')
 })
 
-test('Skill chips are pressable buttons; the ⋯ menu is a keyboard menu', () => {
-  const card = read('src/components/KeyCard.tsx')
-  assert.match(card, /className=\{`key-skill-chip\$\{chip\.enabled \? ' is-on' : ''\}`\}\n\s+aria-pressed=\{chip\.enabled\}/)
-  assert.match(card, /\{busy \? '…' : state\}/)
-  assert.match(card, /aria-haspopup="menu"\n\s+aria-expanded=\{open\}/)
-  assert.match(card, /role="menu" aria-label=\{label\} onKeyDown=\{onMenuKeyDown\}/)
-  assert.match(card, /role="menuitem"/)
-  assert.match(card, /if \(event\.key === 'Escape'\) \{ event\.preventDefault\(\); event\.stopPropagation\(\); close\(\); return \}/)
-  assert.match(card, /nextRovingIndex\(index, buttons\.length, event\.key, 'vertical'\)/)
+test('unified Skill tags navigate and owner actions are object scoped', () => {
   const page = read('src/pages/KeysPage.tsx')
-  assert.equal(KEYS_PAGE_COPY.moreLabel, '更多操作：更换、关联变量名、撤销')
-  assert.match(page, /<MenuButton label=\{KEYS_PAGE_COPY\.moreLabel\} items=\{menuItems\(key\)\}>/)
-  for (const id of ['replace', 'alias', 'setDefault', 'addVariant', 'renameLabel', 'revoke']) assert.match(page, new RegExp(`\\{ id: '${id}'`), id)
-  assert.match(page, /return personalKeyMenuIds\(key\)\.map\(\(id\) => items\[id\]\)/)
-  assert.match(page, /await setVaultKeySkillAccess\(key\.key, chip\.id, !chip\.enabled, accountUserId, key\.variant \?\? null\)/)
-  assert.match(page, /<VaultKeyReplaceForm id=\{`\$\{domId\}-replace`\} keyName=\{key\.key\} variant=\{view\.variant\}/)
-  assert.match(page, /\{shareKey && <ShareKeyDialog keyName=\{shareKey\.key\} initialVariant=\{shareKey\.variant \?\? null\} onClose=\{\(\) => setShareKey\(null\)\} \/>\}/)
-  assert.equal(KEYS_PAGE_COPY.skillsTitle, '可以用这把钥匙的 Skill')
-  assert.equal(KEYS_PAGE_COPY.skillsHint, '点击卡片启用或停用')
+  const unified = read('src/components/UnifiedKeys.tsx')
+  assert.doesNotMatch(page, /setVaultKeySkillAccess|personalKeyMenuIds/)
+  assert.match(unified, /onClick=\{\(\) => openKeySkill\(ref\)\}/)
+  assert.match(unified, /item\.isOwner &&/)
+  assert.match(unified, /更新值/)
+  assert.match(unified, /共享给…/)
+  assert.match(unified, /删除钥匙/)
+  assert.doesNotMatch(unified, /aria-pressed/)
+
 })
 
 test('team tab: picker, 放进我的钥匙, holder chip, exclusion toggles and lazy usage for holder/owner', () => {
@@ -199,7 +191,7 @@ test('team tab: picker, 放进我的钥匙, holder chip, exclusion toggles and l
 test('team 「换新值」 explains itself, takes the value from 个人 only on an explicit click, and 撤销 says what members see (#320)', () => {
   const team = read('src/components/TeamKeyList.tsx')
   assert.equal(KEYS_PAGE_COPY.teamReplace, '换新值')
-  assert.equal(KEYS_PAGE_COPY.teamReplaceHint, '换新值后，团队里用到它的 Skill 下次运行就会改用新值，旧值不再使用。')
+  assert.equal(KEYS_PAGE_COPY.teamReplaceHint, '更新你已共享给该团队的同名钥匙，首次共享才新建；存在多把时请先选择，网络重试不会重复创建。')
   assert.equal(KEYS_PAGE_COPY.teamReplaceFromMine, '用我的个人钥匙替换')
   assert.match(KEYS_PAGE_COPY.teamRevokeHint, /^撤销后，团队成员不再拿到这把钥匙；没有自己同名钥匙的成员再运行用到它的 Skill 会提示缺少钥匙/)
   // The row button only opens the panel; nothing is written until the explicit secondary action.
@@ -229,7 +221,7 @@ test('the share dialog traps focus, lists teams as checkboxes and shares one tea
 test('关联变量名 edits the list locally and writes it once; native errors show inline', () => {
   const editor = read('src/components/KeyAliasEditor.tsx')
   assert.match(editor, /const problem = validateAliasName\(name, keyName, names\)/)
-  assert.match(editor, /await setVaultKeyAliases\(keyName, names, accountUserId\)/)
+  assert.match(editor, /await setVaultKeyAliases\(keyName, names, accountUserId, variant\)/)
   assert.match(editor, /aria-label=\{`移除 \$\{name\}`\}/)
   assert.match(editor, /role="alert" id="key-alias-error"/)
 })

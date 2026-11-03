@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFileSync } from 'node:fs'
 import {
   canManageSkillAsset,
   commentScopeTeamId,
@@ -19,7 +20,7 @@ import {
 } from '../src/lib/ui-helpers.ts'
 
 import {
-  mergeSkillVersionHistory, skillVersionExists, suggestNextSkillVersion, skillVersionInputError, skillVersionOrdinal,
+  mergeSkillVersionHistory, parseVersionNote, skillVersionExists, suggestNextSkillVersion, skillVersionInputError, skillVersionOrdinal,
   skillSnapshotSuggestedVersion, skillSnapshotAllocation, skillSnapshotInputError, skillVersionDisplay,
 } from '../src/lib/versioning.ts'
 
@@ -238,12 +239,37 @@ test('version history joins stable formal IDs, never matching labels or remote G
   assert.equal(linked[0].formalLabel, '0.1.0')
   assert.equal(linked[0].remoteVersion?.id, 'formal-a')
   assert.equal(linked[0].isCurrent, true)
+  assert.equal(mergeSkillVersionHistory([{ version: '0.1.0', date: 'today', source: 'agent', formalVersionId: 'formal-a' }], remote)[0].source, 'agent')
+  assert.equal(mergeSkillVersionHistory([{ version: '0.1.0', date: 'today', source: 'local' }], [])[0].source, 'local')
   const sameCommit = mergeSkillVersionHistory([
     { version: '0.1.0', date: 'today', gitHash: 'same-commit', receiptId: 'receipt-a', formalVersionId: 'formal-a' },
     { version: '0.2.0', date: 'today', gitHash: 'same-commit', receiptId: 'receipt-b', formalVersionId: 'formal-b', isCurrent: true },
   ], [])
   assert.equal(new Set(sameCommit.map(row => row.key)).size, 2)
   assert.deepEqual(sameCommit.map(row => [row.gitHash, row.receiptId, row.isCurrent]), [
-    ['same-commit', 'receipt-a', false], ['same-commit', 'receipt-b', true],
+    ['same-commit', 'receipt-b', true], ['same-commit', 'receipt-a', false],
   ])
+})
+
+test('version history sorts by time and then semantic version', () => {
+  const versions = ['0.1.4', '0.1.0', '0.1.5', '0.1.3', '0.1.2', '0.1.1']
+  const rows = mergeSkillVersionHistory(versions.map(version => ({ version, date: '2026-10-30' })), [])
+  assert.deepEqual(rows.map(row => row.version), ['0.1.5', '0.1.4', '0.1.3', '0.1.2', '0.1.1', '0.1.0'])
+  const timed = mergeSkillVersionHistory([
+    { version: '0.1.5', date: '2026-10-30', createdAtUnix: 10 },
+    { version: '0.1.1', date: '2026-10-30', createdAtUnix: 20 },
+  ], [])
+  assert.deepEqual(timed.map(row => row.version), ['0.1.1', '0.1.5'])
+})
+
+test('version notes parse categories and preserve legacy text', () => {
+  const fixtures = JSON.parse(readFileSync(new URL('./fixtures/version-notes.json', import.meta.url), 'utf8')) as { title: string; changes: { feature: string[]; improve: string[]; fix: string[] }; message: string }[]
+  for (const fixture of fixtures) assert.deepEqual(parseVersionNote(fixture.message), { title: fixture.title, changes: fixture.changes })
+  assert.deepEqual(parseVersionNote('改进体验\n新功能：支持搜索\n修复：修正错误\n\nSkillHub-Version: 0.1.2'), {
+    title: '改进体验', changes: { feature: ['支持搜索'], improve: [], fix: ['修正错误'] },
+  })
+  assert.deepEqual(parseVersionNote('Agent 自动保存改进\n\nSkillHub-Version: 0.1.1'), { title: 'Agent 修改' })
+  assert.deepEqual(parseVersionNote('旧说明\n其他内容'), { title: '旧说明\n其他内容' })
+  assert.deepEqual(parseVersionNote('正文含 SkillHub-Version: 字样'), { title: '正文含 SkillHub-Version: 字样' })
+  assert.deepEqual(parseVersionNote('旧说明\n第二行\n\nSkillHub-Version: 0.1.1'), { title: '旧说明\n第二行' })
 })

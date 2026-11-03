@@ -174,6 +174,181 @@ pub fn set_private_acl(_path: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Native identity/change stamp: ACL changes invalidate cached validation too.
+#[cfg(windows)]
+pub(crate) fn private_key_stamp(file: &std::fs::File) -> Result<Vec<u64>, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+    };
+    unsafe {
+        let mut info = std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>();
+        let mut basic = std::mem::zeroed::<FILE_BASIC_INFO>();
+        if GetFileInformationByHandle(file.as_raw_handle(), &mut info) == 0
+            || info.nNumberOfLinks != 1
+            || GetFileInformationByHandleEx(
+                file.as_raw_handle(),
+                FileBasicInfo,
+                (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+            ) == 0
+        {
+            return Err("无法确认密钥文件身份或硬链接数量".into());
+        }
+        Ok(vec![
+            u64::from(info.dwVolumeSerialNumber),
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            basic.ChangeTime as u64,
+        ])
+    }
+}
+
+/// Read-only ACL verification; never invoke a shell or rewrite permissions on read.
+#[cfg(windows)]
+pub(crate) fn validate_private_key_acl(file: &std::fs::File) -> Result<(), String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::{
+        Security::*,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let invalid = || "密钥文件的属主或私有 ACL 无效".to_string();
+    unsafe {
+        let mut size = 0;
+        let flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        GetKernelObjectSecurity(
+            file.as_raw_handle(),
+            flags,
+            std::ptr::null_mut(),
+            0,
+            &mut size,
+        );
+        if size == 0 {
+            return Err(invalid());
+        }
+        let mut descriptor = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        if GetKernelObjectSecurity(
+            file.as_raw_handle(),
+            flags,
+            descriptor.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        ) == 0
+        {
+            return Err(invalid());
+        }
+        let mut owner = std::ptr::null_mut();
+        let mut defaulted = 0;
+        let mut present = 0;
+        let mut acl = std::ptr::null_mut();
+        let mut control = 0;
+        let mut revision = 0;
+        if GetSecurityDescriptorOwner(descriptor.as_mut_ptr().cast(), &mut owner, &mut defaulted)
+            == 0
+            || owner.is_null()
+            || GetSecurityDescriptorDacl(
+                descriptor.as_mut_ptr().cast(),
+                &mut present,
+                &mut acl,
+                &mut defaulted,
+            ) == 0
+            || present == 0
+            || acl.is_null()
+            || IsValidAcl(acl) == 0
+            || GetSecurityDescriptorControl(
+                descriptor.as_mut_ptr().cast(),
+                &mut control,
+                &mut revision,
+            ) == 0
+            || control & SE_DACL_PROTECTED == 0
+        {
+            return Err(invalid());
+        }
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(invalid());
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        let info = |kind| -> Result<Vec<usize>, String> {
+            let mut size = 0;
+            GetTokenInformation(
+                token.as_raw_handle(),
+                kind,
+                std::ptr::null_mut(),
+                0,
+                &mut size,
+            );
+            if size == 0 {
+                return Err(invalid());
+            }
+            let mut bytes = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+            if GetTokenInformation(
+                token.as_raw_handle(),
+                kind,
+                bytes.as_mut_ptr().cast(),
+                size,
+                &mut size,
+            ) == 0
+            {
+                return Err(invalid());
+            }
+            Ok(bytes)
+        };
+        let user_info = info(TokenUser)?;
+        let owner_info = info(TokenOwner)?;
+        let user = (*user_info.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+        let token_owner = (*owner_info.as_ptr().cast::<TOKEN_OWNER>()).Owner;
+        if EqualSid(owner, user) == 0
+            && EqualSid(owner, token_owner) == 0
+            && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) == 0
+        {
+            return Err(invalid());
+        }
+        let mut system = [0u32; 17];
+        let mut size = std::mem::size_of_val(&system) as u32;
+        if CreateWellKnownSid(
+            WinLocalSystemSid,
+            std::ptr::null_mut(),
+            system.as_mut_ptr().cast(),
+            &mut size,
+        ) == 0
+        {
+            return Err(invalid());
+        }
+        let mut grants_user = false;
+        for index in 0..(*acl).AceCount {
+            let mut raw = std::ptr::null_mut();
+            if GetAce(acl, u32::from(index), &mut raw) == 0 || raw.is_null() {
+                return Err(invalid());
+            }
+            let header = &*raw.cast::<ACE_HEADER>();
+            // ACCESS_ALLOWED_ACE_TYPE = 0; deny entries grant no access.
+            if header.AceType == 1 {
+                continue;
+            }
+            if header.AceType != 0
+                || usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>()
+            {
+                return Err(invalid());
+            }
+            let ace = raw.cast::<ACCESS_ALLOWED_ACE>();
+            let sid = std::ptr::addr_of_mut!((*ace).SidStart).cast();
+            if IsValidSid(sid) == 0 {
+                return Err(invalid());
+            }
+            if EqualSid(sid, user) != 0 {
+                grants_user = true;
+            } else if EqualSid(sid, system.as_mut_ptr().cast()) == 0 {
+                return Err(invalid());
+            }
+        }
+        if !grants_user {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
 pub fn remove_link(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::windows::fs::FileTypeExt as _;

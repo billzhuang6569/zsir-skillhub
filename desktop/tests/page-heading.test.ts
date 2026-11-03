@@ -20,7 +20,7 @@ test('all six pages share one PageHeading: h1 + optional subtitle + trailing act
     TeamSharedPage: /<PageHeading\s+title="团队共享"\s+subtitle="从团队目录选择 Skill，在右侧查看和安装"/,
     TeamsPage: /<PageHeading title="My Team" subtitle="管理团队、成员与共享 Skill" actions=/,
     MarketplacePage: /<PageHeading\s+title="Skill 商店"\s+subtitle="发现并安装公开发布的 Agent Skill"[\s\S]*?headRef=\{pageHeadRef\}/,
-    KeysPage: /<PageHeading\s+title=\{KEYS_PAGE_COPY\.title\}\s+subtitle=\{scope === 'team' \? KEYS_PAGE_COPY\.teamSubtitle : KEYS_PAGE_COPY\.personalSubtitle\}/,
+    KeysPage: /<PageHeading title="钥匙" subtitle="所有变量、值和 Skill 的连线关系；把值拖到 Skill 上即可改用" actions=\{<>\s*<BlankDragSpacer \/>/,
     SettingsPage: /<PageHeading title="设置" subtitle="偏好与账号" \/>/,
   }
   for (const [page, pattern] of Object.entries(pages)) {
@@ -56,7 +56,7 @@ test('every APP page title is the one PageHeading h1 at 30px/700/38px with the s
   const pages = ['SkillsPage', 'TeamSharedPage', 'TeamsPage', 'MarketplacePage', 'KeysPage', 'SettingsPage']
   for (const page of pages) {
     const text = source(`src/pages/${page}.tsx`)
-    assert.equal(text.match(/<PageHeading\b/g)?.length, 1, `${page} renders one PageHeading`)
+    assert.equal(text.match(/<PageHeading\b/g)?.length, page === 'KeysPage' ? 2 : 1, `${page} shares PageHeading; KeysPage has mutually exclusive unified/legacy branches`)
     assert.doesNotMatch(text, /<h1\b/, `${page} renders no h1 of its own`)
   }
   assert.match(source('src/pages/KeyVaultPage.tsx'), /return <KeysPage/)

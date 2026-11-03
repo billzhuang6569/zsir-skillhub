@@ -1,5 +1,20 @@
 import type { LocalSkill, SkillVersion } from '../store/index.js'
 import type { ApiSkillVersion } from './api.js'
+import { compareSkillVersions } from './marketplace-state.ts'
+
+export function parseVersionNote(note?: string): { title: string; changes?: { feature: string[]; improve: string[]; fix: string[] } } {
+  const clean = (note ?? '').replace(/(?:^|\r?\n)SkillHub-Version:[^\r\n]*\s*$/, '').trim()
+  const lines = clean.split(/\r?\n/)
+  const changes = { feature: [] as string[], improve: [] as string[], fix: [] as string[] }
+  const keys = { '新功能': 'feature', '优化': 'improve', '修复': 'fix' } as const
+  if (lines.length > 1 && lines[0].trim() && lines.slice(1).every(line => {
+    const match = /^(新功能|优化|修复)：(.+)$/.exec(line)
+    if (!match || !match[2].trim()) return false
+    changes[keys[match[1] as keyof typeof keys]].push(match[2].trim())
+    return true
+  })) return { title: lines[0].trim(), changes }
+  return { title: clean === 'Agent 自动保存改进' ? 'Agent 修改' : clean }
+}
 
 export function skillVersionDisplay(skill: Pick<LocalSkill, 'version' | 'localPath' | 'cloudDownload' | 'versionProblem'>): { label: string; problem: string | null } {
   const waitingForDownload = Boolean(skill.cloudDownload && !skill.localPath)
@@ -70,10 +85,12 @@ export function mergeSkillVersionHistory(localVersions: SkillVersion[], remoteVe
         remoteVersion: remote,
         changelog: local?.changelog ?? remote.changelog ?? undefined,
         gitHash: local?.gitHash,
+        source: local?.source,
         receiptId: local?.receiptId,
         packageSha256: remote.packageSha256 ?? undefined,
         remote: true,
         date: local?.date ?? new Date(remote.createdAt).toLocaleDateString('zh-CN'),
+        sortTime: local?.createdAtUnix !== undefined ? local.createdAtUnix * 1000 : (Date.parse(remote.createdAt) || 0),
         localIndex: local ? localIndex : undefined,
       }
     }),
@@ -86,11 +103,15 @@ export function mergeSkillVersionHistory(localVersions: SkillVersion[], remoteVe
       remoteVersion: undefined,
       changelog: local.changelog,
       gitHash: local.gitHash,
+      source: local.source,
       receiptId: local.receiptId,
       packageSha256: undefined,
       remote: false,
       date: local.date,
+      sortTime: local.createdAtUnix !== undefined ? local.createdAtUnix * 1000 : (Date.parse(local.date) || 0),
       localIndex,
     }]),
-  ]
+  ].sort((a, b) => {
+    return b.sortTime - a.sortTime || (compareSkillVersions(b.version, a.version) ?? 0)
+  })
 }

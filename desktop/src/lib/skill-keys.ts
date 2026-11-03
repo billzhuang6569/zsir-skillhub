@@ -35,16 +35,16 @@ export const KEY_COPY = {
   runtimeRequest: 'Agent 运行时发现需要',
   shareKeysToTeam: '共享钥匙给团队',
   // Skill 详情 · 钥匙 (#289 board 2)
-  sectionSubtitle: '值保存在这台电脑的钥匙库里，界面不显示原文，也不会写进 Skill 包。',
+  sectionSubtitle: '只注入已声明、已选择且获准使用的钥匙；界面不显示值，也不写进 Skill 包。',
   shareToTeam: '共享给团队',
   explainerTitle: '什么是钥匙？',
   explainerDismiss: '不再显示',
   explainerWhatTitle: '是什么',
   explainerWhat: '有些 Skill 需要外部服务（如 fal.ai 作图），要用到 API Key，才能正常使用。',
   explainerWhereTitle: '存在哪',
-  explainerWhere: '明文存在你的电脑，不上传。共享给团队时会加密传到 SkillHub 服务器。一探 SkillHub 只在团队成员运行 Skill 时解密发给他，不会拿你的钥匙做别的事。',
+  explainerWhere: '账号钥匙由 Server 加密保存，其运营者持有解密材料，本机保留加密缓存；仅本机空间只在这台电脑加密保存。',
   explainerHowTitle: '怎么用',
-  explainerHow: '填一次，所有需要它的 Skill 都能用。Agent 运行 Skill 时自动带上。',
+  explainerHow: '为每个 Skill 选择具体钥匙并按需允许使用。已有选择保持不变，失效后请明确重新选择。',
   declarationsTitle: '钥匙声明',
   declarationsSubtitle: '作者可见，决定这个 Skill 需要哪些钥匙',
   writeBack: '写回 SKILL.md',
@@ -96,9 +96,9 @@ export function needsValueLabel(count: number): string {
 
 export type KeyRowState = 'ready' | 'needs_value' | 'needs_choice'
 /** What one row shows: a resolved state, or the consent / read status around it. */
-export type KeyRowStatus = KeyRowState | 'needs_consent' | 'loading' | 'error'
+export type KeyRowStatus = KeyRowState | 'needs_consent' | 'loading' | 'error' | 'pending'
 
-type PolicyLike = Pick<SkillEnvSourcePolicyRow, 'valid' | 'options'> & Partial<Pick<SkillEnvSourcePolicyRow, 'state' | 'needsConsent' | 'selected' | 'effective' | 'personalSource' | 'personalVariants' | 'selectedVariant'>>
+type PolicyLike = Pick<SkillEnvSourcePolicyRow, 'valid' | 'options'> & Partial<Pick<SkillEnvSourcePolicyRow, 'resolution' | 'state' | 'needsConsent' | 'selected' | 'effective' | 'personalSource' | 'personalVariants' | 'selectedVariant'>>
 
 /** The native `state` wins; an older native layer without it is derived the same way. */
 export function keyRowState(row: PolicyLike): KeyRowState {
@@ -111,6 +111,15 @@ export function keyRowStatus(row: PolicyLike | undefined, loading: boolean, fail
   if (loading) return 'loading'
   if (failed) return 'error'
   if (!row) return 'needs_value'
+  if (row.resolution) {
+    const state = row.resolution.state
+    if (state === 'configured' || state === 'optional_skipped') return 'ready'
+    if (state === 'needs_consent') return 'needs_consent'
+    if (state === 'needs_choice' || state === 'selection_invalid') return 'needs_choice'
+    if (state === 'syncing') return 'loading'
+    if (state === 'needs_online') return 'error'
+    return 'needs_value'
+  }
   const state = keyRowState(row)
   return state === 'ready' && row.needsConsent ? 'needs_consent' : state
 }
@@ -278,17 +287,17 @@ export function keyRowElements(input: {
 }): KeyRowElements {
   const { role, status, row, dependency, installed } = input
   const ready = status === 'ready' || status === 'needs_consent'
-  const primary = !installed ? null
+  const primary = !installed || dependency.pending ? null
     : status === 'needs_value' ? 'fill'
       : status === 'needs_choice' ? 'choose'
         : status === 'needs_consent' ? 'consent'
           : null
   return {
     primary,
-    using: ready && row ? usingLabel(row) : null,
-    switchable: installed && status === 'ready' && Boolean(row && canSwitchSource(row)),
+    using: !dependency.pending && ready && row ? usingLabel(row) : null,
+    switchable: !dependency.pending && installed && status === 'ready' && Boolean(row && canSwitchSource(row)),
     runtimeTag: dependency.origin === 'runtime_request',
-    confirmPending: role === 'author' && installed && dependency.origin === 'runtime_request' && dependency.pending === true,
+    confirmPending: role === 'author' && installed && dependency.pending === true,
     obtainUrl: safeObtainUrl(dependency.obtain),
   }
 }
@@ -391,13 +400,13 @@ export function keyGuideSourceOf(skill: { acquisitionSource?: string }): KeyGuid
 
 /** Called after a successful install; dispatches the guide only when it should open. */
 export function offerKeyInstallGuide(
-  skill: { id: string; acquisitionSource?: string; envDeps: readonly unknown[] },
+  skill: { id: string; acquisitionSource?: string; envDeps: readonly { pending?: boolean }[] },
   storage: GuideStorage | null = guideStorage(),
 ): boolean {
   const open = shouldOpenKeyGuide({
     source: keyGuideSourceOf(skill),
     succeeded: true,
-    declaredKeys: skill.envDeps.length,
+    declaredKeys: skill.envDeps.filter(dependency => !dependency.pending).length,
     alreadyShown: readShownKeyGuides(storage).has(skill.id),
   })
   if (open && typeof window !== 'undefined') {

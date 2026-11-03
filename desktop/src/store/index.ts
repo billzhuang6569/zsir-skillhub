@@ -1,5 +1,6 @@
 import type { SpaceHandle } from '../lib/tauri.js'
 import { create } from 'zustand'
+import { EMPTY_UNIFIED_KEYS_STATE, type UnifiedKeysState } from '../lib/unified-keys.js'
 import { reconcileSkillList, sameListData, shareList, sameSkillIdentity } from '../lib/stable-list.js'
 import { type AuthUser } from '../lib/auth.js'
 import { ORGANIZER_SYNC_REQUEST_TIMEOUT_MS, syncOrganizerOnce, type OrganizerSyncApi, type OrganizerSyncOutcome } from '../lib/organizer-sync.js'
@@ -42,13 +43,15 @@ export type SkillTab = 'skillhub' | 'tags' | 'local'
 export type TagGroupFocus = { key: string; nonce: number }
 export type AcquisitionSource = 'local' | 'team' | 'marketplace'
 export type SheetKind = 'skill' | 'team' | 'market'
-export type SkillDetailTab = 'profile' | 'details' | 'environment' | 'versions'
-export type SkillDetailFocus = 'env' | 'share' | 'discuss' | 'install' | 'delete' | `install:${string}` | `comment:${string}` | `share:${string}`
+export type SkillDetailTab = 'profile' | 'details' | 'environment' | 'versions' | 'logs'
+export type SkillDetailFocus = 'env' | `env:${string}` | 'share' | 'discuss' | 'install' | 'delete' | `install:${string}` | `comment:${string}` | `share:${string}` | `run:${number}`
 
 /** One-shot hint for the 钥匙 page: open a tab (and later a key) when it mounts (#289). */
 export type KeysPageIntent = { tab: 'personal' | 'team'; key?: string }
 
 export type PendingCommentNavigation = {
+  tab?: SkillDetailTab
+  focus?: SkillDetailFocus
   teamId: string
   serverSkillId: string
   commentId?: string
@@ -103,6 +106,8 @@ export type SkillVersion = {
   changelog?: string
   gitHash?: string
   date: string
+  createdAtUnix?: number
+  source?: 'agent' | 'local' | null
   isCurrent?: boolean
   originalLabel?: string
   receiptId?: string
@@ -471,6 +476,8 @@ export type SkillHubStore = {
   skillTab: SkillTab
   activeTeamId: string | null
   setView: (v: View) => void
+  pendingServerUpdateNavigation: { instanceId: string; space: SpaceHandle; userId: string } | null
+  openInstanceServerUpdate: (instanceId: string) => 'opened' | 'contact_admin' | 'unavailable'
   setSkillTab: (t: SkillTab) => void
   setActiveTeam: (id: string | null) => void
   hideTeamShares: () => void
@@ -514,6 +521,8 @@ export type SkillHubStore = {
   hiddenCardAgents: string[]
   setSkills: (s: LocalSkill[]) => void
   teamSkills: Record<string, LocalSkill[]>
+  /** True once the Server answered with this session's team list; cached lists never hydrate after that (#629). */
+  teamsLoaded: boolean
   teamListErrors: Record<string, string | null>
   listSelections: Record<string, SheetState>
   skillsListError: string | null
@@ -522,6 +531,8 @@ export type SkillHubStore = {
   setMarketplaceSkills: (s: LocalSkill[]) => void
   replaceSkill: (currentId: string, updated: LocalSkill, localFilesChanged?: boolean) => void
   setTeams: (t: Team[]) => void
+  /** Shows the last cached lists (#629) when this session has none yet. Display only. */
+  hydrateTeamShared: (userId: string, space: SpaceHandle, teams: Team[], teamSkills: Record<string, LocalSkill[]>) => boolean
   setNotifications: (n: Notification[]) => void
   setAgentCapabilities: (agents: AgentInfo[]) => void
   setAgentDetectionStatus: (status: AgentDetectionStatus) => void
@@ -572,6 +583,7 @@ export type SkillHubStore = {
 
   // Personal key vault (#253): names and metadata only, never values.
   keyVault: KeyVaultState
+  unifiedKeys: UnifiedKeysState
   setKeyVault: (state: KeyVaultState) => void
   keyConsentRequests: KeyConsentRequest[]
   setKeyConsentRequests: (requests: KeyConsentRequest[]) => void
@@ -637,8 +649,8 @@ export const useStore = create<SkillHubStore>((set, get) => ({
   serverInfo: null,
   resetSpace: (space, pending) => {
     get().clearAuthSession()
-    set({ activeSpace: space, spacePending: pending, serverInfo: null, skills: [], marketplaceSkills: [],
-      notifications: [], teams: [], pendingMarketplaceIntent: null,
+    set({ activeSpace: space, spacePending: pending, serverInfo: null, pendingServerUpdateNavigation: null, skills: [], marketplaceSkills: [],
+      notifications: [], teams: [], teamsLoaded: false, pendingMarketplaceIntent: null, unifiedKeys: EMPTY_UNIFIED_KEYS_STATE,
       librarySyncEnabled: false, librarySync: INITIAL_LIBRARY_SYNC_STATE })
   },
   // Account
@@ -655,6 +667,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
       activeSpace: space,
       currentUser,
       teams: sameSession ? state.teams : [],
+      teamsLoaded: sameSession ? state.teamsLoaded : false,
       teamSkills: sameSession ? state.teamSkills : {},
       teamListErrors: sameSession ? state.teamListErrors : {},
       listSelections: sameSession ? state.listSelections : {},
@@ -670,6 +683,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
       teamShareJobs: sameSession ? state.teamShareJobs : {},
       accountDeletes: sameSession ? state.accountDeletes : EMPTY_ACCOUNT_DELETES,
       keyVault: sameSession ? state.keyVault : EMPTY_KEY_VAULT_STATE,
+      unifiedKeys: sameSession ? state.unifiedKeys : EMPTY_UNIFIED_KEYS_STATE,
       keyConsentRequests: sameSession ? state.keyConsentRequests : [],
       lastRunFailures: sameSession ? state.lastRunFailures : {},
       teamKeyVault: sameSession ? state.teamKeyVault : EMPTY_TEAM_KEY_VAULT_STATE,
@@ -689,6 +703,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     authStatus: 'guest',
     authSpace: null,
     currentUser: null,
+    pendingServerUpdateNavigation: null,
     teamSkills: {},
     teamListErrors: {},
     listSelections: {},
@@ -701,6 +716,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     teamShareJobs: {},
     accountDeletes: EMPTY_ACCOUNT_DELETES,
     keyVault: EMPTY_KEY_VAULT_STATE,
+    unifiedKeys: EMPTY_UNIFIED_KEYS_STATE,
     keyConsentRequests: [],
     lastRunFailures: {},
     teamKeyVault: EMPTY_TEAM_KEY_VAULT_STATE,
@@ -715,6 +731,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
       authStatus: 'guest',
     authSpace: null,
       currentUser: null,
+      pendingServerUpdateNavigation: null,
       teamSkills: {},
       teamListErrors: {},
       listSelections: {},
@@ -722,6 +739,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
       libraryEntries: null,
       libraryTransfers: {},
       teams: [],
+      teamsLoaded: false,
       // Local assets remain usable without an account. Server identity in the
       // sidecar is dormant until a future authenticated refresh validates it.
       skills: state.skills
@@ -732,6 +750,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
       teamShareJobs: {},
       accountDeletes: EMPTY_ACCOUNT_DELETES,
       keyVault: EMPTY_KEY_VAULT_STATE,
+      unifiedKeys: EMPTY_UNIFIED_KEYS_STATE,
       keyConsentRequests: [],
       lastRunFailures: {},
       teamKeyVault: EMPTY_TEAM_KEY_VAULT_STATE,
@@ -749,6 +768,14 @@ export const useStore = create<SkillHubStore>((set, get) => ({
 
   // Navigation
   view: 'skills',
+  pendingServerUpdateNavigation: null,
+  openInstanceServerUpdate: (instanceId) => {
+    const state = get()
+    if (!state.activeSpace?.spaceId.startsWith('selfhost-') || state.serverInfo?.instance?.id !== instanceId || !state.currentUser || state.spacePending) return 'unavailable'
+    if (state.currentUser.marketplaceRole !== 'admin') return 'contact_admin'
+    set({ view: 'settings', pendingServerUpdateNavigation: { instanceId, space: state.activeSpace, userId: state.currentUser.id } })
+    return 'opened'
+  },
   skillTab: 'skillhub',
   activeTeamId: null,
   setView: (view) => set(state => ({ view,
@@ -766,6 +793,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
 
   // Data
   teams: [],
+  teamsLoaded: false,
   skills: [],
   teamSkills: {},
   teamListErrors: {},
@@ -840,9 +868,20 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     const teamSkills = Object.fromEntries(Object.entries(state.teamSkills).filter(([id]) => teams.some(team => team.id === id)))
     const removedTeamIds = [...new Set(state.skills.flatMap(skill => skill.teamSharedFrom
       && !teams.some(team => team.id === skill.teamSharedFrom) ? [skill.teamSharedFrom] : []))]
-    return { teams: next, activeTeamId, teamSkills: sameListData(teamSkills, state.teamSkills) ? state.teamSkills : teamSkills,
+    return { teams: next, teamsLoaded: true, activeTeamId, teamSkills: sameListData(teamSkills, state.teamSkills) ? state.teamSkills : teamSkills,
       skills: reconcileTeamAccess(state.skills, { ...teamSkills, ...Object.fromEntries(removedTeamIds.map(id => [id, []])) }, removedTeamIds, state.currentUser?.id) }
   }),
+  hydrateTeamShared: (userId, space, teams, teamSkills) => {
+    let applied = false
+    set((state) => {
+      if (state.currentUser?.id !== userId || state.authSpace?.spaceId !== space.spaceId || state.authSpace.generation !== space.generation
+        || state.teamsLoaded || state.teams.length > 0 || Object.keys(state.teamSkills).length > 0) return state
+      applied = true
+      return { teams, teamSkills,
+        activeTeamId: state.activeTeamId ?? resolveTeamPreference(readPreference(teamPreferenceKey(userId, space)), teams) }
+    })
+    return applied
+  },
   setNotifications: (notifications) => set({ notifications }),
   setAgentCapabilities: (agentCapabilities) => set({ agentCapabilities }),
   setAgentDetectionStatus: (agentDetectionStatus) => set({ agentDetectionStatus }),
@@ -965,6 +1004,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
   setLoadingSkills: (isLoadingSkills) => set({ isLoadingSkills }),
 
   // Personal key vault
+  unifiedKeys: EMPTY_UNIFIED_KEYS_STATE,
   keyVault: EMPTY_KEY_VAULT_STATE,
   setKeyVault: (keyVault) => set({ keyVault }),
   keyConsentRequests: [],

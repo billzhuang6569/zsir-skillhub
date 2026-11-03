@@ -45,6 +45,7 @@ import {
   importSkill,
   preflightImportSkill,
   readSkillMd,
+  inspectSkillMarkdown,
   skillLibraryFingerprint,
   syncEnvDependencies,
   updateSkillProfile,
@@ -110,10 +111,12 @@ async function importRealSkill(
   plan: ImportSkillPreflight,
   onLocalReady?: () => Promise<void>,
 ): Promise<ImportedAsset> {
-  let local = await importSkill(path, selectedSkillId, {
+  const imported = await importSkill(path, selectedSkillId, {
     replaceConflicts: plan.hasConflicts,
     planDigest: plan.planDigest,
   })
+  let local: LocalSkill = imported
+  const importWarning = imported.importWarnings.join('；') || undefined
   await onLocalReady?.()
   try {
     // Same rule as `skillhub skill import apply`: declared / high / medium are kept, low is a hint only.
@@ -127,19 +130,19 @@ async function importRealSkill(
     return {
       displayName: local.displayName,
       analysisStatus: 'local',
-      syncError: `Skill 配置检查稍后可重试：${messageOf(error)}`,
+      syncError: [importWarning, `Skill 配置检查稍后可重试：${messageOf(error)}`].filter(Boolean).join('；'),
     }
   }
   const state = useStore.getState()
   if (!accountUserId || !accountSpace || !spaceCapabilities(state.activeSpace, state.serverInfo, state.spacePending).ai) {
-    return { displayName: local.displayName, analysisStatus: 'local' }
+    return { displayName: local.displayName, analysisStatus: 'local', syncError: importWarning }
   }
   const sessionStillMatches = (): boolean => (
     useStore.getState().currentUser?.id === accountUserId
     && readAuthSpace() === accountSpace
   )
   if (!sessionStillMatches()) {
-    return { displayName: local.displayName, analysisStatus: 'local', syncError: '登录账号已切换，未上传 AI 标签' }
+    return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, '登录账号已切换，未上传 AI 标签'].filter(Boolean).join('；') }
   }
   try {
     const [skillMd, skillPackage, deviceAvatarId] = await Promise.all([
@@ -150,7 +153,7 @@ async function importRealSkill(
     // Stable account identity + device alias from the first registration (#149).
     const avatarIdentity = avatarIdentityFor(local, accountUserId, deviceAvatarId)
     if (!sessionStillMatches()) {
-      return { displayName: local.displayName, analysisStatus: 'local', syncError: '登录账号已切换，未上传 AI 标签' }
+      return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, '登录账号已切换，未上传 AI 标签'].filter(Boolean).join('；') }
     }
     const currentCapabilities = useStore.getState().agentCapabilities
     const platformAgents = currentCapabilities.length > 0
@@ -162,14 +165,14 @@ async function importRealSkill(
       aliasLocalIds: avatarIdentity?.aliasLocalIds,
       skillMd,
       compatibleAgents: platformAgents.map((agent) => agent.key),
-      envDependencies: local.envDeps.map(({ key, description, required }) => ({ key, description, required })),
+      envDependencies: (await inspectSkillMarkdown(skillMd)).envDeclaration.entries,
       currentVersion: local.version,
       aiAnalysisConsent: true,
       packageBase64: skillPackage.base64,
       packageSha256: skillPackage.sha256,
     }, accountSpace)
     if (!sessionStillMatches()) {
-      return { displayName: local.displayName, analysisStatus: 'local', syncError: '登录账号已切换，AI 标签可在原账号中重新同步' }
+      return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, '登录账号已切换，AI 标签可在原账号中重新同步'].filter(Boolean).join('；') }
     }
     await updateSkillProfile(local.id, {
       serverId: result.skill.id,
@@ -182,12 +185,12 @@ async function importRealSkill(
       compatibleAgents: result.skill.compatibleAgents,
       version: result.skill.currentVersion,
     }, accountSpace)
-    return { displayName: result.skill.displayName, analysisStatus: result.analysis.status === 'unanalysed' ? 'local' : result.analysis.status }
+    return { syncError: importWarning, displayName: result.skill.displayName, analysisStatus: result.analysis.status === 'unanalysed' ? 'local' : result.analysis.status }
   } catch (error: unknown) {
     return {
       displayName: local.displayName,
       analysisStatus: 'local',
-      syncError: `AI 标签可在详情中重试：${messageOf(error)}`,
+      syncError: [importWarning, `AI 标签可在详情中重试：${messageOf(error)}`].filter(Boolean).join('；'),
     }
   }
 }
@@ -963,12 +966,13 @@ export default function SkillsPage() {
           : []
       )))
       const pendingSync = settled.filter((result) => result.status === 'fulfilled' && result.value.syncError).length
+      const notices = settled.flatMap((result) => result.status === 'fulfilled' && result.value.syncError ? [`${result.value.displayName}：${result.value.syncError}`] : [])
       setSelectedLocalIds(failedIds)
       await loadSkills()
       const succeeded = settled.length - failedIds.size
       if (failedIds.size === 0 && pendingSync === 0) toast(`${succeeded} 个 Skill 已加入 SkillHub`)
-      else if (failedIds.size === 0) toast(`${succeeded} 个 Skill 已加入，${pendingSync} 个可稍后生成 AI 标签`, 'warn')
-      else if (succeeded > 0) toast(`${succeeded} 个导入成功，${failedIds.size} 个需要处理`, 'error')
+      else if (failedIds.size === 0) toast(`${succeeded} 个 Skill 已加入，${pendingSync} 个有提示：${notices.join('；')}`, 'warn')
+      else if (succeeded > 0) toast(`${succeeded} 个导入成功，${failedIds.size} 个需要处理${notices.length > 0 ? `；${notices.join('；')}` : ''}`, 'error')
       else toast(`导入失败：${settled.find((result) => result.status === 'rejected')?.reason ? messageOf(settled.find((result) => result.status === 'rejected')?.reason) : '请稍后重试'}`, 'error')
       return
     }

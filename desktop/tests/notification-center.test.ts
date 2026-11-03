@@ -5,7 +5,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   actionableNotificationCount, bellAriaLabel, buildNotificationEntries, consentEntry, filterNotificationEntries,
-  notificationBadgeText, notificationTabCount, notificationTimeLabel, recentNotifications, richText, runFailureAction, runFailureEntry,
+  localNotificationKey, markLocalNotificationsRead, notificationBadgeText, notificationTabCount, notificationTimeLabel, readLocalNotificationReads, recentNotifications, richText, runFailureAction, runFailureEntry,
   serverEntry, unreadNotificationCount, withinNotificationWindow, type ServerNotification,
 } from '../src/lib/notification-center.ts'
 import { activitySentence, activitySentenceText, appendActivityPage, type TeamActivityItem } from '../src/lib/team-activity.ts'
@@ -139,8 +139,45 @@ test('entries: local items first by time, counts, filters and the 99+ badge', ()
   assert.equal(bellAriaLabel(0), '通知')
 })
 
+test('local reads persist by space and account, distinguish occurrences and keep actionable key requests', () => {
+  const values = new Map<string, string>()
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => values.set(key, value),
+  } })
+  try {
+    const sources = {
+      notifications: [], runFailures: [run(), run({ skillId: 'exit', reasonCode: 'exit_code' })],
+      consentRequests: [{ skillId: 'consent', skillName: 'Consent', keys: ['KEY'], requestedAt: at(0) }],
+      skillName: (id: string) => id, now: NOW,
+    }
+    const entries = buildNotificationEntries(sources)
+    assert.equal(markLocalNotificationsRead('space', 'alice', entries), true)
+    const reads = readLocalNotificationReads('space', 'alice')
+    const readEntries = buildNotificationEntries({ ...sources, localRead: reads })
+    assert.equal(unreadNotificationCount(readEntries), 0)
+    assert.equal(actionableNotificationCount(readEntries), 2)
+    assert.equal(filterNotificationEntries(readEntries, 'all').length, 3)
+    assert.equal(reads.has(localNotificationKey(entries[0])), true)
+    assert.equal(unreadNotificationCount(buildNotificationEntries({ ...sources, localRead: readLocalNotificationReads('space', 'bob') })), 3)
+    assert.equal(unreadNotificationCount(buildNotificationEntries({ ...sources, localRead: readLocalNotificationReads('other', 'alice') })), 3)
+    assert.equal(unreadNotificationCount(buildNotificationEntries({ ...sources, runFailures: [run({ at: at(0) + 1 })], consentRequests: [], localRead: reads })), 1)
+    // Before the account resolves, local items must not flash as unread.
+    assert.equal(unreadNotificationCount(buildNotificationEntries({ ...sources, notifications: [], localRead: null })), 0)
+    for (let i = 0; i < 510; i++) markLocalNotificationsRead('space', 'alice', [runFailureEntry(run({ at: i }), 'skill', NOW)])
+    assert.equal(readLocalNotificationReads('space', 'alice').size, 500)
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'localStorage', original)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
+
 test('notification popover: tab badges count listed items, unread stays separate, fixed height (#319)', () => {
   const center = read('src/components/NotificationCenter.tsx')
+  assert.match(center, /markLocalRead\(entries\)/)
+  assert.match(center, /if \(!serverUnread\) return/)
+  assert.match(center, /onClick=\{\(\) => markLocalRead\(\[entry\]\)\}/)
   for (const filter of ['all', 'action', 'team', 'store']) {
     assert.match(center, new RegExp(`value: '${filter}'[^}]*count: notificationTabCount\\(entries, '${filter}'\\)`))
   }

@@ -103,6 +103,14 @@ async function buildApp(logs?: string[]): Promise<FastifyInstance> {
 }
 
 describe('runtime environment routes', () => {
+  it('requires an upgrade for selected switched assets before reading their encrypted versions', async () => {
+    mockDb.teamCredential.findMany.mockResolvedValue([{ id: CREDENTIAL_ID, envKey: ENV_KEY, teamId: TEAM_ID, currentRevision: 1, switchedAt: new Date(), exclusions: [], aliases: [] }])
+    app = await buildApp()
+    const response = await app.inject({ method: 'POST', url: '/api/runtime/env', headers: { authorization: 'Bearer valid-session' }, payload: { skillId: SKILL_ID, sources: [{ key: ENV_KEY, teamId: TEAM_ID }] } })
+    expect(response.statusCode).toBe(409)
+    expect(response.json().reasonCode).toBe('KEY_MODEL_UPGRADE_REQUIRED')
+    expect(mockDb.teamCredentialVersion.findMany).not.toHaveBeenCalled()
+  })
   let app: FastifyInstance | undefined
 
   beforeEach(() => {
@@ -295,7 +303,7 @@ describe('runtime environment routes', () => {
       expect(response.json().credentials).toEqual([{ key: ALIAS_KEY, value: SECRET, teamId: TEAM_ID }])
       expect(mockDb.teamCredential.findMany).toHaveBeenCalledWith(expect.objectContaining({
         where: {
-          status: 'active',
+          AND: [{ OR: [{ status: 'active' }, { switchedAt: { not: null } }] }],
           OR: [{ teamId: TEAM_ID, OR: [{ envKey: ALIAS_KEY }, { aliases: { some: { envKey: ALIAS_KEY } } }] }],
         },
       }))

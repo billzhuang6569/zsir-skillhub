@@ -11,11 +11,13 @@ import { PageHeading } from '../components/PageHeading.js'
 import { Icon } from '../components/Icon.js'
 import { toast } from '../components/Toast.js'
 import '../components/InstanceSettings.css'
+import ServerUpdatePanel from '../components/ServerUpdatePanel.js'
+import { sameSpace } from '../lib/api.js'
 
 function storageSize(value: InstanceDirectory): string {
   return `${value.complete ? '' : '至少 '}${(value.bytes / 1024 / 1024).toFixed(2)} MB${value.complete ? '' : '（统计未完成）'}`
 }
-export default function InstanceSettingsPage({ space, onBack }: { space: SpaceHandle; onBack: () => void }) {
+export default function InstanceSettingsPage({ space, onBack, focusServerUpdate = false, serverUpdateNonce = 0 }: { space: SpaceHandle; onBack: () => void; focusServerUpdate?: boolean; serverUpdateNonce?: number }) {
   const user = useStore(state => state.currentUser)
   const [overview, setOverview] = useState<InstanceOverview | null>(null)
   const [members, setMembers] = useState<InstanceMember[]>([])
@@ -26,6 +28,8 @@ export default function InstanceSettingsPage({ space, onBack }: { space: SpaceHa
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const mounted = useRef(true)
+  const current = (): boolean => mounted.current && sameSpace(space, useStore.getState().activeSpace) && useStore.getState().currentUser?.id === user?.id
+  const clearManagement = (): void => { setOverview(null); setMembers([]); setRegistration(null); setInviteCode(null); setTarget(null); setChangingInvite(false) }
   const load = async (): Promise<void> => {
     setError(''); setBusy(true)
     try {
@@ -33,25 +37,25 @@ export default function InstanceSettingsPage({ space, onBack }: { space: SpaceHa
       const all: InstanceMember[] = []
       let total = Infinity
       while (all.length < total) {
-        if (!mounted.current) return
+        if (!current()) return
         const page = await apiInstanceMembers(all.length, space)
         all.push(...page.members); total = page.total
         if (!page.members.length) break
       }
-      if (mounted.current) { setOverview(value); setMembers(all); setRegistration(value.registration) }
-    } catch (failure: unknown) { if (mounted.current) setError(instanceError(failure)) }
-    finally { if (mounted.current) setBusy(false) }
+      if (current()) { setOverview(value); setMembers(all); setRegistration(value.registration) }
+    } catch (failure: unknown) { if (current()) { clearManagement(); setError(instanceError(failure)) } }
+    finally { if (current()) setBusy(false) }
   }
   useEffect(() => { mounted.current = true; void load(); return () => { mounted.current = false } }, [])
   const run = async (action: () => Promise<void>): Promise<void> => {
     if (busy) return
     setBusy(true); setError('')
-    try { await action() } catch (failure: unknown) { if (mounted.current) setError(instanceError(failure)) }
-    finally { if (mounted.current) setBusy(false) }
+    try { await action() } catch (failure: unknown) { if (current()) { if ((failure as { status?: number })?.status === 403) clearManagement(); setError(instanceError(failure)) } }
+    finally { if (current()) setBusy(false) }
   }
   const setMode = async (mode: InstanceRegistration['mode']): Promise<void> => {
     const value = await apiInstanceRegistration(mode, space)
-    if (mounted.current) { setRegistration(value); setInviteCode(null) }
+    if (current()) { setRegistration(value); setInviteCode(null) }
   }
   return <>
     <PageHeading title="实例管理" beforeTitle={<a className="instance-back-link" href="#settings" onClick={event => { event.preventDefault(); onBack() }}><Icon name="left" size={16} />返回设置</a>} />
@@ -60,7 +64,9 @@ export default function InstanceSettingsPage({ space, onBack }: { space: SpaceHa
       {error && <p role="alert" className="inline-status offline">{error}</p>}
       {busy && <p role="status" className="inline-status checking">处理中…</p>}
       {!overview && !busy && <button className="btn btn-ghost" onClick={() => void load()}>重新加载</button>}
+      {!overview && <DocHelp topic="backup" label="查看手动升级指南" />}
       {overview && <>
+        {space.spaceId.startsWith('selfhost-') && user?.marketplaceRole === 'admin' && <ServerUpdatePanel space={space} focusOnMount={focusServerUpdate} focusNonce={serverUpdateNonce} onPermissionLost={() => { clearManagement(); setError('管理权限已失效，请重新确认账号与权限。') }} />}
         <p className="settings-label">成员</p>
         <section className="settings-group">
           <div className="instance-table-scroll"><table className="instance-table"><thead><tr><th scope="col">成员</th><th scope="col">角色</th><th scope="col">加入时间</th><th scope="col">操作</th></tr></thead><tbody>
@@ -80,7 +86,7 @@ export default function InstanceSettingsPage({ space, onBack }: { space: SpaceHa
           ].map(option => ({ ...option, disabled: busy || registration.source === 'env' }))} onChange={mode => void run(() => setMode(mode))} />
           {registration.source === 'env' && <p className="connection-caption">由服务器环境变量配置，修改请编辑服务器配置</p>}
           <div className="instance-actions"><b>当前邀请码</b><code>{inviteCode ?? registration.inviteCodeMask ?? '未设置'}</code>
-            {inviteCode && <button type="button" className="btn btn-ghost" onClick={() => void run(async () => { await navigator.clipboard.writeText(inviteCode); if (mounted.current) toast('邀请码已复制') })}>复制</button>}
+            {inviteCode && <button type="button" className="btn btn-ghost" onClick={() => void run(async () => { await navigator.clipboard.writeText(inviteCode); if (current()) toast('邀请码已复制') })}>复制</button>}
             {registration.source !== 'env' && <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setChangingInvite(true)}>换一个</button>}</div>
           {inviteCode && <p className="connection-caption">新邀请码仅本次显示，请及时复制。旧邀请码已失效。</p>}
         </section>}
@@ -105,11 +111,11 @@ export default function InstanceSettingsPage({ space, onBack }: { space: SpaceHa
     {changingInvite && <ConfirmModal title="换一个邀请码？" description="旧邀请码会立即失效，已经发出但还没用的邀请码将无法注册。" confirmLabel="换一个" busy={busy} onCancel={() => setChangingInvite(false)} onConfirm={() => void run(async () => {
       setInviteCode(null)
       const { inviteCode: generated, ...value } = await apiInstanceInvite(space)
-      if (mounted.current) { setRegistration(value); setInviteCode(generated); setChangingInvite(false) }
+      if (current()) { setRegistration(value); setInviteCode(generated); setChangingInvite(false) }
     })} />}
     {target && <ConfirmModal title={target.role === 'admin' ? '设为成员？' : '设为管理员？'} description={`确认修改 ${target.displayName}（${target.email}）的实例角色？${target.id === user?.id ? '降级后你将无法访问实例管理。' : '管理员可以修改实例配置与成员角色。'}`} confirmLabel="确认修改" busy={busy} onCancel={() => setTarget(null)} onConfirm={() => void run(async () => {
       const value = await apiInstanceRole(target.id, target.role === 'admin' ? 'member' : 'admin', space)
-      if (!mounted.current) return
+      if (!current()) return
       setMembers(previous => previous.map(member => member.id === value.id ? value : member)); setTarget(null)
       if (value.id === user?.id && value.role !== 'admin') {
         useStore.getState().updateCurrentUser({ ...user, marketplaceRole: 'user' }); onBack()

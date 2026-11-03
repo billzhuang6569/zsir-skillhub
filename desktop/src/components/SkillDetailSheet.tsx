@@ -5,6 +5,8 @@ import TeamSkillPushButton from './TeamSkillPushButton.js'
 import FileDiffReview from './FileDiffReview.js'
 import InfoRows from './InfoRows.js'
 import VersionChange from './VersionChange.js'
+import VersionTimeline from './VersionTimeline.js'
+import { notificationTimeLabel } from '../lib/notification-center.js'
 import { versionCreateTasks, versionIdentity, useVersionCreateTask } from '../lib/version-create-runtime.js'
 import { versionTaskBlocks, versionTaskKey } from '../lib/version-create-task.js'
 import UnshareSkillDialog from './UnshareSkillDialog.js'
@@ -18,7 +20,7 @@ import { acquireMarketplaceSkill } from '../lib/marketplace-acquisition.js'
 import { acquireTeamSkill } from '../lib/team-skill-acquisition.js'
 import { OFFICIAL_ENDPOINTS } from '../lib/official-endpoints.js'
 import { userMessage } from '../lib/user-message.js'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import { descriptionOverflows } from '../lib/description-overflow.js'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { classifyMarkdownLink, isMarkdownPath, renderSkillMarkdown } from '../lib/markdown.js'
@@ -44,11 +46,12 @@ import {
   ensureSkillAvatarIdentity,
   type EnvSuggestion,
   type EnvDeclaration,
-  readEnvDeclarations,
-  writeEnvDeclarations,
+  type EnvDeclarationSnapshot,
+  readSkillEnvDeclaration,
+  declareSkillEnv,
   libraryAuthorAsset,
 } from '../lib/tauri.js'
-import { buildEnvReview, confirmPendingKey, envDeclarationsChanged, envDeclarationsFromDependencies, envDeclarationsFromReview, envReviewIsEmpty, type EnvReview, type EnvReviewRow } from '../lib/env-declaration.js'
+import { buildEnvReview, declarationsWithConfirmedKey, envDeclarationsChanged, envDeclarationsFromDependencies, envDeclarationsFromReview, envDependenciesForSnapshot, type EnvReview, type EnvReviewRow } from '../lib/env-declaration.js'
 import { accountDeleteResult, LIBRARY_ENTRIES_CHANGED_EVENT, requestLibrarySync } from '../lib/library-sync.js'
 import {
   ApiError, apiDeleteComment,
@@ -56,7 +59,7 @@ import {
   apiDeleteMarketplaceComment, apiGetMarketplaceComments, apiPostMarketplaceComment,
   apiAnalyzeSkill, apiDownloadMarketplacePackage, apiDownloadSkillPackage, apiGetComments,
   apiGetMarketplaceSkill, apiGetMarketplaceState, apiGetSkill, apiGetSkillSource, apiGetTeams, apiPostComment, apiGetSkillVersions, apiImportSkill,
-  apiShareSkillToTeam, apiUnshareSkill, apiUpdateComment, apiUpdateSkill,
+  apiShareSkillToTeam, apiUnshareSkill, apiUpdateComment, apiUpdateSkill, sameSpace,
   apiSubmitMarketplaceSkill, apiUnpublishMarketplaceSkill, apiWithdrawMarketplaceSubmission,
 } from '../lib/api.js'
 import type {
@@ -94,8 +97,9 @@ import { blankDragRegion } from './WindowDragRegion.js'
 import FocusTrapDialog from './FocusTrapDialog.js'
 import { EmptyState, LoadError, Skeleton, SkeletonBlock } from './StateViews.js'
 import { EMPTY_COPY, LOADING_COPY, RETRY_LABEL, loadFailedMessage } from '../lib/state-copy.js'
+import { SkillKeyGraph } from './SkillKeyGraph.js'
+import { useUnifiedKeys } from '../lib/use-unified-keys.js'
 import { DetectedKeyRow, KeyRequirementList, KeysExplainer, useSkillKeyPolicy } from './SkillKeys.js'
-import { ShareKeyLauncher } from './ShareKeyDialog.js'
 import MentionComposer, { activeMentionIds } from './MentionComposer.js'
 import { KEY_COPY, KEYS_SECTION_TITLE, keySectionElements, keyViewerRole, offerKeyInstallGuide } from '../lib/skill-keys.js'
 import {
@@ -115,12 +119,15 @@ import { SkillProfileCatalog, SkillProfileLabels, SkillQuickAccessButton } from 
 import './store/StoreUI.css'
 import './SkillControls.css'
 import './SkillDetailSheet.css'
+import RunLogTab from './RunLogTab.js'
+import { listRunHistory } from '../lib/tauri.js'
 
 const TABS: { key: SkillDetailTab; label: string; icon: IconName }[] = [
   { key: 'profile', label: '概览', icon: 'info' },
   { key: 'details', label: '详情', icon: 'doc' },
   { key: 'environment', label: '钥匙', icon: 'key-round' },
   { key: 'versions', label: '版本', icon: 'hist' },
+  { key: 'logs', label: '日志', icon: 'activity' },
 ]
 type InstallStep = 'agents' | 'confirm' | 'running' | 'done'
 type SkillConfirmation = 'uninstall' | 'sync' | 'delete' | null
@@ -130,7 +137,7 @@ const activeSyncJobs = new Set<string>()
 function messageOf(error: unknown): string { return userMessage(error) }
 
 type EnvReviewOutcome = { ok: boolean; skill?: LocalSkill }
-type EnvReviewState = { skillId: string; review: EnvReview; before: EnvDeclaration[]; checked: Set<string>; resolve: (outcome: EnvReviewOutcome) => void }
+type EnvReviewState = { skillId: string; review: EnvReview; before: EnvDeclarationSnapshot; checked: Set<string>; resolve: (outcome: EnvReviewOutcome) => void }
 
 /**
  * 发布 / 新版本前的钥匙声明确认清单（#251）。`reviewEnvDeclarations` 读取 SKILL.md
@@ -141,18 +148,19 @@ function useEnvDeclarationReview(): { reviewEnvDeclarations: (skillId: string, e
   const [state, setState] = useState<EnvReviewState | null>(null)
   const [busy, setBusy] = useState(false)
   const reviewEnvDeclarations = async (skillId: string, envDeps: EnvDep[]): Promise<EnvReviewOutcome> => {
-    let declared: EnvDeclaration[]
+    let snapshot: EnvDeclarationSnapshot
     let suggestions: EnvSuggestion[]
     try {
-      [declared, suggestions] = await Promise.all([readEnvDeclarations(skillId), detectEnvVarSuggestions(skillId)])
+      [snapshot, suggestions] = await Promise.all([readSkillEnvDeclaration(skillId), detectEnvVarSuggestions(skillId)])
+      if (snapshot.state === 'invalid') throw new Error(snapshot.reason ?? '需求说明有误，请修正后重试')
     } catch (error: unknown) {
       toast(`钥匙声明检查未完成：${messageOf(error)}`, 'error')
       return { ok: false }
     }
-    const review = buildEnvReview(declared, suggestions, envDeps)
-    if (envReviewIsEmpty(review)) return { ok: true }
+    const review = buildEnvReview(snapshot.entries, suggestions, envDeps)
+    if (snapshot.state !== 'undeclared' && review.detectedUndeclared.length === 0) return { ok: true }
     const checked = new Set([...review.declared, ...review.declaredUndetected, ...review.detectedUndeclared].filter((row) => row.checked).map((row) => row.key))
-    return new Promise((resolve) => setState({ skillId, review, before: declared, checked, resolve }))
+    return new Promise((resolve) => setState({ skillId, review, before: snapshot, checked, resolve }))
   }
   const finish = async (confirmed: boolean): Promise<void> => {
     if (!state || busy) return
@@ -163,9 +171,9 @@ function useEnvDeclarationReview(): { reviewEnvDeclarations: (skillId: string, e
     }
     const deps = envDeclarationsFromReview(state.review, state.checked)
     let written: LocalSkill | undefined
-    if (envDeclarationsChanged(state.before, deps)) {
+    if (state.before.state === 'undeclared' || envDeclarationsChanged(state.before.entries, deps)) {
       setBusy(true)
-      try { written = await writeEnvDeclarations(state.skillId, deps) }
+      try { written = await declareSkillEnv(state.skillId, deps, state.before.contentSha256) }
       catch (error: unknown) { toast(`写入 SKILL.md 声明失败：${messageOf(error)}`, 'error'); return }
       finally { setBusy(false) }
     }
@@ -187,7 +195,7 @@ function useEnvDeclarationReview(): { reviewEnvDeclarations: (skillId: string, e
         <input type="checkbox" checked={state?.checked.has(row.key) ?? false} disabled={busy} onChange={() => toggle(row.key)} />
         <span className="env-review-main">
           <b className="mono">{row.key}</b>
-          <span className="env-review-meta">{row.required ? '必填' : '可选'}{row.confidence ? ` · 置信度 ${row.confidence}` : ''}{row.description ? ` · ${row.description}` : ''}</span>
+          <span className="env-review-meta">{row.confidence ? ` · 置信度 ${row.confidence}` : ''}{row.description ? ` · ${row.description}` : ''}</span>
           {row.obtain && <span className="env-review-meta mono">获取：{row.obtain}</span>}
           {row.evidence.length > 0 && <span className="env-review-meta">证据：{row.evidence.slice(0, 2).join('；')}</span>}
         </span>
@@ -197,13 +205,13 @@ function useEnvDeclarationReview(): { reviewEnvDeclarations: (skillId: string, e
   const envReviewElement = state && <FocusTrapDialog className="modal-layer above-sheet" label="确认需要的钥匙" onEscape={() => void finish(false)} escapeDisabled={busy}>
     <div className="modal-card env-review-modal">
       <div className="modal-head"><div><span className="eyebrow">发布前确认</span><h2>这个 Skill 需要哪些钥匙？</h2></div><button className="ico-btn" onClick={() => void finish(false)} disabled={busy} aria-label="关闭钥匙确认"><Icon name="x" size={16} /></button></div>
-      <p className="modal-copy">勾选的项会写入 SKILL.md 的 <span className="mono">metadata.skillhub.env</span>，随包和版本一起发布；未勾选的项不会写入。只记录变量名，不包含任何值。</p>
+      <p className="modal-copy">勾选这个 Skill 确实需要的钥匙；只记录变量名和用途，不包含值。未勾选任何项表示确认不需要钥匙。</p>
       <div className="env-review-columns">
         {column('已声明', 'SKILL.md 中已有，且检测也找到了', state.review.declared)}
         {column('检测到但未声明', '代码或依赖里用到，建议声明', state.review.detectedUndeclared)}
         {column('已声明但未检测到', '可能由 SDK 隐式读取，确认仍需要再保留', state.review.declaredUndetected)}
       </div>
-      <div className="modal-actions"><button className="btn btn-ghost" onClick={() => void finish(false)} disabled={busy}>取消发布</button><button className="btn btn-primary" onClick={() => void finish(true)} disabled={busy}>{busy ? '写入中…' : '确认并继续'}</button></div>
+      <div className="modal-actions"><button className="btn btn-ghost" onClick={() => void finish(false)} disabled={busy}>取消</button><button className="btn btn-primary" onClick={() => void finish(true)} disabled={busy}>{busy ? '写入中…' : '确认并继续'}</button></div>
     </div>
   </FocusTrapDialog>
   return { reviewEnvDeclarations, envReviewElement }
@@ -359,7 +367,9 @@ function SkillProblemButton({ skill, onRepair }: { skill: LocalSkill; onRepair: 
   if (count === 0 || skill.isSystem) return null
   const projection = broken.length > 0
   const copyDiagnostics = (): void => {
-    void navigator.clipboard.writeText(skillDiagnosticsText(skill, lastRun))
+    void listRunHistory(localManagedSkillId(skill), useStore.getState().currentUser?.id ?? null)
+      .catch(() => [])
+      .then((runs) => navigator.clipboard.writeText(`${skillDiagnosticsText(skill, lastRun)}${runs.length ? `\n最近运行：\n${runs.slice(0, 5).map((run) => `  ${new Date(run.at).toLocaleString()} · ${run.outcome === 'ok' ? '成功' : `失败（${run.message ?? '未知原因'}）`}`).join('\n')}` : ''}`))
       .then(() => toast('已复制诊断信息'))
       .catch((error: unknown) => toast(`复制失败：${messageOf(error)}`, 'error'))
   }
@@ -428,9 +438,9 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
     }
   }, [skillId, skill?.description, mode])
   const unanalysed = profile === 'selfhost' && skill?.serverAnalysisStatus === 'unanalysed'
-  const detailTabs = skill?.isSystem
-    ? TABS.filter((item) => item.key === 'profile' || item.key === 'details')
-    : TABS
+  const detailTabs = TABS.filter((item) => item.key === 'logs'
+    ? Boolean(skill && (skill.localPath || skill.isSystem) && currentUser)
+    : !skill?.isSystem || item.key === 'profile' || item.key === 'details')
   const [installOpen, setInstallOpen] = useState(false)
   const [marketUpdateOpen, setMarketUpdateOpen] = useState(false)
   const [marketBusy, setMarketBusy] = useState(false)
@@ -544,6 +554,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   }, [skillId])
   useEffect(() => {
     if (!focus) return
+    if (focus.startsWith('run:')) return
     if (focus === 'install' || focus.startsWith('install:')) {
       const preferredAgent = focus.startsWith('install:') ? focus.slice('install:'.length) : null
       void openInstall(preferredAgent ? [preferredAgent] : undefined)
@@ -554,11 +565,12 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       setConfirmation('delete')
       return
     }
-    const targetTab: SkillDetailTab = focus === 'env' ? 'environment' : 'profile'
+    const targetTab: SkillDetailTab = focus === 'env' || focus.startsWith('env:') ? 'environment' : 'profile'
     if (tab !== targetTab) {
       setSheetTab(targetTab)
       return
     }
+    if (focus.startsWith('env:')) return
     const frame = window.requestAnimationFrame(() => {
       const body = bodyRef.current
       const section = focus.startsWith('comment:') ? 'discuss' : focus.startsWith('share:') ? 'share' : focus
@@ -566,7 +578,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       if (!body || !target) return
       body.scrollTo({
         top: containedScrollTop(body.scrollTop, body.getBoundingClientRect().top, target.getBoundingClientRect().top),
-        behavior: 'smooth',
+        behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
       })
     })
     return () => window.cancelAnimationFrame(frame)
@@ -851,11 +863,12 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       const reviewed = await reviewEnvDeclarations(managedSkillId, skill.envDeps)
       if (!reviewed.ok) return null
       if (reviewed.skill) replaceSkill(reconcileLocalSkillRefresh(skill, reviewed.skill))
-      const envDeps = (reviewed.skill ?? skill).envDeps
       if (!sessionStillMatches()) throw new Error('登录账号已经切换，请重试')
       const [skillMd, packageData, deviceAvatarId] = await Promise.all([
         readSkillMd(managedSkillId), createSkillPackage(managedSkillId), ensureSkillAvatarIdentity(managedSkillId),
       ])
+      const declaration = (await inspectSkillMarkdown(skillMd)).envDeclaration
+      if (declaration.state === 'invalid') throw new Error(declaration.reason ?? '需求说明有误，请修正后重试')
       if (!sessionStillMatches()) throw new Error('登录账号已经切换，请重试')
       // The avatar is registered under the account's stable identity from the
       // first server-side registration on; the device id travels as an alias.
@@ -864,7 +877,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       const result = await apiImportSkill({
         ...(localSource.ok && localSource.value ? { sourceUrl: localSource.value } : {}),
         name: skill.name, localSkillId: avatarIdentity?.stableId ?? deviceAvatarId, aliasLocalIds: avatarIdentity?.aliasLocalIds, skillMd, compatibleAgents: skill.compatibleAgents, currentVersion: skill.version,
-        envDependencies: envDeps.map(({ key, description, required, obtain }) => ({ key, description, required, obtain })),
+        envDependencies: declaration.entries,
         aiAnalysisConsent: true, packageBase64: packageData.base64, packageSha256: packageData.sha256,
       }, accountSpace)
       if (!sessionStillMatches()) throw new Error('登录账号已经切换，未写入本机云端关联')
@@ -954,7 +967,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   const detailTeamName = detailTeamId
     ? teams.find((team) => team.id === detailTeamId)?.name
     : undefined
-  const keyAttention = skill.isSystem ? 0 : envDepsNeedingAttention(skill.envDeps)
+  const keyAttention = skill.isSystem ? 0 : envDepsNeedingAttention(skill.envDeps.filter(dependency => !dependency.pending))
   const teamDetail = isTeamDetailSkill(skill)
   const copySkillName = (): void => {
     void navigator.clipboard.writeText(skill.name).then(() => toast('Skill 名称已复制')).catch((error: unknown) => toast(`复制失败：${messageOf(error)}`, 'error'))
@@ -975,8 +988,9 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
         {skill.localPath && <SourceEdits key={managedSkillId} skill={skill} replaceSkill={replaceSkill} checking={sourceChecking} baselineError={sourceCheck?.id === managedSkillId ? sourceCheck.error : null} />}
         {tab === 'profile' && <ProfileTab skill={skill} installedAgents={agents} agentsLoading={agentsLoading} replaceSkill={replaceSkill} onRefresh={() => refreshLocal()} onRepairAgent={(agent) => void openInstall([agent])} onSync={(announce) => syncToServer(announce)} onRequestSync={() => currentUser ? activeSyncJobs.has(`${currentUser.id}:${managedSkillId}`) ? toast('这个 Skill 正在重新同步') : setConfirmation('sync') : promptForAuth({ reason: '登录后可由 AI 完善资料，并同步到云端或团队' })} syncBusy={syncBusy} onDelete={() => { setDeleteError(null); setConfirmation('delete') }} showDiscussion={view !== 'skills'} discussionTargetId={focus?.startsWith('comment:') ? focus.slice('comment:'.length) : undefined} />}
         {tab === 'details' && <DetailsTab skill={skill} />}
-        {tab === 'environment' && <EnvironmentTab skill={skill} replaceSkill={replaceSkill} />}
+        {tab === 'environment' && <EnvironmentTab key={JSON.stringify([versionSpace?.spaceId, currentUser?.id, managedSkillId])} skill={skill} replaceSkill={replaceSkill} focusEnvName={focus?.startsWith('env:') ? focus.slice(4) : undefined} />}
         {tab === 'versions' && <VersionsTab key={`${versionSpace?.spaceId}:${versionSpace?.generation}:${currentUser?.id ?? 'guest'}:${managedSkillId}`} skill={skill} replaceSkill={replaceSkill} snapshotRequest={snapshotRequest} consumeSnapshotIntent={consumeSnapshotIntent} requestSnapshot={requestSnapshot} onBusyChange={setVersionBusy} />}
+        {tab === 'logs' && detailTabs.some((item) => item.key === 'logs') && <RunLogTab key={`${currentUser?.id}:${managedSkillId}`} skillId={managedSkillId} accountUserId={currentUser?.id ?? null} focus={focus?.startsWith('run:') ? Number(focus.slice(4)) : undefined} onFillKeys={() => setSheetTab('environment')} />}
       </div>
   </>
   return <>
@@ -1571,13 +1585,17 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
           const older = localIndex === undefined ? undefined : skill.versions[localIndex + 1]
           const isCurrent = item.isCurrent
           const remote = item.remoteVersion
-          return <article key={item.key} className={`version-row${isCurrent ? ' current' : ''}`}>
-            <div className="version-main"><div><span className="version-name mono">{item.versionStatus === 'unversioned' || !item.version ? '操作记录' : item.version}</span>{item.versionStatus === 'pending' && <span className="chip">待确认</span>}{item.formalLabel && item.formalLabel !== item.version && <span className="chip">上游 {item.formalLabel}</span>}{isCurrent && <span className="chip chip-ok">当前</span>}<span className="version-date">{item.date}</span></div>{item.changelog && <p>{item.changelog}</p>}</div>
-            {item.gitHash && <button className="version-hash mono" title="复制 Commit Hash" aria-label={`复制 Commit Hash ${item.gitHash}`} onClick={() => void navigator.clipboard.writeText(item.gitHash as string).then(() => toast('Commit Hash 已复制')).catch((reason: unknown) => toast(`Commit Hash 复制失败：${messageOf(reason)}`, 'error'))}>{item.gitHash.slice(0, 8)}</button>}
+          const source = item.source === 'agent' ? 'Agent' : item.source === 'local' ? '本机' : localIndex === undefined && remote ? (skill.teamSharedFrom ? '团队' : '其他设备') : undefined
+          const status = item.versionStatus === 'pending' ? '待确认' : item.remote || item.versionStatus === 'confirmed' ? '已同步' : item.versionStatus === 'local' ? '仅本机' : undefined
+          // Reference order: who · when, then sync state.
+          const when = item.sortTime > 0 ? notificationTimeLabel(item.sortTime) : item.date
+          const metadata = [source, when, status, item.formalLabel && item.formalLabel !== item.version ? `上游 ${item.formalLabel}` : undefined].filter(Boolean).join(' · ')
+          return <VersionTimeline key={item.key} version={item.versionStatus === 'unversioned' || !item.version ? '操作记录' : item.version} versioned={item.versionStatus !== 'unversioned' && Boolean(item.version)} current={isCurrent} note={item.changelog} metadata={metadata} actions={<>
             {canManage && skill.localPath && remote && localIndex === undefined && <button className="btn btn-warn btn-sm" disabled={busy || diffLoading} title="云端已有这个版本，但本机缺少对应记录。补全记录不会修改 Skill 文件。" onClick={() => openRemoteRepair(remote)}>补全本机记录</button>}
             {localIndex !== undefined && item.gitHash && older?.gitHash && <button className="btn btn-ghost btn-sm" disabled={diffLoading} onClick={() => void openHistoryDiff(older.gitHash as string, item.gitHash as string, `${older.version} → ${item.version}`)}>查看区别</button>}
             {localIndex !== undefined && !isCurrent && item.gitHash && <button className="btn btn-ghost btn-sm" onClick={() => setRestoreTarget({ hash: item.gitHash as string, receiptId: item.receiptId })}>恢复</button>}
-          </article>
+            {item.gitHash && <button className="btn btn-ghost btn-sm" title={`Commit ${item.gitHash}`} onClick={() => void navigator.clipboard.writeText(item.gitHash as string).then(() => toast('Commit Hash 已复制')).catch((reason: unknown) => toast(`Commit Hash 复制失败：${messageOf(reason)}`, 'error'))}>复制 Hash</button>}
+          </>} />
         })}</div>}</>}</div>
     {envReviewElement}
     {snapshotOpen && <FocusTrapDialog className="modal-layer above-sheet" label="创建 Skill 版本" onEscape={() => setSnapshotOpen(false)} escapeDisabled={busy}
@@ -1643,7 +1661,7 @@ function SourceEdits({ skill, replaceSkill, checking, baselineError }: { skill: 
     } catch (e) { setAction(null); setError(userMessage(e)) } finally { setBusy(false) }
   }
   if (!label) return error ? <p className="banner banner-error" role="alert">{error}</p> : null
-  return <><div className="working-copy-banner source-edits-banner"><Icon name="pencil" size={16} /><div><b>{unavailable ? checking ? '正在核验取得时的内容…' : '取得时的内容不可用' : `${label}（${skill.sourceModifiedFiles} 个文件）`}</b><span>{unavailable ? checking ? '核验完成前暂不能更新。' : `${baselineError ?? '无法读取取得时的内容。'} 无法放弃修改；${skill.sourceLocalModified ? '有本机修改，请先另存为自己的 Skill 再更新。' : '没有取得后的本机修改，可以更新，也可以先另存一份。'}` : skill.acquisitionSource === 'team' ? '你的修改只在这台电脑上，团队其他人看不到。' : '你的修改只在这台电脑上，不影响商店里的 Skill。'}</span></div><div className="env-panel-actions"><button className="btn btn-ghost btn-sm" disabled={busy || skill.sourceModifiedFiles == null} onClick={() => void showDiff()}><Icon name="eye" size={14} />看看我改了什么</button><button className="btn btn-ghost btn-sm" disabled={busy || unavailable} title={unavailable ? '取得时的内容不可用，无法放弃修改；可另存为自己的 Skill。' : undefined} onClick={() => setAction('discard')}><Icon name="hist" size={14} />放弃我的修改</button><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setAction('copy')}><Icon name="copy-plus" size={14} />另存为我自己的 Skill</button></div></div>{error && <p className="banner banner-error" role="alert">{error}</p>}{action && <ConfirmModal title={action === 'copy' ? '另存为我自己的 Skill' : '放弃我的修改'} description={action === 'copy' ? `复制一份成为你自己的 Skill，可以随便改、自己共享。原来的${skill.acquisitionSource === 'team' ? '团队' : '商店'} Skill 保持不变。` : '先保存当前内容到历史，再恢复取得时的内容。完整目录（包括本机配置文件）保留在回收站，可从回收站恢复。'} confirmLabel={action === 'copy' ? '另存为我自己的 Skill' : '放弃我的修改'} busy={busy} onCancel={() => setAction(null)} onConfirm={() => void apply()} />}{diff && <FocusTrapDialog className="modal-layer above-sheet" label="看看我改了什么" onEscape={() => setDiff(null)}><div className="modal-card skill-dialog diff-modal"><div className="modal-head"><h2>看看我改了什么</h2><button className="ico-btn" aria-label="关闭" onClick={() => setDiff(null)}><Icon name="x" size={16} /></button></div><DiffPreview lines={diff} loading={false} /></div></FocusTrapDialog>}</>
+  return <><div className="working-copy-banner source-edits-banner"><Icon name="pencil" size={16} /><div><b>{unavailable ? checking ? '正在核验取得时的内容…' : '取得时的内容不可用' : `${label}（${skill.sourceModifiedFiles} 个文件）`}</b><span>{unavailable ? checking ? '核验完成前暂不能更新。' : `${baselineError ?? '无法读取取得时的内容。'} 无法放弃修改；${skill.sourceLocalModified ? '有本机修改，请先另存为自己的 Skill 再更新。' : '没有取得后的本机修改，可以更新，也可以先另存一份。'}` : skill.acquisitionSource === 'team' ? '你的修改只在这台电脑上，团队其他人看不到。' : '你的修改只在这台电脑上，不影响商店里的 Skill。'}</span></div><div className="env-panel-actions"><button className="btn btn-ghost btn-sm" disabled={busy || skill.sourceModifiedFiles == null} onClick={() => void showDiff()}><Icon name="eye" size={14} />看看我改了什么</button><button className="btn btn-ghost btn-sm" disabled={busy || unavailable} title={unavailable ? '取得时的内容不可用，无法放弃修改；可另存为自己的 Skill。' : undefined} onClick={() => setAction('discard')}><Icon name="hist" size={14} />放弃我的修改</button><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setAction('copy')}><Icon name="copy-plus" size={14} />另存为我自己的 Skill</button></div></div>{error && <p className="banner banner-error" role="alert">{error}</p>}{action && <ConfirmModal title={action === 'copy' ? '另存为我自己的 Skill' : '放弃我的修改'} description={action === 'copy' ? `副本是你自己的 Skill，运行时会直接使用你的钥匙，不再逐次询问。副本独立维护，不会自动跟随原版更新，也不继承原 Skill 的钥匙选择与使用同意。原来的${skill.acquisitionSource === 'team' ? '团队' : '商店'} Skill 保持不变。` : '先保存当前内容到历史，再恢复取得时的内容。完整目录（包括本机配置文件）保留在回收站，可从回收站恢复。'} confirmLabel={action === 'copy' ? '另存为我自己的 Skill' : '放弃我的修改'} busy={busy} onCancel={() => setAction(null)} onConfirm={() => void apply()} />}{diff && <FocusTrapDialog className="modal-layer above-sheet" label="看看我改了什么" onEscape={() => setDiff(null)}><div className="modal-card skill-dialog diff-modal"><div className="modal-head"><h2>看看我改了什么</h2><button className="ico-btn" aria-label="关闭" onClick={() => setDiff(null)}><Icon name="x" size={16} /></button></div><DiffPreview lines={diff} loading={false} /></div></FocusTrapDialog>}</>
 }
 
 function DiffPreview({ lines, loading }: { lines: SkillDiffLine[]; loading: boolean }) {
@@ -1654,8 +1672,9 @@ function DiffPreview({ lines, loading }: { lines: SkillDiffLine[]; loading: bool
   return <div className="diff-preview"><div className="diff-summary"><span className="diff-add">+{additions}</span><span className="diff-del">-{deletions}</span><span>{lines.length} 行变更上下文</span></div><pre>{lines.map((line, index) => <span key={`${index}-${line.content.slice(0, 16)}`} className={`diff-${line.kind}`}>{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}{line.content}</span>)}</pre></div>
 }
 
-function EnvironmentTab({ skill, replaceSkill }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void }) {
-  const canManage = canManageSkillAsset(skill)
+function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; focusEnvName?: string }) {
+  const vault = useUnifiedKeys()
+  const canManage = !skill.isSystem && (canManageSkillAsset(skill) || skill.acquisitionSource === 'local')
   const currentUser = useStore((state) => state.currentUser)
   const setView = useStore((state) => state.setView)
   const managedSkillId = localManagedSkillId(skill)
@@ -1674,22 +1693,41 @@ function EnvironmentTab({ skill, replaceSkill }: { skill: LocalSkill; replaceSki
   // 「共享给团队」 (#294): the share dialog for this Skill's personal key, or the 钥匙 page's 团队 tab.
   const capabilities = useSpaceCapabilities()
   const offlineAt = useCatalogOffline()
-  const [sharingKeys, setSharingKeys] = useState(false)
-  // 「写回 SKILL.md」 (#284) compares the sidecar's confirmed keys with the file.
-  const [fileDeclarations, setFileDeclarations] = useState<EnvDeclaration[] | null>(null)
+  const [snapshot, setSnapshot] = useState<EnvDeclarationSnapshot | null>(null)
+  const [declarationError, setDeclarationError] = useState<string | null>(null)
+  const [declarationStale, setDeclarationStale] = useState(true)
+  const declarationRequest = useRef(0)
+  const declarationRead = useRef<Promise<boolean> | null>(null)
+  const [copyRequest, setCopyRequest] = useState<{ key?: string; required?: boolean; snapshot: EnvDeclarationSnapshot } | null>(null)
+  const { reviewEnvDeclarations, envReviewElement } = useEnvDeclarationReview()
   const [writingBack, setWritingBack] = useState(false)
-  const canReadDeclarations = section.authorTools && Boolean(skill.localPath)
+  const canReadDeclarations = Boolean(skill.localPath)
+  const currentContentHash = skill.versions.find(version => version.isCurrent)?.gitHash
+  const startDeclarationRead = useCallback((): Promise<boolean> => {
+    const request = ++declarationRequest.current
+    setDeclarationStale(true); setDeclarationError(null)
+    const pending = readSkillEnvDeclaration(managedSkillId)
+      .then(next => { if (request !== declarationRequest.current) return false; setSnapshot(next); setDeclarationStale(false); return true })
+      .catch((error: unknown) => { if (request === declarationRequest.current) setDeclarationError(messageOf(error)); return false })
+    declarationRead.current = pending
+    return pending
+  }, [managedSkillId])
   useEffect(() => {
     if (!canReadDeclarations) return
-    let current = true
-    setFileDeclarations(null)
-    readEnvDeclarations(managedSkillId)
-      .then((declarations) => { if (current) setFileDeclarations(declarations) })
-      .catch(() => { if (current) setFileDeclarations(null) })
-    return () => { current = false }
-  }, [canReadDeclarations, managedSkillId])
-  const targetDeclarations = envDeclarationsFromDependencies(skill.envDeps)
-  const declarationsChanged = fileDeclarations !== null && envDeclarationsChanged(fileDeclarations, targetDeclarations)
+    void startDeclarationRead()
+    return () => { declarationRequest.current++ }
+  }, [canReadDeclarations, startDeclarationRead, skill.workingCopyHash, skill.version, currentContentHash, currentUser?.id])
+  const requirementSkill = { ...skill, envDeps: snapshot ? envDependenciesForSnapshot(snapshot, skill.envDeps) : [] }
+  const targetDeclarations = envDeclarationsFromDependencies(requirementSkill.envDeps, true)
+  const declarationsChanged = snapshot !== null && snapshot.state !== 'invalid' && (snapshot.state === 'undeclared' || envDeclarationsChanged(snapshot.entries, targetDeclarations))
+  if (vault.context?.enabled) return <SkillKeyGraph key={JSON.stringify([vault.context.space.spaceId, vault.context.accountUserId, managedSkillId])} context={vault.context} skill={skill} rows={policy.rows.flatMap(row => row.resolution ? [row.resolution] : [])} snapshot={snapshot} declarationStale={declarationStale} canManage={canManage} loading={policy.loading || vault.loading} error={declarationError || policy.error || vault.error} reload={async (): Promise<boolean> => {
+    vault.reload(); policy.reload()
+    let pending = startDeclarationRead()
+    let result = await pending
+    // replaceSkill can trigger a newer read; its outcome owns freshness.
+    while (declarationRead.current && declarationRead.current !== pending) { pending = declarationRead.current; result = await pending }
+    return result
+  }} replaceSkill={replaceSkill} focusEnvName={focusEnvName} />
   if (!skill.localPath) return <div className="key-empty" id="skill-detail-env">
     <span>安装到本机后即可填写需要的钥匙</span>
     {skill.envDeps.length > 0 && <span>（{skill.envDeps.map((dependency) => dependency.key).join('、')}）</span>}
@@ -1723,12 +1761,14 @@ function EnvironmentTab({ skill, replaceSkill }: { skill: LocalSkill; replaceSki
     let updated = { ...skill, envDeps }
     const ownedServerId = currentUser ? currentOwnedServerSkillId(skill, currentUser.id) : undefined
     if (canManage && ownedServerId) {
+      const actual = await readSkillEnvDeclaration(managedSkillId)
+      if (actual.state === 'invalid') throw new Error(actual.reason ?? '需求说明有误，请修正后重试')
       await apiUpdateSkill(ownedServerId, {
-        envDependencies: envDeps.map(({ key, description, required }) => ({ key, description, required })),
+        envDependencies: actual.entries,
       })
     }
     if (skill.localPath) updated = await syncEnvDependencies(managedSkillId, keys, suggestions)
-    replaceSkill({ ...updated, envDeps: updated.envDeps.length > 0 ? updated.envDeps : envDeps })
+    replaceSkill(updated)
     return updated
   }
   const detect = async (): Promise<void> => {
@@ -1749,16 +1789,18 @@ function EnvironmentTab({ skill, replaceSkill }: { skill: LocalSkill; replaceSki
     catch (error: unknown) { setDetectResult(null); toast(messageOf(error), 'error') }
     finally { setDetecting(false) }
   }
-  const confirmPending = async (key: string): Promise<void> => {
+  const confirmPending = async (key: string, required: boolean): Promise<void> => {
+    if (!snapshot || snapshot.state === 'invalid') return
     const dependency = skill.envDeps.find((item) => item.key === key) ?? { key }
+    const space = readAuthSpace()
+    const userId = currentUser?.id
     try {
-      let written: EnvDeclaration[] = []
-      const updated = await confirmPendingKey(dependency, () => readEnvDeclarations(managedSkillId), (declarations) => {
-        written = declarations
-        return writeEnvDeclarations(managedSkillId, declarations)
-      })
+      const written = declarationsWithConfirmedKey(snapshot.entries, dependency, required)
+      const updated = await declareSkillEnv(managedSkillId, written, snapshot.contentSha256)
+      if (useStore.getState().currentUser?.id !== userId || !sameSpace(space, readAuthSpace())) return
       replaceSkill(updated)
-      setFileDeclarations(written)
+      setSnapshot(await readSkillEnvDeclaration(managedSkillId))
+      policy.reload()
       toast(`${key} 已确认为这个 Skill 需要的钥匙`)
     } catch (error: unknown) { toast(messageOf(error), 'error') }
   }
@@ -1766,10 +1808,8 @@ function EnvironmentTab({ skill, replaceSkill }: { skill: LocalSkill; replaceSki
     if (!declarationsChanged || writingBack) return
     setWritingBack(true)
     try {
-      const updated = await writeEnvDeclarations(managedSkillId, targetDeclarations)
-      replaceSkill(updated)
-      setFileDeclarations(targetDeclarations)
-      toast(KEY_COPY.writeBackDone)
+      const result = await reviewEnvDeclarations(managedSkillId, skill.envDeps)
+      if (result.skill) { replaceSkill(result.skill); setSnapshot(await readSkillEnvDeclaration(managedSkillId)); policy.reload(); toast(KEY_COPY.writeBackDone) }
     } catch (error: unknown) { toast(messageOf(error), 'error') }
     finally { setWritingBack(false) }
   }
@@ -1787,7 +1827,7 @@ function EnvironmentTab({ skill, replaceSkill }: { skill: LocalSkill; replaceSki
       await persistDependencies([...skill.envDeps.map((dependency) => dependency.key), normalized])
       setAdding(false)
       setNewKey('')
-      toast(`${normalized} 已加入需要的钥匙`)
+      toast(`${normalized} 已加入待确认建议`)
     } catch (error: unknown) { setSaveError(messageOf(error)) }
     finally { setSaving(false) }
   }
@@ -1795,48 +1835,82 @@ function EnvironmentTab({ skill, replaceSkill }: { skill: LocalSkill; replaceSki
     if (!deletingKey) return
     setSaving(true)
     try {
-      await persistDependencies(skill.envDeps.filter((dependency) => dependency.key !== deletingKey).map((dependency) => dependency.key))
-      if (skill.localPath) {
+      if (snapshot?.entries.some(entry => entry.key === deletingKey)) {
+        const updated = await declareSkillEnv(managedSkillId, snapshot.entries.filter(entry => entry.key !== deletingKey), snapshot.contentSha256)
+        replaceSkill(updated)
+        setSnapshot(await readSkillEnvDeclaration(managedSkillId))
         await deleteSkillEnv(managedSkillId, deletingKey, currentUser?.id ?? null)
+      } else {
+        await persistDependencies(skill.envDeps.filter(dependency => dependency.key !== deletingKey).map(dependency => dependency.key))
       }
       toast(`已删除 ${deletingKey} 的声明`)
       setDeletingKey(null)
     } catch (error: unknown) { toast(messageOf(error), 'error') }
     finally { setSaving(false) }
   }
+  const createPersonalCopy = async (): Promise<void> => {
+    if (!copyRequest || saving) return
+    setSaving(true)
+    setSaveError(null)
+    const space = readAuthSpace()
+    const userId = currentUser?.id
+    try {
+      const dependency = copyRequest.key ? skill.envDeps.find(entry => entry.key === copyRequest.key) ?? { key: copyRequest.key } : null
+      const copy = dependency
+        ? await declareSkillEnv(managedSkillId, declarationsWithConfirmedKey(copyRequest.snapshot.entries, dependency, copyRequest.required), copyRequest.snapshot.contentSha256, true)
+        : await saveSkillAsPersonal(managedSkillId)
+      const state = useStore.getState()
+      if (state.currentUser?.id !== userId || !sameSpace(space, readAuthSpace())) return
+      state.setSkills([...state.skills, copy])
+      state.setView('skills')
+      state.openSkillSheet(copy.id, 'environment', 'env')
+      setCopyRequest(null)
+      toast(dependency ? '已另存为我的 Skill 并补充需求' : '已另存为我的 Skill，请确认需要哪些钥匙')
+    } catch (error: unknown) { setSaveError(messageOf(error)) }
+    finally { setSaving(false) }
+  }
   return <>
     <KeysExplainer />
     <section className="key-section-head" id="skill-detail-env">
       <div><h3>{KEYS_SECTION_TITLE}</h3><p>{KEY_COPY.sectionSubtitle}</p></div>
-      {section.shareHint && currentUser && <button type="button" className="btn btn-ghost btn-sm key-section-share" onClick={() => setSharingKeys(true)}><Icon name="key-round" size={13} />{KEY_COPY.shareToTeam}</button>}
+      {section.shareHint && currentUser && <button type="button" className="btn btn-ghost btn-sm key-section-share" onClick={() => { setKeysPageIntent({ tab: 'personal' }); setView('keys') }}><Icon name="key-round" size={13} />{KEY_COPY.shareToTeam}</button>}
     </section>
-    {sharingKeys && <ShareKeyLauncher declaredKeys={skill.envDeps.map((dependency) => dependency.key)} onClose={() => setSharingKeys(false)} onFallback={() => { setSharingKeys(false); setKeysPageIntent({ tab: 'team' }); setView('keys') }} />}
     {policy.error && <div className="banner banner-error key-policy-error" role="alert"><Icon name="warn" size={14} />{loadFailedMessage('钥匙状态', policy.error)}<button type="button" className="link-button" onClick={policy.reload}>{RETRY_LABEL}</button></div>}
-    {skill.envDeps.length === 0
-      ? <div className="key-empty"><span>这个 Skill 不需要钥匙</span></div>
-      : <KeyRequirementList skill={skill} role={role} policy={policy} replaceSkill={replaceSkill} onConfirmPending={confirmPending} />}
-    {section.authorTools && <details className="key-author-tools">
-      <summary><Icon name="wrench" size={14} /><span className="key-author-title">{KEY_COPY.declarationsTitle}<small>{KEY_COPY.declarationsSubtitle}</small></span><Icon name="chev" size={13} className="key-author-chev" /></summary>
+    {declarationError && <div className="banner banner-error" role="alert">{declarationError}</div>}
+    {!snapshot && !declarationError && <SkeletonBlock layout="text" compact label="正在读取钥匙需求" />}
+    {snapshot?.state === 'declared_empty' && <div className="key-empty"><span>{requirementSkill.envDeps.some(dependency => dependency.pending) ? '作者已确认无需钥匙；以下为待确认建议' : '这个 Skill 不需要钥匙'}</span></div>}
+    {snapshot?.state === 'undeclared' && <div className="banner banner-info" role="status">尚未确认需要哪些钥匙；{requirementSkill.envDeps.length > 0 ? '下面的建议确认后才能使用。' : canManage ? '请补充需求，或确认不需要钥匙。' : '请请求作者补充需求，或另存为自己的 Skill 后确认。'}
+      {!canManage && requirementSkill.envDeps.length === 0 && !skill.isSystem && <button type="button" className="btn btn-soft btn-sm" onClick={() => { setSaveError(null); setCopyRequest({ snapshot }) }}>另存为我的 Skill</button>}
+    </div>}
+    {snapshot?.state === 'invalid' && <div className="banner banner-error" role="alert">{snapshot.reason ?? '需求说明有误，请检查并修正。'}</div>}
+    {snapshot && snapshot.state !== 'invalid' && <KeyRequirementList skill={requirementSkill} role={role} policy={policy} replaceSkill={replaceSkill} onConfirmPending={canManage ? confirmPending : undefined} onCreatePersonalCopy={!canManage ? (key, required) => { setSaveError(null); setCopyRequest({ key, required, snapshot }) } : undefined} />}
+    {section.authorTools && <section className="key-author-tools">
+      <h4 className="key-author-heading"><Icon name="wrench" size={14} />{KEY_COPY.declarationsTitle}</h4>
       <div className="key-author-body">
         <div className="key-author-actions">
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setAdding(true); setSaveError(null) }}><Icon name="plus" size={13} />手动添加</button>
           <button type="button" className="btn btn-ghost btn-sm" disabled={detecting} onClick={() => void detect()}><Icon name="spark" size={13} />{detecting ? '检测中…' : '重新检测'}</button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={!declarationsChanged || writingBack} title={declarationsChanged ? undefined : 'SKILL.md 已是最新声明'} onClick={() => void writeBack()}><Icon name="doc" size={13} />{writingBack ? '写回中…' : KEY_COPY.writeBack}</button>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={!declarationsChanged || writingBack} title={skill.envDeps.some(entry => entry.pending) ? '请确认待确认建议' : declarationsChanged ? undefined : '声明内容没有变化'} onClick={() => void writeBack()}><Icon name="doc" size={13} />{writingBack ? '写回中…' : KEY_COPY.writeBack}</button>
         </div>
         {detectResult && <p className="key-author-note" role="status">{detectResult}</p>}
         {detectedSuggestions.length > 0 && <ul className="key-detect-list" aria-label="检测结果">
           {detectedSuggestions.map((suggestion) => <DetectedKeyRow key={suggestion.key} suggestion={suggestion} declared={skill.envDeps.some((dependency) => dependency.key === suggestion.key)} />)}
         </ul>}
-        {skill.envDeps.length > 0 && <ul className="key-author-declared" aria-label="已声明的钥匙">
-          {skill.envDeps.map((dependency) => <li key={dependency.key}>
+        {requirementSkill.envDeps.length > 0 && <ul className="key-author-declared" aria-label="钥匙需求与建议">
+          {requirementSkill.envDeps.map((dependency) => <li key={dependency.key}>
             <code>{dependency.key}</code>
             <button type="button" className="btn btn-ghost btn-sm" aria-label={`删除 ${dependency.key} 的声明`} onClick={() => setDeletingKey(dependency.key)}><Icon name="trash" size={13} />删除声明</button>
           </li>)}
         </ul>}
       </div>
-    </details>}
+    </section>}
     {adding && <FocusTrapDialog className="modal-layer above-sheet" label="手动添加钥匙" onEscape={() => setAdding(false)} escapeDisabled={saving}><div className="modal-card compact"><div className="modal-head"><div><span className="eyebrow">{KEY_COPY.declarationsTitle}</span><h2>手动添加钥匙</h2></div><button className="ico-btn" onClick={() => !saving && setAdding(false)} disabled={saving} aria-label="关闭手动添加钥匙"><Icon name="x" size={16} /></button></div><p className="modal-copy">这里只登记钥匙名称，不会把值写入 Profile 或上传到 Skill 包。</p><label className="secret-input-label"><span>钥匙名称</span><input autoFocus value={newKey} onChange={(event) => setNewKey(event.target.value.toUpperCase())} onKeyDown={(event) => { if (event.key === 'Enter') void addDependency() }} placeholder="例如 OPENAI_API_KEY" /></label>{saveError && <div className="banner banner-error"><Icon name="warn" size={14} />{saveError}</div>}<div className="modal-actions"><button className="btn btn-ghost" onClick={() => setAdding(false)} disabled={saving}>取消</button><button className="btn btn-primary" onClick={() => void addDependency()} disabled={saving || !newKey.trim()}>{saving ? '添加中…' : '添加'}</button></div></div></FocusTrapDialog>}
     {deletingKey && <ConfirmModal eyebrow={KEY_COPY.declarationsTitle} title={`删除 ${deletingKey} 的声明？`} description="声明和这个 Skill 单独保存的值都会移除；你钥匙库里的同名钥匙不受影响。" confirmLabel="删除声明" destructive busy={saving} onCancel={() => setDeletingKey(null)} onConfirm={() => void removeDependency()} />}
+    {copyRequest && <ConfirmModal eyebrow="钥匙需求" title={copyRequest.key ? '另存为我的 Skill 并补充' : '另存为我的 Skill'} description="副本是你自己的 Skill，运行时会直接使用你的钥匙，不再逐次询问。副本独立维护，不会自动跟随原版更新，也不会继承原 Skill 的钥匙选择与使用同意；请在副本的钥匙页确认需求并配置。" confirmLabel={copyRequest.key ? '另存并补充需求' : '另存为我的 Skill'} busy={saving} onCancel={() => setCopyRequest(null)} onConfirm={() => void createPersonalCopy()}>
+      {copyRequest.key && <InfoRows rows={[{ label: '变量名', value: copyRequest.key }, { label: '用途', value: '仅补充变量声明' }]} />}
+      {saveError && <div className="banner banner-error" role="alert">{saveError}</div>}
+    </ConfirmModal>}
+    {envReviewElement}
   </>
 }
 
@@ -2052,7 +2126,6 @@ function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; repl
   // 「共享钥匙给团队」 opens the same dialog as the 钥匙 tab (#294).
   const capabilities = useSpaceCapabilities()
   const offlineAt = useCatalogOffline()
-  const [sharingKeys, setSharingKeys] = useState(false)
 
   // Sharing shares the Skill only. Keys go through 「共享钥匙给团队」 below;
   // the old 「勾选提供配置」 window is gone.
@@ -2130,8 +2203,7 @@ function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; repl
         <button className={`btn btn-sm ${shared ? 'btn-soft' : 'btn-ghost'}`} disabled={Boolean(shareJob)} onClick={() => shared ? setUnshareTeam(team.id) : void toggle(team.id, false)}>{busy ? needsSync ? '正在准备…' : '正在共享…' : shared ? '停止共享' : '共享'}</button></div>
     })}</div>}
     {unshareTeam && teams.find(team => team.id === unshareTeam) && <UnshareSkillDialog skill={skill} team={teams.find(team => team.id === unshareTeam)!} onClose={() => setUnshareTeam(null)} />}
-    {capabilities.teamKeys && teams.length > 0 && skill.envDeps.length > 0 && <button type="button" className="btn btn-ghost btn-sm team-share-keys" onClick={() => setSharingKeys(true)}><Icon name="key-round" size={13} />{KEY_COPY.shareKeysToTeam}</button>}
-    {sharingKeys && <ShareKeyLauncher declaredKeys={skill.envDeps.map((dependency) => dependency.key)} onClose={() => setSharingKeys(false)} onFallback={() => { setSharingKeys(false); setKeysPageIntent({ tab: 'team' }); setView('keys') }} />}
+    {capabilities.teamKeys && teams.length > 0 && skill.envDeps.length > 0 && <button type="button" className="btn btn-ghost btn-sm team-share-keys" onClick={() => { setKeysPageIntent({ tab: 'personal' }); setView('keys') }}><Icon name="key-round" size={13} />{KEY_COPY.shareKeysToTeam}</button>}
   </>
 }
 

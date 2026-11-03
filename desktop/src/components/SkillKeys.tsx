@@ -53,6 +53,9 @@ import {
   type KeyViewerRole,
 } from '../lib/skill-keys.js'
 import './SkillKeys.css'
+import { useUnifiedKeys } from '../lib/use-unified-keys.js'
+import { keyError } from '../lib/unified-keys.js'
+import { SkillKeyConnection } from './UnifiedKeys.js'
 
 /** The sidecar id every native env command expects. */
 export function managedKeySkillId(skill: LocalSkill): string {
@@ -98,7 +101,7 @@ export function useSkillKeyPolicy(skill: LocalSkill): SkillKeyPolicy {
       if (!detail?.skillId || detail.skillId === managedSkillId) reload()
     }
     window.addEventListener(ENV_READINESS_CHANGED_EVENT, onChange)
-    return () => window.removeEventListener(ENV_READINESS_CHANGED_EVENT, onChange)
+    return () => { window.removeEventListener(ENV_READINESS_CHANGED_EVENT, onChange) }
   }, [managedSkillId, reload])
 
   useEffect(() => {
@@ -116,7 +119,7 @@ export function useSkillKeyPolicy(skill: LocalSkill): SkillKeyPolicy {
     if (authStatus === 'restoring' || !skill.localPath) return () => { active = false }
     void getSkillEnvSourcePolicy(managedSkillId, accountUserId ?? null, capabilities.teamKeys)
       .then((next: SkillEnvSourcePolicyRow[]) => { if (active) setRows(next) })
-      .catch((reason: unknown) => { if (active) { setRows([]); setError(userMessage(reason)) } })
+      .catch((reason: unknown) => { if (active) { setRows([]); setError(keyError(reason)) } })
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
   }, [authStatus, currentUser, capabilities.teamKeys, declarationKey, managedSkillId, skill.localPath, version])
@@ -238,6 +241,7 @@ const STATUS_BADGES: Record<KeyRowStatus, BadgeView> = {
   needs_consent: { label: KEY_COPY.awaitingConsent, icon: 'lock', tone: 'warning' },
   loading: { label: '读取中…', icon: 'clock', tone: 'muted' },
   error: { label: '读取失败', icon: 'warn', tone: 'muted' },
+  pending: { label: '尚未确认', icon: 'clock', tone: 'warning' },
 }
 
 export function KeyStatusBadge({ status }: { status: KeyRowStatus }) {
@@ -251,14 +255,20 @@ type ListProps = {
   policy: SkillKeyPolicy
   /** Updates the Skill in the store after a value or declaration write. */
   replaceSkill?: (skill: LocalSkill) => void
-  onConfirmPending?: (key: string) => Promise<void>
+  onConfirmPending?: (key: string, required: boolean) => Promise<void>
+  onCreatePersonalCopy?: (key: string, required: boolean) => void
   /** The guide reuses the rows without the per-row author confirmation. */
   variant?: 'sheet' | 'guide'
+  onBusyChange?: (busy: boolean) => void
 }
 
-export function KeyRequirementList({ skill, role, policy, replaceSkill, onConfirmPending, variant = 'sheet' }: ListProps) {
+export function KeyRequirementList({ skill, role, policy, replaceSkill, onConfirmPending, onCreatePersonalCopy, variant = 'sheet', onBusyChange }: ListProps) {
+  const vault = useUnifiedKeys()
+  const lastRun = useStore(s => s.lastRunFailures[skill.id])
+  const refresh = (): void => { vault.reload(); policy.reload() }
   return <ul className={`key-req-list ${variant}`} aria-label={`${skill.displayName} 需要的钥匙`}>
-    {skill.envDeps.map((dependency) => <KeyRequirementRow
+    {lastRun && variant === 'sheet' && <li className="banner banner-info">上次运行诊断 · {new Date(lastRun.at).toLocaleString()}：{keyError(lastRun.message || '运行未完成')}。历史诊断不代表当前配置。</li>}
+    {skill.envDeps.map((dependency) => !dependency.pending ? vault.context?.enabled ? <SkillKeyConnection key={dependency.key} context={vault.context} compact={variant === 'guide'} onBusyChange={onBusyChange} skill={skill} dependency={dependency} row={policy.rows.find(r => r.key === dependency.key)?.resolution} loading={policy.loading} error={policy.error || vault.error} reload={refresh} /> : <li className="key-req-row" key={dependency.key}><code>{dependency.key}</code><span>{vault.loading ? '正在检查钥匙库…' : vault.error || '旧库迁移尚未完成。现有值仍可运行，请在钥匙页更新现有值或处理迁移。'}</span><button type="button" className="btn btn-soft" onClick={() => { useStore.getState().setKeysPageIntent({ tab: 'personal' }); useStore.getState().setView('keys') }}>打开钥匙页</button></li> : <KeyRequirementRow
       key={dependency.key}
       skill={skill}
       dependency={dependency}
@@ -266,17 +276,20 @@ export function KeyRequirementList({ skill, role, policy, replaceSkill, onConfir
       policy={policy}
       replaceSkill={replaceSkill}
       onConfirmPending={variant === 'sheet' ? onConfirmPending : undefined}
+      onCreatePersonalCopy={variant === 'sheet' ? onCreatePersonalCopy : undefined}
     />)}
   </ul>
 }
 
-function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onConfirmPending }: Omit<ListProps, 'variant'> & { dependency: EnvDep }) {
+function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onConfirmPending, onCreatePersonalCopy }: Omit<ListProps, 'variant'> & { dependency: EnvDep }) {
   const row = policy.rows.find((candidate) => candidate.key === dependency.key)
-  const status = keyRowStatus(row, policy.loading && !row, Boolean(policy.error))
+  const status = dependency.pending ? 'pending' : keyRowStatus(row, policy.loading && !row, Boolean(policy.error))
   const installed = Boolean(skill.localPath)
   const elements = keyRowElements({ role, status, row, dependency, installed })
   const [panel, setPanel] = useState<'fill' | 'choose' | null>(null)
   const [confirming, setConfirming] = useState(false)
+  const [required, setRequired] = useState(dependency.required)
+  useEffect(() => { setRequired(dependency.required) }, [dependency.required])
   const purpose = keyPurposeText(dependency.description ?? row?.description)
   const panelId = `key-req-panel-${managedKeySkillId(skill)}-${dependency.key}`
   const accountUserId = useStore((state) => state.currentUser?.id ?? null)
@@ -291,7 +304,7 @@ function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onCo
   const confirm = async (): Promise<void> => {
     if (!onConfirmPending || confirming) return
     setConfirming(true)
-    try { await onConfirmPending(dependency.key) }
+    try { await onConfirmPending(dependency.key, required) }
     finally { setConfirming(false) }
   }
 
@@ -303,6 +316,7 @@ function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onCo
         {elements.runtimeTag && <span className="key-req-tag">{KEY_COPY.runtimeRequest}</span>}
       </div>
       {purpose && <p className="key-req-purpose">{purpose}</p>}
+      {dependency.pending && role !== 'author' && <p className="key-req-purpose">请请求作者补充需求；也可以另存为自己的 Skill 后补充。</p>}
       {elements.obtainUrl && <button type="button" className="key-req-obtain" onClick={() => void openUrl(elements.obtainUrl!).catch((reason: unknown) => toast(userMessage(reason), 'error'))}>
         获取方式<Icon name="arrow-right" size={12} />
       </button>}
@@ -316,11 +330,12 @@ function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onCo
       {elements.primary === 'fill' && !suggesting && <button type="button" className="btn btn-primary btn-sm" aria-expanded={panel === 'fill'} aria-controls={panelId} onClick={() => setPanel(panel === 'fill' ? null : 'fill')}>填写</button>}
       {elements.primary === 'choose' && <button type="button" className="btn btn-primary btn-sm" aria-expanded={panel === 'choose'} aria-controls={panelId} onClick={() => setPanel(panel === 'choose' ? null : 'choose')}>选择</button>}
       {elements.primary === 'consent' && <button type="button" className="btn btn-primary btn-sm" onClick={() => openKeyConsent({ skillId: managedKeySkillId(skill), skillName: skill.displayName, keys: [dependency.key], requestedAt: Date.now() })}>授权</button>}
-      {elements.confirmPending && onConfirmPending && <button type="button" className="btn btn-ghost btn-sm" disabled={confirming} onClick={() => void confirm()}>{confirming ? '确认中…' : '确认需要'}</button>}
+      {elements.confirmPending && onConfirmPending && <button type="button" className="btn btn-ghost btn-sm" disabled={confirming} onClick={() => void confirm()}>{confirming ? '确认中…' : '确认为需求'}</button>}
+      {dependency.pending && role !== 'author' && onCreatePersonalCopy && <button type="button" className="btn btn-soft btn-sm" onClick={() => onCreatePersonalCopy(dependency.key, required)}>另存为我的 Skill 并补充</button>}
     </div>
     {suggesting && suggestion && <KeyAliasSuggestion keyName={dependency.key} suggestion={suggestion} panelId={panelId} onFillNew={() => setPanel('fill')} />}
-    {panel === 'fill' && <KeyFillForm id={panelId} skill={skill} keyName={dependency.key} replaceSkill={replaceSkill} onDone={() => { setPanel(null); policy.reload() }} onCancel={() => setPanel(null)} />}
-    {panel === 'choose' && row && <KeyChoiceList id={panelId} skill={skill} row={row} onDone={() => { setPanel(null); policy.reload() }} onCancel={() => setPanel(null)} />}
+    {panel === 'fill' && !dependency.pending && <KeyFillForm id={panelId} skill={skill} keyName={dependency.key} replaceSkill={replaceSkill} onDone={() => { setPanel(null); policy.reload() }} onCancel={() => setPanel(null)} />}
+    {panel === 'choose' && !dependency.pending && row && <KeyChoiceList id={panelId} skill={skill} row={row} onDone={() => { setPanel(null); policy.reload() }} onCancel={() => setPanel(null)} />}
   </li>
 }
 
@@ -441,12 +456,13 @@ export function KeyFillForm({ id, skill, keyName, replaceSkill, onDone, onCancel
  * {@link KeyFillForm}, writing the account vault directly. Every Skill that
  * uses the vault value picks up the new one; per-Skill values are untouched.
  */
-export function VaultKeyReplaceForm({ id, keyName, variant = null, label = null, onDone, onCancel }: {
+export function VaultKeyReplaceForm({ id, keyName, variant = null, label = null, onDone, onCancel, onBusyChange }: {
   id: string
   keyName: string
   /** #306: the labelled variant to replace (`null` = the unlabelled value). */
   variant?: string | null
   label?: string | null
+  onBusyChange?: (busy: boolean) => void
   onDone: () => void
   onCancel: () => void
 }) {
@@ -460,6 +476,7 @@ export function VaultKeyReplaceForm({ id, keyName, variant = null, label = null,
     if (!value || inFlight.current) return
     inFlight.current = true
     setSaving(true)
+    onBusyChange?.(true)
     setError(null)
     try {
       await setVaultKey(keyName, value, accountUserId, variant)
@@ -471,6 +488,7 @@ export function VaultKeyReplaceForm({ id, keyName, variant = null, label = null,
     } finally {
       inFlight.current = false
       setSaving(false)
+      onBusyChange?.(false)
     }
   }
 

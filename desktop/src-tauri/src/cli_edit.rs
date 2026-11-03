@@ -12,13 +12,19 @@ const MAX_PATH_BYTES: usize = 4_096;
 pub(crate) const EDIT_USAGE: &str = concat!(
     "用法：\n",
     "  skillhub skill prepare-edit (--skill-id <id> | --skill-path <SKILL.md>) [--json]\n",
-    "  skillhub skill finish-edit <session-id> [--json]"
+    "  skillhub skill finish-edit <session-id> --title <标题> [--feature <内容>] [--improve <内容>] [--fix <内容>] [--json]\n",
+    "内容有变化时标题 1–10 字且至少一项改进必填；每项最多 40 字、总共最多 8 项。参数校验失败可修正后重跑。示例：--title '搜索优化' --improve '搜索更方便'"
 );
 
 #[derive(Debug, PartialEq, Eq)]
 enum EditCommand {
-    Prepare { target: EditTarget },
-    Finish { session_id: String },
+    Prepare {
+        target: EditTarget,
+    },
+    Finish {
+        session_id: String,
+        note: crate::version_note::VersionNote,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -120,7 +126,7 @@ pub(crate) fn execute_edit_cli(args: &[String]) -> Option<CliCommandOutput> {
             ),
         },
         (EditCommand::Prepare { .. }, Err(error)) => prepare_failure(&error),
-        (EditCommand::Finish { session_id }, Ok(raw)) => {
+        (EditCommand::Finish { session_id, .. }, Ok(raw)) => {
             match parse_finish_output(&raw, &session_id) {
                 Ok(output) => {
                     let skill_id = output.skill_id.clone();
@@ -137,7 +143,7 @@ pub(crate) fn execute_edit_cli(args: &[String]) -> Option<CliCommandOutput> {
                 Err(()) => finish_outcome_unknown(None),
             }
         }
-        (EditCommand::Finish { session_id }, Err(error)) => finish_failure(&error, &session_id),
+        (EditCommand::Finish { session_id, .. }, Err(error)) => finish_failure(&error, &session_id),
     })
 }
 
@@ -169,12 +175,27 @@ impl EditCommand {
                 skill_path.clone(),
                 "--json".into(),
             ],
-            Self::Finish { session_id } => vec![
-                "skill".into(),
-                "finish-edit".into(),
-                session_id.clone(),
-                "--json".into(),
-            ],
+            Self::Finish { session_id, note } => {
+                let mut args = vec![
+                    "skill".into(),
+                    "finish-edit".into(),
+                    session_id.clone(),
+                    "--json".into(),
+                ];
+                if let Some(title) = &note.title {
+                    args.extend(["--title".into(), title.clone()]);
+                }
+                for (flag, values) in [
+                    ("--feature", &note.changes.feature),
+                    ("--improve", &note.changes.improve),
+                    ("--fix", &note.changes.fix),
+                ] {
+                    for value in values {
+                        args.extend([flag.into(), value.clone()]);
+                    }
+                }
+                args
+            }
         }
     }
 }
@@ -229,12 +250,27 @@ fn parse_prepare(args: &[String]) -> Result<EditCommand, &'static str> {
 fn parse_finish(args: &[String]) -> Result<EditCommand, &'static str> {
     let mut session_id = None;
     let mut json_seen = false;
-    for value in &args[2..] {
+    let mut note = crate::version_note::VersionNote::default();
+    let mut index = 2;
+    while index < args.len() {
+        let value = &args[index];
         if value == "--json" {
             if json_seen {
                 return Err(FINISH_COMMAND);
             }
             json_seen = true;
+            index += 1;
+            continue;
+        }
+        if matches!(
+            value.as_str(),
+            "--title" | "--feature" | "--improve" | "--fix"
+        ) {
+            let text = args.get(index + 1).ok_or(FINISH_COMMAND)?;
+            if text.starts_with("--") || !note.push(value, text) {
+                return Err(FINISH_COMMAND);
+            }
+            index += 2;
             continue;
         }
         if session_id.is_some() || value.starts_with("--") {
@@ -245,9 +281,10 @@ fn parse_finish(args: &[String]) -> Result<EditCommand, &'static str> {
                 .map_err(|_| FINISH_COMMAND)?
                 .to_string(),
         );
+        index += 1;
     }
     match session_id {
-        Some(session_id) => Ok(EditCommand::Finish { session_id }),
+        Some(session_id) => Ok(EditCommand::Finish { session_id, note }),
         _ => Err(FINISH_COMMAND),
     }
 }
@@ -395,6 +432,16 @@ fn prepare_failure(private_error: &str) -> CliCommandOutput {
 }
 
 fn finish_failure(private_error: &str, session_id: &str) -> CliCommandOutput {
+    if private_error == crate::version_note::ERROR {
+        return CliCommandOutput::failure(
+            FINISH_COMMAND,
+            local_account(),
+            CliErrorCode::ValidationFailed,
+            crate::version_note::ERROR,
+            EXIT_USAGE,
+            vec!["修正参数后可重跑 finish-edit".into()],
+        );
+    }
     if private_error.contains("已过期")
         || private_error.contains("已损坏")
         || private_error.contains("身份无效")
@@ -534,7 +581,8 @@ mod tests {
         assert_eq!(
             parse_edit_command(&strings(&["skill", "finish-edit", "--json", SESSION_ID,])),
             Ok(EditCommand::Finish {
-                session_id: SESSION_ID.into()
+                session_id: SESSION_ID.into(),
+                note: crate::version_note::VersionNote::default()
             })
         );
         for args in [
@@ -544,6 +592,21 @@ mod tests {
         ] {
             assert!(parse_edit_command(&strings(&args)).is_err());
         }
+        let parsed = parse_edit_command(&strings(&[
+            "skill",
+            "finish-edit",
+            SESSION_ID,
+            "--title",
+            "标题",
+            "--feature",
+            "新功能",
+            "--feature",
+            "另一项",
+        ]))
+        .unwrap();
+        assert!(
+            matches!(parsed, EditCommand::Finish { note, .. } if note.changes.feature.len() == 2 && note.format().is_ok())
+        );
     }
 
     #[test]

@@ -13,6 +13,7 @@ import { instanceAiStatusRoutes } from './routes/instance-ai.js'
 import { localAiRoutes } from './routes/local-ai.js'
 import { legacyCredentialsRoutes, teamCredentialsRoutes } from './routes/team-credentials.js'
 import { runtimeRoutes } from './routes/runtime.js'
+import { keysRoutes } from './routes/keys.js'
 import { marketplaceRoutes } from './routes/marketplace.js'
 import { marketplaceExperienceRoutes } from './routes/marketplace-experience.js'
 import { teamInviteRoutes } from './routes/team-invites.js'
@@ -52,6 +53,7 @@ export async function registerRoutes(server: FastifyInstance, config: Pick<Confi
   // Retired per-Skill binding API: v0.29 clients get 426 with an upgrade hint.
   await server.register(legacyCredentialsRoutes, { prefix: '/api/credentials' })
   await server.register(runtimeRoutes, { prefix: '/api/runtime' })
+  await server.register(keysRoutes, { prefix: '/api/keys' })
   if (config.SKILLHUB_PROFILE === 'yitan-official') {
     await server.register(marketplaceRoutes, { prefix: '/api/marketplace' })
     await server.register(marketplaceExperienceRoutes, { prefix: '/api/marketplace' })

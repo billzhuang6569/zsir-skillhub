@@ -3,8 +3,8 @@
 import type { EnvBackupSummary } from './tauri.js'
 
 export const SETTINGS_KEY_COPY = {
-  autoAllowTitle: '以后不再询问，有能用的就用',
-  autoAllowDescription: '开启后，商店或团队来源的 Skill 使用你的钥匙时不再弹窗确认。你的钥匙仍只给声明了它的 Skill。',
+  autoAllowTitle: '自动允许使用本人拥有的钥匙',
+  autoAllowDescription: '开启后，Skill 使用本人拥有的钥匙时不再询问。共享钥匙仍需单独允许；只注入 Skill 实际声明的变量。',
   autoAllowSignedOut: '登录后可以设置。',
   backupDescription: '导入 Skill 时自动生成的钥匙文件，以及所有备份。可删除。',
   backupEmpty: '没有备份文件',

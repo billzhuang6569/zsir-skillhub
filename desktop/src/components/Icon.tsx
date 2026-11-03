@@ -3,7 +3,7 @@ import {
   ArrowDownToLine, ArrowRight, BadgeCheck, Bell, Bot, Box, Calendar, Camera, Check, ChevronDown,
   ChevronLeft, ChevronRight, Clock, Cloud, Copy, CopyPlus, Download, Ellipsis, Eye, FileText, Flame, Folder,
   Image, Info, Key, KeyRound, LayoutGrid, Link, List, Lock, LockOpen, MessageCircle, MonitorDown,
-  Package, Plus, RotateCcwClock, RotateCw, Search, Send, Server, Settings, Share2, Shield,
+  CircleMinus, Package, Plus, RotateCcwClock, RotateCw, Search, Send, Server, Settings, Share2, Shield,
   ShieldCheck, ShoppingBag, Sparkle, Sparkles, Star, Tag, Terminal, Trash, TrendingUp, TriangleAlert,
   User, UserRound, Users, UsersRound, Wrench, X, Zap, Upload, RefreshCw,
   type LucideIcon,
@@ -23,7 +23,7 @@ export type IconName =
   | 'chev' | 'check' | 'x' | 'warn' | 'wrench' | 'refresh' | 'left' | 'folder'
   | 'server' | 'shield' | 'clock' | 'send' | 'link' | 'key' | 'import' | 'more'
   | 'info' | 'msg' | 'share' | 'hist' | 'term' | 'doc' | 'image' | 'copy' | 'spark' | 'eye' | 'skills' | 'trash'
-  | 'grid' | 'list' | 'cloud' | 'camera' | 'copy-plus'
+  | 'grid' | 'list' | 'cloud' | 'camera' | 'copy-plus' | 'circle-minus'
   | 'star' | 'badge-check' | 'flame' | 'sparkles' | 'key-round' | 'trending-up' | 'users-round' | 'download'
   | 'right' | 'arrow-right' | 'user-round' | 'package' | 'calendar' | 'tag'
   // Tan Skillhub Design System (Iconography) and #255 key / credential states.
@@ -69,6 +69,7 @@ export const LUCIDE_ICONS: Record<Exclude<IconName, LegacyIconName>, LucideIcon>
   image: Image,
   copy: Copy,
   'copy-plus': CopyPlus,
+  'circle-minus': CircleMinus,
   spark: Sparkle,
   eye: Eye,
   skills: Box,

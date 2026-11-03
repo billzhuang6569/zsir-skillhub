@@ -63,32 +63,19 @@ test('Settings groups are surface cards with a hairline and the 帮助与关于 
   assert.match(app, /\.settings-row-info\{flex:1;min-width:0\}/)
 })
 
-test('「钥匙」 switches 个人 / 团队 with a segmented control and shows one card per key (#294)', () => {
-  assert.equal(keys.KEYS_EMPTY_COPY, '还没有钥匙。安装需要钥匙的 Skill 后，在它的详情里填写，这里就会出现。')
-  assert.deepEqual(keys.KEY_TABS.map((tab) => [tab.scope, tab.label, tab.icon]), [['personal', '个人', 'user-round'], ['team', '团队', 'users-round']])
-
-  const now = Date.parse('2026-10-13T12:00:00Z')
-  assert.equal(keys.formatKeyLastUsed(null, now), '从未使用')
-  assert.equal(keys.formatKeyLastUsed('not a date', now), '从未使用')
-  assert.equal(keys.formatKeyLastUsed('2026-10-13T11:59:30Z', now), '刚刚')
-  assert.equal(keys.formatKeyLastUsed('2026-10-13T11:15:00Z', now), '45 分钟前')
-  assert.equal(keys.formatKeyLastUsed('2026-10-13T09:00:00Z', now), '3 小时前')
-  assert.equal(keys.formatKeyLastUsed(Date.parse('2026-10-10T12:00:00Z'), now), '3 天前')
-
+test('unified key page exposes all and team views with independent creation', () => {
   const page = source('src/pages/KeysPage.tsx')
-  assert.match(page, /export default function KeysPage\(\{ keys, autoAllow, reload, notice, busy = false, loading = false \}: KeysPageProps\)/)
-  assert.match(page, /const \[scope, setScope\] = useState<KeyScope>\(\(\) => keysPageIntent\?\.tab \?\? 'personal'\)/)
-  assert.match(page, /<SegmentedControl\n\s+aria-label=\{KEYS_PAGE_COPY\.tabsLabel\}/)
-  assert.match(page, /options=\{KEY_TABS\.filter\(tab => tab.scope === 'personal' \|\| capabilities.teamKeys\)\.map\(\(tab\) => \(\{ value: tab\.scope, label: tab\.label, icon: tab\.icon, count: counts\[tab\.scope\] \}\)\)\}/)
-  assert.match(page, /scope === 'team' \? KEYS_PAGE_COPY\.teamSubtitle : KEYS_PAGE_COPY\.personalSubtitle/)
-  assert.match(page, /keys\.length === 0\n\s+\? <div className="keys-empty">[^]*<p>\{KEYS_EMPTY_COPY\}<\/p>/)
-  assert.match(page, /<KeyCard\n\s+key=\{identity\}\n\s+id=\{domId\}/)
-  assert.match(page, /const identity = vaultKeyIdentity\(key\)\n\s+const domId = cardDomId\(identity\)/)
-  assert.equal(keys.KEYS_PAGE_COPY.personalSubtitle, '个人钥匙以明文保存在这台电脑上，不会自动上传')
-  assert.equal(keys.KEYS_PAGE_COPY.teamSubtitle, '团队钥匙加密保存在一探 SkillHub，团队成员运行 Skill 时会用到')
-  for (const path of ['src/components/KeyCard.tsx', 'src/lib/keys.ts']) {
-    assert.doesNotMatch(source(path), /invoke\(|lib\/tauri\.js|lib\/api/, `${path} stays presentational`)
-  }
+  assert.match(page, /value: 'all', label: '全部钥匙'/)
+  assert.match(page, /value: 'team', label: '按团队'/)
+  assert.match(page, /uniqueKeys\(context\.keys\)/)
+  assert.match(page, /keysForTeam\(all, team\.id\)/)
+  assert.match(page, /添加并共享给此团队/)
+  assert.match(keys.KEYS_PAGE_COPY.personalSubtitle, /加密缓存/)
+  assert.doesNotMatch(keys.KEYS_PAGE_COPY.personalSubtitle, /后续界面/)
+  const css = source('src/components/UnifiedKeys.css')
+  assert.match(css, /@container \(min-width: 680px\)/)
+  assert.match(css, /@container \(min-width: 1040px\)/)
+
 })
 
 test('KeyCard: the header toggles the Skill list (aria-expanded); names use the code font', () => {

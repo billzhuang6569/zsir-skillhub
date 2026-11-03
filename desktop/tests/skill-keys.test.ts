@@ -63,7 +63,15 @@ test('copy table: 你的钥匙 / X 团队的钥匙 / 需要选择用哪把钥匙
   assert.doesNotMatch(read('src/components/SkillDetailSheet.tsx'), /由 \$\{[^}]*\} 共享/)
   const manager = read('src-tauri/system-skills/yitan-skillhub-manager/references/credentials-runtime.md')
   for (const phrase of ['你的钥匙', 'XX 团队的钥匙', '需要选择用哪把钥匙', '需要填写 N 把钥匙', '正在使用']) assert.ok(manager.includes(phrase), phrase)
-  assert.match(read('src-tauri/src/runtime_env.rs'), /需要填写：请在 SkillHub APP 的 Skill 详情「需要的钥匙」中填写/)
+  assert.ok(manager.includes("printf '%s' '<用户明确提供并同意保存的值>'"))
+  assert.ok(manager.includes("'a'\\''b'"))
+  assert.ok(manager.includes('```powershell'))
+  assert.ok(manager.includes('Windows PowerShell 5.1 默认以 ASCII'))
+  assert.ok(manager.includes('PowerShell 7'))
+  assert.ok(manager.includes('不要使用 cmd 的 echo'))
+  assert.ok(manager.includes('待允许，未注入；请在 APP 确认使用'))
+  assert.ok(manager.includes('不要再次 env set'))
+  assert.match(read('src-tauri/src/runtime_env.rs'), /未配置，未注入/)
 })
 
 // ── Three states ──
@@ -146,10 +154,10 @@ test('row-element matrix for author / member / guest / signed-out', () => {
     return [role, [value.primary, value.runtimeTag, value.confirmPending, Boolean(value.obtainUrl), section.authorTools, section.shareHint]]
   }))
   assert.deepEqual(matrix, {
-    author: ['fill', true, true, true, true, true],
-    member: ['fill', true, false, true, false, false],
-    guest: ['fill', true, false, true, false, false],
-    signed_out: ['fill', true, false, true, false, false],
+    author: [null, true, true, true, true, true],
+    member: [null, true, false, true, false, false],
+    guest: [null, true, false, true, false, false],
+    signed_out: [null, true, false, true, false, false],
   })
   // The share hint needs a current-account binding.
   assert.equal(keySectionElements('author', true).shareHint, false)
@@ -158,6 +166,26 @@ test('row-element matrix for author / member / guest / signed-out', () => {
   // Exactly one primary action per state.
   const primary = (status: 'ready' | 'needs_value' | 'needs_choice' | 'needs_consent') => keyRowElements({ role: 'member', status, row: row(), dependency: { key: 'K' }, installed: true }).primary
   assert.deepEqual([primary('ready'), primary('needs_value'), primary('needs_choice'), primary('needs_consent')], [null, 'fill', 'choose', 'consent'])
+})
+
+test('every pending origin offers confirmation and cannot offer fill, selection or consent', () => {
+  for (const origin of ['detected', 'manual', 'runtime_request', undefined]) {
+    for (const status of ['needs_value', 'needs_choice', 'needs_consent', 'ready'] as const) {
+      const elements = keyRowElements({ role: 'author', status, row: row(), dependency: { key: 'FAL_KEY', pending: true, origin }, installed: true })
+      assert.equal(elements.primary, null)
+      assert.equal(elements.using, null)
+      assert.equal(elements.switchable, false)
+      assert.equal(elements.confirmPending, true)
+    }
+  }
+  const sheet = read('src/components/SkillDetailSheet.tsx')
+  assert.match(sheet, /snapshot\?\.state === 'declared_empty' && <div className="key-empty"><span>\{requirementSkill\.envDeps\.some\(dependency => dependency\.pending\) \? '作者已确认无需钥匙；以下为待确认建议' : '这个 Skill 不需要钥匙'/)
+  assert.match(sheet, /尚未确认需要哪些钥匙/)
+  assert.match(sheet, /snapshot\.reason \?\? '需求说明有误/)
+  assert.match(sheet, /copyRequest && <ConfirmModal/)
+  assert.match(sheet, /副本是你自己的 Skill，运行时会直接使用你的钥匙，不再逐次询问/)
+  assert.match(read('src/components/SkillKeys.tsx'), /useEffect\(\(\) => \{ setRequired\(dependency\.required\) \}, \[dependency\.required\]\)/)
+  assert.match(sheet, /不会自动跟随原版更新，也不会继承原 Skill 的钥匙选择与使用同意/)
 })
 
 test('obtain links open only over https', () => {
@@ -171,9 +199,9 @@ test('「什么是钥匙？」 explainer: exact copy, dismissed once per compute
   assert.equal(KEY_COPY.explainerDismiss, '不再显示')
   assert.deepEqual([KEY_COPY.explainerWhatTitle, KEY_COPY.explainerWhereTitle, KEY_COPY.explainerHowTitle], ['是什么', '存在哪', '怎么用'])
   assert.equal(KEY_COPY.explainerWhat, '有些 Skill 需要外部服务（如 fal.ai 作图），要用到 API Key，才能正常使用。')
-  assert.equal(KEY_COPY.explainerWhere, '明文存在你的电脑，不上传。共享给团队时会加密传到 SkillHub 服务器。一探 SkillHub 只在团队成员运行 Skill 时解密发给他，不会拿你的钥匙做别的事。')
-  assert.equal(KEY_COPY.explainerHow, '填一次，所有需要它的 Skill 都能用。Agent 运行 Skill 时自动带上。')
-  assert.equal(KEY_COPY.sectionSubtitle, '值保存在这台电脑的钥匙库里，界面不显示原文，也不会写进 Skill 包。')
+  assert.equal(KEY_COPY.explainerWhere, '账号钥匙由 Server 加密保存，其运营者持有解密材料，本机保留加密缓存；仅本机空间只在这台电脑加密保存。')
+  assert.equal(KEY_COPY.explainerHow, '为每个 Skill 选择具体钥匙并按需允许使用。已有选择保持不变，失效后请明确重新选择。')
+  assert.equal(KEY_COPY.sectionSubtitle, '只注入已声明、已选择且获准使用的钥匙；界面不显示值，也不写进 Skill 包。')
   assert.equal(KEY_COPY.shareToTeam, '共享给团队')
   assert.equal(KEY_COPY.declarationsTitle, '钥匙声明')
   assert.equal(KEY_COPY.declarationsSubtitle, '作者可见，决定这个 Skill 需要哪些钥匙')
@@ -181,6 +209,8 @@ test('「什么是钥匙？」 explainer: exact copy, dismissed once per compute
 
   assert.equal(KEYS_EXPLAINER_STORAGE_KEY, 'yitan-skillhub.keys-explainer-dismissed.v1')
   const storage = new MemoryStorage()
+  assert.equal(offerKeyInstallGuide({ id: 'pending-only', acquisitionSource: 'team', envDeps: [{ pending: true }] }, storage), false)
+  assert.equal(offerKeyInstallGuide({ id: 'mixed', acquisitionSource: 'team', envDeps: [{ pending: true }, { pending: false }] }, storage), true)
   assert.equal(readKeysExplainerDismissed(storage), false)
   dismissKeysExplainer(storage)
   assert.equal(storage.getItem(KEYS_EXPLAINER_STORAGE_KEY), '1')
@@ -239,8 +269,10 @@ test('guide summary: all green closes in one click; otherwise rows are filled in
   assert.deepEqual(keyGuideSummary(['ready', 'needs_value', 'needs_choice']), { allReady: false, pending: 2, title: '还有 2 把钥匙要处理' })
   assert.equal(keyGuideSummary([]).allReady, false)
   const guide = read('src/components/KeyInstallGuide.tsx')
-  assert.match(guide, /summary\.allReady\n\s+\? <button type="button" className="btn btn-primary" onClick=\{onClose\}>完成<\/button>/)
-  assert.match(guide, /<KeyRequirementList skill=\{skill\} role=\{role\} policy=\{policy\}[^\n]*variant="guide" \/>/)
+  assert.match(guide, /envDeps: skill\.envDeps\.filter\(dependency => !dependency\.pending\)/)
+  assert.match(guide, /if \(declaredSkill\.envDeps\.length === 0\) return null/)
+  assert.match(guide, /summary\.allReady\n\s+\? <button type="button" className="btn btn-primary" autoFocus disabled=\{busy\} onClick=\{onClose\}>完成<\/button>/)
+  assert.match(guide, /<KeyRequirementList skill=\{\{ \.\.\.skill, envDeps: skill\.envDeps\.slice\(page \* 2, page \* 2 \+ 2\) \}\}[^\n]*variant="guide" onBusyChange=\{setBusy\} \/>/)
   // Remembered as soon as it opens, so closing never brings it back automatically.
   assert.match(guide, /rememberKeyGuideShown\(detail\.skillId\)\n\s+setSkillId\(detail\.skillId\)/)
 })

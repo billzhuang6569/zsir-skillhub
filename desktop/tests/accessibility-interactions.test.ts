@@ -60,7 +60,7 @@ test('ordinary read notifications stay static while mention notifications remain
   // #295: the popover body lives in NotificationCenter; titles and descriptions in lib/notification-center.
   const center = readFileSync(resolve(desktopRoot, 'src/components/NotificationCenter.tsx'), 'utf8')
   const centerLib = readFileSync(resolve(desktopRoot, 'src/lib/notification-center.ts'), 'utf8')
-  assert.match(center, /const clickable = entry\.origin === 'server' && \(entry\.type === 'comment_mention' \|\| entry\.type === 'team_key_scope_added' \|\| entry\.unread\)/)
+  assert.match(center, /const clickable = entry\.origin === 'server' && \(entry\.type === 'comment_mention' \|\| entry\.type === 'team_key_scope_added' \|\| entry\.type === 'key_access_changed' \|\| entry\.unread\)/)
   assert.match(center, /clickable[^]*<button[^]*openServerEntry\(entry\)[^]*: <article/s)
   assert.match(center, /setPendingCommentNavigation\(\{ teamId, serverSkillId, commentId \}\)/)
   assert.match(sidebar, /<NotificationCenter entries=\{notificationEntries\} onClose=\{\(\) => setShowNotifications\(false\)\} \/>/)

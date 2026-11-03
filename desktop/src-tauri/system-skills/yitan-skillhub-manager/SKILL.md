@@ -36,11 +36,12 @@ skillhub
 - 空间与服务器：`skillhub server show [--json]` 只读；`skillhub server use <url|official|local>` 仅 APP 未运行时可用，不能代替 APP 登录。
 - 只读：组件状态、诊断、账号验证、Agent 列表、本地 Skill 列表/详情/发现/历史/diff、钥匙（环境变量）缺失状态、Marketplace 和团队浏览与更新列表、团队分享状态、APP 更新检查和反馈状态。
 - 本地写入：导入、投影安装/启用/停用/卸载、快照、恢复指定历史版本、移入回收站、从回收站恢复、安全编辑会话，以及用 `skillhub env request` 登记运行时发现缺少的钥匙名（只写变量名，不写值）。
+- 用户明确提供值并同意保存时：`skillhub env set` 只经标准输入代存到本人钥匙并选给指定 Skill，不读取值，不代替使用同意。
 - 账号型操作：分析本人 Skill、团队分享/取消分享会写入 Server；Marketplace/团队安装获取并校验当前固定版本包，然后写入本地。
-- 账号同步：`sync status` 查询本机保存的同步状态；`sync` / `sync --retry` 会运行与 APP 相同的同步引擎，可能上传本机更改、下载账号内容或处理账号删除。已加入当前账号库的本地写入也可能随后自动同步到其他设备。
+- 账号同步：已加入当前账号库的 Skill 由 APP 自动上传，APP 未运行时下次启动后上传。仅当用户询问云端状态或其他设备看不到时，才使用 `sync status` 排查；`sync` / `sync --retry` 会运行与 APP 相同的同步引擎，可能上传本机更改、下载账号内容或处理账号删除。
 - APP 动作：打开或聚焦已安装的 SkillHub。
 - 反馈：CLI 可经确认提交文字、联系方式和列明的脱敏诊断；图片附件仍必须回到 APP。
-- 本版仍未开放 CLI：下载/安装 APP 更新、反馈图片、钥匙值或团队钥匙写入、来源选择与授权、指定非当前 Marketplace/团队历史包。
+- 本版仍未开放 CLI：下载/安装 APP 更新、反馈图片、团队共享管理、已有钥匙更新、来源选择与授权、指定非当前 Marketplace/团队历史包。
 
 ## 修改规则
 
@@ -48,11 +49,12 @@ skillhub
 - 导入、投影安装/启停/卸载、删除、回收站恢复、历史版本恢复、Marketplace/团队安装、分析、团队分享/取消分享和反馈提交必须先获取 CLI 预检结果，向用户说明真实目标、影响范围、冲突与可恢复性。
 - 除下述低风险操作外，取得用户对该计划的明确确认后，才可把 CLI 返回的 `planDigest` 原样交给对应 apply；`PLAN_STALE` 时重新预检，不能自动放宽范围。只有预检明确列出冲突且用户选择替换时才可使用 `--replace-conflicts`。
 - 低风险操作：单个 Agent 的 `skill enable` / `skill disable`、`env request`。用户已明确要求启用或停用时，预检 `ok: true`、可执行且无冲突、无 warnings，可直接用返回的 `planDigest` 执行 apply，再查询复核；有冲突、warnings、多个 Agent 或任何不确定时，回到上述确认流程。
-- `env request` 没有 preflight / apply / planDigest；只登记变量名、幂等。用户已明确要求时可直接执行，再用 `env status` 复核；填写值与授权仍在 APP 完成。
+- `env request` 没有 preflight / apply / planDigest；只登记变量名、幂等。用户已明确要求时可直接执行，再用 `env status` 复核；通常请用户在 APP 添加值；仅当用户已明确提供值并同意保存，才按钥匙指引使用 `env set`。使用同意仍在 APP 完成。
+- 上传、发布或分享前按 [钥匙指引](references/credentials-runtime.md) 核对当前需求；只询问变量名和用途，不主动索取值。用户确认后才用 `env declare` 补声明；需要个人副本时，引导用户在 APP 该 Skill 的钥匙页点击「另存为我的 Skill 并补充」并确认，不能替用户决定。
 - `snapshot` 是追加式本地版本记录，仅在用户明确要求保存当前版本时执行；它没有 apply 或 `planDigest`。
 - 命令结果不确定时停止并查询状态；不要自动重复外部写入。
 - 手动同步没有 preflight / apply / planDigest；先说明当前账号及上传、下载、删除同步的影响，在用户已授权此范围后执行。只读状态查询不代表 Server 实时确认，重试前先检查同步报告。
-- 不显示、转述、保存或推断钥匙值、团队钥匙、Token 和私有会话内容。
+- 不显示、转述或推断钥匙值、团队钥匙、Token 和私有会话内容。用户明确提供值并同意保存后，唯一代存入口是 `skillhub env set` 的标准输入，详见钥匙指引；完成后不再提及值。
 
 ## 按任务读取
 
@@ -61,7 +63,7 @@ skillhub
 - APP/CLI/Manager 版本和更新检查：读 [references/status-and-updates.md](references/status-and-updates.md)。
 - 打开或聚焦 APP：读 [references/app-control.md](references/app-control.md)。
 - 本地发现、导入、投影安装、删除与回收站：读 [references/local-skills.md](references/local-skills.md)。
-- 账号库、自动同步、云端条目尚未下载或重试同步：读 [references/local-skills.md](references/local-skills.md) 和 [references/support-troubleshooting.md](references/support-troubleshooting.md)。
+- 用户询问云端状态或其他设备看不到时，读 [references/local-skills.md](references/local-skills.md) 和 [references/support-troubleshooting.md](references/support-troubleshooting.md) 排查同步。
 - 同名、来源或版本冲突：同时读 [references/installation-conflicts.md](references/installation-conflicts.md)。
 - 修改、diff、快照和历史恢复：读 [references/editing-and-versions.md](references/editing-and-versions.md)。
 - Marketplace 搜索、安装与更新：读 [references/marketplace.md](references/marketplace.md)。

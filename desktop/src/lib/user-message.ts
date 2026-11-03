@@ -52,7 +52,7 @@ export function userMessage(error: unknown): string {
   const apiError = asApiError(error)
   const translated = apiError ? apiErrorMessage(apiError) : null
   if (translated) return translated
-  const text = error instanceof Error ? error.message : String(error)
+  const text = (error instanceof Error ? error.message : typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string' ? error.message : String(error)).replace(/^(?:ENV_[A-Z_]+|SOURCE_[A-Z_]+|NEEDS_AUTHOR_OR_PERSONAL_COPY):\s*/, '')
   if (/^(Load failed|Failed to fetch|NetworkError.*|Network request failed)$/i.test(text)) return '连接失败，请检查网络后重试'
   if (/^(Request timed out|TimeoutError.*)$/i.test(text)) return '请求超时，请稍后重试'
   if (/^(Forbidden|403 Forbidden|Skill access is no longer available)$/i.test(text)) return '当前账号无法访问此 Skill，请确认账号或团队权限'

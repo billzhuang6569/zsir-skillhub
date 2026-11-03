@@ -1,6 +1,6 @@
 // 发布 / 新版本前的钥匙声明确认清单（#251）。纯函数，便于 node:test 覆盖；
 // 界面在 SkillDetailSheet 的 EnvDeclarationReview。
-import type { EnvDeclaration, EnvSuggestion } from './tauri.js'
+import type { EnvDeclaration, EnvDeclarationSnapshot, EnvSuggestion } from './tauri.js'
 import type { EnvDep } from '../store/index.js'
 
 export type EnvReviewRow = {
@@ -22,6 +22,11 @@ export type EnvReview = {
 }
 
 const AUTO_DESCRIPTIONS = new Set(['由 SkillHub 静态分析检测', '由 SkillHub 从本机 Skill 检测', '由用户手动添加', 'Agent 运行时发现需要'])
+
+export function envDependenciesForSnapshot(snapshot: EnvDeclarationSnapshot, previous: readonly EnvDep[]): EnvDep[] {
+  const declared = snapshot.entries.map(entry => ({ ...previous.find(old => old.key === entry.key), ...entry, description: entry.description, obtain: entry.obtain, configured: previous.find(old => old.key === entry.key)?.configured ?? false, sharePolicy: previous.find(old => old.key === entry.key)?.sharePolicy ?? 'none', origin: 'declared', pending: false } satisfies EnvDep))
+  return [...declared, ...previous.filter(entry => entry.origin !== 'declared' && !snapshot.entries.some(item => item.key === entry.key)).map(entry => ({ ...entry, configured: false, pending: true }))]
+}
 
 /** Descriptions the APP or CLI wrote itself are not the author's words and never reach SKILL.md. */
 export function authoredDescription(description: string | undefined | null): string | undefined {
@@ -51,9 +56,9 @@ export function envEvidenceText(suggestion: Pick<EnvSuggestion, 'evidence'>): st
  * the author's own description and obtain link. Pending runtime requests wait for
  * 「确认需要」.
  */
-export function envDeclarationsFromDependencies(envDeps: readonly EnvDep[]): EnvDeclaration[] {
+export function envDeclarationsFromDependencies(envDeps: readonly EnvDep[], includePending = false): EnvDeclaration[] {
   return envDeps
-    .filter((dependency) => !dependency.pending)
+    .filter((dependency) => includePending || !dependency.pending)
     .map((dependency): EnvDeclaration => {
       const description = authoredDescription(dependency.description)
       return {
@@ -74,12 +79,13 @@ export function envDeclarationsFromDependencies(envDeps: readonly EnvDep[]): Env
 export function declarationsWithConfirmedKey(
   declared: readonly EnvDeclaration[],
   dependency: Pick<EnvDep, 'key' | 'description' | 'obtain'>,
+  required = true,
 ): EnvDeclaration[] {
   const description = authoredDescription(dependency.description)
   const existing = declared.find((item) => item.key === dependency.key)
   const confirmed: EnvDeclaration = {
     key: dependency.key,
-    required: true,
+    required,
     ...(description ?? existing?.description ? { description: description ?? existing?.description } : {}),
     ...(dependency.obtain ?? existing?.obtain ? { obtain: dependency.obtain ?? existing?.obtain } : {}),
   }
@@ -93,6 +99,9 @@ export function declarationsWithConfirmedKey(
  */
 export function buildEnvReview(declared: readonly EnvDeclaration[], suggestions: readonly EnvSuggestion[], sidecar: readonly EnvDep[] = []): EnvReview {
   const detected = suggestions.filter((suggestion) => suggestion.confidence !== 'low' && suggestion.confidence !== 'declared')
+  for (const entry of sidecar.filter(entry => entry.pending && entry.origin !== 'declared')) {
+    if (!detected.some(item => item.key === entry.key)) detected.push({ key: entry.key, confidence: 'medium', evidence: [] })
+  }
   const declaredKeys = new Set(declared.map((item) => item.key))
   const evidenceOf = (key: string): string[] => detected.find((item) => item.key === key)?.evidence ?? []
   const fromDeclaration = (item: EnvDeclaration, column: EnvReviewRow['column']): EnvReviewRow => ({

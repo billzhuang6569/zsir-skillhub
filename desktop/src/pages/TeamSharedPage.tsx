@@ -1,6 +1,6 @@
 import { userMessage } from '../lib/user-message.js'
 import { useMediaUrl } from '../lib/media.js'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { createRefreshCoalescer } from '../lib/refresh-coalescer.js'
 import { LIBRARY_ENTRIES_CHANGED_EVENT } from '../lib/library-sync.js'
@@ -24,6 +24,16 @@ import { reconcileLocalSkillRefresh } from '../lib/ui-helpers.js'
 import './TeamSharedPage.css'
 import { TEAM_SKILL_UNAVAILABLE } from '../lib/team-skill-link.js'
 import { toast } from '../components/Toast.js'
+import {
+  browserCacheStorage, cacheUpdatedLabel, nextTeamSharedCache, readTeamSharedCache, writeTeamSharedCache,
+} from '../lib/team-shared-cache.js'
+import type { ApiSkill } from '../lib/api.js'
+
+/** Key summaries are local reads; keep the last ones per session so a revisit shows them at once (#629). */
+const envSummaryMemory = new Map<string, { keys: Record<string, EnvKeySummary>; errors: Record<string, true> }>()
+function envSummaryIdentity(userId: string | undefined, space: { spaceId: string; generation: number } | null): string | null {
+  return userId && space ? JSON.stringify([space.spaceId, space.generation, userId]) : null
+}
 
 function messageOf(error: unknown): string {
   return userMessage(error)
@@ -67,14 +77,43 @@ export default function TeamSharedPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const [availabilityFilter, setAvailabilityFilter] = useState<TeamSkillAvailability>('all')
   const [sortMode, setSortMode] = useState<TeamSkillSort>('latest')
-  const [envKeysBySkill, setEnvKeysBySkill] = useState<Record<string, EnvKeySummary>>({})
-  const [envPolicyErrorBySkill, setEnvPolicyErrorBySkill] = useState<Record<string, true>>({})
+  const envIdentity = envSummaryIdentity(currentUser?.id, activeSpace)
+  const [envKeysBySkill, setEnvKeysBySkill] = useState<Record<string, EnvKeySummary>>(() => (envIdentity && envSummaryMemory.get(envIdentity)?.keys) || {})
+  const [envPolicyErrorBySkill, setEnvPolicyErrorBySkill] = useState<Record<string, true>>(() => (envIdentity && envSummaryMemory.get(envIdentity)?.errors) || {})
+  /** The last refresh loaded every list, so 「上次更新于」 would only repeat now. */
+  const [refreshComplete, setRefreshComplete] = useState(false)
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(() => {
+    const space = readAuthSpace()
+    return space && currentUser ? readTeamSharedCache(browserCacheStorage(), space.spaceId, currentUser.id)?.savedAt || null : null
+  })
   const loadGenerationRef = useRef(0)
   const envPolicyGenerationRef = useRef(0)
   const teamMenuRef = useRef<HTMLDivElement>(null)
   const [teamMenuOpen, setTeamMenuOpen] = useState(false)
   const sortMenuRef = useRef<HTMLDivElement>(null)
   const [sortMenuOpen, setSortMenuOpen] = useState(false)
+
+  useLayoutEffect(() => {
+    const space = readAuthSpace()
+    const userId = currentUser?.id
+    const state = useStore.getState()
+    if (!space || !userId) return
+    const cache = readTeamSharedCache(browserCacheStorage(), space.spaceId, userId)
+    setLastUpdatedAt(cache?.savedAt || null)
+    setRefreshComplete(false)
+    if (!cache || state.teamsLoaded || state.teams.length > 0) return
+    const selfhost = capabilities.profile === 'selfhost'
+    // Same row builder as a live refresh, minus the access proof: cached rows
+    // are display only until the Server answers again.
+    const rows = Object.fromEntries(Object.entries(cache.teamSkills).map(([teamId, skills]) => [teamId, skills.map(remote => ({
+      ...mergeApiSkill(remote, state.skills.find(skill => skill.serverId === remote.id && skill.localPath), teamId, userId, selfhost),
+      serverAccessValidatedForUserId: undefined,
+    }))]))
+    if (state.hydrateTeamShared(userId, space, cache.teams, rows)) {
+      const active = useStore.getState().activeTeamId
+      if (!active || rows[active]) setLoading(false)
+    }
+  }, [currentUser?.id, activeSpace?.spaceId, activeSpace?.generation, capabilities.profile])
 
   const runTeamLoad = useCallback(async (silent = false): Promise<void> => {
     if (!currentUser) {
@@ -161,6 +200,19 @@ export default function TeamSharedPage() {
             '未能刷新团队共享，请重试')
         }
       })
+      if (teamsResult.status === 'fulfilled' && expectedSpace) {
+        const storage = browserCacheStorage()
+        const results: Record<string, ApiSkill[] | 'revoked' | 'failed'> = Object.fromEntries(membershipTeams.map((team, index) => {
+          const result = teamResults[index]
+          if (result?.status === 'fulfilled') return [team.id, result.value]
+          const revoked = result?.status === 'rejected' && result.reason instanceof ApiError && [403, 404].includes(result.reason.status ?? 0)
+          return [team.id, revoked ? 'revoked' : 'failed']
+        }))
+        const next = nextTeamSharedCache(readTeamSharedCache(storage, expectedSpace.spaceId, expectedUserId), membershipTeams, results, Date.now())
+        writeTeamSharedCache(storage, expectedSpace.spaceId, expectedUserId, next)
+        if (next.savedAt) setLastUpdatedAt(next.savedAt)
+        setRefreshComplete(Object.values(results).every(result => result !== 'failed'))
+      }
       if (ownedResult.status === 'fulfilled' && teamsResult.status === 'fulfilled' && teamResults.every(result => result.status === 'fulfilled')) {
         const state = useStore.getState()
         // Commit permissions once, after all grants are known. Team display
@@ -310,10 +362,23 @@ export default function TeamSharedPage() {
       || skill.id === pendingCommentNavigation.serverSkillId
     ))
     if (target) {
+      if (pendingCommentNavigation.tab === 'environment' && target.localPath) {
+        const localId = target.marketplaceLocalId ?? target.id
+        const installed = useStore.getState().skills.find(s => s.localPath && (s.id === localId || s.marketplaceLocalId === localId))
+        if (installed) { useStore.getState().setView('skills'); useStore.getState().setSkillTab('skillhub'); openSkillSheet(installed.id, 'environment', 'env') }
+        else toast('这个安装副本当前不可用，请刷新我的 Skills。', 'error')
+        setPendingCommentNavigation(null)
+        return
+      }
+      if (pendingCommentNavigation.tab === 'environment' && pendingCommentNavigation.teamVersionId && pendingCommentNavigation.teamVersionId !== target.teamVersionId) {
+        toast('这个钥匙标签对应的 Skill 版本已变化。请刷新钥匙页，再定位当前版本。', 'error')
+        setPendingCommentNavigation(null)
+        return
+      }
       if (pendingCommentNavigation.teamVersionId && pendingCommentNavigation.teamVersionId !== target.teamVersionId) toast('团队共享版本已更新，已打开当前版本')
       setSearchQuery('')
       setAvailabilityFilter('all')
-      openSkillSheet(target.id, 'profile', pendingCommentNavigation.commentId ? `comment:${pendingCommentNavigation.commentId}` : undefined)
+      openSkillSheet(target.id, pendingCommentNavigation.tab ?? 'profile', pendingCommentNavigation.commentId ? `comment:${pendingCommentNavigation.commentId}` : pendingCommentNavigation.focus)
     } else {
       toast(TEAM_SKILL_UNAVAILABLE, 'error')
     }
@@ -355,6 +420,8 @@ export default function TeamSharedPage() {
       })
       setEnvKeysBySkill(counts)
       setEnvPolicyErrorBySkill(failures)
+      const identity = envSummaryIdentity(expectedUserId, space)
+      if (identity) envSummaryMemory.set(identity, { keys: counts, errors: failures })
     })
   }, [currentUser?.id, activeSpace?.spaceId, activeSpace?.generation, teamSkills, capabilities.teamKeys])
 
@@ -424,7 +491,7 @@ export default function TeamSharedPage() {
     />
 
     <div className="page-body team-shared-page-body">
-      {(loadError || membershipError) && <LoadError message={loadError || membershipError || '未能刷新'} retrying={loading} onRetry={() => void loadTeamLibrary()} />}
+      {(loadError || membershipError) && <LoadError message={`${loadError || membershipError || '未能刷新'}${lastUpdatedAt && !refreshComplete ? ` · 上次更新于 ${cacheUpdatedLabel(lastUpdatedAt, Date.now())}` : ''}`} retrying={loading} onRetry={() => void loadTeamLibrary()} />}
 
       {loading && teams.length === 0 ? <SkeletonBlock layout="rows" label={LOADING_COPY.teamShared} /> : teams.length === 0 ? membershipError ? null : <EmptyState copy={EMPTY_COPY.teamNone} icon="team" className="team-shared-empty">
         <button className="btn btn-primary" onClick={() => setView('teams')}><Icon name="plus" size={14} />前往 My Team</button>

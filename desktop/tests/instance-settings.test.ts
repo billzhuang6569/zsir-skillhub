@@ -58,7 +58,7 @@ type Element = ReactElement<Record<string, unknown>>
 type Harness = { values: unknown[]; cursor: number; effects: Array<() => unknown>; cleanups: Array<() => void>; state: Record<string, unknown> }
 let harness: Harness
 const globals = globalThis as typeof globalThis & { instanceHarness?: Harness }
-const componentNames = /\/(?:(AvatarSettings|InstanceAiSettings|LocalInferenceSettings|InstanceSettingsPage|ServiceSettings|SegmentedControl|Toast)\.tsx|media\.ts)$/
+const componentNames = /\/(?:(AvatarSettings|InstanceAiSettings|LocalInferenceSettings|InstanceSettingsPage|ServerUpdatePanel|ServiceSettings|SegmentedControl|Toast)\.tsx|media\.ts)$/
 const hooks = registerHooks({ resolve(specifier, context, next) {
   if (specifier === 'react' && componentNames.test(context.parentURL ?? '')) return { url: 'fixture:react', shortCircuit: true }
   if (specifier.endsWith('/store/index.js') && (componentNames.test(context.parentURL ?? '') || context.parentURL?.endsWith('/use-space-capabilities.ts'))) return { url: 'fixture:store', shortCircuit: true }
@@ -92,6 +92,7 @@ const { default: ToastContainer } = await import('../src/components/Toast.tsx')
 const { setMediaContext } = await import('../src/lib/media.ts')
 const { default: LocalSettings } = await import('../src/components/LocalInferenceSettings.tsx')
 const { default: InstancePage } = await import('../src/pages/InstanceSettingsPage.tsx')
+const { default: ServerUpdatePanel } = await import('../src/components/ServerUpdatePanel.tsx')
 const { default: ServiceSettings } = await import('../src/components/ServiceSettings.tsx')
 const { SegmentedControl } = await import('../src/components/SegmentedControl.tsx')
 const { default: DocHelp } = await import('../src/components/DocHelp.tsx')
@@ -952,4 +953,159 @@ test('DocHelp renders section and inline text links while retaining labelled but
   const button = DocHelp({ topic: 'connectionError', label: '查看解决办法' })
   assert.equal(button.props.className, 'btn btn-ghost btn-sm')
   assert.equal(textOf(button), '查看解决办法')
+})
+
+function updateFixture(file = 'scenario-supported.json'): { component: () => ReactNode; calls: string[]; deny: () => void; offline: () => void; lost: () => number } {
+  setup()
+  const { history, currentVersion } = JSON.parse(readFileSync(new URL(`../../landing-page/tests/fixtures/selfhost-update/${file}`, import.meta.url), 'utf8'))
+  const identity = { id: 'stable-instance', publicKey: 'fixture-public-key' }
+  harness.state.serverInfo = { instance: identity }
+  const calls: string[] = []
+  let denied = false, unreachable = false, lost = 0
+  serverFixture.fetch = async (input) => {
+    const path = new URL(String(input)).pathname; calls.push(path)
+    if (denied) return Response.json({}, { status: 403 })
+    if (path.endsWith('/overview')) return Response.json(overview)
+    if (unreachable) throw new Error('offline')
+    return Response.json({ profile: 'selfhost', status: 'ok', version: currentVersion, instance: identity })
+  }
+  Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string, args?: Record<string, unknown>): Promise<unknown> => {
+    if (command === 'public_release_history_status' || command === 'fetch_public_release_history') {
+      calls.push(command)
+      return { history, checkedAt: command.startsWith('fetch') ? Date.now() : null, stale: false, retryAt: Date.now() + 60000 }
+    }
+    return serverFixture.invoke(command, args)
+  } } })
+  return { component: () => ServerUpdatePanel({ space, onPermissionLost: () => { lost++ } }), calls, deny: () => { denied = true }, offline: () => { unreachable = true }, lost: () => lost }
+}
+test('Server updates revalidate overview then health, auto-check only on entry, and display safe commands', async () => {
+  const f = updateFixture()
+  render(f.component); await flush()
+  let tree = render(f.component)
+  assert.deepEqual(f.calls, ['/api/instance/settings/overview', '/health', 'public_release_history_status', 'fetch_public_release_history'])
+  assert.match(textOf(tree), /有 Server 更新/)
+  assert.match(textOf(tree), /标准发行版的版本路径受支持/)
+  click(button(tree, '查看升级指引')); tree = render(f.component)
+  assert.match(textOf(tree), /git checkout v0\.35\.0 &&/)
+  assert.equal(button(tree, '复制升级命令').props.className, 'btn btn-soft')
+  assert.equal(elements(tree).find(item => item.props.id === 'instance-server-update')?.props.tabIndex, -1)
+  const expand = button(tree, '查看区间变化')
+  assert.equal(expand.props['aria-expanded'], false)
+  click(expand); assert.equal(button(render(f.component), '收起区间变化').props['aria-expanded'], true)
+  cleanup()
+})
+test('Server update opt-out and key navigation do not fetch public records', async () => {
+  const f = updateFixture()
+  localStorage.setItem('skillhub-server-update-auto', 'false')
+  render(f.component); await flush()
+  assert.ok(!f.calls.includes('fetch_public_release_history'))
+  click(button(render(f.component), '检查更新')); await flush()
+  assert.ok(f.calls.includes('fetch_public_release_history'))
+  cleanup()
+  const navigation = updateFixture()
+  render(() => ServerUpdatePanel({ space, focusOnMount: true, onPermissionLost: () => {} })); await flush()
+  assert.deepEqual(navigation.calls, [])
+  assert.match(textOf(render(() => ServerUpdatePanel({ space, focusOnMount: true, onPermissionLost: () => {} }))), /尚未检查/)
+  cleanup()
+})
+test('Server update offline/403 cannot prove current compatibility or provide executable commands', async () => {
+  const f = updateFixture()
+  render(f.component); await flush(); render(f.component)
+  f.offline(); click(button(render(f.component), '检查更新')); await flush()
+  let tree = render(f.component)
+  assert.match(textOf(tree), /旧信息/)
+  assert.doesNotMatch(textOf(tree), /标准发行版的版本路径受支持|版本号已是最新/)
+  click(button(tree, '查看升级指引')); tree = render(f.component)
+  assert.ok(!elements(tree).some(item => item.type === 'pre'))
+  f.deny(); click(button(tree, '检查更新')); await flush(); assert.equal(f.lost(), 1)
+  cleanup()
+})
+test('Server update drops late health/public replies after account or space changes', async () => {
+  for (const stage of ['health', 'public']) for (const change of ['account', 'space']) {
+    const f = updateFixture()
+    let finish!: (value: unknown) => void
+    const waiting = new Promise<unknown>(resolve => { finish = resolve })
+    const invoke = window.__TAURI_INTERNALS__.invoke
+    if (stage === 'health') serverFixture.fetch = async (input) => new URL(String(input)).pathname.endsWith('/overview') ? Response.json(overview) : await waiting as Response
+    else Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => command === 'fetch_public_release_history' ? waiting : invoke(command, args) } })
+    render(f.component); await flush()
+    if (change === 'account') harness.state.currentUser = { id: 'other', marketplaceRole: 'admin' }
+    else harness.state.activeSpace = { ...space, generation: 9 }
+    finish(stage === 'health' ? Response.json({ profile: 'selfhost', status: 'ok', version: '0.35.0', instance: { id: 'stable-instance', publicKey: 'fixture-public-key' } }) : { history: { schemaVersion: 1, releases: [] }, checkedAt: Date.now(), stale: false, retryAt: null })
+    await flush()
+    const text = textOf(render(f.component))
+    assert.doesNotMatch(text, /版本号已是最新|有 Server 更新|标准发行版的版本路径受支持/)
+    cleanup()
+  }
+})
+test('Server update keeps old conclusions disabled while public refresh is in flight', async () => {
+  const f = updateFixture()
+  render(f.component); await flush(); render(f.component)
+  let finish!: (value: unknown) => void
+  const waiting = new Promise<unknown>(resolve => { finish = resolve })
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => command === 'fetch_public_release_history' ? waiting : invoke(command, args) } })
+  click(button(render(f.component), '检查更新')); await flush()
+  let tree = render(f.component)
+  assert.doesNotMatch(textOf(tree), /标准发行版的版本路径受支持/)
+  click(button(tree, '查看升级指引')); tree = render(f.component)
+  assert.ok(!elements(tree).some(item => item.type === 'pre'))
+  finish({ history: null, checkedAt: null, stale: true, retryAt: Date.now() + 60000 }); await flush()
+  cleanup()
+})
+test('update navigation focuses an already open panel on every nonce without another check', async () => {
+  const f = updateFixture()
+  let focusOnMount = false, focusNonce = 0, focused = 0, scrolled = 0
+  const component = (): ReactNode => ServerUpdatePanel({ space, focusOnMount, focusNonce, onPermissionLost: () => {} })
+  render(component); await flush(); render(component)
+  const sectionRef = harness.values.find(value => value !== null && typeof value === 'object' && 'current' in value && value.current === null) as { current: unknown }
+  sectionRef.current = { focus: () => { focused++ }, scrollIntoView: () => { scrolled++ } }
+  const callsBefore = f.calls.length
+  focusOnMount = true; render(component); await flush()
+  assert.equal(focused, 1); assert.equal(scrolled, 1)
+  focusNonce++; render(component); await flush()
+  assert.equal(focused, 2); assert.equal(scrolled, 2)
+  assert.equal(f.calls.length, callsBefore)
+  cleanup()
+})
+test('unavailable or unsupported paths never display partial intermediate versions', async () => {
+  for (const file of ['scenario-withdrawn-intermediate.json', 'scenario-required-path-unknown.json', 'consumer-unknown-kind-intermediate.json', 'consumer-unknown-schema-intermediate.json', 'scenario-unsupported.json']) {
+    const f = updateFixture(file)
+    render(f.component); await flush()
+    const tree = render(f.component)
+    assert.doesNotMatch(textOf(tree), /必经版本/)
+    cleanup()
+  }
+})
+test('up-to-date has no upgrade-path row and withdrawn warning disappears when health becomes stale', async () => {
+  let f = updateFixture('scenario-build-id-matched.json')
+  render(f.component); await flush()
+  const latest = textOf(render(f.component))
+  assert.match(latest, /版本号已是最新/)
+  assert.doesNotMatch(latest, /版本路径标准发行版的版本路径受支持/)
+  cleanup()
+  f = updateFixture('scenario-current-withdrawn.json')
+  render(f.component); await flush()
+  let tree = render(f.component)
+  assert.match(textOf(tree), /当前版本已撤回/)
+  assert.ok(elements(tree).some(item => item.props.name === 'circle-alert'))
+  f.offline(); click(button(tree, '检查更新')); await flush()
+  tree = render(f.component)
+  assert.doesNotMatch(textOf(tree), /当前版本已撤回/)
+  cleanup()
+})
+test('manual checks during cooldown explain the reused successful check time', async () => {
+  const f = updateFixture()
+  const invoke = window.__TAURI_INTERNALS__.invoke
+  let cached: unknown = null
+  Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => {
+    if (cached && ['public_release_history_status', 'fetch_public_release_history'].includes(command)) return cached
+    const result = await invoke(command, args)
+    if (command === 'fetch_public_release_history') cached = result
+    return result
+  } } })
+  render(f.component); await flush()
+  click(button(render(f.component), '检查更新')); await flush()
+  assert.match(textOf(render(f.component)), /已在 .+ 检查过，当前使用这次记录/)
+  cleanup()
 })

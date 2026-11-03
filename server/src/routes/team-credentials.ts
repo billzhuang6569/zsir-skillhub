@@ -46,10 +46,11 @@ type CredentialRow = {
   status: string
   currentRevision: number
   createdById: string
+  switchedAt: Date | null
 }
 
 function failure(statusCode: number, error: string): Failure {
-  return { ok: false, statusCode, error }
+  return { ok: false, statusCode, error, ...(error === 'KEY_MODEL_UPGRADE_REQUIRED' ? { reasonCode: error } : {}) }
 }
 
 function noStore(reply: FastifyReply): void {
@@ -130,9 +131,9 @@ async function activeCredential(
 ): Promise<CredentialRow | null> {
   const credential = await client.teamCredential.findUnique({
     where: { teamId_envKey: { teamId, envKey } },
-    select: { id: true, teamId: true, envKey: true, status: true, currentRevision: true, createdById: true },
+    select: { id: true, teamId: true, envKey: true, status: true, currentRevision: true, createdById: true, switchedAt: true },
   })
-  return credential && credential.status === 'active' && credential.currentRevision > 0 ? credential : null
+  return credential && (credential.switchedAt || credential.status === 'active' && credential.currentRevision > 0) ? credential : null
 }
 
 type LastUsedRow = { credentialId: string; lastUsedAt: Date }
@@ -178,7 +179,7 @@ export const teamCredentialsRoutes: FastifyPluginAsync = async (fastify): Promis
       if (!team) return reply.code(403).send({ error: 'Active team membership required' })
       const [credentials, shares] = await Promise.all([
         db.teamCredential.findMany({
-          where: { teamId: team.id, status: 'active', currentRevision: { gt: 0 } },
+          where: { teamId: team.id, status: 'active', switchedAt: null, currentRevision: { gt: 0 } },
           select: {
             id: true,
             envKey: true,
@@ -268,6 +269,22 @@ export const teamCredentialsRoutes: FastifyPluginAsync = async (fastify): Promis
         await lockTeamMutation(transaction, params.data.teamId)
         const team = await activeTeamFor(transaction, params.data.teamId, request.user.id)
         if (!team) return failure(403, 'Active team membership required')
+        const existing = await transaction.teamCredential.findUnique({
+          where: { teamId_envKey: { teamId: team.id, envKey: params.data.key } },
+          select: { id: true, currentRevision: true, status: true, switchedAt: true },
+        })
+        if (existing?.switchedAt) return failure(409, 'KEY_MODEL_UPGRADE_REQUIRED')
+        // Switched aliases remain tombstones, including after an explicit stop.
+        const aliasOwner = await transaction.teamCredentialAlias.findFirst({
+          where: {
+            teamId: team.id,
+            envKey: params.data.key,
+            credential: { OR: [{ status: 'active' }, { switchedAt: { not: null } }] },
+            ...(existing ? { credentialId: { not: existing.id } } : {}),
+          },
+          select: { credential: { select: { envKey: true, switchedAt: true } } },
+        })
+        if (aliasOwner?.credential.switchedAt) return failure(409, 'KEY_MODEL_UPGRADE_REQUIRED')
         const recentWrites = await transaction.credentialAuditEvent.count({
           where: {
             actorId: request.user.id,
@@ -286,21 +303,8 @@ export const teamCredentialsRoutes: FastifyPluginAsync = async (fastify): Promis
           })
           return failure(429, 'Too many credential updates. Try again later.')
         }
-        const existing = await transaction.teamCredential.findUnique({
-          where: { teamId_envKey: { teamId: team.id, envKey: params.data.key } },
-          select: { id: true, currentRevision: true, status: true },
-        })
         // A name belongs to at most one key per team: creating or restoring a
         // key cannot take a name that is already another active key's alias.
-        const aliasOwner = await transaction.teamCredentialAlias.findFirst({
-          where: {
-            teamId: team.id,
-            envKey: params.data.key,
-            credential: { status: 'active' },
-            ...(existing ? { credentialId: { not: existing.id } } : {}),
-          },
-          select: { credential: { select: { envKey: true } } },
-        })
         if (aliasOwner) {
           await audit(transaction, request, {
             teamId: team.id,
@@ -396,6 +400,7 @@ export const teamCredentialsRoutes: FastifyPluginAsync = async (fastify): Promis
         if (!team) return failure(403, 'Active team membership required')
         const credential = await activeCredential(transaction, team.id, params.data.key)
         if (!credential) return failure(404, 'Team key not found')
+        if (credential.switchedAt) return failure(409, 'KEY_MODEL_UPGRADE_REQUIRED')
         if (!canManage(team, credential, request.user.id)) {
           await audit(transaction, request, {
             teamId: team.id,
@@ -451,6 +456,7 @@ export const teamCredentialsRoutes: FastifyPluginAsync = async (fastify): Promis
         if (!team) return failure(403, 'Active team membership required')
         const credential = await activeCredential(transaction, team.id, params.data.key)
         if (!credential) return failure(404, 'Team key not found')
+        if (credential.switchedAt) return failure(409, 'KEY_MODEL_UPGRADE_REQUIRED')
         if (!canManage(team, credential, request.user.id)) {
           await audit(transaction, request, {
             teamId: team.id,
@@ -463,7 +469,10 @@ export const teamCredentialsRoutes: FastifyPluginAsync = async (fastify): Promis
         }
         if (aliases.length > 0) {
           const mainNameOwner = await transaction.teamCredential.findFirst({
-            where: { teamId: team.id, status: 'active', envKey: { in: aliases }, id: { not: credential.id } },
+            where: {
+              teamId: team.id, envKey: { in: aliases }, id: { not: credential.id },
+              OR: [{ status: 'active' }, { switchedAt: { not: null } }],
+            },
             select: { envKey: true },
             orderBy: { envKey: 'asc' },
           })
@@ -536,6 +545,7 @@ export const teamCredentialsRoutes: FastifyPluginAsync = async (fastify): Promis
         if (!team) return failure(403, 'Active team membership required')
         const credential = await activeCredential(transaction, team.id, params.data.key)
         if (!credential) return failure(404, 'Team key not found')
+        if (credential.switchedAt) return failure(409, 'KEY_MODEL_UPGRADE_REQUIRED')
         if (!canManage(team, credential, request.user.id)) {
           return failure(403, 'Only the key holder or the team owner can change its Skills')
         }

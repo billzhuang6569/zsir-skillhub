@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useStore, type LocalSkill, type Team } from '../store/index.js'
 import { ApiError, apiCreateSkillVersion, apiGetSkillVersions, apiPushTeamVersion, apiTeamPushInfo, apiDownloadSkillPackage, sameSpace } from '../lib/api.js'
-import { createSkillPackage, readSkillMd, getLocalSkills, getSkillVersionState, getSkillTree, recordSkillFormalVersion, getSkillPackageDiff, getSkillPackageFileDiffs, type SkillDiffLine, type SkillPackageFileDiff, type SkillTreeEntry } from '../lib/tauri.js'
+import { createSkillPackage, readSkillMd, inspectSkillMarkdown, getLocalSkills, getSkillVersionState, getSkillTree, recordSkillFormalVersion, getSkillPackageDiff, getSkillPackageFileDiffs, type SkillDiffLine, type SkillPackageFileDiff, type SkillTreeEntry } from '../lib/tauri.js'
 import { matchesPushContent, teamPushError, teamPushPlan } from '../lib/team-push-plan.js'
 import ConfirmModal from './ConfirmModal.js'
 import FileDiffReview from './FileDiffReview.js'
@@ -94,7 +94,7 @@ export default function TeamSkillPushButton({ skill, team }: { skill: LocalSkill
         const [latest, skillMd] = await Promise.all([createSkillPackage(skill.id), readSkillMd(skill.id)])
         if (latest.sha256 !== pack.sha256) throw new Error('内容已变化，请重新打开推送确认框')
         request.current = { version, changelog: note.trim(), skillMd, packageBase64: pack.base64, packageSha256: pack.sha256, libraryVersionReceiptId: receiptId.current,
-          envDependencies: skill.envDeps.map(({ key, description, required, obtain }) => ({ key, description, required, obtain })) }
+          envDependencies: (await inspectSkillMarkdown(skillMd)).envDeclaration.entries }
       }
       if (!current()) throw new Error('账号已切换')
       if (!published.current) published.current = (await apiCreateSkillVersion(skill.serverId, request.current)).id

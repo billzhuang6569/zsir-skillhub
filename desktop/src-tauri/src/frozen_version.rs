@@ -65,7 +65,7 @@ fn capture_at(
         }
     }
     let signature =
-        git2::Signature::now("SkillHub", "skillhub@local").map_err(|e| e.to_string())?;
+        git2::Signature::now("SkillHub Local", "skillhub@local").map_err(|e| e.to_string())?;
     let hash = repo
         .commit(
             None,
@@ -184,8 +184,8 @@ pub async fn freeze_skill_version(
     tauri::async_runtime::spawn_blocking(move || {
         validate_skill_id(&skill_id)?;
         reject_system_skill_mutation(&skill_id)?;
-        if message.trim().is_empty() || message.len() > 500 {
-            return Err("变更说明需为 1–500 字节".into());
+        if !crate::version_note::valid_message(&message) {
+            return Err("变更说明需为 1–500 字符".into());
         }
         let _lock = crate::skill_lock::lock_skill_dir(&skill_id)?;
         reconcile_skill_projection_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
@@ -444,6 +444,7 @@ mod tests {
         let commit = repo
             .find_commit(git2::Oid::from_str(&hash).unwrap())
             .unwrap();
+        assert_eq!(commit.author().name().ok(), Some("SkillHub Local"));
         assert_eq!(commit.parent_id(0).unwrap().to_string(), previous);
         assert_eq!(
             commit.message().unwrap(),

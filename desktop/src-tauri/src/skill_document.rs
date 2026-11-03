@@ -175,7 +175,11 @@ fn parse_fields(lines: &[&str]) -> Vec<FrontmatterField> {
         while index < lines.len() {
             let line = lines[index];
             let compact_item = rest.is_empty() && (line.starts_with("- ") || line == "-");
-            if is_blank(line) || is_indented(line) || compact_item {
+            if is_blank(line)
+                || is_indented(line)
+                || compact_item
+                || (key == "metadata" && rest.starts_with('{') && line.starts_with('}'))
+            {
                 index += 1;
             } else {
                 break;
@@ -185,10 +189,25 @@ fn parse_fields(lines: &[&str]) -> Vec<FrontmatterField> {
         while continuation.last().is_some_and(|line| is_blank(line)) {
             continuation = &continuation[..continuation.len() - 1];
         }
-        if let Some(value) = parse_value(rest, continuation) {
-            if !fields
-                .iter()
-                .any(|field: &FrontmatterField| field.key == key)
+        let value = if key == "metadata"
+            && (rest.starts_with('{')
+                || (rest.is_empty()
+                    && continuation
+                        .first()
+                        .is_some_and(|line| line.trim_start().starts_with('{'))))
+        {
+            Some(FrontmatterValue::Block(declaration_flow(
+                rest,
+                continuation,
+            )))
+        } else {
+            parse_value(rest, continuation)
+        };
+        if let Some(value) = value {
+            if key == "metadata"
+                || !fields
+                    .iter()
+                    .any(|field: &FrontmatterField| field.key == key)
             {
                 fields.push(FrontmatterField {
                     key: key.to_string(),
@@ -576,7 +595,11 @@ fn mapping_entry<'a>(lines: &[&'a str], wanted: &str) -> Option<(&'a str, Vec<&'
         while index < lines.len() {
             let line = lines[index];
             let compact_item = rest.is_empty() && (line.starts_with("- ") || line == "-");
-            if is_blank(line) || is_indented(line) || compact_item {
+            if is_blank(line)
+                || is_indented(line)
+                || compact_item
+                || (rest.starts_with(['{', '[']) && line.starts_with(['}', ']']))
+            {
                 index += 1;
             } else {
                 break;
@@ -587,7 +610,14 @@ fn mapping_entry<'a>(lines: &[&'a str], wanted: &str) -> Option<(&'a str, Vec<&'
             while continuation.last().is_some_and(|line| is_blank(line)) {
                 continuation.pop();
             }
-            return Some((strip_comment(rest).trim(), continuation));
+            return Some((
+                if rest.starts_with(['{', '[']) {
+                    rest
+                } else {
+                    strip_comment(rest).trim()
+                },
+                continuation,
+            ));
         }
     }
     None
@@ -630,12 +660,13 @@ fn parse_declaration_item(item: usize, lines: &[&str]) -> Result<EnvDeclaration,
         }
         let Some((key, rest)) = top_level_key(trimmed) else {
             return Err(declaration_error(format!(
-                "第 {item} 项无法解析「{trimmed}」，每一行应写成 名称: 值"
+                "第 {item} 项无法解析，每一行应写成 名称: 值"
             )));
         };
-        if !fields.iter().any(|(existing, _)| *existing == key) {
-            fields.push((key, declaration_scalar(rest)?));
+        if fields.iter().any(|(existing, _)| *existing == key) {
+            return Err(declaration_error("声明条目含重复字段"));
         }
+        fields.push((key, declaration_scalar(rest)?));
     }
     let value = |name: &str| {
         fields
@@ -653,7 +684,7 @@ fn parse_declaration_item(item: usize, lines: &[&str]) -> Result<EnvDeclaration,
             "false" => false,
             _ => {
                 return Err(declaration_error(format!(
-                    "{key} 的 required 只能是 true 或 false"
+                    "第 {item} 项的 required 只能是 true 或 false"
                 )))
             }
         },
@@ -669,23 +700,61 @@ fn parse_declaration_item(item: usize, lines: &[&str]) -> Result<EnvDeclaration,
 impl SkillDocument<'_> {
     /// Keys declared under `metadata.skillhub.env`; empty when absent.
     pub(crate) fn env_declarations(&self) -> Result<Vec<EnvDeclaration>, String> {
+        self.env_declaration_entries()
+            .map(Option::unwrap_or_default)
+    }
+
+    pub(crate) fn env_declaration_entries(&self) -> Result<Option<Vec<EnvDeclaration>>, String> {
+        if self.unterminated {
+            return Err(declaration_error("元数据未闭合或超过读取上限"));
+        }
+        if self
+            .fields
+            .iter()
+            .filter(|field| field.key == "metadata")
+            .count()
+            > 1
+        {
+            return Err(declaration_error("metadata 重复"));
+        }
         let metadata = match self.field("metadata") {
+            Some(FrontmatterValue::Block(value)) if value.trim_start().starts_with('{') => {
+                return flow_declaration_entries(value)
+            }
             Some(FrontmatterValue::Block(metadata)) => metadata,
-            _ => return Ok(Vec::new()),
+            None => return Ok(None),
+            Some(FrontmatterValue::Text(_)) => return Ok(None),
+            Some(FrontmatterValue::List(_)) => return Ok(None),
         };
         let metadata_lines = metadata.split('\n').collect::<Vec<_>>();
+        if metadata_lines
+            .iter()
+            .filter(|line| top_level_key(line).is_some_and(|(key, _)| key == "skillhub"))
+            .count()
+            > 1
+        {
+            return Err(declaration_error("skillhub 重复"));
+        }
         let Some((rest, continuation)) = mapping_entry(&metadata_lines, "skillhub") else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         if !rest.is_empty() {
-            return Err(declaration_error("metadata.skillhub 必须是多行映射"));
+            return flow_skillhub_entries(&declaration_flow(rest, &continuation));
         }
         let skillhub = dedent_lines(&continuation);
+        if skillhub
+            .iter()
+            .filter(|line| top_level_key(line).is_some_and(|(key, _)| key == "env"))
+            .count()
+            > 1
+        {
+            return Err(declaration_error("env 重复"));
+        }
         let Some((rest, continuation)) = mapping_entry(&skillhub, "env") else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
-        if rest == "[]" {
-            return Ok(Vec::new());
+        if rest.starts_with('[') {
+            return flow_env_entries(&declaration_flow(rest, &continuation)).map(Some);
         }
         if !rest.is_empty() {
             return Err(declaration_error(
@@ -717,8 +786,180 @@ impl SkillDocument<'_> {
             .enumerate()
             .map(|(index, lines)| parse_declaration_item(index + 1, lines))
             .collect::<Result<Vec<_>, _>>()?;
-        validate_env_declarations(declarations)
+        if items.is_empty() {
+            return Err(declaration_error("空声明请明确写为 env: []"));
+        }
+        validate_env_declarations(declarations).map(Some)
     }
+}
+
+// Keep quoted # characters; YAML comments must never become declaration fields.
+fn declaration_flow(first: &str, continuation: &[&str]) -> String {
+    let source = std::iter::once(first)
+        .chain(continuation.iter().copied())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut output = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut comment = false;
+    for character in source.chars() {
+        if character == '\n' && quote.is_none() {
+            comment = false;
+            output.push(' ');
+        } else if comment {
+            continue;
+        } else if let Some(open) = quote {
+            output.push(character);
+            if escaped {
+                escaped = false;
+            } else if character == '\\' && open == '"' {
+                escaped = true;
+            } else if character == open {
+                quote = None;
+            }
+        } else if character == '#' && output.chars().next_back().is_none_or(char::is_whitespace) {
+            comment = true;
+        } else {
+            output.push(character);
+            if matches!(character, '\'' | '"') {
+                quote = Some(character);
+            }
+        }
+    }
+    output
+}
+
+fn flow_declaration_entries(value: &str) -> Result<Option<Vec<EnvDeclaration>>, String> {
+    match flow_mapping_entry(value, "skillhub")? {
+        Some(skillhub) => flow_skillhub_entries(skillhub),
+        None => Ok(None),
+    }
+}
+
+fn flow_skillhub_entries(value: &str) -> Result<Option<Vec<EnvDeclaration>>, String> {
+    flow_mapping_entry(value, "env")?
+        .map(flow_env_entries)
+        .transpose()
+}
+
+fn flow_mapping_entry<'a>(value: &'a str, wanted: &str) -> Result<Option<&'a str>, String> {
+    let fields = inline_metadata_fields(value)
+        .ok_or_else(|| declaration_error("无法解析钥匙需求映射，请使用多行写法"))?;
+    let mut found = None;
+    for field in fields {
+        let (key, value) = field
+            .split_once(':')
+            .ok_or_else(|| declaration_error("需求映射的每项必须包含名称和值"))?;
+        if key.trim().trim_matches(['\'', '"']) == wanted {
+            if found.is_some() {
+                return Err(declaration_error(format!("{wanted} 重复")));
+            }
+            found = Some(value.trim());
+        }
+    }
+    Ok(found)
+}
+
+fn flow_env_entries(value: &str) -> Result<Vec<EnvDeclaration>, String> {
+    let items =
+        flow_items(value, '[').ok_or_else(|| declaration_error("env 必须是可解析的列表"))?;
+    let mut entries = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let fields = inline_metadata_fields(item)
+            .ok_or_else(|| declaration_error("env 的每项必须是需求映射"))?;
+        let fields = fields
+            .iter()
+            .map(|field| {
+                let (key, value) = field
+                    .split_once(':')
+                    .ok_or_else(|| declaration_error("需求条目无法解析"))?;
+                Ok(format!(
+                    "{}: {}",
+                    key.trim().trim_matches(['\'', '"']),
+                    value.trim()
+                ))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        entries.push(parse_declaration_item(
+            index + 1,
+            &fields.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?);
+    }
+    validate_env_declarations(entries)
+}
+
+fn inline_metadata_has_no_skillhub(value: &str) -> bool {
+    matches!(value.trim(), "null" | "~")
+        || inline_metadata_fields(value).is_some_and(|fields| {
+            fields.iter().all(|field| {
+                field
+                    .split_once(':')
+                    .is_some_and(|(key, _)| key.trim().trim_matches(['\'', '"']) != "skillhub")
+            })
+        })
+}
+
+fn inline_metadata_fields(value: &str) -> Option<Vec<&str>> {
+    flow_items(value, '{')
+}
+
+fn flow_items(value: &str, opening: char) -> Option<Vec<&str>> {
+    let value = value.trim();
+    if !value.starts_with(opening) {
+        return None;
+    }
+    let mut delimiters = Vec::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut start = 1;
+    let mut fields = Vec::new();
+    for (index, character) in value.char_indices() {
+        if let Some(open) = quote {
+            if escaped {
+                escaped = false;
+            } else if character == '\\' && open == '"' {
+                escaped = true;
+            } else if character == open {
+                quote = None;
+            }
+            continue;
+        }
+        match character {
+            '\'' | '"' => quote = Some(character),
+            '{' | '[' => delimiters.push(character),
+            '}' | ']' => {
+                if delimiters.pop() != Some(if character == '}' { '{' } else { '[' }) {
+                    return None;
+                }
+                if delimiters.is_empty() && index > start {
+                    fields.push(value[start..index].trim());
+                }
+                if delimiters.is_empty() {
+                    let rest = value[index + character.len_utf8()..].trim();
+                    return (quote.is_none() && (rest.is_empty() || rest.starts_with('#'))).then(
+                        || {
+                            fields
+                                .into_iter()
+                                .filter(|field| !field.is_empty())
+                                .collect()
+                        },
+                    );
+                }
+            }
+            ',' if delimiters.len() == 1 => {
+                fields.push(value[start..index].trim());
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    (delimiters.is_empty() && quote.is_none()).then(|| {
+        fields
+            .into_iter()
+            .filter(|field| !field.is_empty())
+            .collect()
+    })
 }
 
 fn render_env_block(indent: usize, declarations: &[EnvDeclaration], eol: &str) -> String {
@@ -729,7 +970,9 @@ fn render_env_block(indent: usize, declarations: &[EnvDeclaration], eol: &str) -
     let mut output = format!("{pad}env:{eol}");
     for declaration in declarations {
         output.push_str(&format!("{pad}  - key: {}{eol}", declaration.key));
-        output.push_str(&format!("{pad}    required: {}{eol}", declaration.required));
+        if !declaration.required {
+            output.push_str(&format!("{pad}    required: false{eol}"));
+        }
         if let Some(description) = &declaration.description {
             let quoted = serde_json::to_string(description).unwrap_or_else(|_| "\"\"".into());
             output.push_str(&format!("{pad}    description: {quoted}{eol}"));
@@ -804,9 +1047,6 @@ pub(crate) fn write_env_declarations(
         .first()
         .is_some_and(|line| line_text(line).trim_end() == "---");
     let updated = if !has_frontmatter {
-        if declarations.is_empty() {
-            return Ok(content.to_string());
-        }
         let block = render_env_block(4, &declarations, eol);
         format!("{bom}---{eol}metadata:{eol}  skillhub:{eol}{block}---{eol}{source}")
     } else {
@@ -834,10 +1074,29 @@ pub(crate) fn write_env_declarations(
                 ),
             ),
             Some(metadata) => {
-                if top_level_key(texts[metadata])
-                    .is_some_and(|(_, rest)| !strip_comment(rest).trim().is_empty())
-                {
-                    return Err(one_line("metadata"));
+                let rest = top_level_key(texts[metadata])
+                    .map(|(_, rest)| rest)
+                    .unwrap_or_default();
+                if !strip_comment(rest).trim().is_empty() {
+                    let metadata_end = (metadata + 1..close)
+                        .find(|index| top_level_key(texts[*index]).is_some())
+                        .unwrap_or(close);
+                    let flow = declaration_flow(rest, &texts[metadata + 1..metadata_end]);
+                    if !inline_metadata_has_no_skillhub(&flow) {
+                        return Err(one_line("metadata"));
+                    }
+                    let mut normalized = String::from(bom);
+                    raw[..metadata]
+                        .iter()
+                        .for_each(|line| normalized.push_str(line));
+                    normalized.push_str(&format!("metadata:{eol}"));
+                    for field in inline_metadata_fields(&flow).unwrap_or_default() {
+                        normalized.push_str(&format!("  {field}{eol}"));
+                    }
+                    raw[metadata_end..]
+                        .iter()
+                        .for_each(|line| normalized.push_str(line));
+                    return write_env_declarations(&normalized, &declarations);
                 }
                 let metadata_end = block_end(&texts, metadata + 1, close, 0, false);
                 let child = first_child_indent(&texts, metadata + 1, metadata_end).unwrap_or(2);
@@ -877,9 +1136,6 @@ pub(crate) fn write_env_declarations(
                 }
             }
         };
-        if declarations.is_empty() && start == end {
-            return Ok(content.to_string());
-        }
         let mut output = String::from(bom);
         raw[..start].iter().for_each(|line| output.push_str(line));
         output.push_str(&insert);
@@ -1188,7 +1444,7 @@ mod tests {
         let updated = super::write_env_declarations(source, &declarations).unwrap();
         assert_eq!(
             updated,
-            "---\r\nname: demo\r\nmetadata:\r\n  author: someone\r\n  skillhub:\r\n    homepage: https://example.com\r\n    env:\r\n      - key: FAL_KEY\r\n        required: true\r\n        description: \"FAL_KEY \\\"说明\\\"\"\r\n        obtain: https://fal.ai/dashboard/keys\r\n      - key: OPENAI_API_KEY\r\n        required: false\r\n        description: \"OPENAI_API_KEY \\\"说明\\\"\"\r\n\r\n  version: \"1.0\"\r\ntags: [a, b]\r\n---\r\n\r\n# Body\r\n`OLD_KEY` stays here.\r\n"
+            "---\r\nname: demo\r\nmetadata:\r\n  author: someone\r\n  skillhub:\r\n    homepage: https://example.com\r\n    env:\r\n      - key: FAL_KEY\r\n        description: \"FAL_KEY \\\"说明\\\"\"\r\n        obtain: https://fal.ai/dashboard/keys\r\n      - key: OPENAI_API_KEY\r\n        required: false\r\n        description: \"OPENAI_API_KEY \\\"说明\\\"\"\r\n\r\n  version: \"1.0\"\r\ntags: [a, b]\r\n---\r\n\r\n# Body\r\n`OLD_KEY` stays here.\r\n"
         );
         let document = parse_skill_document(&updated);
         assert_eq!(document.env_declarations().unwrap(), declarations);
@@ -1206,19 +1462,19 @@ mod tests {
         let no_metadata = "---\nname: demo\ndescription: x\n---\nBody\n";
         assert_eq!(
             super::write_env_declarations(no_metadata, &declarations).unwrap(),
-            "---\nname: demo\ndescription: x\nmetadata:\n  skillhub:\n    env:\n      - key: FAL_KEY\n        required: true\n        description: \"FAL_KEY \\\"说明\\\"\"\n---\nBody\n"
+            "---\nname: demo\ndescription: x\nmetadata:\n  skillhub:\n    env:\n      - key: FAL_KEY\n        description: \"FAL_KEY \\\"说明\\\"\"\n---\nBody\n"
         );
         let other_metadata =
             "---\nname: demo\nmetadata:\n    author: me\nlicense: MIT\n---\nBody\n";
         assert_eq!(
             super::write_env_declarations(other_metadata, &declarations).unwrap(),
-            "---\nname: demo\nmetadata:\n    author: me\n    skillhub:\n      env:\n        - key: FAL_KEY\n          required: true\n          description: \"FAL_KEY \\\"说明\\\"\"\nlicense: MIT\n---\nBody\n"
+            "---\nname: demo\nmetadata:\n    author: me\n    skillhub:\n      env:\n        - key: FAL_KEY\n          description: \"FAL_KEY \\\"说明\\\"\"\nlicense: MIT\n---\nBody\n"
         );
         let skillhub_without_env =
             "---\nmetadata:\n  skillhub:\n    homepage: https://x.dev\n---\n";
         assert_eq!(
             super::write_env_declarations(skillhub_without_env, &[]).unwrap(),
-            skillhub_without_env
+            "---\nmetadata:\n  skillhub:\n    homepage: https://x.dev\n    env: []\n---\n"
         );
         assert!(super::write_env_declarations(skillhub_without_env, &declarations)
             .unwrap()
@@ -1230,7 +1486,10 @@ mod tests {
             parse_skill_document(&created).env_declarations().unwrap(),
             declarations
         );
-        assert_eq!(super::write_env_declarations(bare, &[]).unwrap(), bare);
+        assert_eq!(
+            super::write_env_declarations(bare, &[]).unwrap(),
+            "---\nmetadata:\n  skillhub:\n    env: []\n---\n# Title\n"
+        );
     }
 
     #[test]
@@ -1250,10 +1509,11 @@ mod tests {
     #[test]
     fn writing_rejects_invalid_or_unsafe_targets() {
         let declarations = vec![declaration("FAL_KEY", true, None)];
-        assert!(
-            super::write_env_declarations("---\nname: x\nmetadata: {}\n---\n", &declarations)
-                .is_err()
-        );
+        assert!(super::write_env_declarations(
+            "---\nname: x\nmetadata: {skillhub: broken}\n---\n",
+            &declarations
+        )
+        .is_err());
         assert!(super::write_env_declarations("---\nname: x\n", &declarations).is_err());
         assert!(super::write_env_declarations(
             "---\nname: x\n---\n",

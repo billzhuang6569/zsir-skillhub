@@ -227,6 +227,10 @@
   background: var(--color-surface);
 }
 
+.key-author-heading { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-3) var(--space-4); font-size: var(--font-size-caption); }
+.key-req-action label { display: grid; gap: var(--space-1); font-size: var(--font-size-caption); color: var(--color-muted); }
+.key-req-action select { max-width: 100%; border: 1px solid var(--color-line); border-radius: var(--radius-md); background: var(--color-surface); color: var(--color-ink); padding: var(--space-1); }
+
 .key-author-tools summary {
   display: flex;
   align-items: center;

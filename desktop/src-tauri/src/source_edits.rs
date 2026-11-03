@@ -162,6 +162,112 @@ pub fn cleanup_team_previews() -> Result<usize, String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_source_comparison_uses_saved_executable_paths_for_shell_scripts() {
+        let root = std::env::temp_dir().join(format!("source-executable-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("scripts")).unwrap();
+        fs::write(root.join("SKILL.md"), "# Fixture").unwrap();
+        fs::write(root.join("scripts/run.sh"), "#!/bin/sh\nexit 0\n").unwrap();
+        let repo = git2::Repository::init(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(Path::new("SKILL.md")).unwrap();
+        index.add_path(Path::new("scripts/run.sh")).unwrap();
+        let mut script = index.get_path(Path::new("scripts/run.sh"), 0).unwrap();
+        script.mode = 0o100755;
+        index.add(&script).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let sig = git2::Signature::now("Fixture", "fixture@example.test").unwrap();
+        let commit = repo
+            .commit(Some("HEAD"), &sig, &sig, "acquired", &tree, &[])
+            .unwrap();
+        let sha = "a".repeat(64);
+        repo.reference(
+            &format!("refs/skillhub/acquired/{sha}"),
+            commit,
+            true,
+            "fixture",
+        )
+        .unwrap();
+        let profile = SkillHubProfile {
+            acquisition_source: Some(AcquisitionSource::Team),
+            acquisition_package_sha256: Some(sha),
+            ..Default::default()
+        };
+        assert_eq!(changed_files(&root, &profile).unwrap(), 0);
+        assert_eq!(content_tree(&root, &repo).unwrap(), tree.id());
+        fs::write(root.join("scripts/run.sh"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert_eq!(changed_files(&root, &profile).unwrap(), 1);
+        drop(tree);
+        drop(index);
+        drop(repo);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn declaration_copy_checks_confirmed_content_and_only_activates_a_complete_copy() {
+        let root = std::env::temp_dir().join(format!("declare-copy-{}", uuid::Uuid::new_v4()));
+        let managed = root.join("skills");
+        let path = managed.join("demo");
+        fs::create_dir_all(&path).unwrap();
+        let original = "---\nname: demo\n---\n# Original\n";
+        fs::write(path.join("SKILL.md"), original).unwrap();
+        let profile = SkillHubProfile {
+            id: Some(uuid::Uuid::new_v4().to_string()),
+            name: Some("demo".into()),
+            is_own: Some(false),
+            acquisition_source: Some(AcquisitionSource::Team),
+            ..Default::default()
+        };
+        write_profile_at_path(&path, &profile).unwrap();
+        snapshot(&path, "acquired").unwrap();
+        let expected = crate::env_declaration::read(&path).unwrap().content_sha256;
+        let deps = vec![crate::skill_document::EnvDeclaration {
+            key: "FAL_KEY".into(),
+            required: true,
+            description: None,
+            obtain: None,
+        }];
+        fs::write(path.join("SKILL.md"), "# Changed after confirmation").unwrap();
+        assert!(
+            copy_personal_declared_at(&root, &managed, "demo", &profile, &expected, &deps)
+                .unwrap_err()
+                .starts_with("ENV_CONTENT_CHANGED")
+        );
+        fs::write(
+            path.join("SKILL.md"),
+            "---\nname: demo\nmetadata: {skillhub: broken}\n---\n# Invalid declaration shape\n",
+        )
+        .unwrap();
+        let invalid = crate::env_declaration::read(&path).unwrap().content_sha256;
+        assert!(
+            copy_personal_declared_at(&root, &managed, "demo", &profile, &invalid, &deps).is_err()
+        );
+        assert_eq!(
+            fs::read_dir(&managed).unwrap().count(),
+            1,
+            "failed copy leaves no active or staged Skill"
+        );
+        fs::write(path.join("SKILL.md"), original).unwrap();
+        fs::write(path.join(".env"), "FAL_KEY=fake-copy-must-not-carry-values").unwrap();
+        let copy_id =
+            copy_personal_declared_at(&root, &managed, "demo", &profile, &expected, &deps).unwrap();
+        assert_ne!(copy_id, "demo");
+        let copy = managed.join(&copy_id);
+        assert_eq!(crate::env_declaration::read(&copy).unwrap().entries, deps);
+        assert!(!copy.join(".env").exists());
+        assert_eq!(fs::read_to_string(path.join("SKILL.md")).unwrap(), original);
+        let copy_profile = read_profile_at_path(&copy).unwrap();
+        assert_eq!(copy_profile.is_own, Some(true));
+        assert!(copy_profile.server_id.is_none());
+        assert!(!root
+            .join("envs/owner")
+            .join(format!("{copy_id}.env"))
+            .exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn team_preview_cleanup_only_removes_reserved_real_directories() {
         let managed = std::env::temp_dir().join(format!("preview-test-{}", uuid::Uuid::new_v4()));
@@ -655,14 +761,7 @@ fn source_diff<'a>(
 pub(super) fn content_tree(root: &Path, repo: &git2::Repository) -> Result<git2::Oid, String> {
     let mut index = git2::Index::new().map_err(|e| e.to_string())?;
     #[cfg(windows)]
-    let executable_paths = repo
-        .head()
-        .ok()
-        .and_then(|h| h.peel_to_commit().ok())
-        .map(|commit| crate::version_policy::commit_content(repo, &commit))
-        .transpose()?
-        .map(|identity| identity.executable_paths)
-        .unwrap_or_default();
+    let executable_paths = source_executable_paths(repo)?;
     for file in library_tree_files(root)? {
         #[cfg(windows)]
         let executable = executable_paths.contains(&file.path);
@@ -690,15 +789,30 @@ pub(super) fn content_tree(root: &Path, repo: &git2::Repository) -> Result<git2:
     index.write_tree_to(repo).map_err(|e| e.to_string())
 }
 
+#[cfg(windows)]
+fn source_executable_paths(repo: &git2::Repository) -> Result<Vec<String>, String> {
+    Ok(repo
+        .head()
+        .ok()
+        .and_then(|h| h.peel_to_commit().ok())
+        .map(|commit| crate::version_policy::commit_content(repo, &commit))
+        .transpose()?
+        .map(|identity| identity.executable_paths)
+        .unwrap_or_default())
+}
+
 pub(super) fn snapshot(root: &Path, message: &str) -> Result<(), String> {
+    snapshot_with_author(root, message, "SkillHub")
+}
+
+pub(super) fn snapshot_with_author(root: &Path, message: &str, author: &str) -> Result<(), String> {
     let repo = crate::version_policy::init_repository(root).map_err(|e| e.to_string())?;
     ensure_git_excludes(root).map_err(|e| e.to_string())?;
     let tree = repo
         .find_tree(content_tree(root, &repo)?)
         .map_err(|e| e.to_string())?;
     let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
-    let signature =
-        git2::Signature::now("SkillHub", "skillhub@local").map_err(|e| e.to_string())?;
+    let signature = git2::Signature::now(author, "skillhub@local").map_err(|e| e.to_string())?;
     repo.commit(
         Some("HEAD"),
         &signature,
@@ -719,6 +833,8 @@ pub(crate) fn changed_files(root: &Path, profile: &SkillHubProfile) -> Result<u3
     }
     let repo = git2::Repository::open(root).map_err(|e| e.to_string())?;
     let tree = baseline(&repo, profile)?;
+    #[cfg(windows)]
+    let executable_paths = source_executable_paths(&repo)?;
     let mut saved = BTreeMap::new();
     tree.walk(git2::TreeWalkMode::PreOrder, |prefix, entry| {
         if entry.kind() == Some(git2::ObjectType::Blob) {
@@ -735,7 +851,11 @@ pub(crate) fn changed_files(root: &Path, profile: &SkillHubProfile) -> Result<u3
         let bytes = fs::read(&file.absolute).map_err(|e| e.to_string())?;
         let oid =
             git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.to_string())?;
-        let mode = if file.executable { 0o100755 } else { 0o100644 };
+        #[cfg(windows)]
+        let executable = executable_paths.contains(&file.path);
+        #[cfg(not(windows))]
+        let executable = file.executable;
+        let mode = if executable { 0o100755 } else { 0o100644 };
         if saved.remove(&file.path) != Some((oid, mode)) {
             count += 1;
         }
@@ -880,11 +1000,27 @@ fn prepare_personal_copy_at(
     id: &str,
     profile: &SkillHubProfile,
 ) -> Result<(String, PathBuf), String> {
+    prepare_personal_copy_checked_at(root, managed, id, profile, None)
+}
+
+fn prepare_personal_copy_checked_at(
+    root: &Path,
+    managed: &Path,
+    id: &str,
+    profile: &SkillHubProfile,
+    expected_content_sha256: Option<&str>,
+) -> Result<(String, PathBuf), String> {
     if !acquired(profile) {
         return Err("只有团队或商店来源可另存为自己的 Skill".into());
     }
     let source = managed.join(id);
     let expected = library_tree_fingerprint(&source)?;
+    if expected_content_sha256.is_some_and(|expected| {
+        crate::env_declaration::read(&source)
+            .map_or(true, |actual| actual.content_sha256 != expected)
+    }) {
+        return Err("ENV_CONTENT_CHANGED: 创建副本前内容已变化，请重新核对".into());
+    }
     let new_id = format!(
         "{}-{}",
         id.chars().take(40).collect::<String>(),
@@ -896,6 +1032,11 @@ fn prepare_personal_copy_at(
         copy_git_history(&source, &stage)?;
         let skill_md = stage.join("SKILL.md");
         let text = fs::read_to_string(&skill_md).map_err(|e| e.to_string())?;
+        if expected_content_sha256
+            .is_some_and(|expected| crate::env_declaration::parse(&text).content_sha256 != expected)
+        {
+            return Err("ENV_CONTENT_CHANGED: 复制内容已变化，请重新核对".into());
+        }
         fs::write(&skill_md, copy_document_name(&text, &new_id)?).map_err(|e| e.to_string())?;
         let mut copy = profile.clone();
         promote_profile_to_personal(&mut copy);
@@ -924,6 +1065,47 @@ fn prepare_personal_copy_at(
         let _ = fs::remove_dir_all(stage);
     }
     result
+}
+
+/// Complete declarations and history in the existing private copy stage before activation.
+pub(super) fn copy_personal_declared_at(
+    root: &Path,
+    managed: &Path,
+    id: &str,
+    profile: &SkillHubProfile,
+    expected_content_sha256: &str,
+    declarations: &[crate::skill_document::EnvDeclaration],
+) -> Result<String, String> {
+    let declarations = crate::skill_document::validate_env_declarations(declarations.to_vec())?;
+    let (new_id, stage) = prepare_personal_copy_checked_at(
+        root,
+        managed,
+        id,
+        profile,
+        Some(expected_content_sha256),
+    )?;
+    let result = (|| {
+        let skill_md = stage.join("SKILL.md");
+        let content = fs::read_to_string(&skill_md).map_err(|e| e.to_string())?;
+        let updated = crate::skill_document::write_env_declarations(&content, &declarations)?;
+        write_private_file(&skill_md, &updated)?;
+        let mut copy = read_current_profile_at_path(&stage)?;
+        copy.env_dependencies =
+            crate::env_declaration::parse(&updated).display_dependencies(&copy.env_dependencies);
+        save_snapshot_with_version_by_at(
+            &stage,
+            &mut copy,
+            "创建个人副本并补充钥匙声明",
+            None,
+            Some("auto"),
+            "SkillHub Agent",
+        )?;
+        rename_noreplace(&stage, &managed.join(&new_id)).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&stage);
+    }
+    result.map(|_| new_id)
 }
 
 fn discard_at(
@@ -1199,11 +1381,6 @@ pub async fn save_skill_as_personal(skill_id: String) -> Result<LocalSkill, Stri
         let profile = library_read_profile_readonly(&skill_path(&skill_id))?;
         let _lease = version_session_lease(&profile)?;
         reconcile_skill_projection_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
-        if package_cached(&skill_path(&skill_id), &profile)
-            && changed_files(&skill_path(&skill_id), &profile) == Ok(0)
-        {
-            return Err("内容与取得时相同，无需另存为自己的 Skill".into());
-        }
         let id = copy_personal_at(&skillhub_dir(), &skills_dir(), &skill_id, &profile)?;
         Ok(build_local_skill(&id))
     })

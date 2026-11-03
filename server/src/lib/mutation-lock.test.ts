@@ -2,6 +2,7 @@ import type { Prisma } from '@prisma/client'
 import { describe, expect, it, vi } from 'vitest'
 import {
   lockExternalIdentityMutation,
+  lockKeyMutation,
   lockSkillMutation,
   lockSkillTeamMutation,
   lockTeamMutation,
@@ -24,10 +25,12 @@ describe('PostgreSQL mutation advisory locks', () => {
 
     await lockSkillMutation(transaction, 'skill-001')
     await lockTeamMutation(transaction, 'team-001')
+    await lockKeyMutation(transaction, 'key-001')
 
     expect(keys).toEqual([
       'skillhub:skill:skill-001',
       'skillhub:team:team-001',
+      'skillhub:key:key-001',
     ])
   })
 

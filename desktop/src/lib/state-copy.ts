@@ -60,7 +60,7 @@ export const EMPTY_COPY = {
   notificationsNone: { title: '暂无通知', hint: '团队申请、审核结果和系统消息会出现在这里。' },
 
   // 钥匙
-  keysNone: { title: '还没有钥匙', hint: '安装需要钥匙的 Skill 后，在它的详情里填写，这里就会出现。' },
+  keysNone: { title: '还没有钥匙', hint: '可以直接添加一把，不需要先有 Skill。同名钥匙保持各自独立。' },
 } as const satisfies Record<string, StateCopy>
 
 /** 加载态的读屏文字（视觉上是骨架屏）。 */

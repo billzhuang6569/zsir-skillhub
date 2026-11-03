@@ -45,7 +45,7 @@ pub(crate) const SKILL_USAGE: &str = concat!(
     "  skillhub skill history --skill-id <id> [--json]\n",
     "  skillhub skill diff --skill-id <id> --working [--json]\n",
     "  skillhub skill diff --skill-id <id> --from <hash> --to <hash> [--json]\n",
-    "  skillhub skill snapshot --skill-id <id> --message <text> [--version <0.1.1>] [--json]\n",
+    "  skillhub skill snapshot --skill-id <id> (--message <text> | --title <标题> --improve <内容>) [--version <0.1.1>] [--json]\n",
     "  skillhub skill restore-version preflight --skill-id <id> --hash <40hex> [--receipt-id <uuid>] [--json]\n",
     "  skillhub skill restore-version apply --skill-id <id> --hash <40hex> [--receipt-id <uuid>] --plan-digest <digest> [--json]\n",
     "  skillhub skill delete preflight --skill-id <id> [--json]\n",
@@ -54,7 +54,7 @@ pub(crate) const SKILL_USAGE: &str = concat!(
     "  skillhub skill trash restore preflight --trash-id <id> [--json]\n",
     "  skillhub skill trash restore apply --trash-id <id> --plan-digest <digest> [--json]\n",
     "  skillhub skill prepare-edit (--skill-id <id> | --skill-path <SKILL.md>) [--json]\n",
-    "  skillhub skill finish-edit <session-id> [--json]"
+    "  skillhub skill finish-edit <session-id> --title <标题> --improve <内容> [--json]\n参数校验失败可修正后重跑；改进项也可使用 --feature 或 --fix。"
 );
 
 const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
@@ -188,6 +188,10 @@ struct HistoryEntry {
     hash: String,
     summary: String,
     message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    changes: Option<crate::version_note::Changes>,
     committed_at_unix: i64,
     is_current: bool,
 }
@@ -976,6 +980,7 @@ fn skill_history(context: &LocalContext, skill_id: &str) -> CliCommandOutput {
         } else {
             mappings.iter().map(Some).collect()
         };
+        let parsed_note = crate::version_note::parse(&message);
         for mapped in mappings {
             let receipt = mapped.and_then(|m| m.receipt.as_ref()).filter(|_| scoped);
             let is_current = current_hash.as_deref() == Some(&oid.to_string())
@@ -1003,6 +1008,8 @@ fn skill_history(context: &LocalContext, skill_id: &str) -> CliCommandOutput {
                 hash: oid.to_string(),
                 summary: summary.clone(),
                 message: message.clone(),
+                title: parsed_note.as_ref().map(|(title, _)| title.clone()),
+                changes: parsed_note.as_ref().map(|(_, changes)| changes.clone()),
                 committed_at_unix: commit.time().seconds(),
                 is_current,
             });
@@ -2454,6 +2461,27 @@ mod tests {
         assert!(listed["versionReceiptId"].is_null());
         assert!(listed["versionProblem"].is_null());
         assert_eq!(snapshot(&home.path), before);
+    }
+
+    #[test]
+    fn history_json_exposes_structured_note() {
+        let home = TestHome::new("structured-history", true);
+        let skill = create_skill(&home.path, "sample");
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/version-notes.json")).unwrap();
+        commit_all(&skill, fixtures[0]["message"].as_str().unwrap());
+        let history = json_output(
+            &["skill", "history", "--skill-id", "sample", "--json"],
+            &empty_context(&home.path),
+        );
+        assert_eq!(
+            history["data"]["versions"][0]["title"],
+            fixtures[0]["title"]
+        );
+        assert_eq!(
+            history["data"]["versions"][0]["changes"],
+            fixtures[0]["changes"]
+        );
     }
 
     #[test]

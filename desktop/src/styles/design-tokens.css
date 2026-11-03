@@ -45,6 +45,8 @@
   --color-warning-line: rgba(180,83,9,.30);
   --color-danger-tint: rgba(196,43,28,.08);
   --color-danger-line: rgba(196,43,28,.30);
+  --color-tooltip: #14213d;
+  --color-on-tooltip: #ffffff;
 
   /* Type */
   --font-sans: Inter, "SF Pro Display", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
@@ -95,6 +97,19 @@
   --space-6: 32px;
   --space-7: 48px;
   --space-8: 64px;
+  --stroke-hairline: 1px;
+  --stroke-control: 1.5px;
+  --stroke-focus: 2px;
+  --stroke-flow: 2.5px;
+  --focus-ring-width: 3px;
+  --key-canvas-min-height: 480px;
+  --key-canvas-height: 62vh;
+  --key-value-width: 280px;
+  --key-variable-width: 240px;
+  --key-variable-min-height: 80px;
+  --key-value-height: 36px;
+  --key-skill-chip-width: 210px;
+  --letter-spacing-secret: .12em;
 
   /* Radius */
   --radius-sm: 10px;
@@ -109,6 +124,13 @@
   --shadow-sheet: 0 40px 90px -24px rgba(22,25,45,.3), 0 6px 18px rgba(22,25,45,.07);
 
   /* Motion */
+  --motion-key-reposition: 240ms;
+  --motion-key-fade: 180ms;
+  --ease-key-reposition: cubic-bezier(.23, 1, .32, 1);
+  --motion-key-flow: 1100ms;
+  --key-edge-dash: 8 6;
+  --key-edge-offset: -28;
+  --key-control-idle-opacity: .35;
   --motion-fast: 140ms;
   --motion-base: 200ms;
   --ease-standard: cubic-bezier(.32, .72, .24, 1);

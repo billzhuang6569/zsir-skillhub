@@ -149,7 +149,9 @@ fn body(
     if let Some(url) = &p.source_url {
         profile["sourceUrl"] = json!(url);
     }
-    let mut value = json!({"clientOperationId":input.client_operation_id,"sourceOrigin":origin,"sourceSkillId":input.source_skill_id,"name":name,"version":version,"skillMd":skill_md,"packageBase64":STANDARD.encode(bytes),"packageSha256":format!("{:x}",Sha256::digest(bytes)),"profile":profile,"compatibleAgents":p.compatible_agents,"envDependencies":p.env_dependencies});
+    let declaration = crate::env_declaration::parse(&skill_md);
+    declaration.require_valid()?;
+    let mut value = json!({"clientOperationId":input.client_operation_id,"sourceOrigin":origin,"sourceSkillId":input.source_skill_id,"name":name,"version":version,"skillMd":skill_md,"packageBase64":STANDARD.encode(bytes),"packageSha256":format!("{:x}",Sha256::digest(bytes)),"profile":profile,"compatibleAgents":p.compatible_agents,"envDependencies":declaration.entries});
     if let Some(note) = &input.note {
         value["note"] = json!(note);
     }
@@ -338,7 +340,7 @@ mod tests {
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         zip.start_file("SKILL.md", zip::write::SimpleFileOptions::default())
             .unwrap();
-        zip.write_all(b"---\nname: example\n---\nExample").unwrap();
+        zip.write_all(b"---\nname: example\nmetadata:\n  skillhub:\n    env:\n      - key: FAL_KEY\n---\nExample").unwrap();
         let bytes = zip.finish().unwrap().into_inner();
         let input = PublishInput {
             space: SpaceHandle {
@@ -349,6 +351,11 @@ mod tests {
             client_operation_id: uuid::Uuid::new_v4().to_string(),
             profile: SyncProfile {
                 display_name: "Example".into(),
+                env_dependencies: vec![crate::library_sync::profile::SyncEnvDependency {
+                    key: "SCAN_KEY".into(),
+                    required: true,
+                    description: None,
+                }],
                 ..Default::default()
             },
             note: Some("review".into()),
@@ -378,7 +385,10 @@ mod tests {
         assert_eq!(value["profile"]["displayName"], "Example");
         assert_eq!(value["note"], "review");
         assert!(value["compatibleAgents"].is_array());
-        assert!(value["envDependencies"].is_array());
+        assert_eq!(
+            value["envDependencies"],
+            json!([{"key":"FAL_KEY","required":true}])
+        );
         for bad in [
             "https://user:password@example.com",
             "https://example.com?q=1",

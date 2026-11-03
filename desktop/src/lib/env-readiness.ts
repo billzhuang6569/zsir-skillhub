@@ -6,6 +6,10 @@ import type { LocalSkill } from '../store/index.js'
  * the refresh to one Skill; without it every cached result is read again.
  */
 export const ENV_READINESS_CHANGED_EVENT = 'skillhub:env-readiness-changed'
+export const UNIFIED_KEY_CONTEXT_CHANGED_EVENT = 'skillhub:key-context-changed'
+export function refreshUnifiedKeyContext(): void {
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(UNIFIED_KEY_CONTEXT_CHANGED_EVENT))
+}
 
 export type EnvReadinessChange = { skillId?: string; serverId?: string }
 

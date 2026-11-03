@@ -13,7 +13,8 @@ import { useStore } from '../store/index.js'
  * clashes (a name that is another key's main name or alias) come back from
  * the native side and are shown inline.
  */
-export default function KeyAliasEditor({ keyName, aliases, onClose, onSaved }: {
+export default function KeyAliasEditor({ keyName, variant = null, aliases, onClose, onSaved }: {
+  variant?: string | null
   keyName: string
   aliases: readonly string[]
   onClose: () => void
@@ -42,8 +43,8 @@ export default function KeyAliasEditor({ keyName, aliases, onClose, onSaved }: {
     setSaving(true)
     setError(null)
     try {
-      await setVaultKeyAliases(keyName, names, accountUserId)
-      toast(names.length > 0 ? `${keyName} 的变量名已更新` : `${keyName} 不再关联其他变量名`)
+      await setVaultKeyAliases(keyName, names, accountUserId, variant)
+      toast(`${keyName} 的新变量名已存为独立钥匙，以后各自更新`)
       onSaved()
       onClose()
     } catch (reason: unknown) {

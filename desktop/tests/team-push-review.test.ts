@@ -50,6 +50,8 @@ test('team push review uses the per-file Rust command and shares the existing pu
   const registered = readFileSync(new URL('../src-tauri/src/lib.rs', import.meta.url), 'utf8')
   const bridge = readFileSync(new URL('../src/lib/tauri.ts', import.meta.url), 'utf8')
   const component = readFileSync(new URL('../src/components/TeamSkillPushButton.tsx', import.meta.url), 'utf8')
+  assert.match(component, /envDependencies: \(await inspectSkillMarkdown\(skillMd\)\)\.envDeclaration\.entries/)
+  assert.doesNotMatch(component, /envDependencies: skill\.envDeps/)
   assert.match(rust, /pub async fn get_skill_package_file_diffs[\s\S]*?collect_package_file_diffs/)
   assert.match(rust, /old_line: line\.old_lineno\(\)/)
   assert.match(rust, /new_line: line\.new_lineno\(\)/)

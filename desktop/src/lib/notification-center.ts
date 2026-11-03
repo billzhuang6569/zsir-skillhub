@@ -37,6 +37,7 @@ export const NOTIFICATION_TITLES: Record<string, string> = {
   marketplace_withdrawn: 'Skill 已被商店下架',
   comment_mention: '有人在讨论中 @ 你',
   team_key_scope_added: '团队钥匙有新的使用者',
+  key_access_changed: '钥匙共享权限已变化',
 }
 
 export function payloadText(payload: Record<string, unknown>, key: string): string | null {
@@ -141,11 +142,16 @@ function runClock(at: number, now: number): string {
   return `${time.getMonth() + 1}月${time.getDate()}日 ${clock}`
 }
 
-const KEY_REASONS: ReadonlySet<LastRunRecord['reasonCode']> = new Set(['missing_key', 'needs_choice', 'needs_consent'])
+const KEY_REASONS: ReadonlySet<LastRunRecord['reasonCode']> = new Set(['missing_key', 'needs_choice', 'needs_consent', 'needs_online', 'syncing'])
 
 /** Key failures open the Skill on 钥匙 (「去填写」); the rest open 概览. */
 export function runFailureAction(record: Pick<LastRunRecord, 'reasonCode'>): 'fill-keys' | 'view-skill' {
   return KEY_REASONS.has(record.reasonCode) ? 'fill-keys' : 'view-skill'
+}
+export function runFailureActionLabel(record: Pick<LastRunRecord, 'reasonCode'>): string {
+  if (record.reasonCode === 'needs_online') return '登录并重试'
+  if (record.reasonCode === 'syncing') return '查看钥匙状态'
+  return runFailureAction(record) === 'fill-keys' ? '去填写' : '查看详情'
 }
 
 export function runFailureEntry(record: LastRunRecord, skillName: string, now: number = Date.now(), vaultKeys: readonly VaultKey[] = []): NotificationEntry {
@@ -159,6 +165,8 @@ export function runFailureEntry(record: LastRunRecord, skillName: string, now: n
     case 'missing_key': description = keys ? ['缺少钥匙 ', { code: keys }, `。${stopped}`] : [fallback]; break
     case 'needs_choice': description = keys ? ['需要选择用哪把钥匙 ', { code: keys }, `。${stopped}`] : [fallback]; break
     case 'needs_consent': description = keys ? ['等待你授权钥匙 ', { code: keys }, `。${stopped}`] : [fallback]; break
+    case 'needs_online': description = [`需要登录并联网确认钥匙权限。${stopped}`]; break
+    case 'syncing': description = [`钥匙状态尚未同步完成，请查看钥匙状态后重试。${stopped}`]; break
     case 'exit_code': description = [record.exitCode === null ? fallback : `程序退出码 ${record.exitCode}。${stopped}`]; break
     case 'spawn_failed': description = [`程序没有启动。${stopped}`]; break
     default: description = [fallback]
@@ -209,6 +217,7 @@ export function notificationCategory(type: string): NotificationCategory {
 }
 
 function notificationIcon(type: string): { icon: NotificationIcon; tone: NotificationTone } {
+  if (type === 'key_access_changed') return { icon: 'key-round', tone: 'warning' }
   if (type === 'join_request' || type === 'join_approved' || type === 'join_rejected') return { icon: 'user-plus', tone: 'brand' }
   if (type === 'team_key_scope_added') return { icon: 'key-round', tone: 'success' }
   if (type === 'comment_mention') return { icon: 'msg', tone: 'muted' }
@@ -224,6 +233,12 @@ export function serverEntry(notification: ServerNotification, currentUserId: str
   const skillName = payloadText(payload, 'skillName')
   let title: RichSegment[] = [NOTIFICATION_TITLES[type] ?? '系统通知']
   let description: RichSegment[] = [notificationDescription(payload)]
+  if (type === 'key_access_changed') {
+    const owner = payloadText(payload, 'reason') === 'OWNER_TEAM_SHARE_REMOVED'
+    const reason = payloadText(payload, 'reason')
+    title = [owner ? '你创建的钥匙已停止向原团队共享' : reason === 'KEY_DELETED' ? '原钥匙已删除，请重新选择' : reason === 'TEAM_MEMBER_LEFT' || reason === 'TEAM_DISSOLVED' ? '原钥匙已失去团队共享，需要重新选择' : '原钥匙的共享已取消，请重新选择']
+    description = [{ code: payloadText(payload, 'envName') ?? '钥匙' }, payloadText(payload, 'note') ? ` · ${payloadText(payload, 'note')}` : '', owner ? '。钥匙仍归你所有；如团队仍需使用，请让留在团队的同事先创建并共享替代钥匙。' : '。仅失去最后有效路径时需要重新选择；当前可用性以最新检查为准。离线通知可能延后。']
+  }
   if (type === 'join_request') {
     const applicant = payloadText(payload, 'applicantName') ?? '有人'
     const applicantId = payloadText(payload, 'applicantId')
@@ -263,6 +278,35 @@ export type NotificationSources = {
   now?: number
   /** Personal vault rows, to label variant identities in consent requests (#306). */
   vaultKeys?: readonly VaultKey[]
+  /** Read local items; `null` while the account is not resolved, when local items count as read (no flash of unread). */
+  localRead?: ReadonlySet<string> | null
+}
+
+/** Local notification identity includes the occurrence, not just the Skill. */
+export function localNotificationKey(entry: NotificationEntry): string {
+  if (entry.type === 'key_access_changed') return JSON.stringify(['key-access', entry.notification?.id])
+  return JSON.stringify([entry.origin, entry.origin === 'run-failure' ? entry.runFailure?.skillId : entry.consent?.skillId, entry.at])
+}
+export function tracksLocalRead(entry: NotificationEntry): boolean { return entry.origin !== 'server' || entry.type === 'key_access_changed' }
+
+function localReadStorageKey(spaceId: string, userId: string): string {
+  return `skillhub.notification-read.v1:${JSON.stringify([spaceId, userId])}`
+}
+
+export function readLocalNotificationReads(spaceId: string, userId: string): Set<string> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(localReadStorageKey(spaceId, userId)) ?? '[]')
+    return new Set(Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string').slice(-500) : [])
+  } catch { return new Set() }
+}
+
+export function markLocalNotificationsRead(spaceId: string, userId: string, entries: readonly NotificationEntry[]): boolean {
+  const reads = readLocalNotificationReads(spaceId, userId)
+  for (const entry of entries) if (tracksLocalRead(entry)) reads.add(localNotificationKey(entry))
+  try {
+    localStorage.setItem(localReadStorageKey(spaceId, userId), JSON.stringify([...reads].slice(-500)))
+    return true
+  } catch { return false }
 }
 
 /** Every entry the popover can show, newest first; server items limited to 30 days. */
@@ -271,8 +315,14 @@ export function buildNotificationEntries(sources: NotificationSources): Notifica
   const local = [
     ...sources.runFailures.filter((record) => record.outcome === 'failed').map((record) => runFailureEntry(record, sources.skillName(record.skillId), now, sources.vaultKeys ?? [])),
     ...sources.consentRequests.map((request) => consentEntry(request, sources.vaultKeys ?? [])),
-  ]
-  const server = recentNotifications(sources.notifications, now).map((item) => serverEntry(item, sources.currentUserId ?? null))
+  ].map((entry) => {
+    const unread = sources.localRead !== null && !sources.localRead?.has(localNotificationKey(entry))
+    return { ...entry, unread, actionable: entry.origin === 'run-failure' && entry.runFailure && runFailureAction(entry.runFailure) === 'view-skill' ? unread : entry.actionable }
+  })
+  const server = recentNotifications(sources.notifications, now).map((item) => {
+    const entry = serverEntry(item, sources.currentUserId ?? null)
+    return entry.type === 'key_access_changed' ? { ...entry, unread: sources.localRead !== null && !sources.localRead?.has(localNotificationKey(entry)) } : entry
+  })
   return [...local, ...server].sort((left, right) => right.at - left.at)
 }
 
@@ -291,7 +341,7 @@ export function notificationTabCount(entries: readonly NotificationEntry[], filt
   return count > 0 ? count : undefined
 }
 
-/** Unread server items plus every local item (they disappear once handled). */
+/** Unread server and local items. */
 export function unreadNotificationCount(entries: readonly NotificationEntry[]): number {
   return entries.filter((entry) => entry.unread).length
 }

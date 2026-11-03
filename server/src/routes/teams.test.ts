@@ -37,6 +37,8 @@ const mockMutationLocks = vi.hoisted(() => ({
 
 vi.mock('../db.js', () => ({ db: mockDb }))
 vi.mock('../lib/credential-lifecycle.js', () => mockCredentialLifecycle)
+const mockUnifiedKeys = vi.hoisted(() => ({ revokeUnifiedTeamAccess: vi.fn(), deliverKeyNotices: vi.fn() }))
+vi.mock('../lib/unified-keys.js', () => mockUnifiedKeys)
 vi.mock('../lib/mutation-lock.js', () => mockMutationLocks)
 vi.mock('../middleware/auth.js', () => ({
   authMiddleware: async (request: FastifyRequest): Promise<void> => {
@@ -772,6 +774,7 @@ describe('teams routes', () => {
 
     const response = await app.inject({ method: 'POST', url: '/api/teams/team-001/leave' })
 
+    expect(mockUnifiedKeys.revokeUnifiedTeamAccess).toHaveBeenCalledWith(transaction, 'team-001', expect.any(String), 'user-001')
     expect(transaction.notification.createMany).toHaveBeenCalledWith({ data: [{ userId: 'member-003', type: 'skill_unshared', payload: { skillId: 'skill-001', teamId: 'team-001', skillName: 'Demo' } }] })
     expect(transaction.teamMember.findMany).toHaveBeenCalledWith({ where: { teamId: 'team-001', userId: { in: ['member-003', 'former-member'], not: 'user-001' }, team: { dissolvedAt: null } }, select: { userId: true } })
     expect(response.statusCode).toBe(204)
@@ -836,6 +839,7 @@ describe('teams routes', () => {
       url: '/api/teams/team-001/members/member-002',
     })
 
+    expect(mockUnifiedKeys.revokeUnifiedTeamAccess).toHaveBeenCalledWith(transaction, 'team-001', expect.any(String), 'member-002')
     expect(transaction.notification.createMany).toHaveBeenCalledWith({ data: [{ userId: 'member-003', type: 'skill_unshared', payload: { skillId: 'skill-001', teamId: 'team-001', skillName: 'Demo' } }] })
     expect(transaction.teamMember.findMany).toHaveBeenCalledWith({ where: { teamId: 'team-001', userId: { in: ['member-003', 'former-member'], not: 'user-001' }, team: { dissolvedAt: null } }, select: { userId: true } })
     expect(response.statusCode).toBe(204)

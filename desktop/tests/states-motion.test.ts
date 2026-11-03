@@ -83,7 +83,7 @@ test('the shared views render the copy: EmptyState (title + hint + next step), L
     ['src/pages/TeamsPage.tsx', /<SkeletonBlock layout="cards" label=\{LOADING_COPY\.teams\} \/>/],
     ['src/pages/TeamSharedPage.tsx', /<SkeletonBlock layout="rows" label=\{LOADING_COPY\.teamSharedSkills\} \/>/],
     ['src/pages/MarketplacePage.tsx', /<SkeletonBlock layout="rows" count=\{3\} label=\{LOADING_COPY\.storeMine\} \/>/],
-    ['src/pages/KeysPage.tsx', /<SkeletonBlock layout="rows" count=\{3\} label=\{LOADING_COPY\.keys\} \/>/],
+    ['src/pages/KeysPage.tsx', /<SkeletonBlock layout="cards" count=\{3\} label=\{LOADING_COPY\.keys\} \/>/],
     ['src/components/SkillDetailSheet.tsx', /<SkeletonBlock layout="text" label=\{LOADING_COPY\.sheetSource\} \/>/],
     ['src/components/TeamDetailSheet.tsx', /<SkeletonBlock layout="detail" label=\{LOADING_COPY\.teamDetail\} \/>/],
   ] as const) assert.match(read(path), pattern, path)

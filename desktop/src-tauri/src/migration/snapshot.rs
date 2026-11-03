@@ -654,7 +654,7 @@ fn local_record(
         source,
         &r,
         &p.version,
-        SyncProfile::from_sidecar(p, &r.name),
+        SyncProfile::from_sidecar(p, &r.name, &crate::env_declaration::read(&path)?)?,
         &bytes,
     )?);
     Ok(r)
@@ -759,11 +759,24 @@ async fn local_snapshot_inner<T: Transport>(
         Some(&bytes),
         listing.as_ref(),
     ));
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes))
+        .map_err(|_| "MIGRATION_INVALID_PACKAGE")?;
+    let mut skill_md = String::new();
+    let limit = crate::skill_document::RECOMMENDED_SKILL_MD_BYTES;
+    archive
+        .by_name("SKILL.md")
+        .map_err(|_| "MIGRATION_INVALID_PACKAGE")?
+        .take(limit as u64 + 1)
+        .read_to_string(&mut skill_md)
+        .map_err(|_| "MIGRATION_INVALID_PACKAGE")?;
+    if skill_md.len() > limit {
+        return Err("MIGRATION_INVALID_PACKAGE".into());
+    }
     let mut item = make_item(
         source,
         &r,
         version,
-        SyncProfile::from_sidecar(p, &r.name),
+        SyncProfile::from_sidecar(p, &r.name, &crate::env_declaration::parse(&skill_md))?,
         &bytes,
     )?;
     item.store_copy = Some(StoreCopy {

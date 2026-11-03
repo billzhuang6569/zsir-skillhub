@@ -19,7 +19,8 @@ pub(crate) const MUTATION_USAGE: &str = concat!(
     "  skillhub skill import apply --path <path> [--skill-id <id>] --plan-digest <digest> [--replace-conflicts] [--json]\n",
     "  skillhub skill install preflight --skill-id <id> --agent <key> [--agent <key> ...] [--json]\n",
     "  skillhub skill install apply --skill-id <id> --agent <key> [--agent <key> ...] --plan-digest <digest> [--replace-conflicts] [--json]\n",
-    "  skillhub skill snapshot --skill-id <id> --message <text> [--version <0.1.1>] [--json]"
+    "  skillhub skill snapshot --skill-id <id> (--message <text> | --title <标题> [--feature <内容>] [--improve <内容>] [--fix <内容>]) [--version <0.1.1>] [--json]\n",
+    "结构化说明标题 1–10 字，至少一项改进，每项最多 40 字、总共最多 8 项；参数校验失败可修正后重跑。示例：--title '搜索优化' --improve '搜索更方便'"
 );
 
 #[derive(Debug, PartialEq, Eq)]
@@ -79,6 +80,16 @@ pub(crate) async fn execute_mutation_cli(args: &[String]) -> Option<CliCommandOu
     }
     let parsed = match parse_command(args) {
         Ok(parsed) => parsed,
+        Err(command) if command == crate::version_note::ERROR => {
+            return Some(CliCommandOutput::failure(
+                SNAPSHOT_COMMAND,
+                local_account(),
+                CliErrorCode::ValidationFailed,
+                crate::version_note::ERROR,
+                EXIT_USAGE,
+                vec!["修正参数后可重跑 snapshot".into()],
+            ))
+        }
         Err(command) => return Some(usage_failure(command)),
     };
     Some(match parsed {
@@ -101,11 +112,30 @@ pub(crate) async fn execute_mutation_cli(args: &[String]) -> Option<CliCommandOu
         )
         .await
         {
-            Ok(skill) => CliCommandOutput::success(
+            Ok(imported) => {
+                let skill = imported.skill;
+                let profile = crate::commands::library_read_profile_readonly(std::path::Path::new(
+                    &skill.local_path,
+                ))
+                .ok();
+                let (ownership, cloud_upload, guidance) = import_guidance(
+                    profile
+                        .as_ref()
+                        .and_then(|p| p.scope.as_ref())
+                        .map(|s| s.space_id.as_str()),
+                    profile
+                        .as_ref()
+                        .is_some_and(|p| p.added_by_account_id.is_some()),
+                    profile.is_some(),
+                );
+                CliCommandOutput::success(
                 IMPORT_APPLY_COMMAND,
                 local_account(),
                 json!({
                     "applied": true,
+                    "ownership": ownership,
+                    "cloudUpload": cloud_upload,
+                    "syncCheckRequired": (ownership != "unknown").then_some(false),
                     "skill": {
                         "id": skill.id,
                         "name": skill.name,
@@ -116,9 +146,13 @@ pub(crate) async fn execute_mutation_cli(args: &[String]) -> Option<CliCommandOu
                     },
                     "conflictsReplaced": replace_conflicts,
                 }),
-                Vec::new(),
-                vec!["使用 skillhub skill show --skill-id <id> --json 复核导入结果".into()],
-            ),
+                imported.import_warnings,
+                vec![
+                    guidance.into(),
+                    "可选：使用 skillhub skill show --skill-id <id> --json 查看导入结果；不是完成任务的必需步骤".into(),
+                ],
+            )
+            }
             Err(error) => safe_command_failure(IMPORT_APPLY_COMMAND, &error),
         },
         MutationCommand::InstallPreflight { skill_id, agents } => {
@@ -162,8 +196,12 @@ pub(crate) async fn execute_mutation_cli(args: &[String]) -> Option<CliCommandOu
             let result = tauri::async_runtime::spawn_blocking({
                 let skill_id = skill_id.clone();
                 move || {
-                    crate::commands::create_skill_snapshot_with_version(
-                        skill_id, message, version, None,
+                    crate::commands::create_skill_snapshot_by(
+                        skill_id,
+                        message,
+                        version,
+                        None,
+                        "SkillHub Agent",
                     )
                 }
             })
@@ -192,6 +230,30 @@ pub(crate) async fn execute_mutation_cli(args: &[String]) -> Option<CliCommandOu
             }
         }
     })
+}
+
+fn import_guidance(
+    space_id: Option<&str>,
+    has_account: bool,
+    readable: bool,
+) -> (&'static str, &'static str, &'static str) {
+    if !readable {
+        (
+            "unknown",
+            "unknown",
+            "导入已完成，但无法确认归属；请在 APP 中查看",
+        )
+    } else if space_id == Some("local") {
+        ("local", "notApplicable", "已加入仅本机空间，不会自动上传")
+    } else if has_account {
+        (
+            "account",
+            "automatic",
+            "已加入当前账号库；SkillHub APP 会自动上传，未运行时将在下次启动后上传",
+        )
+    } else {
+        ("guest", "notApplicable", "已导入游客空间，不会自动上传")
+    }
 }
 
 fn parse_command(args: &[String]) -> Result<MutationCommand, &'static str> {
@@ -331,6 +393,8 @@ fn parse_install(args: &[String]) -> Result<MutationCommand, &'static str> {
 fn parse_snapshot(args: &[String]) -> Result<MutationCommand, &'static str> {
     let mut skill_id = None;
     let mut message = None;
+    let mut note = crate::version_note::VersionNote::default();
+    let mut structured = false;
     let mut version = None;
     let mut json_seen = false;
     let mut index = 2;
@@ -353,6 +417,14 @@ fn parse_snapshot(args: &[String]) -> Result<MutationCommand, &'static str> {
                 message = Some(parse_snapshot_message(value).ok_or(SNAPSHOT_COMMAND)?);
                 index += 2;
             }
+            "--title" | "--feature" | "--improve" | "--fix" => {
+                let value = args.get(index + 1).ok_or(crate::version_note::ERROR)?;
+                if value.starts_with("--") || !note.push(&args[index], value) {
+                    return Err(crate::version_note::ERROR);
+                }
+                structured = true;
+                index += 2;
+            }
             "--version" if version.is_none() => {
                 let value = args.get(index + 1).ok_or(SNAPSHOT_COMMAND)?;
                 if crate::version_policy::ordinal(value).is_none() {
@@ -363,6 +435,12 @@ fn parse_snapshot(args: &[String]) -> Result<MutationCommand, &'static str> {
             }
             _ => return Err(SNAPSHOT_COMMAND),
         }
+    }
+    if structured {
+        if message.is_some() {
+            return Err(crate::version_note::ERROR);
+        }
+        message = Some(note.format()?);
     }
     match (skill_id, message) {
         (Some(skill_id), Some(message)) => Ok(MutationCommand::Snapshot {
@@ -416,7 +494,7 @@ fn parse_plan_digest(value: &str) -> Option<String> {
 
 fn parse_snapshot_message(value: &str) -> Option<String> {
     let value = value.trim();
-    if value.is_empty() || value.len() > 500 || value.contains('\0') {
+    if !crate::version_note::valid_message(value) {
         None
     } else {
         Some(value.to_string())
@@ -622,9 +700,9 @@ fn verification_actions(command: &'static str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        execute_mutation_cli, parse_command, preflight_success, safe_command_failure,
-        ImportSkillPreflight, MutationCommand, IMPORT_APPLY_COMMAND, INSTALL_APPLY_COMMAND,
-        INSTALL_PREFLIGHT_COMMAND,
+        execute_mutation_cli, import_guidance, parse_command, preflight_success,
+        safe_command_failure, ImportSkillPreflight, MutationCommand, IMPORT_APPLY_COMMAND,
+        INSTALL_APPLY_COMMAND, INSTALL_PREFLIGHT_COMMAND,
     };
     use crate::ImportSkillSource;
 
@@ -634,6 +712,25 @@ mod tests {
 
     fn digest() -> &'static str {
         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+
+    #[test]
+    fn import_guidance_distinguishes_account_local_and_guest() {
+        for space in ["official", "selfhost-example"] {
+            let (ownership, upload, guidance) = import_guidance(Some(space), true, true);
+            assert_eq!((ownership, upload), ("account", "automatic"));
+            assert!(guidance.contains("下次启动后上传"));
+        }
+        for (space, account, expected) in [
+            (Some("local"), false, "local"),
+            (Some("official"), false, "guest"),
+            (None, false, "guest"),
+        ] {
+            let (ownership, upload, guidance) = import_guidance(space, account, true);
+            assert_eq!((ownership, upload), (expected, "notApplicable"));
+            assert!(guidance.contains("不会自动上传"));
+        }
+        assert_eq!(import_guidance(None, false, false).0, "unknown");
     }
 
     #[test]
@@ -764,6 +861,67 @@ mod tests {
             "--json".into(),
         ])
         .is_err());
+    }
+
+    #[test]
+    fn snapshot_accepts_structured_notes_and_rejects_incomplete_ones() {
+        let args = strings(&[
+            "skill",
+            "snapshot",
+            "--skill-id",
+            "example",
+            "--title",
+            "搜索",
+            "--feature",
+            "支持搜索",
+            "--fix",
+            "修复错误",
+        ]);
+        assert!(
+            matches!(parse_command(&args), Ok(MutationCommand::Snapshot { message, .. }) if message == "搜索\n新功能：支持搜索\n修复：修复错误")
+        );
+        assert!(parse_command(&strings(&[
+            "skill",
+            "snapshot",
+            "--skill-id",
+            "example",
+            "--title",
+            "搜索"
+        ]))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn structured_note_errors_are_stable_and_long_chinese_notes_are_accepted() {
+        let mut args = strings(&[
+            "skill",
+            "snapshot",
+            "--skill-id",
+            "example",
+            "--title",
+            "标题",
+        ]);
+        for _ in 0..8 {
+            args.extend(["--feature".into(), "改".repeat(40)]);
+        }
+        assert!(
+            matches!(parse_command(&args), Ok(MutationCommand::Snapshot { message, .. }) if message.len() > 500)
+        );
+        args.extend(["--fix".into(), "错误".into()]);
+        let output = execute_mutation_cli(&args).await.unwrap();
+        let json: serde_json::Value = serde_json::from_str(output.json()).unwrap();
+        assert_eq!(json["error"]["code"], "VALIDATION_FAILED");
+        assert_eq!(json["error"]["message"], crate::version_note::ERROR);
+        assert_eq!(
+            parse_command(&strings(&[
+                "skill",
+                "snapshot",
+                "--skill-id",
+                "example",
+                "--title"
+            ])),
+            Err(crate::version_note::ERROR)
+        );
     }
 
     #[test]

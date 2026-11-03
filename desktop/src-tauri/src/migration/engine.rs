@@ -595,6 +595,12 @@ pub(super) async fn run(
             return Err("MIGRATION_LIBRARY_SYNC_REQUIRED".into());
         }
         api.check()?;
+        crate::unified_keys::prepare_inactive_migration_at(
+            home,
+            &api.target,
+            m.source_deployment.clone(),
+            &m.source.user_id,
+        )?;
         crate::key_vault::with_current_identity_at(
             home,
             &home.join("envs"),

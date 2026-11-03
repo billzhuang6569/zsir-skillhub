@@ -14,6 +14,35 @@ const DEK_BYTES = 32
 export const CREDENTIAL_AAD_VERSION = 2
 export const LEGACY_BINDING_AAD_VERSION = 1
 export const INSTANCE_SECRET_AAD_VERSION = 1
+export const KEY_AAD_VERSION = 3
+
+export type KeyScope = { keyId: string; ownerId: string; envName: string; revision: number }
+
+function keyAad(scope: KeyScope): AadContext {
+  const context = { v: 'key.v1', keyId: scope.keyId, ownerId: scope.ownerId, envName: scope.envName, revision: scope.revision }
+  return {
+    aadVersion: KEY_AAD_VERSION,
+    value: () => Buffer.from(JSON.stringify(context)),
+    wrap: (kekVersion) => Buffer.from(JSON.stringify({ ...context, purpose: 'key-dek', kekVersion })),
+  }
+}
+
+export function encryptKeyValue(value: string, scope: KeyScope, kek: Buffer, kekVersion: number): EncryptedCredentialPayload {
+  return encryptWithAad(value, keyAad(scope), kek, kekVersion)
+}
+
+export function decryptKeyValue(payload: EncryptedCredentialPayload, scope: KeyScope, keyring: CredentialKekKeyring): string {
+  const plaintext = decryptWithAad(payload, keyAad(scope), keyring)
+  try { return plaintext.toString('utf8') } finally { plaintext.fill(0) }
+}
+
+export function verifyKeyValue(payload: EncryptedCredentialPayload, scope: KeyScope, keyring: CredentialKekKeyring): void {
+  decryptWithAad(payload, keyAad(scope), keyring).fill(0)
+}
+
+export function verifyCredentialValue(payload: EncryptedCredentialPayload, scope: CredentialScope, keyring: CredentialKekKeyring): void {
+  decryptWithAad(payload, teamAad(scope), keyring).fill(0)
+}
 
 export type CredentialScope = {
   credentialId: string

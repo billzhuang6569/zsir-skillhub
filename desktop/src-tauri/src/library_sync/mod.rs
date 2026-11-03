@@ -1286,6 +1286,9 @@ pub(crate) async fn execute_sync_cli(args: &[String]) -> Option<CliCommandOutput
                 Ok(session) => session,
                 Err(output) => return Some(output),
             };
+            let key_warning = crate::unified_keys::sync_at(&crate::skillhub_dir(), &session)
+                .await
+                .err();
             match run_sync_for_session(session, retry, None).await {
                 Ok(report) => CliCommandOutput::success(
                     "sync",
@@ -1295,6 +1298,7 @@ pub(crate) async fn execute_sync_cli(args: &[String]) -> Option<CliCommandOutput
                         .problems
                         .iter()
                         .map(|problem| problem.message.clone())
+                        .chain(key_warning.map(|error| format!("钥匙同步未完成：{error}")))
                         .collect(),
                     if report.kept_local > 0 {
                         vec![format!(

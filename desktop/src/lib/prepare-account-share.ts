@@ -1,6 +1,6 @@
 import type { LocalSkill } from '../store/index.js'
 import { ApiError, apiCreateSkillVersion, apiGetSkillVersions, type ApiSkillVersion } from './api.js'
-import { createSkillPackage, getLocalSkills, libraryAuthorAsset, readSkillMd, recordSkillFormalVersion } from './tauri.js'
+import { createSkillPackage, getLocalSkills, inspectSkillMarkdown, libraryAuthorAsset, readSkillMd, recordSkillFormalVersion } from './tauri.js'
 import { prepareAccountSkillForShare, SharePreparationUnknown, shareVersionReadbackUnknown } from './team-share-flow.js'
 export { SharePreparationUnknown, type ShareVersionReceipt } from './team-share-flow.js'
 
@@ -31,12 +31,14 @@ export async function prepareAccountTeamShare(skill: LocalSkill, userId: string,
         || finalPack.sha256 !== pack.sha256) throw new Error('内容或账号版本回执在打包期间发生变化，请重新确认')
       const gitHash = fresh.versions.find(item => item.isCurrent)?.gitHash
       const changelog = '共享已保存的本机版本'
+      const envDependencies = (await inspectSkillMarkdown(skillMd)).envDeclaration.entries
+      check()
       let formal: ApiSkillVersion
       try {
         formal = await apiCreateSkillVersion(serverId, { version, changelog, gitHash, skillMd,
           packageBase64: pack.base64, packageSha256: pack.sha256,
           libraryVersionReceiptId: fresh.versionReceiptId,
-          envDependencies: fresh.envDeps.map(({ key, description, required }) => ({ key, description, required })),
+          envDependencies,
         })
       } catch (error: unknown) {
         // An explicit refusal is safe to retry after its cause is corrected.

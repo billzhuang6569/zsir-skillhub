@@ -146,8 +146,13 @@ impl SyncProfile {
         }
     }
 
-    pub(crate) fn from_sidecar(profile: &SkillHubProfile, fallback_name: &str) -> Self {
-        Self {
+    pub(crate) fn from_sidecar(
+        profile: &SkillHubProfile,
+        fallback_name: &str,
+        declaration: &crate::env_declaration::EnvDeclarationSnapshot,
+    ) -> Result<Self, String> {
+        declaration.require_valid()?;
+        Ok(Self {
             display_name: profile
                 .display_name
                 .clone()
@@ -159,8 +164,8 @@ impl SyncProfile {
             labels: profile.labels.clone(),
             trigger_scenarios: profile.trigger_scenarios.clone(),
             compatible_agents: profile.compatible_agents.clone(),
-            env_dependencies: profile
-                .env_dependencies
+            env_dependencies: declaration
+                .entries
                 .iter()
                 .map(|dependency| SyncEnvDependency {
                     key: dependency.key.clone(),
@@ -169,7 +174,7 @@ impl SyncProfile {
                 })
                 .collect(),
         }
-        .normalized()
+        .normalized())
     }
 
     /// Writes the synced fields into a sidecar, keeping each local-only env
@@ -426,6 +431,41 @@ mod tests {
     }
 
     #[test]
+    fn synced_dependencies_use_actual_declarations_and_reject_unreadable_or_invalid_content() {
+        let root = std::env::temp_dir().join(format!("sync-declaration-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let sidecar: SkillHubProfile = serde_json::from_value(serde_json::json!({
+            "envDependencies": [
+                { "key": "STALE_KEY", "origin": "declared" },
+                { "key": "PENDING_KEY", "origin": "runtime_request", "pending": true },
+                { "key": "MANUAL_KEY", "origin": "manual" }
+            ]
+        }))
+        .unwrap();
+        for (content, expected) in [
+            ("# Undeclared", vec![]),
+            ("---\nmetadata:\n  skillhub:\n    env: []\n---\n", vec![]),
+            ("---\nmetadata:\n  skillhub:\n    env:\n      - key: ACTUAL_KEY\n        required: false\n---\n", vec!["ACTUAL_KEY"]),
+        ] {
+            std::fs::write(root.join("SKILL.md"), content).unwrap();
+            let declaration = crate::env_declaration::read(&root).unwrap();
+            let synced = SyncProfile::from_sidecar(&sidecar, "demo", &declaration).unwrap();
+            assert_eq!(synced.env_dependencies.iter().map(|entry| entry.key.as_str()).collect::<Vec<_>>(), expected);
+            assert!(synced.env_dependencies.iter().all(|entry| !entry.required));
+        }
+        std::fs::write(
+            root.join("SKILL.md"),
+            "---\nmetadata: {skillhub: broken}\n---\n",
+        )
+        .unwrap();
+        let invalid = crate::env_declaration::read(&root).unwrap();
+        assert!(SyncProfile::from_sidecar(&sidecar, "demo", &invalid).is_err());
+        std::fs::remove_file(root.join("SKILL.md")).unwrap();
+        assert!(crate::env_declaration::read(&root).is_err());
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
     fn applying_keeps_local_env_sharing_settings() {
         let mut sidecar = SkillHubProfile {
             env_dependencies: vec![EnvDepRaw {
@@ -441,7 +481,10 @@ mod tests {
             }],
             ..SkillHubProfile::default()
         };
-        let mut synced = SyncProfile::from_sidecar(&sidecar, "demo");
+        let declaration = crate::env_declaration::parse(
+            "---\nmetadata:\n  skillhub:\n    env:\n      - key: API_KEY\n---\n",
+        );
+        let mut synced = SyncProfile::from_sidecar(&sidecar, "demo", &declaration).unwrap();
         synced.env_dependencies[0].description = Some("token".into());
         synced.apply_to_sidecar(&mut sidecar, true);
         assert_eq!(sidecar.env_dependencies[0].share_policy, "team");

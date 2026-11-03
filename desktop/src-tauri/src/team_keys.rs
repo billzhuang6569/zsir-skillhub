@@ -109,11 +109,6 @@ struct TeamKeyValueBody<'a> {
     value: &'a str,
 }
 
-#[derive(Serialize)]
-struct TeamKeyAliasesBody<'a> {
-    aliases: &'a [String],
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TeamKeyAliases {
@@ -122,18 +117,23 @@ pub struct TeamKeyAliases {
     pub aliases: Vec<String>,
 }
 
+#[cfg(test)]
+#[derive(Serialize)]
+struct TeamKeyAliasesBody<'a> {
+    aliases: &'a [String],
+}
+
 /// Why setting a team key's aliases failed: `Conflict` is the Server's 409
 /// (a name already belongs to another key of the team).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum TeamAliasError {
-    Conflict(String),
     Other(String),
 }
 
 impl TeamAliasError {
     fn message(self) -> String {
         match self {
-            Self::Conflict(message) | Self::Other(message) => message,
+            Self::Other(message) => message,
         }
     }
 }
@@ -253,16 +253,7 @@ pub(crate) async fn put_team_key_value(
     key: &str,
     value: &str,
 ) -> Result<TeamKeyWrite, String> {
-    let api = RuntimeApi::for_session(&session.session).await?;
-    let url = api.url(&team_key_path(team_id, Some(key), &[])?)?;
-    send(
-        &api,
-        Method::PUT,
-        url,
-        &session.token,
-        Some(&TeamKeyValueBody { value }),
-    )
-    .await
+    crate::unified_keys::share_team_value(session, team_id, key, value).await
 }
 
 /// `PUT /api/teams/<team>/credentials/<KEY>/aliases` with `{"aliases": [...]}`.
@@ -272,45 +263,46 @@ pub(crate) async fn put_team_key_aliases(
     key: &str,
     aliases: &[String],
 ) -> Result<TeamKeyAliases, TeamAliasError> {
-    if aliases.iter().any(|alias| !valid_env_key(alias)) {
-        return Err(TeamAliasError::Other(
-            "变量名必须为大写字母、数字和下划线".into(),
-        ));
+    crate::unified_keys::team_capability(session)
+        .await
+        .map_err(TeamAliasError::Other)?;
+    let value = zeroize::Zeroizing::new(
+        crate::unified_keys::team_alias_value_at(
+            &session.data_root,
+            &session.user_id,
+            team_id,
+            key,
+        )
+        .map_err(TeamAliasError::Other)?,
+    );
+    for alias in aliases {
+        put_team_key_value(session, team_id, alias, &value)
+            .await
+            .map_err(TeamAliasError::Other)?;
     }
-    let api = RuntimeApi::for_session(&session.session)
-        .await
-        .map_err(TeamAliasError::Other)?;
-    let url = api
-        .url(&team_key_path(team_id, Some(key), &["aliases"]).map_err(TeamAliasError::Other)?)
-        .map_err(TeamAliasError::Other)?;
-    let response = api
-        .client
-        .request(Method::PUT, url)
-        .bearer_auth(&session.token)
-        .header(reqwest::header::CACHE_CONTROL, "no-store")
-        .json(&TeamKeyAliasesBody { aliases })
-        .send()
-        .await
-        .map_err(|_| {
-            TeamAliasError::Other("无法连接 SkillHub 团队钥匙服务，请检查网络后重试".into())
-        })?;
-    let conflict = response.status() == StatusCode::CONFLICT;
-    parse_team_response(response).await.map_err(|message| {
-        if conflict {
-            TeamAliasError::Conflict(message)
-        } else {
-            TeamAliasError::Other(message)
-        }
+    Ok(TeamKeyAliases {
+        key: key.into(),
+        aliases: aliases.to_vec(),
     })
 }
 
 /// The aliases the account vault lists for `key` (empty when none).
-fn account_vault_aliases_at(root: &std::path::Path, user_id: &str, key: &str) -> Vec<String> {
-    crate::key_vault::read_meta_at(root, user_id)
+#[cfg(test)]
+fn account_vault_aliases_at(
+    root: &std::path::Path,
+    user_id: &str,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    // Migrated names are independent keys; old metadata must never relink their values.
+    if encrypted {
+        return Ok(Vec::new());
+    }
+    Ok(crate::key_vault::read_meta_at(root, user_id)
         .ok()
         .and_then(|mut meta| meta.keys.remove(key))
         .map(|entry| entry.aliases)
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 /// The account vault value for `key`, or an error naming the next step.
@@ -322,6 +314,10 @@ pub(crate) fn account_vault_value_at(
     key: &str,
     variant: Option<&str>,
 ) -> Result<String, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::native_value_at(root, user_id, key, variant);
+    }
     if !valid_env_key(key) || crate::key_vault::is_reserved_variant_name(key) {
         return Err("钥匙名无效".into());
     }
@@ -379,31 +375,17 @@ pub async fn put_team_key(
     let session = authorized_runtime_session(&account_user_id)?;
     crate::spaces::require_handle(&session.session, &space)?;
     validate_user_id(&team_id).map_err(|_| "团队编号无效".to_string())?;
-    let mut value = account_vault_value_at(
+    let value = zeroize::Zeroizing::new(account_vault_value_at(
         &session.data_root,
         &session.user_id,
         &key,
         variant.as_deref(),
-    )?;
-    let result = put_team_key_value(&session, &team_id, &key, &value).await;
-    value.zeroize();
-    let written = result?;
-    // The key's other names come along (#288); the value is already stored.
-    let aliases = account_vault_aliases_at(&session.data_root, &session.user_id, &key);
-    if !aliases.is_empty() {
-        match put_team_key_aliases(&session, &team_id, &key, &aliases).await {
-            Ok(_) => {}
-            Err(TeamAliasError::Conflict(_)) => {
-                return Err(alias_conflict_after_put(&aliases));
-            }
-            Err(TeamAliasError::Other(message)) => {
-                return Err(format!("钥匙已放入团队，但变量名未关联：{message}"));
-            }
-        }
-    }
+    )?);
+    let written = put_team_key_value(&session, &team_id, &key, &value).await?;
     Ok(written)
 }
 
+#[cfg(test)]
 fn alias_conflict_after_put(aliases: &[String]) -> String {
     format!(
         "钥匙已放入团队，但变量名 {} 与团队里另一把钥匙冲突，未关联",
@@ -650,7 +632,9 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("skillhub-team-aliases-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).expect("fixture root");
-        assert!(account_vault_aliases_at(&root, USER, "FAL_KEY").is_empty());
+        assert!(account_vault_aliases_at(&root, USER, "FAL_KEY")
+            .unwrap()
+            .is_empty());
         crate::key_vault::set_vault_key_at(&root, USER, "FAL_KEY", "vault-test-value", None, 1)
             .expect("set vault key");
         crate::key_vault::set_vault_key_aliases_at(
@@ -662,9 +646,16 @@ mod tests {
         )
         .expect("aliases");
         assert_eq!(
-            account_vault_aliases_at(&root, USER, "FAL_KEY"),
+            account_vault_aliases_at(&root, USER, "FAL_KEY").unwrap(),
             vec!["FAL_API_KEY"]
         );
+        let session =
+            serde_json::from_value(serde_json::json!({"version":2,"userId":USER})).unwrap();
+        crate::unified_keys::migrate(&root, &root.join("envs"), &root.join("skills"), &session)
+            .unwrap();
+        assert!(account_vault_aliases_at(&root, USER, "FAL_KEY")
+            .unwrap()
+            .is_empty());
         std::fs::remove_dir_all(root).expect("remove fixture");
     }
 

@@ -7,7 +7,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { PrismaClient } from '@prisma/client'
 import { z } from 'zod'
-import { decodeCredentialKekKeyring, decryptInstanceSecret, destroyCredentialKekKeyring, verifyCredentialDek, type CredentialKekKeyring } from '../lib/credential-crypto.js'
+import { decodeCredentialKekKeyring, decryptInstanceSecret, destroyCredentialKekKeyring, verifyCredentialValue, verifyKeyValue, type CredentialKekKeyring } from '../lib/credential-crypto.js'
 import { createFilesystemObjectStorage } from '../providers/filesystem-object-storage.js'
 import { createStorageRegistry } from '../providers/storage-registry.js'
 
@@ -157,10 +157,14 @@ export function openRecovery(input: Buffer, password: string): z.infer<typeof Re
   } catch { throw new Error(RECOVERY_ERROR) }
 }
 
-type VerifyDb = Pick<PrismaClient, 'instanceIdentity' | 'serverSetting' | 'teamCredentialVersion' | 'mediaAsset' | 'skillCard'>
+type VerifyDb = Pick<PrismaClient, 'instanceIdentity' | 'serverSetting' | 'teamCredentialVersion' | 'mediaAsset' | 'skillCard' | 'key' | 'keyGrant' | 'legacyTeamCredentialMigration' | 'teamCredential' | '$queryRaw'>
 export async function verifyRestore(db: VerifyDb, keyring: CredentialKekKeyring, expected: string, mediaRoot: string, cardsRoot: string,
   registry?: ReturnType<typeof createStorageRegistry>): Promise<Record<string, number>> {
-  const counts = { identity: 0, settings: 0, credentials: 0, media: 0, cards: 0, missing: 0, failed: 0, unavailable: 0 }
+  const counts = { identity: 0, settings: 0, credentials: 0, keys: 0, keyVersions: 0, grants: 0, keyMigrations: 0, media: 0, cards: 0, missing: 0, failed: 0, unavailable: 0 }
+  try {
+    const rows = await db.$queryRaw<Array<{ applied: boolean }>>`SELECT EXISTS(SELECT 1 FROM "_prisma_migrations" WHERE migration_name = '20261031120000_unified_keys' AND finished_at IS NOT NULL AND rolled_back_at IS NULL) AS applied`
+    if (rows.length !== 1 || rows[0].applied !== true) counts.failed++
+  } catch { counts.failed++ }
   try {
     const identity = await db.instanceIdentity.findUnique({ where: { id: 1 } })
     if (!identity || identity.instanceId !== expected) throw new Error()
@@ -185,10 +189,55 @@ export async function verifyRestore(db: VerifyDb, keyring: CredentialKekKeyring,
   }
   for (const row of await db.teamCredentialVersion.findMany({ include: { credential: true } })) {
     try {
-      verifyCredentialDek(row, { credentialId: row.credentialId, teamId: row.credential.teamId, envKey: row.credential.envKey, revision: row.revision }, keyring)
+      verifyCredentialValue(row, { credentialId: row.credentialId, teamId: row.credential.teamId, envKey: row.credential.envKey, revision: row.revision }, keyring)
       counts.credentials++
     } catch { counts.failed++ }
   }
+  // Queries intentionally fail closed when the expand migration/tables are absent.
+  // Every historical name is persisted with its revision for AAD authentication.
+  try {
+    const keys = await db.key.findMany({ include: { owner: { select: { id: true } }, versions: { orderBy: { revision: 'asc' } } } })
+    const byId = new Map(keys.map(key => [key.id, key]))
+    for (const key of keys) {
+      if (!key.owner || key.versions.length !== key.revision || !['active', 'deleted'].includes(key.status)
+        || key.versions.at(-1)?.envName !== key.envName) { counts.failed++; continue }
+      counts.keys++
+      for (const [index, version] of key.versions.entries()) {
+        try {
+          if (version.revision !== index + 1) throw new Error()
+          verifyKeyValue(version, { keyId: key.id, ownerId: key.ownerId, envName: version.envName, revision: version.revision }, keyring)
+          counts.keyVersions++
+        } catch { counts.failed++ }
+      }
+    }
+    const grants = await db.keyGrant.findMany({ include: { user: { select: { id: true } }, team: { include: { members: { select: { userId: true } } } } } })
+    const targets = new Set<string>()
+    for (const grant of grants) {
+      const key = byId.get(grant.keyId)
+      const target = `${grant.keyId}:${grant.userId ? 'user:' + grant.userId : 'team:' + grant.teamId}`
+      if (!key || key.status !== 'active' || Boolean(grant.userId) === Boolean(grant.teamId) || targets.has(target)
+        || (grant.userId ? !grant.user : !grant.team || grant.team.dissolvedAt || !grant.team.members.some(member => member.userId === key.ownerId))) counts.failed++
+      else { targets.add(target); counts.grants++ }
+    }
+    const migrations = await db.legacyTeamCredentialMigration.findMany({ include: { credential: { include: { aliases: true } }, confirmedBy: { select: { id: true } } } })
+    const migrated = new Map(migrations.map(row => [row.credentialId, row]))
+    for (const row of migrations) {
+      try {
+        if (!row.confirmedBy || !row.credential.switchedAt) throw new Error()
+        if (row.status === 'migrated') {
+          if (!row.keyId || row.credential.switchedToKeyId !== row.keyId || byId.get(row.keyId)?.ownerId !== row.confirmedById || byId.get(row.keyId)?.versions[0]?.envName !== row.credential.envKey) throw new Error()
+          const aliases = z.record(z.string().uuid()).parse(row.aliasKeyIds)
+          if (Object.keys(aliases).length !== row.credential.aliases.length || row.credential.aliases.some(alias => !aliases[alias.envKey]) || new Set([row.keyId, ...Object.values(aliases)]).size !== row.credential.aliases.length + 1) throw new Error()
+          for (const [envName, id] of Object.entries(aliases)) {
+            const key = byId.get(id)
+            if (!key || key.ownerId !== row.confirmedById || key.versions[0]?.envName !== envName) throw new Error()
+          }
+        } else if (row.status !== 'stopped' || row.keyId || row.credential.switchedToKeyId || row.credential.status !== 'revoked') throw new Error()
+        counts.keyMigrations++
+      } catch { counts.failed++ }
+    }
+    for (const row of await db.teamCredential.findMany({ where: { switchedAt: { not: null } }, select: { id: true } })) if (!migrated.has(row.id)) counts.failed++
+  } catch { counts.failed++ }
   for (const [kind, root, rows] of [
     ['media', mediaRoot, await db.mediaAsset.findMany({ where: { storageProvider: { in: ['filesystem', 's3'] }, status: { not: 'deleted' } } })],
     ['cards', cardsRoot, await db.skillCard.findMany({ where: { storageProvider: { in: ['filesystem', 's3'] } } })],

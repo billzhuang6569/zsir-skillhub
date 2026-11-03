@@ -50,7 +50,7 @@ test('import preflight bridge mirrors every camelCase Rust response field', () =
 test('import bridge remains two-argument compatible and forwards conflict approval', () => {
   assert.match(
     tauriClient,
-    /importSkill\([\s\S]*?skillId: string \| null = null,[\s\S]*?options: ImportSkillOptions = \{\},[\s\S]*?invoke<LocalSkill>\('import_skill', \{[\s\S]*?path,[\s\S]*?skillId,[\s\S]*?replaceConflicts: options\.replaceConflicts \?\? null,[\s\S]*?planDigest: options\.planDigest \?\? null,[\s\S]*?\}\)/,
+    /importSkill\([\s\S]*?skillId: string \| null = null,[\s\S]*?options: ImportSkillOptions = \{\},[\s\S]*?invoke<LocalSkill & \{ importWarnings: string\[\] \}>\('import_skill', \{[\s\S]*?path,[\s\S]*?skillId,[\s\S]*?replaceConflicts: options\.replaceConflicts \?\? null,[\s\S]*?planDigest: options\.planDigest \?\? null,[\s\S]*?\}\)/,
   )
 })
 

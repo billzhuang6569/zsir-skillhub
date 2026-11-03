@@ -43,5 +43,10 @@ button.avatar-style-image { cursor: pointer; }
 .instance-page .settings-row { flex-wrap: wrap; overflow-wrap: anywhere; }
 .instance-page .settings-row > b { min-width: 25%; }
 .instance-page code { overflow-wrap: anywhere; font-family: var(--font-code); }
+.server-update-section { scroll-margin-top: var(--space-4); }
+.server-update-section:focus-visible { outline: 2px solid var(--color-brand); outline-offset: var(--space-1); }
+.server-update-guide, .server-update-release { display: flex; flex-direction: column; gap: var(--space-3); overflow-wrap: anywhere; }
+.server-update-guide pre { white-space: pre-wrap; font-family: var(--font-code); padding: var(--space-3); background: var(--color-surface); border: 1px solid var(--color-line); border-radius: var(--radius-md); }
+.server-update-section .settings-row { padding: var(--space-2) 0; }
 .instance-page .settings-group > .connection-caption { padding: var(--space-3) var(--space-4); }
 @media (max-width: 600px) { .instance-ai .connection-address { flex-wrap: wrap; } .instance-ai .connection-fields-pair { grid-template-columns: 1fr; } }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useUnifiedKeySubscription } from './lib/use-unified-keys.js'
 import { Icon } from './components/Icon.js'
 import { useSpaceCapabilities } from './lib/use-space-capabilities.js'
 import { spaceProfile } from './lib/space-capabilities.js'
@@ -58,6 +59,7 @@ import {
   authState,
   clearNativeAuthSession,
   librarySyncRun,
+  syncUnifiedKeys,
   librarySyncStatus,
   readClipboardText,
   skillLibraryFingerprint,
@@ -83,6 +85,7 @@ import { parseTeamInvite, isSameInviteServer, inviteSwitchTarget, teamInviteDeep
 import { parseMarketplaceDeepLink } from './lib/marketplace-deep-link.js'
 import { createTeamSkillBaseUrlsCache, isTeamSkillServer, parseTeamSkillLink, TEAM_SKILL_UNAVAILABLE, type TeamSkillLink } from './lib/team-skill-link.js'
 import { apiGetTeamSkillLink, apiGetTeamSkills } from './lib/api.js'
+import { browserCacheStorage, clearTeamSharedCache } from './lib/team-shared-cache.js'
 import { checkForAppUpdate } from './lib/app-updater.js'
 import { applyThemePreference } from './lib/theme.js'
 import { useTheme } from './lib/use-theme.js'
@@ -94,6 +97,7 @@ export default function App() {
 }
 
 function AppContent() {
+  useUnifiedKeySubscription()
   const {
     view,
     skillTab,
@@ -298,6 +302,30 @@ function AppContent() {
   }, [authStatus, currentUser?.id, authSpace])
 
   const avatarInventory = skills.map(skill => skill.id + ':' + (skill.serverId ?? '')).sort().join('|')
+  useEffect(() => {
+    const space = readAuthSpace()
+    if (authStatus !== 'authenticated' || !currentUser || !space) return
+    const account = currentUser.id
+    let active = true
+    let running = false
+    const refresh = (): void => {
+      if (!active || running || document.visibilityState !== 'visible') return
+      running = true
+      void syncUnifiedKeys(space, account).catch(() => undefined).finally(() => { running = false })
+    }
+    refresh()
+    const timer = window.setInterval(refresh, ORGANIZER_SYNC_INTERVAL_MS)
+    window.addEventListener('focus', refresh)
+    window.addEventListener('online', refresh)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+      window.removeEventListener('online', refresh)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [authStatus, currentUser?.id, authSpace])
   // Account library sync: runs only for a ready, signed-in Runtime Session on
   // a Server that offers it. Folder changes reach the Skills page through its
   // library watch; this effect only schedules passes. Nothing asks the user to
@@ -1056,6 +1084,8 @@ function AppContent() {
             const cleared = await clearNativeAuthSession(await currentSpace())
             if (!cleared || !sameSpace(await currentSpace(), cleared)) return
             deleteLegacyAuth()
+            const previous = useStore.getState()
+            if (previous.authSpace && previous.currentUser) clearTeamSharedCache(browserCacheStorage(), previous.authSpace.spaceId, previous.currentUser.id)
             clearAuthSession()
           } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error)

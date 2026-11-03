@@ -27,7 +27,7 @@ export default function ConfirmModal({
       <div className="modal-head"><div><span className="eyebrow">{eyebrow}</span><h2>{title}</h2></div><button className="ico-btn" onClick={onCancel} disabled={busy} aria-label="关闭确认对话框"><Icon name="x" size={16} /></button></div>
       <p className="modal-copy">{description}</p>
       {children}
-      <div className="modal-actions"><button className="btn btn-ghost" onClick={onCancel} disabled={busy}>取消</button><button className={`btn ${destructive ? 'btn-danger' : 'btn-primary'}`} onClick={onConfirm} disabled={busy || confirmDisabled}>{busy ? '处理中…' : confirmLabel}</button></div>
+      <div className="modal-actions"><button className="btn btn-ghost" onClick={onCancel} disabled={busy}>取消</button><button autoFocus className={`btn ${destructive ? 'btn-danger' : 'btn-primary'}`} onClick={onConfirm} disabled={busy || confirmDisabled}>{busy ? '处理中…' : confirmLabel}</button></div>
     </div>
   </FocusTrapDialog>
 }

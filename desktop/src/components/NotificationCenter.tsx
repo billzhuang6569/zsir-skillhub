@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useStore } from '../store/index.js'
+import { useUnifiedKeys } from '../lib/use-unified-keys.js'
 import { Icon } from './Icon.js'
 import { SegmentedControl } from './SegmentedControl.js'
 import { UserChip } from './UserChip.js'
@@ -13,13 +14,14 @@ import {
 import { applyConsentChoice, type ConsentChoice } from '../lib/keys.js'
 import {
   buildNotificationEntries, filterNotificationEntries, notificationTabCount, notificationTimeLabel,
-  payloadText, runFailureAction, unreadNotificationCount,
+  markLocalNotificationsRead, payloadText, readLocalNotificationReads, runFailureAction, runFailureActionLabel, tracksLocalRead, unreadNotificationCount,
   type NotificationEntry, type NotificationFilter, type RichSegment,
 } from '../lib/notification-center.js'
 import { EMPTY_COPY } from '../lib/state-copy.js'
 
 /** `skillhub run` happens outside the APP; the bell re-reads failed runs on this cadence and on focus. */
 const RUN_FAILURE_POLL_MS = 30_000
+const LOCAL_READ_EVENT = 'skillhub-notification-read'
 
 /**
  * Keeps `lastRunFailures` fresh on every page (#295): the 我的 Skills page
@@ -53,23 +55,33 @@ export function useRunFailurePolling(): void {
 
 /** Server notifications (last 30 days) plus local run failures and consent requests. */
 export function useNotificationEntries(): NotificationEntry[] {
+  const vault = useUnifiedKeys()
   const notifications = useStore((state) => state.notifications)
   const lastRunFailures = useStore((state) => state.lastRunFailures)
   const consentRequests = useStore((state) => state.keyConsentRequests)
   const skills = useStore((state) => state.skills)
   const currentUserId = useStore((state) => state.currentUser?.id ?? null)
+  const space = useStore((state) => state.activeSpace)
+  const pending = useStore((state) => state.spacePending)
   const vaultKeys = useStore((state) => state.keyVault.keys)
+  const [readRevision, setReadRevision] = useState(0)
+  useEffect(() => {
+    const refresh = (): void => setReadRevision((value) => value + 1)
+    window.addEventListener(LOCAL_READ_EVENT, refresh)
+    return () => window.removeEventListener(LOCAL_READ_EVENT, refresh)
+  }, [])
   return useMemo(() => {
     const names = new Map(skills.map((skill) => [skill.id, skill.name]))
     return buildNotificationEntries({
-      notifications,
+      notifications: [...notifications, ...(vault.context?.notices ?? []).filter(n => !notifications.some(s => s.id === n.id)).map(n => ({ id: n.id, type: 'key_access_changed', payload: { ...n }, read: false, createdAt: n.createdAt }))],
       runFailures: Object.values(lastRunFailures),
       consentRequests,
       skillName: (skillId) => names.get(skillId) ?? skillId,
       currentUserId,
       vaultKeys,
+      localRead: space && currentUserId && !pending ? readLocalNotificationReads(space.spaceId, currentUserId) : null,
     })
-  }, [consentRequests, currentUserId, lastRunFailures, notifications, skills, vaultKeys])
+  }, [consentRequests, currentUserId, lastRunFailures, notifications, skills, vaultKeys, space, pending, readRevision, vault.context])
 }
 
 function Rich({ segments }: { segments: readonly RichSegment[] }) {
@@ -87,6 +99,7 @@ type NotificationCenterProps = {
 
 /** Popover body of the sidebar bell (#295 board 3). */
 export default function NotificationCenter({ entries, onClose }: NotificationCenterProps) {
+  const unifiedVault = useUnifiedKeys()
   const {
     setNotifications, closeSheet, setView, openSkillSheet, setActiveTeam, setPendingCommentNavigation,
     setKeysPageIntent, setKeyConsentRequests,
@@ -95,13 +108,22 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
   const [busyId, setBusyId] = useState<string | null>(null)
   const unread = unreadNotificationCount(entries)
   const visible = filterNotificationEntries(entries, filter)
-  const serverUnread = entries.some((entry) => entry.origin === 'server' && entry.unread)
+  const serverUnread = entries.some((entry) => !tracksLocalRead(entry) && entry.unread)
+
+  const markLocalRead = (items: readonly NotificationEntry[]): void => {
+    const { activeSpace, currentUser, spacePending } = useStore.getState()
+    if (!activeSpace || !currentUser || spacePending || !items.some((item) => tracksLocalRead(item) && item.unread)) return
+    if (markLocalNotificationsRead(activeSpace.spaceId, currentUser.id, items)) window.dispatchEvent(new Event(LOCAL_READ_EVENT))
+    else toast('标记通知失败', 'error')
+  }
 
   const markReadLocally = (notificationId: string): void => {
     setNotifications(useStore.getState().notifications.map((item) => item.id === notificationId ? { ...item, read: true } : item))
   }
 
   const markRead = async (notificationId: string): Promise<void> => {
+    const keyNotice = entries.find(entry => entry.notification?.id === notificationId && entry.type === 'key_access_changed')
+    if (keyNotice) { markLocalRead([keyNotice]); return }
     const space = useStore.getState().activeSpace
     if (!space || useStore.getState().spacePending) return
     try {
@@ -116,6 +138,8 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
   const markAllRead = async (): Promise<void> => {
     const space = useStore.getState().activeSpace
     if (!space || useStore.getState().spacePending) return
+    markLocalRead(entries)
+    if (!serverUnread) return
     try {
       await apiMarkAllRead(space)
       if (!sameSpace(space, useStore.getState().activeSpace)) return
@@ -129,6 +153,11 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
   const openServerEntry = (entry: NotificationEntry): void => {
     const notification = entry.notification
     if (!notification) return
+    if (notification.type === 'key_access_changed') {
+      onClose(); closeSheet(); setKeysPageIntent({ tab: 'personal', key: payloadText(notification.payload, 'keyId') ?? undefined }); setView('keys')
+      if (entry.unread) markLocalRead([entry])
+      return
+    }
     if (notification.type === 'team_key_scope_added') {
       onClose()
       closeSheet()
@@ -204,15 +233,17 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
   const openRunFailure = (entry: NotificationEntry): void => {
     const record = entry.runFailure
     if (!record) return
+    markLocalRead([entry])
     onClose()
     setView('skills')
     if (runFailureAction(record) === 'fill-keys') openSkillSheet(record.skillId, 'environment', 'env')
-    else openSkillSheet(record.skillId, 'profile')
+    else openSkillSheet(record.skillId, 'logs', `run:${record.at}`)
   }
 
   const answerConsent = async (entry: NotificationEntry, choice: ConsentChoice): Promise<void> => {
     const request = entry.consent
     if (!request || busyId) return
+    markLocalRead([entry])
     const accountUserId = useStore.getState().currentUser?.id ?? null
     const space = useStore.getState().activeSpace
     if (!space || useStore.getState().spacePending) return
@@ -234,9 +265,10 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
   const actionsFor = (entry: NotificationEntry): ReactNode => {
     const busy = busyId === entry.id
     if (entry.origin === 'run-failure' && entry.runFailure) {
-      return <button type="button" className="btn btn-primary btn-sm" onClick={() => openRunFailure(entry)}>{runFailureAction(entry.runFailure) === 'fill-keys' ? '去填写' : '查看详情'}</button>
+      return <button type="button" className="btn btn-primary btn-sm" onClick={() => openRunFailure(entry)}>{runFailureActionLabel(entry.runFailure)}</button>
     }
     if (entry.origin === 'consent') {
+      if (!unifiedVault.context || unifiedVault.context.enabled) return <button type="button" className="btn btn-primary btn-sm" onClick={() => { const state = useStore.getState(); const skill = state.skills.find(s => s.id === entry.consent?.skillId || s.marketplaceLocalId === entry.consent?.skillId); if (!skill) { toast('这个 Skill 当前不可用，请刷新。', 'error'); return }; onClose(); state.setView('skills'); state.openSkillSheet(skill.id, 'environment', 'env') }}>核对并允许使用</button>
       return <>
         <button type="button" className="btn btn-primary btn-sm" disabled={Boolean(busyId)} onClick={() => void answerConsent(entry, 'allow')}>{busy ? '处理中…' : '允许'}</button>
         <button type="button" className="btn btn-ghost btn-sm" disabled={Boolean(busyId)} onClick={() => void answerConsent(entry, 'once')}>仅这次</button>
@@ -256,8 +288,7 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
     <div className="notification-head">
       <h2>通知</h2>
       {unread > 0 && <span className="notification-unread">{unread} 条未读</span>}
-      {/* Local items (run failures, consent) stay unread until handled, so only server items get the bulk action. */}
-      {serverUnread
+      {unread > 0
         ? <button type="button" onClick={() => void markAllRead()}>全部已读</button>
         : unread === 0 && <span>全部已读</span>}
     </div>
@@ -290,8 +321,9 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
             {entry.unread && <span className="notification-dot" aria-label="未读" />}
           </>
           // Actionable rows hold their own buttons; plain server rows are one button (mark read / navigate).
+          if (actions && entry.origin !== 'server') return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`} onClick={(event) => { if (!(event.target instanceof Element && event.target.closest('button'))) markLocalRead([entry]) }}>{body}{entry.unread && <button type="button" className="notification-read-target" onClick={() => markLocalRead([entry])}>标为已读</button>}</article>
           if (actions) return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`}>{body}</article>
-          const clickable = entry.origin === 'server' && (entry.type === 'comment_mention' || entry.type === 'team_key_scope_added' || entry.unread)
+          const clickable = entry.origin === 'server' && (entry.type === 'comment_mention' || entry.type === 'team_key_scope_added' || entry.type === 'key_access_changed' || entry.unread)
           return clickable
             ? <button key={entry.id} type="button" className={`notification-item${entry.unread ? ' unread' : ' read'}`} onClick={() => openServerEntry(entry)}>{body}</button>
             : <article key={entry.id} className="notification-item read">{body}</article>

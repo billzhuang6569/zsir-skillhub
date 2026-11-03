@@ -1,4 +1,5 @@
 import ServiceSettings from '../components/ServiceSettings.js'
+import { useUnifiedKeys } from '../lib/use-unified-keys.js'
 import OrganizerSyncStatus from '../components/OrganizerSyncStatus.js'
 import MigrationSettings from '../components/MigrationActivity.js'
 import CatalogLogin from '../components/CatalogLogin.js'
@@ -247,6 +248,7 @@ function RuntimeCliPathNotice({ guidance }: { guidance: NonNullable<RuntimeCliSt
 }
 
 export default function SettingsPage() {
+  const unifiedVault = useUnifiedKeys()
   const contentRef = useRef<HTMLDivElement>(null)
   const [activeSection, setActiveSection] = useState('settings-service')
   const serverInfo = useStore(state => state.serverInfo)
@@ -254,6 +256,17 @@ export default function SettingsPage() {
   const space = useStore(state => state.activeSpace)
   const [instanceOpen, setInstanceOpen] = useState(false)
   useEffect(() => { setInstanceOpen(false) }, [space?.spaceId, space?.generation])
+  const [focusServerUpdate, setFocusServerUpdate] = useState(false)
+  const [serverUpdateNonce, setServerUpdateNonce] = useState(0)
+  const serverUpdateNavigation = useStore(state => state.pendingServerUpdateNavigation)
+  useEffect(() => {
+    if (!serverUpdateNavigation) return
+    const state = useStore.getState()
+    useStore.setState({ pendingServerUpdateNavigation: null })
+    if (state.activeSpace?.spaceId !== serverUpdateNavigation.space.spaceId || state.activeSpace.generation !== serverUpdateNavigation.space.generation
+      || state.currentUser?.id !== serverUpdateNavigation.userId || state.serverInfo?.instance?.id !== serverUpdateNavigation.instanceId || state.currentUser.marketplaceRole !== 'admin') return
+    setFocusServerUpdate(true); setServerUpdateNonce(value => value + 1); setInstanceOpen(true)
+  }, [serverUpdateNavigation])
   const currentUser = useStore((state) => state.currentUser)
   const skillTitlePreference = useStore((state) => state.skillTitlePreference)
   const setSkillTitlePreference = useStore((state) => state.setSkillTitlePreference)
@@ -618,14 +631,14 @@ export default function SettingsPage() {
   }
 
   if (instanceOpen && capabilities.profile === 'selfhost' && space && currentUser?.marketplaceRole === 'admin') {
-    return <InstanceSettingsPage key={`${space.spaceId}:${space.generation}:${currentUser.id}`} space={space} onBack={() => setInstanceOpen(false)} />
+    return <InstanceSettingsPage key={`${space.spaceId}:${space.generation}:${currentUser.id}`} space={space} focusServerUpdate={focusServerUpdate} serverUpdateNonce={serverUpdateNonce} onBack={() => setInstanceOpen(false)} />
   }
   return <>
     <PageHeading title="设置" subtitle="偏好与账号" />
     <div className="page-body settings-page">
       <nav className="settings-nav" aria-label="设置分组">{settingsSections.map(section => <button key={section.id} type="button" className={activeSection === section.id ? 'active' : ''} aria-current={activeSection === section.id ? 'location' : undefined} onClick={() => document.getElementById(section.id)?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })}>{section.label}</button>)}</nav>
       <div className="settings-content" ref={contentRef}>
-      <div id="settings-service" data-settings-section><ServiceSettings onOpenInstance={() => setInstanceOpen(true)} /></div>
+      <div id="settings-service" data-settings-section><ServiceSettings onOpenInstance={() => { setFocusServerUpdate(false); setInstanceOpen(true) }} /></div>
       <p className="settings-label" id="settings-agents" data-settings-section>Agent 工具 <DocHelp topic="agents" variant="section" label="支持的工具" /></p>
       <AgentToolsPanel agents={agents} status={agentDetectionStatus} hiddenCardAgents={hiddenCardAgents} onToggleCard={setCardAgentVisible} onDetect={() => void detectAgents()}>
         {(!runtimeCliChecking || shellIntegrated) && <div className="agent-runtime-notices">
@@ -636,10 +649,11 @@ export default function SettingsPage() {
 
       <p className="settings-label" id="settings-keys" data-settings-section>钥匙 <DocHelp topic="keys" variant="section" label="钥匙是怎么用的" /></p>
       <div className="settings-group">
-        <div className="settings-row settings-switch-row">
+        {unifiedVault.context && <div className="settings-row settings-switch-row">
           <div className="settings-row-info"><b id="settings-auto-allow-title">{SETTINGS_KEY_COPY.autoAllowTitle}</b><span id="settings-auto-allow-description">{autoAllowState === 'error' && !currentUser ? SETTINGS_KEY_COPY.autoAllowSignedOut : SETTINGS_KEY_COPY.autoAllowDescription}</span></div>
           <Switch checked={autoAllow} busy={autoAllowState === 'busy'} disabled={autoAllowState === 'loading' || autoAllowState === 'error'} onChange={(next) => void toggleAutoAllow(next)} aria-labelledby="settings-auto-allow-title" aria-describedby="settings-auto-allow-description" />
-        </div>
+        </div>}
+        {unifiedVault.context?.enabled && <div className="banner banner-info">共享钥匙仍需按具体钥匙与 Skill 允许使用。同意只保存在这台电脑，其他设备会再次询问。</div>}
         <div className="settings-row settings-backup-row">
           <div className="settings-row-info"><b>{envBackupTitle(envBackups)}</b><span>{envBackupError ? `无法读取钥匙备份文件：${envBackupError}` : SETTINGS_KEY_COPY.backupDescription} <DocHelp topic="backup" variant="inline" label="了解更多" /></span></div>
           {envBackups && envBackups.count > 0

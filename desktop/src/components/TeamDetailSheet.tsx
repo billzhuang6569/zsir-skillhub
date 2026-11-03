@@ -7,7 +7,7 @@ import { useStore } from '../store/index.js'
 import {
   apiApproveJoinRequest, apiDissolveTeam, apiGetJoinRequests, apiGetNotifications,
   apiGetTeam, apiGetTeamSkills, apiGetTeams, apiKickMember,
-  apiLeaveTeam, apiRejectJoinRequest, apiUnshareSkill, apiUpdateTeam,
+  apiLeaveTeam, apiRejectJoinRequest, apiUnshareSkill, apiUpdateTeam, sameSpace,
 } from '../lib/api.js'
 import type {
   ApiJoinRequest, ApiSkill, ApiTeamDetail, ApiUser,
@@ -26,6 +26,9 @@ import { notificationTimeLabel } from '../lib/notification-center.js'
 import { LoadError, SkeletonBlock } from './StateViews.js'
 import { EMPTY_COPY, LOADING_COPY, RETRY_LABEL, loadFailedMessage } from '../lib/state-copy.js'
 import './TeamDetailSheet.css'
+import { syncUnifiedKeys, unifiedKeyLeaveImpact, type UnifiedKey } from '../lib/tauri.js'
+import { LEAVE_KEY_HINT } from '../lib/unified-keys.js'
+import InfoRows from './InfoRows.js'
 
 type TeamConfirmation =
   | { type: 'remove'; userId: string; displayName: string }
@@ -99,6 +102,20 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
   const [inviteOpen, setInviteOpen] = useState(false)
   const [tab, setTab] = useState<TeamDetailTab>('members')
   const [moreOpen, setMoreOpen] = useState(false)
+  // Unknown health is not evidence that leaving has no key impact.
+  const keyCapability = useStore(s => !s.serverInfo || Boolean(s.serverInfo.capabilities?.includes('keys.unified.v1')))
+  const [leaveKeys, setLeaveKeys] = useState<Array<Pick<UnifiedKey, 'keyId' | 'envName' | 'note'>> | null>(null)
+  const [leaveError, setLeaveError] = useState<string | null>(null)
+  const [leaveRetry, setLeaveRetry] = useState(0)
+  useEffect(() => {
+    if (confirmation?.type !== 'exit') return
+    let active = true
+    setLeaveKeys(null); setLeaveError(null)
+    const space = readAuthSpace()
+    if (!keyCapability || !space) { setLeaveKeys([]); return }
+    void unifiedKeyLeaveImpact(space, teamId).then(result => { if (active) setLeaveKeys(result.keys) }).catch((e: unknown) => { if (active) setLeaveError(teamErrorMessage(e)) })
+    return () => { active = false }
+  }, [confirmation, keyCapability, teamId, leaveRetry])
   const [teamKeys, setTeamKeys] = useState<TeamKeysState>({ status: 'idle' })
   const moreRef = useRef<HTMLDivElement>(null)
   const moreButtonRef = useRef<HTMLButtonElement>(null)
@@ -283,10 +300,18 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
   }
 
   const exitTeam = async (): Promise<void> => {
+    if (keyCapability && (leaveKeys === null || leaveError)) return
+    const space = readAuthSpace()
     setBusy(true)
     setError(null)
     try {
       await (isOwner ? apiDissolveTeam(teamId) : apiLeaveTeam(teamId))
+      if (!sameSpace(space, readAuthSpace()) || useStore.getState().currentUser?.id !== currentUser?.id) return
+      if (keyCapability && space && currentUser) {
+        try { await syncUnifiedKeys(space, currentUser.id) }
+        catch { if (useStore.getState().currentUser?.id === currentUser.id) toast('团队变更已完成，钥匙来源尚未同步，请联网后重试同步。', 'error') }
+      }
+      if (!sameSpace(space, readAuthSpace()) || useStore.getState().currentUser?.id !== currentUser?.id) return
       if (isActive) setActiveTeam(null)
       await refreshGlobalData()
       closeSheet()
@@ -489,6 +514,11 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
 
     {confirmation?.type === 'remove' && <ConfirmModal eyebrow="团队成员" title={`移出「${confirmation.displayName}」？`} description="该成员将失去团队共享 Skill 的访问权限，之后仍可重新申请加入。" confirmLabel="确认移出" destructive busy={busy} onCancel={() => setConfirmation(null)} onConfirm={() => void removeMember(confirmation.userId)} />}
     {confirmation?.type === 'unshare' && <ConfirmModal eyebrow="团队 Skill" title={`移出「${confirmation.displayName}」？`} description="该 Skill 将不再向团队成员提供安装和更新；关联的团队Skill 配置共享也会同步撤销。" confirmLabel="确认移出" destructive busy={busy} onCancel={() => setConfirmation(null)} onConfirm={() => void removeSharedSkill(confirmation.skillId)} />}
-    {confirmation?.type === 'exit' && <ConfirmModal eyebrow="团队管理" title={isOwner ? '解散这个团队？' : '退出这个团队？'} description={isOwner ? '所有 Skill 共享将停止，团队成员会失去访问权限。此操作不可撤销。' : '退出后将无法继续访问这个团队共享的 Skills。'} confirmLabel={isOwner ? '确认解散' : '确认退出'} destructive busy={busy} onCancel={() => setConfirmation(null)} onConfirm={() => void exitTeam()} />}
+    {confirmation?.type === 'exit' && <ConfirmModal eyebrow="团队管理" title={isOwner ? '解散这个团队？' : '退出这个团队？'} description={isOwner ? '所有 Skill 共享将停止，团队成员会失去访问权限。此操作不可撤销。' : '退出后将无法继续访问这个团队共享的 Skills。'} confirmLabel={isOwner ? '确认解散' : '确认退出'} destructive busy={busy} confirmDisabled={keyCapability && (leaveKeys === null || Boolean(leaveError))} onCancel={() => setConfirmation(null)} onConfirm={() => void exitTeam()}>
+      <div className="banner banner-warn">{LEAVE_KEY_HINT}</div>
+      {leaveKeys === null && keyCapability && !leaveError && <div role="status">正在确认将失效的团队共享…</div>}
+      {leaveError && <div className="banner banner-error" role="alert">无法确认钥匙影响：{leaveError}。<button type="button" className="btn btn-soft" onClick={() => setLeaveRetry(v => v + 1)}>{RETRY_LABEL}</button></div>}
+      {leaveKeys && <InfoRows rows={[{ label: '将停止向此团队共享', value: leaveKeys.length ? leaveKeys.map(k => `${k.envName}${k.note ? ` · ${k.note}` : ''}`).join('；') : '没有你创建并共享给此团队的钥匙' }]} />}
+    </ConfirmModal>}
   </>
 }

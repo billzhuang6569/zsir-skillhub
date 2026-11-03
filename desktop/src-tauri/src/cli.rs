@@ -94,8 +94,12 @@ pub(crate) enum CliErrorCode {
     Conflict,
     PlanStale,
     ValidationFailed,
+    NeedsAuthorOrPersonalCopy,
+    ServerUpgradeRequired,
+    EnvContentChanged,
     OperationOutcomeUnknown,
     InternalError,
+    KeyFailure(&'static str),
 }
 
 impl CliErrorCode {
@@ -114,8 +118,12 @@ impl CliErrorCode {
             Self::Conflict => "CONFLICT",
             Self::PlanStale => "PLAN_STALE",
             Self::ValidationFailed => "VALIDATION_FAILED",
+            Self::NeedsAuthorOrPersonalCopy => "NEEDS_AUTHOR_OR_PERSONAL_COPY",
+            Self::ServerUpgradeRequired => "SERVER_UPGRADE_REQUIRED",
+            Self::EnvContentChanged => "ENV_CONTENT_CHANGED",
             Self::OperationOutcomeUnknown => "OPERATION_OUTCOME_UNKNOWN",
             Self::InternalError => "INTERNAL_ERROR",
+            Self::KeyFailure(code) => code,
         }
     }
 }

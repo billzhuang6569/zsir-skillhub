@@ -61,7 +61,7 @@ test('every API call is registered with its method/path and every registry entry
     ts.forEachChild(node, visit)
   }
   visit(ast)
-  assert.equal(count, 121) // Includes authenticated instance bases for team Skill links.
+  assert.equal(count, 122) // Includes the scoped instance health read for Server updates.
   // Lease bodies are native-only; count their actual Rust callers, never add a
   // WebView API merely to satisfy this reachability check.
   const worker = readFileSync(new URL('../src-tauri/src/local_inference/worker.rs', import.meta.url), 'utf8')

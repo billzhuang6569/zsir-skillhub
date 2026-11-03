@@ -24,6 +24,7 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'skills.source-url.v1',
   'skills.version-mutation-digest.v1',
   'runtime.env.v1',
+  'keys.unified.v1',
   'marketplace.public.v1',
   'marketplace.moderation.v1',
   'marketplace.discovery.v2',

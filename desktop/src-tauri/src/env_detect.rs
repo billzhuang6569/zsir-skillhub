@@ -666,7 +666,7 @@ pub(crate) fn detected_dependency(key: String, confidence: EnvConfidence) -> Env
         origin: Some(ORIGIN_DETECTED.into()),
         confidence: Some(confidence.as_str().into()),
         obtain: None,
-        pending: None,
+        pending: Some(true),
     }
 }
 
@@ -680,7 +680,7 @@ fn manual_dependency(key: String) -> EnvDepRaw {
         origin: Some(ORIGIN_MANUAL.into()),
         confidence: None,
         obtain: None,
-        pending: None,
+        pending: Some(true),
     }
 }
 
@@ -1406,7 +1406,11 @@ mod tests {
         assert_eq!(
             serde_json::to_value(detected_dependency("FAL_KEY".into(), EnvConfidence::High))
                 .unwrap(),
-            new
+            {
+                let mut pending = new.clone();
+                pending["pending"] = serde_json::json!(true);
+                pending
+            }
         );
     }
 

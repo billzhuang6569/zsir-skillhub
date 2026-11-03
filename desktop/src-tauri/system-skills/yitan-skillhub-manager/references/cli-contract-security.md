@@ -6,7 +6,7 @@
 - 文档提到但 help 未列出的命令视为尚未开放；回到 APP，不拼接私有命令。
 - 控制面命令默认输出 JSON 信封，`--json` 可省略；显式传入仍兼容。`server show` 与 `server use` 也使用同一信封；`--help` 和 `--version` 保持纯文本。用法错误的 `nextActions` 提供对应的 `--help` 命令。
 - `run ... -- <program> [args...]` 由 Rust 直接启动目标进程并传播其退出码，不返回控制面 JSON，也不输出钥匙值。
-- `env status` 与 `env request` 只处理钥匙的变量名和状态元数据；`env request` 只把变量名登记为待确认需求，没有任何读取、写入、解析或授权值的 CLI 命令。
+- `env status` 与 `env request` 只处理钥匙的变量名和状态元数据；`env request` 只把变量名登记为待确认需求，`env set` 只在用户明确提供值并同意保存后，经标准输入创建本人钥匙并选择；没有读取值或绕过使用同意的命令。
 
 ## JSON
 
@@ -37,7 +37,7 @@
 
 - 除 Agent 投影中由 SkillHub 自动生成并固定的受控 Runtime 启动行外，不拼接或调用私有可执行路径、私有 Runtime 文件或未公开 Server API。
 - 不向命令传 `--token`、`--user-id` 或用户密码。
-- 不输出、保存、总结或推断 JWT、钥匙值和团队钥匙。
+- 不输出、总结或推断 JWT、钥匙值和团队钥匙；代存值只走上述明确授权的 `env set`。
 - 不以直接文件操作绕过 SkillHub 托管、投影、版本、包校验或回收站。
-- 不把成功退出码等同于业务已生效；状态变更后用只读命令复核。
+- 不把成功退出码等同于业务已生效；状态变更后用只读命令复核（导入例外：按结果字段回复，见 local-skills.md）。
 - 不修改、Fork、分享、停用或删除 `yitan-skillhub-manager`。

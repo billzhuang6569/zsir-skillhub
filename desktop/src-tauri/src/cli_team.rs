@@ -1515,17 +1515,11 @@ async fn execute_status(local_skill_id: String, team_id: String) -> CliCommandOu
     )
 }
 
-fn safe_env_dependencies(profile: &SkillHubProfile) -> Vec<Value> {
-    profile
-        .env_dependencies
+fn safe_env_dependencies(skill_md: &str) -> Vec<Value> {
+    crate::env_declaration::parse(skill_md)
+        .entries
         .iter()
-        .map(|dependency| {
-            json!({
-                "key": dependency.key,
-                "description": dependency.description,
-                "required": dependency.required,
-            })
-        })
+        .map(|dependency| json!(dependency))
         .collect()
 }
 
@@ -1562,7 +1556,7 @@ async fn import_skill(
         "name": local.profile.name,
         "skillMd": local.skill_md.as_str(),
         "compatibleAgents": local.profile.compatible_agents,
-        "envDependencies": safe_env_dependencies(&local.profile),
+        "envDependencies": safe_env_dependencies(&local.skill_md),
         "currentVersion": local.profile.version,
         "aiAnalysisConsent": true,
         "packageBase64": local.package_base64.as_str(),
@@ -1619,7 +1613,7 @@ async fn upload_version(
         "version": local.profile.version,
         "gitHash": local.git_head,
         "skillMd": local.skill_md.as_str(),
-        "envDependencies": safe_env_dependencies(&local.profile),
+        "envDependencies": safe_env_dependencies(&local.skill_md),
         "packageBase64": local.package_base64.as_str(),
         "packageSha256": local.package_sha256,
     });
@@ -2549,4 +2543,14 @@ mod tests {
             assert!(parse_args(&args).is_err(), "{case:?}");
         }
     }
+}
+#[test]
+fn team_payload_contains_only_actual_declarations_and_omits_absent_obtain() {
+    let deps =
+        safe_env_dependencies("---\nmetadata:\n  skillhub:\n    env:\n      - key: FAL_KEY\n---\n");
+    assert_eq!(
+        deps,
+        vec![serde_json::json!({"key":"FAL_KEY","required":true})]
+    );
+    assert!(safe_env_dependencies("# Undeclared").is_empty());
 }

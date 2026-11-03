@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import ts from 'typescript'
 import { replaceSkillAcrossSources } from '../src/lib/skills.ts'
 import {
   currentOwnedServerSkillId,
@@ -23,6 +24,28 @@ const styles = readFileSync(resolve(desktopRoot, 'src/components/SkillDetailShee
 const focusTrap = readFileSync(resolve(desktopRoot, 'src/components/FocusTrapDialog.tsx'), 'utf8')
 const keysComponent = readFileSync(resolve(desktopRoot, 'src/components/SkillKeys.tsx'), 'utf8')
 
+test('env card focus leaves scrolling to the card and sheet scrolling respects reduced motion', () => {
+  const source = ts.createSourceFile('sheet.tsx', component, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
+  let effect: ts.Expression | undefined
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && node.expression.getText(source) === 'useEffect' && node.arguments[0]?.getText(source).includes("if (focus.startsWith('run:')) return")) effect = node.arguments[0]
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  assert.ok(effect)
+  const output = ts.transpileModule(`export const effect = ${effect.getText(source)}`, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText
+  for (const [focus, reduced] of [['env:API_KEY', false], ['env:API_KEY', true], ['env', false], ['env', true]] as const) {
+    const scrolls: Array<{ behavior: string }> = []
+    const body = { scrollTop: 0, getBoundingClientRect: () => ({ top: 0 }), querySelector: () => ({ getBoundingClientRect: () => ({ top: 100 }) }), scrollTo: (options: { behavior: string }) => scrolls.push(options) }
+    const window = { matchMedia: () => ({ matches: reduced }), requestAnimationFrame: (callback: () => void) => { callback(); return 1 }, cancelAnimationFrame: () => undefined }
+    const loaded: { effect?: () => void } = {}
+    new Function('exports', 'focus', 'tab', 'setSheetTab', 'bodyRef', 'window', 'containedScrollTop', output)(loaded, focus, 'environment', () => undefined, { current: body }, window, () => 100)
+    loaded.effect!()
+    assert.equal(scrolls.length, focus.startsWith('env:') ? 0 : 1)
+    if (scrolls.length) assert.equal(scrolls[0].behavior, reduced ? 'auto' : 'smooth')
+  }
+})
+
 test('Skill detail uses the four approved product tabs, each with its icon (#289)', () => {
   const profile = component.indexOf("{ key: 'profile', label: '概览', icon: 'info' }")
   const details = component.indexOf("{ key: 'details', label: '详情', icon: 'doc' }")
@@ -31,7 +54,7 @@ test('Skill detail uses the four approved product tabs, each with its icon (#289
   // 14px icon before the label; 钥匙 carries a count only when keys need attention.
   assert.match(component, /<Icon name=\{item\.icon\} size=\{14\} \/><span>\{item\.label\}<\/span>/)
   assert.match(component, /item\.key === 'environment' && keyAttention > 0 && <span className="sh-tab-count"/)
-  assert.match(component, /const keyAttention = skill\.isSystem \? 0 : envDepsNeedingAttention\(skill\.envDeps\)/)
+  assert.match(component, /const keyAttention = skill\.isSystem \? 0 : envDepsNeedingAttention\(skill\.envDeps\.filter\(dependency => !dependency\.pending\)\)/)
 
   assert.ok(profile >= 0)
   assert.ok(details > profile)
@@ -105,11 +128,11 @@ test('key rows show KEY, purpose, obtain link, one status badge and one primary 
   assert.doesNotMatch(markup, /删除|来自 |includes\('手动'\)|TeamValueMenu|使用「/)
   assert.doesNotMatch(component, /includes\('手动'\) \? '手动添加' : '自动检测'/)
   // 手动添加 / 重新检测 / 写回 SKILL.md / 删除声明 sit in the canManage-only 「钥匙声明」 disclosure (#289).
-  const tools = component.indexOf('{section.authorTools && <details className="key-author-tools">')
+  const tools = component.indexOf('{section.authorTools && <section className="key-author-tools">')
   assert.ok(tools > 0)
-  const toolsEnd = component.indexOf('</details>}', tools)
+  const toolsEnd = component.indexOf('</section>}', tools)
   const body = component.slice(tools, toolsEnd)
-  for (const label of ['手动添加', '重新检测', '删除声明', 'KEY_COPY.writeBack', 'KEY_COPY.declarationsTitle', 'KEY_COPY.declarationsSubtitle', '<DetectedKeyRow']) assert.ok(body.includes(label), label)
+  for (const label of ['手动添加', '重新检测', '删除声明', 'KEY_COPY.writeBack', 'KEY_COPY.declarationsTitle', '<DetectedKeyRow']) assert.ok(body.includes(label), label)
   assert.ok(component.indexOf('重新检测') > tools, 'members never see 重新检测')
   assert.doesNotMatch(component, /TODO\(#251\)|>作者工具</)
 })
@@ -120,8 +143,7 @@ test('the per-key 「提供给团队」 popover is removed and replaced by 「�
   assert.doesNotMatch(component, /TeamValueMenu|providePersonalEnvToTeam|提供给团队/)
   // #289: a real secondary button; #294 opens the share dialog for this Skill's personal key and
   // falls back to the 团队 tab of the 钥匙 page when the vault has none.
-  assert.match(component, /section\.shareHint && currentUser && <button type="button" className="btn btn-ghost btn-sm key-section-share" onClick=\{\(\) => setSharingKeys\(true\)\}><Icon name="key-round" size=\{13\} \/>\{KEY_COPY\.shareToTeam\}<\/button>/)
-  assert.match(component, /\{sharingKeys && <ShareKeyLauncher declaredKeys=\{skill\.envDeps\.map\(\(dependency\) => dependency\.key\)\} onClose=\{\(\) => setSharingKeys\(false\)\} onFallback=\{\(\) => \{ setSharingKeys\(false\); setKeysPageIntent\(\{ tab: 'team' \}\); setView\('keys'\) \}\} \/>\}/)
+  assert.match(component, /setKeysPageIntent\(\{ tab: 'personal' \}\); setView\('keys'\)/)
   assert.match(component, /<KeysExplainer \/>\n\s+<section className="key-section-head" id="skill-detail-env">/)
   assert.match(component, /<p>\{KEY_COPY\.sectionSubtitle\}<\/p>/)
 })
@@ -205,6 +227,20 @@ test('remote package installation preserves its complete team and catalog identi
   assert.match(component, /triggerScenarios: skill\.fitScenarios \?\? \[\], compatibleAgents: skill\.compatibleAgents/)
   assert.match(component, /envDependencies: skill\.envDeps\.map/)
   assert.match(component, /currentAsset = hydrateDownloadedSkill\(downloadedSkill, imported\)/)
+})
+
+test('key attention excludes suggestions and declaration snapshots refresh with content', () => {
+  assert.match(component, /envDepsNeedingAttention\(skill\.envDeps\.filter\(dependency => !dependency\.pending\)\)/)
+  const environment = component.slice(component.indexOf('function EnvironmentTab('), component.indexOf('function marketplaceStatusLabel('))
+  assert.match(environment, /\[canReadDeclarations, startDeclarationRead, skill\.workingCopyHash, skill\.version, currentContentHash, currentUser\?\.id\]/)
+  assert.match(environment, /\}, \[managedSkillId\]\)/)
+  assert.doesNotMatch(environment, /\[canReadDeclarations, startDeclarationRead, skill\.envDeps/)
+  assert.match(environment, /!canManage && requirementSkill\.envDeps\.length === 0 && !skill\.isSystem && <button[^]*?setCopyRequest\(\{ snapshot \}\)/)
+  assert.match(environment, /: await saveSkillAsPersonal\(managedSkillId\)/)
+  assert.match(environment, /copyRequest\.key && <InfoRows/)
+  const sourceEdits = readFileSync(new URL('../src-tauri/src/source_edits.rs', import.meta.url), 'utf8')
+  const copy = sourceEdits.slice(sourceEdits.indexOf('pub async fn save_skill_as_personal('), sourceEdits.indexOf('pub async fn discard_skill_source_changes('))
+  assert.doesNotMatch(copy, /changed_files|package_cached/)
 })
 
 test('Marketplace replacement re-confirms the newly downloaded package without entering a retry loop', () => {
@@ -399,8 +435,7 @@ test('Team share rows match the Marketplace row and 「共享钥匙给团队」 
   const start = component.indexOf('function TeamShareTab')
   const flow = component.slice(start, component.indexOf('function MarketplaceDiscussTab', start))
   assert.match(flow, /className="marketplace-share-card team-share-row"><span className="tava2"[^>]*>\{team\.name\[0\]\}<\/span><div className="marketplace-share-copy"><b>\{team\.name\}<\/b>/)
-  assert.match(flow, /className="btn btn-ghost btn-sm team-share-keys" onClick=\{\(\) => setSharingKeys\(true\)\}><Icon name="key-round" size=\{13\} \/>\{KEY_COPY\.shareKeysToTeam\}/)
-  assert.match(flow, /\{sharingKeys && <ShareKeyLauncher /)
+  assert.match(component, /setKeysPageIntent\(\{ tab: 'personal' \}\); setView\('keys'\)/)
   assert.doesNotMatch(component, /share-row compact|key-share-hint/)
 })
 
@@ -522,7 +557,8 @@ test('header problem icon (#289): 28px red circle-alert with a non-modal 问题�
   // 重新修复 reuses the guarded install repair for every broken Agent; diagnostics go to the clipboard.
   assert.match(component, /onRepair=\{\(brokenAgents\) => void openInstall\(brokenAgents\)\}/)
   assert.match(component, /onClick=\{\(\) => \{ setOpen\(false\); onRepair\(broken\) \}\}><Icon name="wrench" size=\{13\} \/>重新修复<\/button>/)
-  assert.match(component, /navigator\.clipboard\.writeText\(skillDiagnosticsText\(skill, lastRun\)\)\n\s*\.then\(\(\) => toast\('已复制诊断信息'\)\)/)
+  assert.match(component, /listRunHistory\(localManagedSkillId\(skill\)/)
+  assert.match(component, /navigator\.clipboard\.writeText\(`\$\{skillDiagnosticsText\(skill, lastRun\)\}/)
   // Escape (captured so the sheet stays open) and outside pointer close it; focus moves in, then back.
   assert.match(component, /document\.addEventListener\('keydown', closeOnEscape, true\)/)
   assert.match(component, /panelRef\.current\?\.querySelector<HTMLButtonElement>\('button'\)\?\.focus\(\)/)

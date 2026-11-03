@@ -173,6 +173,12 @@ model ServerSetting {
 }
 
 model User {
+  keys Key[]
+  keyGrants KeyGrant[]
+  keySelections SkillKeySelection[]
+  keyUsage KeyUsageEvent[]
+  keyNotices KeyAccessNotice[]
+  legacyKeyConfirmations LegacyTeamCredentialMigration[]
   skillMigrations SkillMigration[]
   id              String   @id @default(uuid())
   email           String   @unique
@@ -335,6 +341,7 @@ model OidcLogoutWatermark {
 }
 
 model Team {
+  keyGrants KeyGrant[]
   id          String    @id @default(uuid())
   name        String
   description String?
@@ -1093,6 +1100,10 @@ model TeamCredential {
   createdAt       DateTime  @default(now())
   updatedAt       DateTime  @updatedAt
   revokedAt       DateTime?
+  switchedToKeyId String?
+  switchedAt DateTime?
+  switchedToKey Key? @relation(fields: [switchedToKeyId], references: [id], onDelete: Restrict)
+  keyMigration LegacyTeamCredentialMigration?
 
   team       Team                      @relation(fields: [teamId], references: [id], onDelete: Cascade)
   createdBy  User                      @relation("TeamCredentialCreator", fields: [createdById], references: [id])
@@ -1103,6 +1114,130 @@ model TeamCredential {
   @@unique([teamId, envKey])
   @@index([teamId, status])
   @@map("team_credentials")
+}
+
+// Creator-owned assets. Names deliberately are not unique.
+model Key {
+  id String @id @default(uuid())
+  ownerId String
+  envName String
+  note String @default("")
+  revision Int @default(1)
+  status String @default("active")
+  createOperationId String @unique
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  deletedAt DateTime?
+  owner User @relation(fields: [ownerId], references: [id], onDelete: Restrict)
+  versions KeyVersion[]
+  grants KeyGrant[]
+  selections SkillKeySelection[]
+  usage KeyUsageEvent[]
+  notices KeyAccessNotice[]
+  legacyCredentials TeamCredential[]
+  legacyMigrations LegacyTeamCredentialMigration[]
+  @@index([ownerId, status])
+  @@map("keys")
+}
+
+model KeyVersion {
+  keyId String
+  revision Int
+  envName String // AAD uses the name at this revision, including after a rename.
+  ciphertext Bytes
+  iv Bytes
+  tag Bytes
+  wrappedDek Bytes
+  wrapIv Bytes
+  wrapTag Bytes
+  kekVersion Int
+  aadVersion Int
+  createdAt DateTime @default(now())
+  key Key @relation(fields: [keyId], references: [id], onDelete: Restrict)
+  @@id([keyId, revision])
+  @@map("key_versions")
+}
+
+model KeyGrant {
+  id String @id @default(uuid())
+  keyId String
+  userId String?
+  teamId String?
+  createdAt DateTime @default(now())
+  key Key @relation(fields: [keyId], references: [id], onDelete: Cascade)
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team Team? @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  // Target XOR CHECK and partial unique indexes live in the migration.
+  @@index([userId])
+  @@index([teamId])
+  @@index([keyId])
+  @@map("key_grants")
+}
+
+model SkillKeySelection {
+  userId String
+  skillKind String // library | server
+  skillId String
+  sourceTeamId String @default("") // Empty string is the no-team context.
+  envName String
+  keyId String
+  updatedAt DateTime @updatedAt
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  key Key @relation(fields: [keyId], references: [id], onDelete: Restrict)
+  @@id([userId, skillKind, skillId, sourceTeamId, envName])
+  @@map("skill_key_selections")
+}
+
+model KeyUsageEvent {
+  id String @id @default(uuid())
+  keyId String
+  revision Int? // null for mapped legacy resolves, whose revision was never recorded.
+  actorId String?
+  skillKind String // server | library | localSkill | legacy
+  skillId String?
+  versionId String?
+  sourceTeamId String?
+  runId String
+  createdAt DateTime @default(now())
+  key Key @relation(fields: [keyId], references: [id], onDelete: Restrict)
+  actor User? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  @@unique([keyId, runId])
+  @@index([keyId, createdAt])
+  @@index([actorId, createdAt])
+  @@index([actorId, runId])
+  @@map("key_usage_events")
+}
+
+model KeyAccessNotice {
+  id String @id @default(uuid())
+  recipientId String
+  keyId String
+  envName String
+  note String
+  reason String
+  dedupeKey String @unique
+  createdAt DateTime @default(now())
+  ackAt DateTime?
+  notifiedAt DateTime?
+  recipient User @relation(fields: [recipientId], references: [id], onDelete: Cascade)
+  key Key @relation(fields: [keyId], references: [id], onDelete: Restrict)
+  @@index([recipientId, ackAt])
+  // Outbox partial index (createdAt WHERE notifiedAt IS NULL) is in migration SQL.
+  @@map("key_access_notices")
+}
+
+model LegacyTeamCredentialMigration {
+  credentialId String @id
+  keyId String?
+  aliasKeyIds Json @default("{}") // Exact old alias -> independent keyId; never name-based lookup.
+  confirmedById String
+  operationId String @unique
+  confirmedAt DateTime @default(now())
+  status String // migrated | stopped
+  credential TeamCredential @relation(fields: [credentialId], references: [id], onDelete: Restrict)
+  key Key? @relation(fields: [keyId], references: [id], onDelete: Restrict)
+  confirmedBy User @relation(fields: [confirmedById], references: [id], onDelete: Restrict)
+  @@map("legacy_team_credential_migrations")
 }
 
 // Envelope-encrypted value; AAD schema 2 covers
@@ -1182,6 +1317,7 @@ model CredentialAuditEvent {
   team  Team?  @relation(fields: [teamId], references: [id], onDelete: SetNull)
 
   @@index([actorId, createdAt])
+  @@index([teamId, createdAt])
   @@index([skillId, teamId, createdAt])
   @@map("credential_audit_events")
 }

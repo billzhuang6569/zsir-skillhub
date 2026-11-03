@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises'
 import { spawnSync } from 'node:child_process'
 import { describe, expect, it, vi } from 'vitest'
 import { BLOCK_SIZE, decryptPart, encryptPart, openRecovery, sealRecovery, takeSecret, verifyRestore } from './instance-backup.js'
-import { encryptCredentialValue, encryptInstanceSecret } from '../lib/credential-crypto.js'
+import { encryptCredentialValue, encryptInstanceSecret, encryptKeyValue } from '../lib/credential-crypto.js'
 
 const id = randomUUID()
 const key = randomBytes(32)
@@ -103,6 +103,11 @@ it('read-only verification checks identity, encrypted settings, all credential v
     secretKekVersion: 1, secretAadVersion: 1 }
   const scope = { credentialId: randomUUID(), teamId: randomUUID(), envKey: 'API_KEY', revision: 2 }
   const db = {
+    $queryRaw: vi.fn().mockResolvedValue([{ applied: true }]),
+    key: { findMany: vi.fn().mockResolvedValue([]) },
+    keyGrant: { findMany: vi.fn().mockResolvedValue([]) },
+    legacyTeamCredentialMigration: { findMany: vi.fn().mockResolvedValue([]) },
+    teamCredential: { findMany: vi.fn().mockResolvedValue([]) },
     instanceIdentity: { findUnique: vi.fn().mockResolvedValue(identity) },
     serverSetting: { findMany: vi.fn().mockResolvedValue([row]) },
     teamCredentialVersion: { findMany: vi.fn().mockResolvedValue([{ ...scope, ...encryptCredentialValue('private-value', scope, kek, 1), credential: scope }]) },
@@ -111,7 +116,7 @@ it('read-only verification checks identity, encrypted settings, all credential v
   } as unknown as Parameters<typeof verifyRestore>[0]
   try {
     await writeFile(join(root, 'image.png'), 'image'); await writeFile(join(root, 'card.zip'), 'zip')
-    expect(await verifyRestore(db, new Map([[1, kek]]), id, root, root)).toEqual({ identity: 1, settings: 1, credentials: 1, media: 1, cards: 1, missing: 0, failed: 0, unavailable: 0 })
+    expect(await verifyRestore(db, new Map([[1, kek]]), id, root, root)).toEqual({ identity: 1, settings: 1, credentials: 1, keys: 0, keyVersions: 0, grants: 0, keyMigrations: 0, media: 1, cards: 1, missing: 0, failed: 0, unavailable: 0 })
     expect((await verifyRestore(db, new Map([[1, randomBytes(32)]]), id, root, root)).failed).toBe(3)
     expect((await verifyRestore(db, new Map([[1, kek]]), randomUUID(), root, root)).failed).toBe(1)
     await rm(join(root, 'image.png'))
@@ -122,6 +127,11 @@ it('read-only verification checks identity, encrypted settings, all credential v
 it('restore verifies reachable S3 namespaces with HEAD and counts unreachable namespaces separately', async () => {
   const location = { storageProvider: 's3', storageNamespace: 's3:configured' }
   const db = {
+    $queryRaw: vi.fn().mockResolvedValue([{ applied: true }]),
+    key: { findMany: vi.fn().mockResolvedValue([]) },
+    keyGrant: { findMany: vi.fn().mockResolvedValue([]) },
+    legacyTeamCredentialMigration: { findMany: vi.fn().mockResolvedValue([]) },
+    teamCredential: { findMany: vi.fn().mockResolvedValue([]) },
     instanceIdentity: { findUnique: vi.fn().mockResolvedValue(null) },
     serverSetting: { findMany: vi.fn().mockResolvedValue([]) },
     teamCredentialVersion: { findMany: vi.fn().mockResolvedValue([]) },
@@ -137,4 +147,59 @@ it('restore verifies reachable S3 namespaces with HEAD and counts unreachable na
   const counts = await verifyRestore(db, new Map(), id, '/unused', '/unused', registry)
   expect(counts).toMatchObject({ media: 1, cards: 0, unavailable: 1, missing: 0 })
   expect(head).toHaveBeenCalledExactlyOnceWith('image.png')
+})
+
+it('authenticates every historical Key revision after renaming and fails closed on key/mapping/migration corruption', async () => {
+  const kek = randomBytes(32), keyId = randomUUID(), ownerId = randomUUID(), credentialId = randomUUID()
+  const versions = ['OLD_KEY', 'NEW_KEY'].map((envName, index) => ({ keyId, envName, revision: index + 1, ...encryptKeyValue('fake-value', { keyId, ownerId, envName, revision: index + 1 }, kek, 1) }))
+  const key = { id: keyId, ownerId, owner: { id: ownerId }, envName: 'NEW_KEY', status: 'active', revision: 2, versions }
+  const credential = { id: credentialId, envKey: 'OLD_KEY', aliases: [] as { envKey: string }[], switchedAt: new Date(), switchedToKeyId: keyId }
+  const migration = { credentialId, keyId, aliasKeyIds: {}, confirmedById: ownerId, confirmedBy: { id: ownerId }, status: 'migrated', credential }
+  const client = {
+    $queryRaw: vi.fn().mockResolvedValue([{ applied: true }]),
+    instanceIdentity: { findUnique: vi.fn().mockResolvedValue(null) },
+    serverSetting: { findMany: vi.fn().mockResolvedValue([]) },
+    teamCredentialVersion: { findMany: vi.fn().mockResolvedValue([]) },
+    mediaAsset: { findMany: vi.fn().mockResolvedValue([]) }, skillCard: { findMany: vi.fn().mockResolvedValue([]) },
+    key: { findMany: vi.fn().mockResolvedValue([key]) },
+    keyGrant: { findMany: vi.fn().mockResolvedValue([{ keyId, userId: randomUUID(), teamId: null, user: { id: 'recipient' } }]) },
+    legacyTeamCredentialMigration: { findMany: vi.fn().mockResolvedValue([migration]) },
+    teamCredential: { findMany: vi.fn().mockResolvedValue([credential]) },
+  }
+  const verify = (ring = new Map([[1, kek]])): ReturnType<typeof verifyRestore> => verifyRestore(client as unknown as Parameters<typeof verifyRestore>[0], ring, id, '/unused', '/unused')
+  // The fixture intentionally omits instance identity: baseline has one failure.
+  expect(await verify()).toMatchObject({ keys: 1, keyVersions: 2, grants: 1, keyMigrations: 1, failed: 1 })
+  expect((await verify(new Map())).failed).toBe(3)
+  expect((await verify(new Map([[1, randomBytes(32)]]))).failed).toBe(3)
+  versions[0].ciphertext[0] ^= 1
+  expect((await verify()).failed).toBe(2)
+  versions[0].ciphertext[0] ^= 1
+  client.legacyTeamCredentialMigration.findMany.mockResolvedValue([])
+  expect((await verify()).failed).toBe(2)
+  client.legacyTeamCredentialMigration.findMany.mockResolvedValue([migration])
+  migration.aliasKeyIds = { ALIAS_KEY: randomUUID() }
+  expect((await verify()).failed).toBe(2)
+  migration.aliasKeyIds = {}
+  credential.aliases.push({ envKey: 'ALIAS_KEY' })
+  expect((await verify()).failed).toBe(2)
+  credential.aliases = []
+  client.$queryRaw.mockResolvedValue([{ applied: false }])
+  expect((await verify()).failed).toBe(2)
+  client.$queryRaw.mockRejectedValue(new Error('missing migration table'))
+  expect((await verify()).failed).toBe(2)
+})
+
+it('authenticates the legacy value ciphertext rather than only its wrapped DEK', async () => {
+  const scope = { credentialId: randomUUID(), teamId: randomUUID(), envKey: 'API_KEY', revision: 1 }
+  const payload = encryptCredentialValue('fake-private-legacy-value', scope, key, 1)
+  payload.ciphertext[0] ^= 1
+  const client = {
+    $queryRaw: vi.fn().mockResolvedValue([{ applied: true }]), instanceIdentity: { findUnique: vi.fn().mockResolvedValue(null) }, serverSetting: { findMany: vi.fn().mockResolvedValue([]) },
+    teamCredentialVersion: { findMany: vi.fn().mockResolvedValue([{ ...payload, ...scope, credential: scope }]) },
+    key: { findMany: vi.fn().mockResolvedValue([]) }, keyGrant: { findMany: vi.fn().mockResolvedValue([]) }, legacyTeamCredentialMigration: { findMany: vi.fn().mockResolvedValue([]) }, teamCredential: { findMany: vi.fn().mockResolvedValue([]) },
+    mediaAsset: { findMany: vi.fn().mockResolvedValue([]) }, skillCard: { findMany: vi.fn().mockResolvedValue([]) },
+  }
+  const result = await verifyRestore(client as unknown as Parameters<typeof verifyRestore>[0], new Map([[1, key]]), id, '/unused', '/unused')
+  expect(result).toMatchObject({ credentials: 0, failed: 2 })
+  expect(JSON.stringify(result)).not.toContain('fake-private-legacy-value')
 })

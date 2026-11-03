@@ -164,6 +164,7 @@ export const runtimeRoutes: FastifyPluginAsync = async (fastify): Promise<void> 
       const credentials = await db.teamCredential.findMany({
         where: {
           status: 'active',
+          switchedAt: null,
           currentRevision: { gt: 0 },
           OR: [
             { envKey: { in: declaredList } },
@@ -360,7 +361,7 @@ export const runtimeRoutes: FastifyPluginAsync = async (fastify): Promise<void> 
         // one of its aliases (#288). Either way the value is served under it.
         const teamCredentials = await transaction.teamCredential.findMany({
           where: {
-            status: 'active',
+            AND: [{ OR: [{ status: 'active' }, { switchedAt: { not: null } }] }],
             OR: body.data.sources.map((source) => ({
               teamId: source.teamId,
               OR: [{ envKey: source.key }, { aliases: { some: { envKey: source.key } } }],
@@ -371,6 +372,7 @@ export const runtimeRoutes: FastifyPluginAsync = async (fastify): Promise<void> 
             envKey: true,
             teamId: true,
             currentRevision: true,
+            switchedAt: true,
             exclusions: { where: { skillId: skill.id }, select: { skillId: true } },
             aliases: { select: { envKey: true } },
           },
@@ -389,6 +391,9 @@ export const runtimeRoutes: FastifyPluginAsync = async (fastify): Promise<void> 
           source,
           credential: credentialBySource.get(`${source.key}\0${source.teamId}`),
         }))
+        if (selected.some(item => item.credential?.switchedAt)) {
+          return { ok: false, statusCode: 409, error: 'KEY_MODEL_UPGRADE_REQUIRED', reasonCode: 'KEY_MODEL_UPGRADE_REQUIRED' }
+        }
         const uniqueIds = (items: Array<{ id: string }>): string[] => [...new Set(items.map((item) => item.id))]
         const excluded = selected.flatMap((item) => item.credential && item.credential.exclusions.length > 0 ? [item] : [])
         if (excluded.length > 0) {
@@ -474,7 +479,7 @@ export const runtimeRoutes: FastifyPluginAsync = async (fastify): Promise<void> 
         })
         return { ok: true, value: { dependencies: declared, credentials } }
       })
-      if (!result.ok) return reply.code(result.statusCode).send({ error: result.error })
+      if (!result.ok) return reply.code(result.statusCode).send({ error: result.error, ...(result.reasonCode === 'KEY_MODEL_UPGRADE_REQUIRED' ? { reasonCode: result.reasonCode } : {}) })
       return reply.send(result.value)
     } catch (error: unknown) {
       request.log.error(

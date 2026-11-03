@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
 #[cfg(unix)]
@@ -192,6 +192,17 @@ impl std::fmt::Debug for RuntimeSession {
 }
 
 impl RuntimeSession {
+    pub(crate) fn migration_identity(deployment: crate::spaces::Deployment, user: &str) -> Self {
+        Self {
+            version: 2,
+            space_id: deployment.space_id(),
+            deployment,
+            user_id: user.into(),
+            auth_token: None,
+            state: RuntimeSessionState::Stable,
+            generation: 0,
+        }
+    }
     pub(crate) fn deployment(&self) -> &crate::spaces::Deployment {
         &self.deployment
     }
@@ -380,34 +391,257 @@ impl ImportAttribution {
 pub(crate) const IMPORT_ACCOUNT_CHANGED: &str =
     "导入期间 SkillHub 账号已切换或退出，这次导入没有完成；请在当前账号下重新导入";
 
-struct ResolvedEnvironment {
+pub(crate) struct ResolvedEnvironment {
     values: Vec<(String, String)>,
+    declared_names: BTreeSet<String>,
     session_lease: Option<SessionLease>,
+    declaration_identity: Option<(PathBuf, String)>,
+    skill_context: Option<(
+        PathBuf,
+        crate::unified_keys::key_resolver::SkillContext,
+        String,
+    )>,
+    key_lease: Option<SessionLease>,
+}
+
+#[cfg(unix)]
+fn stderr_is_pipe() -> bool {
+    let mut info: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::fstat(libc::STDERR_FILENO, &mut info) == 0
+            // libuv (Node child_process) hands children a socketpair, not a FIFO.
+            && matches!(info.st_mode & libc::S_IFMT, libc::S_IFIFO | libc::S_IFSOCK)
+    }
+}
+
+#[cfg(windows)]
+fn stderr_is_pipe() -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_ERROR_HANDLE};
+    unsafe { GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_PIPE }
+}
+
+#[cfg(unix)]
+struct SigintGuard {
+    previous: libc::sigaction,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(unix)]
+impl SigintGuard {
+    fn new(command: &mut Command) -> Result<Self, String> {
+        use std::os::unix::process::CommandExt;
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut previous: libc::sigaction = unsafe { std::mem::zeroed() };
+        action.sa_sigaction = libc::SIG_IGN;
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+        }
+        if unsafe { libc::sigaction(libc::SIGINT, &action, &mut previous) } != 0 {
+            return Err(format!(
+                "无法设置运行时信号处理: {}",
+                io::Error::last_os_error()
+            ));
+        }
+        // An ignored SIGINT (nohup, background job) is inherited across exec;
+        // keep it so for the child, otherwise give the child the default.
+        let inherited_ignore = previous.sa_sigaction == libc::SIG_IGN;
+        unsafe {
+            command.pre_exec(move || {
+                if inherited_ignore {
+                    return Ok(());
+                }
+                let mut default_action: libc::sigaction = std::mem::zeroed();
+                default_action.sa_sigaction = libc::SIG_DFL;
+                libc::sigemptyset(&mut default_action.sa_mask);
+                if libc::sigaction(libc::SIGINT, &default_action, std::ptr::null_mut()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        Ok(Self {
+            previous,
+            _lock: lock,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SigintGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::sigaction(libc::SIGINT, &self.previous, std::ptr::null_mut());
+        }
+    }
 }
 
 impl ResolvedEnvironment {
-    fn run(mut self, program: &str, args: &[String]) -> Result<i32, String> {
+    #[cfg(test)]
+    pub(crate) fn run(self, program: &str, args: &[String]) -> Result<i32, String> {
+        self.run_with_tail(program, args, |_, _| {})
+    }
+
+    fn run_with_tail(
+        mut self,
+        program: &str,
+        args: &[String],
+        record: impl FnOnce(&Result<i32, String>, Option<String>),
+    ) -> Result<i32, String> {
+        let keep = 8192usize.saturating_add(
+            self.values
+                .iter()
+                .map(|(_, value)| value.len())
+                .max()
+                .unwrap_or(0),
+        );
+        let mut buffer = zeroize::Zeroizing::new(Vec::<u8>::new());
+        let capture = stderr_is_pipe()
+            && keep
+                .checked_add(4096)
+                .is_some_and(|capacity| buffer.try_reserve_exact(capacity).is_ok());
+        let secrets = capture.then(|| {
+            zeroize::Zeroizing::new(
+                self.values
+                    .iter()
+                    .map(|(_, value)| value.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
         let mut command = Command::new(program);
         command
             .args(args)
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit());
+            .stderr(if capture {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            });
+        for key in &self.declared_names {
+            command.env_remove(key);
+        }
         for (key, value) in &self.values {
             command.env(key, value);
         }
 
+        #[cfg(unix)]
+        let signal_guard = match SigintGuard::new(&mut command) {
+            Ok(guard) => guard,
+            Err(error) => {
+                let result = Err(error);
+                record(&result, None);
+                return result;
+            }
+        };
+
         // Keep the account lease through process creation so an APP account
         // transition cannot race between credential resolution and inheritance.
+        if let Some((root, expected)) = &self.declaration_identity {
+            let check = crate::env_declaration::read(root).and_then(|current| {
+                if let Some((managed, expected_skill, user)) = &self.skill_context {
+                    let profile = read_profile_at(managed, &expected_skill.local_id)?;
+                    let actual = crate::unified_keys::key_resolver::SkillContext::new(
+                        &profile,
+                        &expected_skill.local_id,
+                        user,
+                    )?;
+                    if actual.identity != expected_skill.identity
+                        || actual.requires_consent != expected_skill.requires_consent
+                        || actual.server != expected_skill.server
+                    {
+                        return Err(
+                            "ENV_CONTENT_CHANGED: Skill 身份或来源已变化，请重新检查后运行".into(),
+                        );
+                    }
+                }
+                if current.content_sha256 == *expected {
+                    Ok(())
+                } else {
+                    Err(
+                        "ENV_CONTENT_CHANGED: Skill 内容已变化，请重新检查新增需求并再次运行"
+                            .into(),
+                    )
+                }
+            });
+            if let Err(error) = check {
+                let result = Err(error);
+                self.session_lease.take();
+                record(&result, None);
+                return result;
+            }
+        }
         let child = command.spawn();
         self.zeroize_values();
+        self.key_lease.take();
         self.session_lease.take();
 
-        let mut child = child.map_err(|error| format!("无法启动目标进程: {error}"))?;
-        let status = child
+        let mut child = match child {
+            Ok(child) => child,
+            Err(error) => {
+                let result = Err(format!("无法启动目标进程: {error}"));
+                record(&result, None);
+                return result;
+            }
+        };
+        let tail = std::sync::Arc::new(std::sync::Mutex::new(Some((buffer, false))));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let reader = child.stderr.take().map(|mut stderr| {
+            let tail = std::sync::Arc::clone(&tail);
+            std::thread::spawn(move || {
+                let mut buffer = zeroize::Zeroizing::new([0u8; 4096]);
+                loop {
+                    match stderr.read(&mut *buffer) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut state) = tail.lock() {
+                                if let Some((tail, truncated)) = state.as_mut() {
+                                    tail.extend_from_slice(&buffer[..n]);
+                                    if tail.len() > keep {
+                                        let excess = tail.len() - keep;
+                                        tail.drain(..excess);
+                                        *truncated = true;
+                                    }
+                                }
+                            }
+                            let _ = io::stderr().write_all(&buffer[..n]);
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+                let _ = done_tx.send(());
+            })
+        });
+        let result = child
             .wait()
-            .map_err(|error| format!("无法等待目标进程结束: {error}"))?;
-        Ok(exit_status_code(status))
+            .map(exit_status_code)
+            .map_err(|error| format!("无法等待目标进程结束: {error}"));
+        #[cfg(unix)]
+        drop(signal_guard);
+        let timed_out = reader.is_some()
+            && matches!(
+                done_rx.recv_timeout(Duration::from_millis(500)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            );
+        let snapshot = tail.lock().ok().and_then(|mut state| state.take());
+        let summary = snapshot.and_then(|(bytes, truncated)| {
+            if bytes.is_empty() || matches!(result, Ok(0)) {
+                return None;
+            }
+            secrets
+                .as_ref()
+                .map(|values| crate::run_history::redact_tail(&bytes, values, truncated, timed_out))
+                .filter(|text| !text.is_empty())
+        });
+        drop(secrets);
+        record(&result, summary);
+        if let Some(reader) = reader {
+            let _ = reader.join();
+        }
+        result
     }
 
     fn zeroize_values(&mut self) {
@@ -416,6 +650,11 @@ impl ResolvedEnvironment {
         }
         self.values.clear();
     }
+}
+
+pub(crate) fn acquire_run_history_lock_at(root: &Path) -> Result<SessionLease, String> {
+    acquire_named_lock_at(root, "run-history.lock", SessionLockMode::Exclusive, false)?
+        .ok_or_else(|| "无法取得运行记录锁".to_string())
 }
 
 impl Drop for ResolvedEnvironment {
@@ -488,6 +727,21 @@ pub(crate) fn personal_variant_choices_at(
         .unwrap_or_default()
 }
 
+pub(crate) fn set_personal_source_at(
+    root: &Path,
+    user: &str,
+    skill: &str,
+    env: &str,
+) -> Result<(), String> {
+    let mut policy = read_policy_at(root, user)?;
+    policy
+        .skills
+        .entry(skill.into())
+        .or_default()
+        .insert(env.into(), SkillEnvSource::Personal);
+    write_policy_at(root, user, &policy)
+}
+
 /// Points `skill_id`'s `key` at the labelled value `variant` (#306).
 pub(crate) fn set_personal_variant_policy_at(
     root: &Path,
@@ -496,8 +750,13 @@ pub(crate) fn set_personal_variant_policy_at(
     key: &str,
     variant: Option<&str>,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        let id = crate::unified_keys::resolve_at(root, user_id, key, variant)?;
+        crate::unified_keys::select_at(root, user_id, skill_id, key, &id)?;
+    }
     validate_skill_id(skill_id)?;
-    if let Some(variant) = variant {
+    if let Some(variant) = variant.filter(|_| !encrypted) {
         crate::key_vault::validate_variant_id(variant)?;
     }
     if !valid_env_key(key) {
@@ -569,6 +828,8 @@ pub struct SkillEnvSourcePolicyRow {
     /// The labelled value this Skill uses when the vault serves it; `None`
     /// for the unlabelled value or another source.
     selected_variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution: Option<crate::unified_keys::key_resolver::Resolution>,
 }
 
 /// Distinguishes "the user must fill in a value" from "the user must pick one
@@ -643,6 +904,13 @@ struct RuntimeResolveResponse {
     dependencies: Vec<RuntimeDependency>,
     credentials: Vec<RuntimeCredential>,
 }
+impl Drop for RuntimeResolveResponse {
+    fn drop(&mut self) {
+        for credential in &mut self.credentials {
+            credential.value.zeroize();
+        }
+    }
+}
 
 #[derive(Debug, Deserialize)]
 struct ErrorResponse {
@@ -657,6 +925,23 @@ pub(crate) struct RuntimeApi {
 
 impl RuntimeApi {
     pub(crate) async fn for_session(session: &RuntimeSession) -> Result<Self, String> {
+        // Unit tests must opt into a socket fixture or the root-scoped key service stub.
+        // Check before identity verification, which itself performs network I/O.
+        #[cfg(test)]
+        {
+            let origin = session.server_origin()?;
+            if !origin.host_str().is_some_and(|host| {
+                host.eq_ignore_ascii_case("localhost")
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }) {
+                return Err(
+                    "TEST_SERVER_NOT_CONFIGURED: unit tests cannot contact a real Server".into(),
+                );
+            }
+        }
         crate::spaces::verify_remote_identity(session).await?;
         let origin = session.server_origin()?;
         let client = crate::net::client_builder(&origin)?
@@ -753,6 +1038,12 @@ pub(crate) async fn parse_response<T: DeserializeOwned>(
         return Err("SkillHub 运行时响应过大".into());
     }
     if !status.is_success() {
+        if status == StatusCode::UPGRADE_REQUIRED {
+            return Err(
+                "SERVER_UPGRADE_REQUIRED: 管理员请到实例管理的 Server 更新区，成员请联系管理员"
+                    .into(),
+            );
+        }
         let payload = serde_json::from_slice::<ErrorResponse>(&bytes).ok();
         let message = payload
             .and_then(|value| value.error.or(value.message))
@@ -782,8 +1073,12 @@ fn session_path_at(root: &Path) -> PathBuf {
 fn guest_identity_path_at(root: &Path) -> PathBuf {
     runtime_dir_at(root).join("guest.json")
 }
+pub(crate) fn guest_identity_matches_at(root: &Path, user: &str) -> bool {
+    read_private_json::<GuestIdentity>(&guest_identity_path_at(root))
+        .is_ok_and(|identity| identity.version == RUNTIME_STORE_VERSION && identity.user_id == user)
+}
 
-fn policy_path_at(root: &Path, user_id: &str) -> PathBuf {
+pub(crate) fn policy_path_at(root: &Path, user_id: &str) -> PathBuf {
     runtime_dir_at(root)
         .join("policies")
         .join(format!("{user_id}.json"))
@@ -850,6 +1145,29 @@ pub(crate) fn try_named_lock_at(root: &Path, name: &str) -> Result<Option<Sessio
         return Err("无效的空间锁".into());
     }
     acquire_named_lock_at(root, name, SessionLockMode::Exclusive, true)
+}
+
+// Lock order: session lease, then this per-account lock, then individual Skill locks.
+// Sync, migration, legacy updates and spawn validation share this boundary.
+pub(crate) fn acquire_key_lock_at(root: &Path, user_id: &str) -> Result<SessionLease, String> {
+    validate_user_id(user_id)?;
+    acquire_named_lock_at(
+        root,
+        &format!("keys-{user_id}.lock"),
+        SessionLockMode::Exclusive,
+        false,
+    )?
+    .ok_or_else(|| "钥匙库正在使用，请稍后重试".into())
+}
+pub(crate) fn try_key_lock_at(root: &Path, user_id: &str) -> Result<SessionLease, String> {
+    validate_user_id(user_id)?;
+    acquire_named_lock_at(
+        root,
+        &format!("keys-{user_id}.lock"),
+        SessionLockMode::Exclusive,
+        true,
+    )?
+    .ok_or_else(|| "钥匙库正在同步，请稍后重试".into())
 }
 
 /// Only the switch barrier has read-only observers; app ownership stays exclusive.
@@ -1548,7 +1866,7 @@ pub(crate) fn read_profile_at(
         .ok_or_else(|| "Skill Profile 缺少 SkillHub 元数据".to_string())
 }
 
-fn profile_server_id_for_runtime<'a>(
+pub(crate) fn profile_server_id_for_runtime<'a>(
     profile: &'a crate::SkillHubProfile,
     runtime_user_id: &str,
 ) -> Option<&'a str> {
@@ -1681,6 +1999,7 @@ fn migrate_owned_legacy_env_files(
     if !env_root.exists() {
         return Ok(());
     }
+    let encrypted = crate::unified_keys::exists(skillhub_root, user_id)?;
     let account_root = env_root.join(user_id);
     ensure_private_directory(&account_root)?;
     let Ok(entries) = fs::read_dir(&env_root) else {
@@ -1725,6 +2044,9 @@ fn migrate_owned_legacy_env_files(
             }
             continue;
         }
+        if encrypted {
+            return Err("KEY_MIGRATION_REQUIRED: 已启用加密库，后来发现的旧顶层环境文件保留在原位置，请从迁移报告确认恢复；不会写回明文账号目录".into());
+        }
         if destination.exists() {
             let backup_root = runtime_dir_at(skillhub_root).join("legacy-env-backups");
             ensure_private_directory(&backup_root)?;
@@ -1741,6 +2063,8 @@ fn migrate_owned_legacy_env_files(
 
 fn copy_guest_runtime_state_at(
     root: &Path,
+    managed: &Path,
+    session: &RuntimeSession,
     guest_user_id: &str,
     account_user_id: &str,
 ) -> Result<(), String> {
@@ -1749,37 +2073,20 @@ fn copy_guest_runtime_state_at(
     if guest_user_id == account_user_id {
         return Ok(());
     }
-
-    let env_root = root.join("envs");
-    let guest_root = env_root.join(guest_user_id);
-    if guest_root.exists() {
-        let guest_metadata =
-            fs::symlink_metadata(&guest_root).map_err(|error| error.to_string())?;
-        if guest_metadata.file_type().is_symlink()
-            || !guest_metadata.is_dir()
-            || guest_metadata.uid() != crate::platform_fs::current_uid()
-            || guest_metadata.mode() & 0o077 != 0
-        {
-            return Err("游客环境变量目录不是安全的私有目录".into());
-        }
-        let account_root = env_root.join(account_user_id);
-        ensure_private_directory(&account_root)?;
-        for entry in fs::read_dir(&guest_root).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let file_name = entry.file_name().to_string_lossy().to_string();
-            let Some(skill_id) = file_name.strip_suffix(".env") else {
-                continue;
-            };
-            if validate_skill_id(skill_id).is_err() {
-                continue;
-            }
-            let destination = account_env_path_at(&env_root, account_user_id, skill_id);
-            let source_path = entry.path();
-            crate::commands::merge_missing_env_values_from_file(&source_path, &destination)?;
-        }
-    }
-
-    crate::key_vault::merge_guest_vault_at(root, guest_user_id, account_user_id)?;
+    // Login holds the exclusive session lease. Both identities switch to encrypted
+    // storage before moving records, so an encrypted guest can never become plaintext.
+    let mut identities = [guest_user_id, account_user_id];
+    identities.sort();
+    let _first = acquire_key_lock_at(root, identities[0])?;
+    let _second = acquire_key_lock_at(root, identities[1])?;
+    let mut source = session.clone();
+    source.user_id = guest_user_id.into();
+    source.auth_token = None;
+    let mut target = source.clone();
+    target.user_id = account_user_id.into();
+    crate::unified_keys::migrate(root, &root.join("envs"), managed, &source)?;
+    crate::unified_keys::migrate(root, &root.join("envs"), managed, &target)?;
+    crate::unified_keys::merge_guest_at(root, guest_user_id, account_user_id)?;
 
     let guest_policy = read_policy_at(root, guest_user_id)?;
     let mut account_policy = read_policy_at(root, account_user_id)?;
@@ -1861,9 +2168,11 @@ fn personal_team_value_at(
     if !valid_env_key(key) {
         return Err("钥匙名无效".into());
     }
-    let profile = read_profile_at(managed_root, skill_id)?;
-    if !profile
-        .env_dependencies
+    let _profile = read_profile_at(managed_root, skill_id)?;
+    let declaration = crate::env_declaration::read(&managed_root.join(skill_id))?;
+    declaration.require_valid()?;
+    if !declaration
+        .entries
         .iter()
         .any(|dependency| dependency.key == key)
     {
@@ -1898,14 +2207,44 @@ pub(crate) fn valid_personal_value(value: &str) -> bool {
     !value.is_empty() && value.len() <= 16_384 && !value.contains(['\0', '\n', '\r'])
 }
 
+pub(crate) fn retry_guest_migration_at(
+    home: &Path,
+    session: &RuntimeSession,
+) -> Result<(), String> {
+    let root = session.storage_root(home);
+    let path = crate::unified_keys::guest_migration_error_path(&root, session.user_id());
+    if !path.try_exists().map_err(|_| "无法检查游客迁移记录")? {
+        return Ok(());
+    }
+    let note: serde_json::Value = read_private_json(&path)?;
+    let guest = note["guestUserId"].as_str().ok_or("游客迁移身份无效")?;
+    let _session = acquire_current_session_lease_at(home, session)?.ok_or(crate::spaces::STALE)?;
+    copy_guest_runtime_state_at(
+        &root,
+        &home.join("skills"),
+        session,
+        guest,
+        session.user_id(),
+    )?;
+    fs::remove_file(path).map_err(|_| "无法完成游客迁移记录清理".into())
+}
+
 /// A logged-in runtime session matching the WebView's account, held for the
 /// duration of one team key request so the account cannot switch midway.
 pub(crate) struct AuthorizedRuntimeSession {
+    pub(crate) home: PathBuf,
     pub(crate) user_id: String,
     pub(crate) token: String,
     pub(crate) session: RuntimeSession,
     pub(crate) data_root: PathBuf,
-    _lease: CurrentSessionLease,
+    _lease: std::sync::Mutex<Option<CurrentSessionLease>>,
+}
+
+impl AuthorizedRuntimeSession {
+    pub(crate) fn release_for_network(&self) -> Result<(), String> {
+        self._lease.lock().map_err(|_| "会话锁不可用")?.take();
+        Ok(())
+    }
 }
 
 pub(crate) fn authorized_runtime_session(
@@ -1914,7 +2253,7 @@ pub(crate) fn authorized_runtime_session(
     authorized_runtime_session_at(&skillhub_dir(), account_user_id)
 }
 
-fn authorized_runtime_session_at(
+pub(crate) fn authorized_runtime_session_at(
     root: &Path,
     account_user_id: &str,
 ) -> Result<AuthorizedRuntimeSession, String> {
@@ -1927,11 +2266,12 @@ fn authorized_runtime_session_at(
     let lease =
         acquire_current_session_lease_at(root, &session)?.ok_or("账号已切换，请重新打开钥匙页")?;
     Ok(AuthorizedRuntimeSession {
+        home: root.to_path_buf(),
         user_id: session.user_id.clone(),
         token,
         data_root: session.storage_root(root),
         session,
-        _lease: lease,
+        _lease: std::sync::Mutex::new(Some(lease)),
     })
 }
 
@@ -1985,17 +2325,10 @@ fn team_candidates(sources: &[RuntimeTeamSource]) -> TeamCandidates {
     candidates
 }
 
-fn ambiguous_source_error(key: &str) -> String {
-    format!(
-        "{}: {key} 有多个来源可选，请在 SkillHub APP 中选择用哪把钥匙",
-        crate::key_vault::NEEDS_CHOICE_CODE
-    )
-}
-
 /// Fixed resolution order for one run:
 /// explicit policy (personal / team, never falling back) → personal value →
 /// exactly one available team value (automatic) → several teams: ask the
-/// user to choose → nothing: required keys fail, optional keys are skipped.
+/// user to choose → nothing: leave this variable uninjected and continue.
 fn select_sources(
     dependencies: &[RuntimeDependency],
     personal: &BTreeMap<String, String>,
@@ -2010,10 +2343,14 @@ fn select_sources(
         }
         match policy.get(&dependency.key) {
             Some(SkillEnvSource::Personal | SkillEnvSource::PersonalVariant { .. }) => {
-                let value = personal.get(&dependency.key).ok_or_else(|| {
-                    format!("{} 选择了个人来源，但本机值已不存在", dependency.key)
-                })?;
-                values.insert(dependency.key.clone(), value.clone());
+                if let Some(value) = personal.get(&dependency.key) {
+                    values.insert(dependency.key.clone(), value.clone());
+                } else {
+                    eprintln!(
+                        "{} 未配置，未注入（原选择的本机值已不存在）",
+                        dependency.key
+                    );
+                }
             }
             Some(SkillEnvSource::Team { team_id }) => {
                 validate_user_id(team_id).map_err(|_| "环境变量团队来源编号无效".to_string())?;
@@ -2042,20 +2379,15 @@ fn select_sources(
                             automatic: true,
                         });
                     }
-                    [] if dependency.required => {
-                        return Err(format!(
-                            "{}: {} 需要填写：请在 SkillHub APP 的 Skill 详情「需要的钥匙」中填写",
-                            crate::key_vault::MISSING_KEY_CODE,
+                    [] => {
+                        eprintln!("{} 未配置，未注入", dependency.key);
+                    }
+                    _ => {
+                        eprintln!(
+                            "{} 未配置，未注入；请到 APP 的 Skill 钥匙页连线",
                             dependency.key
-                        ));
+                        );
                     }
-                    [] => {}
-                    _ if dependency.required => {
-                        return Err(ambiguous_source_error(&dependency.key));
-                    }
-                    // An optional key never blocks a run; with several
-                    // competing teams and no choice it is simply not injected.
-                    _ => {}
                 }
             }
         }
@@ -2066,9 +2398,8 @@ fn select_sources(
 /// Reads the live team sources only when some dependency has neither an
 /// explicit policy nor a personal value, i.e. only when the automatic team
 /// step of the resolution order can matter. A guest, a Skill without a Server
-/// asset, or a run whose unresolved keys are all optional and whose lookup
-/// fails continues without team candidates; a failed lookup for a required
-/// key is reported instead of being mistaken for "no value".
+/// asset, or a failed lookup continues without team candidates. The missing
+/// variable is reported before spawn; no unverified shared value is injected.
 async fn automatic_team_candidates_at(
     session: &RuntimeSession,
     profile: &crate::SkillHubProfile,
@@ -2098,7 +2429,7 @@ async fn automatic_team_candidates_at(
             .options(
                 auth_token,
                 server_skill_id,
-                profile.source_version_id.as_deref(),
+                crate::env_declaration::runtime_source_version(profile),
                 profile.team_shared_from.as_deref(),
             )
             .await?;
@@ -2109,7 +2440,6 @@ async fn automatic_team_candidates_at(
     };
     let options = match lookup.await {
         Ok(options) => options,
-        Err(error) if unresolved.iter().any(|dependency| dependency.required) => return Err(error),
         Err(_) => return Ok(TeamCandidates::new()),
     };
     Ok(team_candidates(&filter_team_sources(options, dependencies)))
@@ -2137,18 +2467,57 @@ fn filter_team_sources(
         .collect()
 }
 
-async fn resolve_env_at(
+pub(crate) async fn resolve_env_at(
     root: &Path,
     managed_root: &Path,
     env_root: &Path,
     skill_id: &str,
 ) -> Result<ResolvedEnvironment, String> {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let first = resolve_env_once_at(root, managed_root, env_root, skill_id, &run_id).await;
+    if first
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.starts_with("KEY_CACHE_CHANGED"))
+    {
+        resolve_env_once_at(root, managed_root, env_root, skill_id, &run_id).await
+    } else {
+        first
+    }
+}
+async fn resolve_env_once_at(
+    root: &Path,
+    managed_root: &Path,
+    env_root: &Path,
+    skill_id: &str,
+    run_id: &str,
+) -> Result<ResolvedEnvironment, String> {
     let session = read_session_at(root)?;
     ensure_session_stable(&session)?;
     let profile = read_profile_at(managed_root, skill_id)?;
     crate::spaces::require_profile(&profile, &session)?;
-    let dependencies = profile
-        .env_dependencies
+    let skill_root = managed_root.join(skill_id);
+    let declaration = crate::env_declaration::read(&skill_root)?;
+    declaration.require_valid()?;
+    if let Some(hint) = crate::env_declaration::undeclared_hint(&declaration, &profile) {
+        eprintln!("{hint}");
+    }
+    if !declaration.entries.is_empty() {
+        let source = crate::env_declaration::require_source(&skill_root, &profile);
+        if source
+            .as_ref()
+            .is_err_and(|error| error.starts_with("SOURCE_BASELINE_UNVERIFIED"))
+            && managed_root == skills_dir()
+        {
+            let _ = crate::commands::source_edits::ensure_acquisition(skill_id).await;
+        }
+        crate::env_declaration::require_source(&skill_root, &profile)?;
+    }
+    if crate::env_declaration::read(&skill_root)?.content_sha256 != declaration.content_sha256 {
+        return Err("ENV_CONTENT_CHANGED: Skill 内容已变化，请重新检查新增需求并再次运行".into());
+    }
+    let dependencies = declaration
+        .entries
         .iter()
         .map(|dependency| RuntimeDependency {
             key: dependency.key.clone(),
@@ -2160,14 +2529,38 @@ async fn resolve_env_at(
         .iter()
         .map(|dependency| dependency.key.clone())
         .collect::<BTreeSet<_>>();
+    if allowed.is_empty() {
+        let mut environment = finalize_resolved_environment_at(root, &session, BTreeMap::new())?;
+        environment.declaration_identity = Some((skill_root, declaration.content_sha256));
+        return Ok(environment);
+    }
     // The personal layer is override → account key vault (#253). The
     // one-time migration of per-Skill files runs before the first read.
-    crate::key_vault::ensure_vault_migrated_for_at(
-        root,
-        env_root,
-        &session.user_id,
-        Some(&session),
-    )?;
+    let migration_home = root.to_path_buf();
+    let migration_envs = env_root.to_path_buf();
+    let migration_session = session.clone();
+    let migration_result = tokio::task::spawn_blocking(move || {
+        crate::key_vault::ensure_vault_migrated_for_at(
+            &migration_home,
+            &migration_envs,
+            migration_session.user_id(),
+            Some(&migration_session),
+        )
+    })
+    .await
+    .map_err(|_| "钥匙迁移任务中断")?;
+    if let Err(error) = migration_result {
+        if crate::unified_keys::exists(&session.storage_root(root), session.user_id())?
+            || error.contains("VAULT_KEY_MISSING")
+        {
+            return Err(error);
+        }
+        let _ = crate::unified_keys::record_migration_error(
+            &session.storage_root(root),
+            session.user_id(),
+            &error,
+        );
+    }
     let session_root = root;
     let data_root = session.storage_root(root);
     let data_env_root = if session.space_id() == "official" {
@@ -2177,18 +2570,71 @@ async fn resolve_env_at(
     };
     let root = data_root.as_path();
     let env_root = data_env_root.as_path();
+    if crate::unified_keys::exists(root, session.user_id())? {
+        let mut resolved = crate::unified_keys::key_resolver::run_at(
+            session_root,
+            managed_root,
+            &session,
+            skill_id,
+            &declaration,
+            run_id,
+        )
+        .await?;
+        return Ok(ResolvedEnvironment {
+            values: std::mem::take(&mut resolved.values.0).into_iter().collect(),
+            declared_names: allowed,
+            session_lease: Some(resolved.session_lease._lease),
+            key_lease: Some(resolved.key_lease),
+            declaration_identity: Some((skill_root, declaration.content_sha256)),
+            skill_context: Some((
+                managed_root.to_path_buf(),
+                resolved.skill_context,
+                session.user_id().into(),
+            )),
+        });
+    }
+    // Session → account keys: keep the same boundary through spawn so a confirmed
+    // revocation cannot interleave between decrypting and injecting a value.
+    let lock_home = session_root.to_path_buf();
+    let lock_root = root.to_path_buf();
+    let lock_session = session.clone();
+    let (_current_session, key_lease) =
+        tokio::task::spawn_blocking(move || -> Result<_, String> {
+            let lease = acquire_current_session_lease_at(&lock_home, &lock_session)?
+                .ok_or(crate::spaces::STALE)?;
+            let keys = acquire_key_lock_at(&lock_root, lock_session.user_id())?;
+            Ok((lease, keys))
+        })
+        .await
+        .map_err(|_| "钥匙锁任务中断")??;
     let policy_store = read_policy_at(root, &session.user_id)?;
     let empty_policy = BTreeMap::new();
     let policy = policy_store.skills.get(skill_id).unwrap_or(&empty_policy);
-    // A Skill pointed at a labelled value gets that one, else the default.
-    let personal = crate::key_vault::read_personal_values_at(
-        root,
-        env_root,
-        &session.user_id,
-        skill_id,
-        &allowed,
-        &variant_choices(Some(policy)),
-    )?;
+    let personal_allowed = allowed
+        .iter()
+        .filter(|env| !matches!(policy.get(*env), Some(SkillEnvSource::Team { .. })))
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let encrypted = crate::unified_keys::exists(root, &session.user_id)?;
+    let personal = if encrypted {
+        let required = BTreeSet::new();
+        crate::unified_keys::personal_values_for_runtime(
+            root,
+            &session.user_id,
+            skill_id,
+            &personal_allowed,
+            &required,
+        )?
+    } else {
+        crate::key_vault::read_personal_values_at(
+            root,
+            env_root,
+            &session.user_id,
+            skill_id,
+            &personal_allowed,
+            &variant_choices(Some(policy)),
+        )?
+    };
     // A vault value is only used when no explicit team source overrides it;
     // a Skill that is not the user's own must be allowed to use it first.
     let mut vault_keys = personal.vault_keys();
@@ -2205,7 +2651,6 @@ async fn resolve_env_at(
         crate::key_vault::now_ms(),
     )?;
     if !consent.pending.is_empty() {
-        drop(personal);
         let _ = crate::key_vault::record_consent_request_at(
             root,
             &session.user_id,
@@ -2213,83 +2658,128 @@ async fn resolve_env_at(
             &consent.pending,
             crate::key_vault::now_ms(),
         );
-        return Err(crate::key_vault::needs_consent_error(
-            &crate::key_vault::profile_display_name(&profile, skill_id),
-            &consent.pending_display,
-        ));
     }
+    let personal_pending: BTreeSet<_> = dependencies
+        .iter()
+        .filter(|dependency| {
+            personal
+                .vault_identity()
+                .get(&dependency.key)
+                .is_some_and(|id| consent.pending.contains(id))
+        })
+        .map(|dependency| dependency.key.clone())
+        .collect();
+    let runnable: Vec<_> = dependencies
+        .iter()
+        .filter(|dependency| !personal_pending.contains(&dependency.key))
+        .cloned()
+        .collect();
+    let used_envs = personal.values().keys().cloned().collect::<BTreeSet<_>>();
+    let used_ids = personal
+        .vault_identity()
+        .values()
+        .cloned()
+        .collect::<Vec<_>>();
+    let key_watch = crate::unified_keys::runtime_watch_at(
+        root,
+        &session.user_id,
+        skill_id,
+        &used_envs,
+        &used_ids,
+    )?;
+    drop(key_lease);
+    drop(_current_session);
     let candidates =
-        automatic_team_candidates_at(&session, &profile, &dependencies, personal.values(), policy)
+        automatic_team_candidates_at(&session, &profile, &runnable, personal.values(), policy)
             .await?;
     let (mut values, team_selections) =
-        select_sources(&dependencies, personal.values(), policy, &candidates)?;
+        select_sources(&runnable, personal.values(), policy, &candidates)?;
     let used_vault_keys = personal
         .vault_main_names(vault_keys.iter().filter(|key| values.contains_key(*key)))
         .into_iter()
         .collect::<Vec<_>>();
     drop(personal);
-    if !team_selections.is_empty() {
-        let auth_token = session
-            .auth_token
-            .as_deref()
-            .ok_or("团队环境变量需要先在 SkillHub APP 登录")?;
-        let server_skill_id = profile_server_id_for_runtime(&profile, &session.user_id)
-            .ok_or("当前账号不能使用这个 Skill 的团队环境变量，请重新同步 Skill")?;
-        validate_user_id(server_skill_id).map_err(|_| "Skill 的服务器资产编号无效".to_string())?;
-        let response = RuntimeApi::for_session(&session)
-            .await?
-            .resolve(
-                auth_token,
-                server_skill_id,
-                team_selections.clone(),
-                profile.source_version_id.as_deref(),
-                profile.team_shared_from.as_deref(),
-            )
-            .await?;
-        let server_keys = response
+    for selection in team_selections {
+        let resolved = async {
+            let auth_token = session.auth_token.as_deref().ok_or("请先登录")?;
+            let server_skill_id = profile_server_id_for_runtime(&profile, &session.user_id)
+                .ok_or("Skill 来源未确认")?;
+            validate_user_id(server_skill_id)?;
+            RuntimeApi::for_session(&session)
+                .await?
+                .resolve(
+                    auth_token,
+                    server_skill_id,
+                    vec![selection.clone()],
+                    crate::env_declaration::runtime_source_version(&profile),
+                    profile.team_shared_from.as_deref(),
+                )
+                .await
+        }
+        .await;
+        let Ok(mut response) = resolved else { continue };
+        if !response
             .dependencies
             .iter()
-            .map(|dependency| dependency.key.as_str())
-            .collect::<BTreeSet<_>>();
-        if team_selections
-            .iter()
-            .any(|selection| !server_keys.contains(selection.key.as_str()))
+            .any(|dependency| dependency.key == selection.key)
+            || response.credentials.len() != 1
         {
-            return Err("服务器 Skill Profile 与已选团队环境来源不一致，请先同步 Skill".into());
-        }
-        let expected_team = team_selections
-            .iter()
-            .map(|selection| (selection.key.as_str(), selection.team_id.as_str()))
-            .collect::<BTreeSet<_>>();
-        let actual_team = response
-            .credentials
-            .iter()
-            .map(|credential| (credential.key.as_str(), credential.team_id.as_str()))
-            .collect::<BTreeSet<_>>();
-        if expected_team != actual_team {
-            return Err("服务器未返回完整的已选团队环境变量".into());
-        }
-        for mut credential in response.credentials {
-            if !allowed.contains(&credential.key) || values.contains_key(&credential.key) {
+            for credential in &mut response.credentials {
                 credential.value.zeroize();
-                return Err("服务器返回了未请求或重复的环境变量".into());
             }
+            continue;
+        }
+        let credential = &response.credentials[0];
+        if credential.key != selection.key
+            || credential.team_id != selection.team_id
+            || !allowed.contains(&credential.key)
+            || values.contains_key(&credential.key)
+        {
+            for credential in &mut response.credentials {
+                credential.value.zeroize();
+            }
+            continue;
+        }
+        for credential in std::mem::take(&mut response.credentials) {
             values.insert(credential.key, credential.value);
         }
     }
     for dependency in &dependencies {
-        if dependency.required && !values.contains_key(&dependency.key) {
-            for value in values.values_mut() {
-                value.zeroize();
+        if !values.contains_key(&dependency.key) {
+            if personal_pending.contains(&dependency.key) {
+                eprintln!("{} 待允许，未注入；请在 APP 确认使用", dependency.key);
+            } else {
+                eprintln!("{} 未配置，未注入", dependency.key);
             }
-            return Err(format!(
-                "{}: 缺少必需环境变量 {}",
-                crate::key_vault::MISSING_KEY_CODE,
-                dependency.key
-            ));
         }
     }
-    let environment = finalize_resolved_environment_at(session_root, &session, values)?;
+    let current = crate::env_declaration::read(&skill_root)?;
+    if current.content_sha256 != declaration.content_sha256 {
+        for value in values.values_mut() {
+            value.zeroize();
+        }
+        return Err("ENV_CONTENT_CHANGED: Skill 内容已变化，请重新检查新增需求并再次运行".into());
+    }
+    let mut environment = finalize_resolved_environment_at(session_root, &session, values)?;
+    // Session → account keys; HTTP above holds neither lock. Recheck before spawn.
+    let lock_root = root.to_path_buf();
+    let user = session.user_id.clone();
+    let key_lease = tokio::task::spawn_blocking(move || acquire_key_lock_at(&lock_root, &user))
+        .await
+        .map_err(|_| "钥匙锁任务中断")??;
+    if crate::unified_keys::runtime_watch_at(
+        root,
+        &session.user_id,
+        skill_id,
+        &used_envs,
+        &used_ids,
+    )? != key_watch
+    {
+        return Err("KEY_CACHE_CHANGED: 钥匙已更新，请重新运行".into());
+    }
+    environment.key_lease = Some(key_lease);
+    environment.declared_names = allowed;
+    environment.declaration_identity = Some((skill_root, declaration.content_sha256));
     consent.consume_once_grants();
     crate::key_vault::record_vault_usage_at(
         root,
@@ -2335,7 +2825,11 @@ fn finalize_resolved_environment_at(
     }
     Ok(ResolvedEnvironment {
         values: values.into_iter().collect(),
+        declared_names: BTreeSet::new(),
         session_lease: Some(session_lease),
+        declaration_identity: None,
+        skill_context: None,
+        key_lease: None,
     })
 }
 
@@ -2355,10 +2849,21 @@ fn sync_runtime_session_generation_at(
         return Err("SkillHub 账号交接已被新的登录状态取代".into());
     }
     let guest_user_id = read_or_create_guest_user_id_at(root)?;
-    if session.user_id == guest_user_id {
-        copy_guest_runtime_state_at(root, &guest_user_id, user_id)?;
+    if let Err(error) = migrate_owned_legacy_env_files(root, managed_root, user_id) {
+        let _ = crate::unified_keys::record_migration_error(root, user_id, &error);
     }
-    migrate_owned_legacy_env_files(root, managed_root, user_id)?;
+    if session.user_id == guest_user_id {
+        if let Err(error) =
+            copy_guest_runtime_state_at(root, managed_root, &session, &guest_user_id, user_id)
+        {
+            let _ = crate::unified_keys::record_guest_migration_error(
+                root,
+                user_id,
+                &guest_user_id,
+                &error,
+            );
+        }
+    }
     write_runtime_session_state_at(
         root,
         Some(auth_token),
@@ -2465,14 +2970,26 @@ pub(crate) fn replace_session_locked_at(
         let adopts_guest = current
             .as_ref()
             .is_none_or(|session| session.user_id() == guest);
-        if adopts_guest {
-            copy_guest_runtime_state_at(&data_root, &guest, user_id)?;
-        }
+        // Attribute old top-level values before guest adoption can complete the target migration.
         if current
             .as_ref()
             .is_none_or(|session| session.space_id() == "official")
         {
-            migrate_owned_legacy_env_files(&data_root, managed_root, user_id)?;
+            if let Err(error) = migrate_owned_legacy_env_files(&data_root, managed_root, user_id) {
+                let _ = crate::unified_keys::record_migration_error(&data_root, user_id, &error);
+            }
+        }
+        if adopts_guest {
+            let source = current.clone().unwrap_or_else(|| {
+                RuntimeSession::migration_identity(crate::spaces::Deployment::Official, &guest)
+            });
+            if let Err(error) =
+                copy_guest_runtime_state_at(&data_root, managed_root, &source, &guest, user_id)
+            {
+                let _ = crate::unified_keys::record_guest_migration_error(
+                    &data_root, user_id, &guest, &error,
+                );
+            }
         }
         if let Some(source) = current.as_ref().filter(|_| adopts_guest) {
             if let Err(error) =
@@ -2539,6 +3056,182 @@ mod custody_tests {
     }
 }
 
+pub(crate) async fn resolver_legacy_candidates(
+    home: &Path,
+    session: &RuntimeSession,
+    profile: &crate::SkillHubProfile,
+) -> Result<(Vec<crate::unified_keys::key_resolver::Candidate>, bool), String> {
+    use crate::unified_keys::key_resolver::Candidate;
+    use sha2::{Digest, Sha256};
+    #[cfg(test)]
+    if let Some(stub) = crate::unified_keys::test_server::Scenario::load(home)? {
+        if matches!(session.deployment(), crate::spaces::Deployment::Local) {
+            return Ok((vec![], true));
+        }
+        stub.record(home, "legacy_options")?;
+        stub.available()?;
+        return Ok((stub.legacy, true));
+    }
+    let _ = home;
+    let Some(server_id) = profile_server_id_for_runtime(profile, session.user_id()) else {
+        if profile.server_id.is_some() {
+            return Err("KEY_NEEDS_ONLINE: 请登录并同步 Skill，才能确认旧团队钥匙权限".into());
+        }
+        return Ok((vec![], true));
+    };
+    let token = session.auth_token().ok_or("KEY_NEEDS_ONLINE")?;
+    let api = RuntimeApi::for_session(session).await?;
+    let options = api
+        .options(
+            token,
+            server_id,
+            crate::env_declaration::runtime_source_version(profile),
+            profile.team_shared_from.as_deref(),
+        )
+        .await?;
+    if options.skill_id != server_id {
+        return Err("KEY_LEGACY_IDENTITY_MISMATCH".into());
+    }
+    let mut teams = BTreeMap::new();
+    let mut candidates = Vec::new();
+    for source in options.sources {
+        validate_user_id(&source.team_id)?;
+        if !valid_env_key(&source.key) || source.revision == 0 {
+            return Err("KEY_LEGACY_METADATA_INVALID".into());
+        }
+        if !teams.contains_key(&source.team_id) {
+            let reply = api
+                .client
+                .get(api.url(&format!("/api/teams/{}/credentials", source.team_id))?)
+                .bearer_auth(token)
+                .send()
+                .await
+                .map_err(|_| "KEY_NEEDS_ONLINE")?;
+            let list: crate::team_keys::TeamKeyList = parse_response(reply).await?;
+            if list.team_id != source.team_id {
+                return Err("KEY_LEGACY_IDENTITY_MISMATCH".into());
+            }
+            teams.insert(source.team_id.clone(), list);
+        }
+        let matches: Vec<_> = teams[&source.team_id]
+            .credentials
+            .iter()
+            .filter(|c| c.key == source.key || c.aliases.contains(&source.key))
+            .collect();
+        let [credential] = matches.as_slice() else {
+            return Err("KEY_LEGACY_IDENTITY_UNAVAILABLE".into());
+        };
+        if credential.revision != source.revision {
+            return Err("KEY_CACHE_CHANGED".into());
+        }
+        // shortcut: old metadata APIs omit credentialId; bind to its immutable creation
+        // stamp instead of name alone until the Server exposes IDs to recipients.
+        let stamp = serde_json::to_vec(&(
+            &source.team_id,
+            &credential.key,
+            &credential.created_at,
+            &source.key,
+        ))
+        .map_err(|_| "KEY_LEGACY_METADATA_INVALID")?;
+        let digest = Sha256::digest(stamp);
+        let mut id = [0u8; 16];
+        id.copy_from_slice(&digest[..16]);
+        candidates.push(Candidate {
+            key_id: format!("legacy-team:{}", uuid::Uuid::from_bytes(id)),
+            env_name: source.key,
+            revision: u64::from(source.revision),
+            source: "legacy_team".into(),
+            owner: false,
+            value_ready: true,
+            team_id: Some(source.team_id),
+            team_name: Some(source.team_name),
+            provider_name: Some(credential.holder.display_name.clone()),
+        });
+    }
+    Ok((candidates, true))
+}
+pub(crate) async fn resolver_legacy_values(
+    home: &Path,
+    session: &RuntimeSession,
+    profile: &crate::SkillHubProfile,
+    candidates: &[crate::unified_keys::key_resolver::Candidate],
+) -> Result<BTreeMap<String, String>, String> {
+    #[cfg(test)]
+    if let Some(stub) = crate::unified_keys::test_server::Scenario::load(home)? {
+        stub.record(home, "legacy_values")?;
+        stub.available()?;
+        return candidates
+            .iter()
+            .map(|c| {
+                stub.values
+                    .get(&c.key_id)
+                    .cloned()
+                    .map(|v| (c.env_name.clone(), v))
+                    .ok_or_else(|| "fixture value missing".to_string())
+            })
+            .collect();
+    }
+    let token = session.auth_token().ok_or("KEY_NEEDS_ONLINE")?;
+    let server = profile_server_id_for_runtime(profile, session.user_id())
+        .ok_or("KEY_LEGACY_IDENTITY_UNAVAILABLE")?;
+    let api = RuntimeApi::for_session(session).await?;
+    let requested = candidates
+        .iter()
+        .map(|c| {
+            Ok(RuntimeTeamSelection {
+                key: c.env_name.clone(),
+                team_id: c.team_id.clone().ok_or("KEY_LEGACY_IDENTITY_UNAVAILABLE")?,
+                automatic: false,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let mut response = api
+        .resolve(
+            token,
+            server,
+            requested,
+            crate::env_declaration::runtime_source_version(profile),
+            profile.team_shared_from.as_deref(),
+        )
+        .await?;
+    let expected: BTreeSet<_> = candidates
+        .iter()
+        .map(|c| (c.env_name.clone(), c.team_id.clone().unwrap_or_default()))
+        .collect();
+    let actual: BTreeSet<_> = response
+        .credentials
+        .iter()
+        .map(|c| (c.key.clone(), c.team_id.clone()))
+        .collect();
+    if expected != actual
+        || response.credentials.len() != expected.len()
+        || response
+            .credentials
+            .iter()
+            .any(|c| !valid_personal_value(&c.value))
+    {
+        for c in &mut response.credentials {
+            c.value.zeroize();
+        }
+        return Err("KEY_LEGACY_RESPONSE_INVALID".into());
+    }
+    // Recheck incarnation/revision after the old endpoint, which only accepts team+name.
+    let current = resolver_legacy_candidates(home, session, profile).await;
+    if !current
+        .as_ref()
+        .is_ok_and(|(all, complete)| *complete && candidates.iter().all(|c| all.contains(c)))
+    {
+        for c in &mut response.credentials {
+            c.value.zeroize();
+        }
+        return Err("KEY_CACHE_CHANGED".into());
+    }
+    Ok(std::mem::take(&mut response.credentials)
+        .into_iter()
+        .map(|c| (c.key, c.value))
+        .collect())
+}
+
 #[tauri::command]
 pub async fn get_skill_env_source_policy(
     space: crate::server_request::SpaceHandle,
@@ -2553,8 +3246,60 @@ pub async fn get_skill_env_source_policy(
     let runtime_user_id = session.user_id.clone();
     let profile = read_profile_at(&skills_dir(), &skill_id)?;
     crate::spaces::require_profile(&profile, &session)?;
-    let dependencies = profile
-        .env_dependencies
+    crate::env_declaration::require_source(&skills_dir().join(&skill_id), &profile)?;
+    let declaration = crate::env_declaration::read(&skills_dir().join(&skill_id))?;
+    declaration.require_valid()?;
+    let root = session.storage_root(&skillhub_dir());
+    if crate::unified_keys::exists(&root, session.user_id())? {
+        let resolved = crate::unified_keys::key_resolver::status_at(
+            &skillhub_dir(),
+            &skills_dir(),
+            &session,
+            &skill_id,
+        )
+        .await?;
+        return Ok(resolved
+            .into_iter()
+            .map(|resolution| {
+                let dependency = declaration
+                    .entries
+                    .iter()
+                    .find(|d| d.key == resolution.env_name);
+                let ready = resolution.configured_id().is_some();
+                let needs_consent = matches!(
+                    resolution.state,
+                    crate::unified_keys::key_resolver::State::NeedsConsent { .. }
+                );
+                SkillEnvSourcePolicyRow {
+                    key: resolution.env_name.clone(),
+                    description: dependency.and_then(|d| d.description.clone()),
+                    required: resolution.required,
+                    selected: None,
+                    effective: None,
+                    valid: ready || !resolution.required,
+                    state: if ready {
+                        SkillEnvRowState::Ready
+                    } else if matches!(
+                        resolution.state,
+                        crate::unified_keys::key_resolver::State::Missing
+                    ) {
+                        SkillEnvRowState::NeedsValue
+                    } else {
+                        SkillEnvRowState::NeedsChoice
+                    },
+                    options: Vec::new(),
+                    source: None,
+                    personal_source: None,
+                    needs_consent,
+                    personal_variants: Vec::new(),
+                    selected_variant: None,
+                    resolution: Some(resolution),
+                }
+            })
+            .collect());
+    }
+    let dependencies = declaration
+        .entries
         .iter()
         .map(|dependency| RuntimeDependency {
             key: dependency.key.clone(),
@@ -2569,7 +3314,7 @@ pub async fn get_skill_env_source_policy(
     let mut team_sources = Vec::new();
     // The UI can suppress unsupported cloud lookups without disabling personal keys.
     if let (true, Some(server_skill_id), Some(current_auth_token)) = (
-        include_team_sources.unwrap_or(true),
+        include_team_sources.unwrap_or(true) && !dependencies.is_empty(),
         profile_server_id_for_runtime(&profile, &runtime_user_id),
         session.auth_token.as_deref(),
     ) {
@@ -2579,7 +3324,7 @@ pub async fn get_skill_env_source_policy(
             .options(
                 current_auth_token,
                 server_skill_id,
-                profile.source_version_id.as_deref(),
+                crate::env_declaration::runtime_source_version(&profile),
                 profile.team_shared_from.as_deref(),
             )
             .await?;
@@ -2798,6 +3543,7 @@ fn source_policy_rows_detailed(
             needs_consent,
             personal_variants: Vec::new(),
             selected_variant: None,
+            resolution: None,
         });
     }
     rows
@@ -2831,8 +3577,10 @@ pub fn set_skill_env_source(
         validate_user_id(team_id).map_err(|_| "环境变量团队来源编号无效".to_string())?;
     }
     let profile = read_profile_at(&skills_dir(), &skill_id)?;
-    if !profile
-        .env_dependencies
+    let declaration = crate::env_declaration::read(&skills_dir().join(&skill_id))?;
+    declaration.require_valid()?;
+    if !declaration
+        .entries
         .iter()
         .any(|dependency| dependency.key == key)
     {
@@ -2842,7 +3590,18 @@ pub fn set_skill_env_source(
     let _lease = acquire_current_session_lease(&session)?.ok_or(crate::spaces::STALE)?;
     let data_root = session.storage_root(&skillhub_dir());
     let runtime_user_id = session.user_id.clone();
+    let encrypted = crate::unified_keys::exists(&data_root, &runtime_user_id)?;
+    let _keys = acquire_key_lock_at(&data_root, &runtime_user_id)?;
     if let SkillEnvSource::PersonalVariant { variant } = &source {
+        if encrypted {
+            let id = crate::unified_keys::resolve_at(
+                &data_root,
+                &runtime_user_id,
+                &key,
+                variant.as_deref(),
+            )?;
+            crate::unified_keys::select_at(&data_root, &runtime_user_id, &skill_id, &key, &id)?;
+        }
         if !crate::key_vault::variant_exists_for_name_at(
             &data_root,
             &runtime_user_id,
@@ -4837,15 +5596,31 @@ async fn execute_cli_at(
     use crate::last_run::{record_run_outcome_at, RunObservation};
     let command = parse_cli_run_command(args)?;
     let session = read_session_at(root).ok();
-    let record = |observation: &RunObservation| {
+    let started_at = crate::key_vault::now_ms();
+    let started = Instant::now();
+    let record = |observation: &RunObservation, tail: Option<String>| {
         if let Some(session) = &session {
             if let Ok(Some(_lease)) = acquire_current_session_lease_at(root, session) {
-                record_run_outcome_at(
+                let run = record_run_outcome_at(
                     &session.storage_root(root),
                     Some(session.user_id()),
                     command.skill_id,
                     observation,
                     agent,
+                );
+                let Some(run) = run else {
+                    return;
+                };
+                let history = crate::run_history::RunHistoryRecord {
+                    run,
+                    started_at,
+                    duration_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+                    stderr_tail: tail,
+                };
+                let _ = crate::run_history::append_at(
+                    &session.storage_root(root),
+                    session.user_id(),
+                    &history,
                 );
             }
         }
@@ -4853,17 +5628,17 @@ async fn execute_cli_at(
     let environment = match resolve_env_at(root, managed_root, env_root, command.skill_id).await {
         Ok(environment) => environment,
         Err(error) => {
-            record(&RunObservation::ResolveFailed(&error));
+            record(&RunObservation::ResolveFailed(&error), None);
             return Err(error);
         }
     };
-    let result = environment.run(command.program, command.args);
-    let observation = match &result {
-        Ok(code) => RunObservation::Exited(*code),
-        Err(error) => RunObservation::ChildFailed(error),
-    };
-    record(&observation);
-    result
+    environment.run_with_tail(command.program, command.args, |result, tail| {
+        let observation = match result {
+            Ok(code) => RunObservation::Exited(*code),
+            Err(error) => RunObservation::ChildFailed(error),
+        };
+        record(&observation, tail);
+    })
 }
 
 #[cfg(test)]
@@ -6048,6 +6823,7 @@ mod tests {
         let env_root = root.join("envs");
         let skill = managed.join("sample");
         fs::create_dir_all(&skill).expect("create managed skill");
+        crate::env_declaration::write_fixture(&skill, &["API_KEY", "VAULT_ONLY"]);
         // A team-installed Skill (not authored by this account) may still
         // hand its key to the team vault: any member can put team keys.
         fs::write(
@@ -6259,22 +7035,17 @@ mod tests {
             .expect("login and carry guest state forward");
         let authenticated = read_session_at(&root).expect("read authenticated session");
         assert_eq!(authenticated.user_id, USER_A);
+        assert!(!account_env_root.join("sample.env").exists());
+        assert!(!existing_account_env.exists());
         assert_eq!(
-            fs::read_to_string(account_env_root.join("sample.env")).expect("read copied guest env"),
-            "API_KEY=guest-secret\n"
+            crate::unified_keys::native_value_at(&root, USER_A, "API_KEY", None).unwrap(),
+            "guest-secret"
         );
-        assert_eq!(
-            fs::metadata(account_env_root.join("sample.env"))
-                .expect("read copied guest env metadata")
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            fs::read_to_string(existing_account_env).expect("read preserved account env"),
-            "TOKEN=account-secret\nOPENAI_API_KEY=account-openai\nexport ANTHROPIC_API_KEY='guest-anthropic'\n"
-        );
+        let rows = crate::unified_keys::rows_at(&root, &managed, USER_A).unwrap();
+        assert_eq!(rows.iter().filter(|r| r.key == "TOKEN").count(), 2);
+        assert_eq!(rows.iter().filter(|r| r.key == "OPENAI_API_KEY").count(), 2);
+        assert_eq!(rows.len(), 6);
+        let ids = rows.iter().map(|r| r.key_id.clone()).collect::<Vec<_>>();
         assert_eq!(
             read_policy_at(&root, USER_A)
                 .expect("read copied account policy")
@@ -6300,14 +7071,121 @@ mod tests {
         );
 
         // The helper is idempotent and keeps the same no-overwrite contract.
-        copy_guest_runtime_state_at(&root, &guest.user_id, USER_A)
+        copy_guest_runtime_state_at(&root, &root.join("skills"), &guest, &guest.user_id, USER_A)
             .expect("repeat guest state copy");
         assert_eq!(
-            fs::read_to_string(account_env_root.join("existing.env"))
-                .expect("read idempotently merged account env"),
-            "TOKEN=account-secret\nOPENAI_API_KEY=account-openai\nexport ANTHROPIC_API_KEY='guest-anthropic'\n"
+            crate::unified_keys::rows_at(&root, &managed, USER_A)
+                .unwrap()
+                .iter()
+                .map(|r| r.key_id.clone())
+                .collect::<Vec<_>>(),
+            ids
         );
         fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn login_keeps_working_when_guest_migration_needs_repair() {
+        let root = fixture();
+        clear_runtime_session_at(&root).unwrap();
+        let guest = read_session_at(&root).unwrap();
+        let file = root.join("envs").join(guest.user_id()).join("broken.env");
+        crate::commands::write_private_file(&file, "FAL_KEY=fake\n").unwrap();
+        fs::write(&file, [0xff, 0xfe]).unwrap();
+        super::replace_session_at(
+            &root,
+            &root.join("skills"),
+            Some(&guest),
+            Some(("fake.token", USER_A)),
+        )
+        .unwrap();
+        assert_eq!(read_session_at(&root).unwrap().user_id(), USER_A);
+        assert_eq!(fs::read(&file).unwrap(), [0xff, 0xfe]);
+        assert!(crate::unified_keys::guest_migration_error_path(&root, USER_A).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn login_keeps_working_when_owned_legacy_env_directory_needs_repair() {
+        let root = fixture();
+        write_session_at(&root, "fake.token", USER_B).unwrap();
+        let previous = read_session_at(&root).unwrap();
+        let account = root.join("envs").join(USER_A);
+        crate::commands::write_private_file(&account, "preserve-invalid-old-file").unwrap();
+        super::replace_session_at(
+            &root,
+            &root.join("skills"),
+            Some(&previous),
+            Some(("fake.token", USER_A)),
+        )
+        .unwrap();
+        assert_eq!(read_session_at(&root).unwrap().user_id(), USER_A);
+        assert_eq!(
+            fs::read_to_string(account).unwrap(),
+            "preserve-invalid-old-file"
+        );
+        assert!(root
+            .join("runtime/key-migration-errors")
+            .join(format!("{USER_A}.json"))
+            .exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_attributes_top_level_owned_values_before_completing_target_migration() {
+        for target_already_encrypted in [false, true] {
+            let root = fixture();
+            let managed = root.join("skills");
+            let skill = managed.join("sample");
+            fs::create_dir_all(&skill).unwrap();
+            crate::env_declaration::write_fixture(&skill, &["API_KEY"]);
+            crate::commands::write_private_file(&skill.join(".skillhub.json"), &format!(
+                r#"{{"version":"1","skillhub":{{"id":"sample","isOwn":true,"serverOwnerId":"{USER_A}"}}}}"#
+            )).unwrap();
+            clear_runtime_session_at(&root).unwrap();
+            let guest = read_session_at(&root).unwrap();
+            if target_already_encrypted {
+                let target = super::RuntimeSession::migration_identity(
+                    crate::spaces::Deployment::Official,
+                    USER_A,
+                );
+                crate::unified_keys::migrate(&root, &root.join("envs"), &managed, &target).unwrap();
+            }
+            let legacy = root.join("envs/sample.env");
+            crate::commands::write_private_file(&legacy, "API_KEY=fake-owned-top-level\n").unwrap();
+            super::replace_session_at(&root, &managed, Some(&guest), Some(("fake.token", USER_A)))
+                .unwrap();
+            if target_already_encrypted {
+                assert_eq!(
+                    fs::read_to_string(&legacy).unwrap(),
+                    "API_KEY=fake-owned-top-level\n"
+                );
+                assert!(!account_env_path_at(&root.join("envs"), USER_A, "sample").exists());
+                assert!(root
+                    .join("runtime/key-migration-errors")
+                    .join(format!("{USER_A}.json"))
+                    .exists());
+            } else {
+                assert!(!legacy.exists());
+                let environment = resolve_env_at(&root, &managed, &root.join("envs"), "sample")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    environment
+                        .run(
+                            "/bin/sh",
+                            &[
+                                "-c".into(),
+                                "test \"$API_KEY\" = fake-owned-top-level".into()
+                            ]
+                        )
+                        .unwrap(),
+                    0
+                );
+                assert!(!account_env_path_at(&root.join("envs"), USER_A, "sample").exists());
+            }
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[tokio::test]
@@ -6317,6 +7195,7 @@ mod tests {
         let env_root = root.join("envs");
         let skill = managed.join("sample");
         fs::create_dir_all(&skill).expect("create managed skill");
+        crate::env_declaration::write_fixture(&skill, &["API_KEY"]);
         fs::write(
             skill.join(".skillhub.json"),
             r#"{"version":"1","skillhub":{"id":"sample","name":"sample","envDependencies":[{"key":"API_KEY","required":true}]}}"#,
@@ -6351,6 +7230,7 @@ mod tests {
         let env_root = root.join("envs");
         let skill = managed.join("sample");
         fs::create_dir_all(&skill).expect("create managed skill");
+        fs::write(skill.join("SKILL.md"), "# No declaration\n").unwrap();
         // A signed-in account and a Server asset: with nothing declared the
         // run must not need the Server at all.
         fs::write(
@@ -6391,6 +7271,7 @@ mod tests {
         let env_root = root.join("envs");
         let skill = managed.join("sample");
         fs::create_dir_all(&skill).expect("create managed skill");
+        crate::env_declaration::write_fixture(&skill, &["API_KEY"]);
         fs::write(
             skill.join(".skillhub.json"),
             r#"{"version":"1","skillhub":{"id":"sample","serverId":"dddddddd-dddd-4ddd-8ddd-dddddddddddd","name":"sample","envDependencies":[{"key":"API_KEY","required":true}]}}"#,
@@ -6410,11 +7291,14 @@ mod tests {
         );
         write_policy_at(&root, &guest.user_id, &policy).expect("write guest policy");
 
-        let error = resolve_env_at(&root, &managed, &env_root, "sample")
+        let environment = resolve_env_at(&root, &managed, &env_root, "sample")
             .await
-            .err()
-            .expect("guest team source must require login");
-        assert!(error.contains("团队环境变量需要先"));
+            .unwrap();
+        assert!(
+            environment.values.is_empty(),
+            "guest never receives a shared value"
+        );
+        drop(environment);
         fs::remove_dir_all(root).expect("remove fixture");
     }
 
@@ -6541,19 +7425,16 @@ mod tests {
         }];
         let empty = BTreeMap::new();
         let personal = BTreeMap::from([("API_KEY".into(), SkillEnvSource::Personal)]);
-        assert!(
-            select_sources(&dependencies, &empty, &personal, &TeamCandidates::new())
-                .expect_err("missing explicit personal")
-                .contains("本机值已不存在")
-        );
-        assert!(select_sources(
-            &dependencies,
-            &empty,
-            &BTreeMap::new(),
-            &TeamCandidates::new()
-        )
-        .expect_err("unconfigured required value")
-        .contains("需要填写"));
+        for policy in [&personal, &empty] {
+            let (values, teams) = select_sources(
+                &dependencies,
+                &BTreeMap::new(),
+                policy,
+                &TeamCandidates::new(),
+            )
+            .unwrap();
+            assert!(values.is_empty() && teams.is_empty());
+        }
     }
 
     const TEAM_ONE: &str = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
@@ -6618,18 +7499,11 @@ mod tests {
 
         // A revision-0 binding is not an available value.
         let unpublished = team_candidates(&[team_source("API_KEY", TEAM_ONE, 0)]);
-        assert!(
-            select_sources(&required, &no_personal, &no_policy, &unpublished)
-                .expect_err("unpublished team")
-                .contains("需要填写")
-        );
-
-        // Two teams: the user must choose once.
-        assert_eq!(
-            select_sources(&required, &no_personal, &no_policy, &two_teams)
-                .expect_err("ambiguous teams"),
-            "NEEDS_CHOICE: API_KEY 有多个来源可选，请在 SkillHub APP 中选择用哪把钥匙"
-        );
+        for choices in [&unpublished, &two_teams] {
+            let (values, teams) =
+                select_sources(&required, &no_personal, &no_policy, choices).unwrap();
+            assert!(values.is_empty() && teams.is_empty());
+        }
 
         // Personal + team: personal wins.
         let (values, team) =
@@ -7762,6 +8636,10 @@ mod key_vault_run_tests {
         let root =
             std::env::temp_dir().join(format!("skillhub-vault-run-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&root).expect("create fixture");
+        crate::unified_keys::test_server::Scenario::new(
+            crate::unified_keys::test_server::Mode::Offline,
+        )
+        .install(&root);
         root
     }
 
@@ -7776,9 +8654,18 @@ mod key_vault_run_tests {
             ),
         )
         .expect("write profile");
+        let sha = crate::env_declaration::write_fixture(&skill, &["FAL_KEY"]);
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(skill.join(".skillhub.json")).unwrap()).unwrap();
+        json["skillhub"]["acquisitionPackageSha256"] = serde_json::json!(sha);
+        fs::write(
+            skill.join(".skillhub.json"),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .unwrap();
     }
 
-    const MARKETPLACE: &str = r#","isOwn":false,"acquisitionSource":"marketplace""#;
+    const MARKETPLACE: &str = r#","isOwn":false,"acquisitionSource":"marketplace","sourceVersionId":"11111111-1111-4111-8111-111111111111""#;
 
     async fn run_checks_value(root: &Path, skill: &str) -> Result<i32, String> {
         let environment =
@@ -7787,6 +8674,127 @@ mod key_vault_run_tests {
             "/bin/sh",
             &["-c".into(), format!("test \"$FAL_KEY\" = {SECRET}")],
         )
+    }
+
+    #[tokio::test]
+    async fn suggestions_removed_declarations_and_matching_vault_values_never_inject() {
+        let root = fixture();
+        write_skill(&root, "alpha", "");
+        write_session_at(&root, "header.payload.signature", USER_A).unwrap();
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", SECRET, None, 1).unwrap();
+        for origin in ["detected", "manual", "runtime_request", "declared"] {
+            let path = root.join("skills/alpha/.skillhub.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            json["skillhub"]["envDependencies"][0]["origin"] = serde_json::json!(origin);
+            json["skillhub"]["envDependencies"][0]["pending"] = serde_json::json!(false);
+            fs::write(&path, serde_json::to_vec(&json).unwrap()).unwrap();
+            for content in [
+                "# Undeclared",
+                "---\nmetadata:\n  skillhub:\n    env: []\n---\n",
+            ] {
+                fs::write(root.join("skills/alpha/SKILL.md"), content).unwrap();
+                let environment =
+                    resolve_env_at(&root, &root.join("skills"), &root.join("envs"), "alpha")
+                        .await
+                        .unwrap();
+                assert!(environment.values.is_empty(), "{origin}");
+                assert_eq!(
+                    environment
+                        .run(
+                            "/bin/sh",
+                            &["-c".into(), format!("test \"$FAL_KEY\" != {SECRET}")]
+                        )
+                        .unwrap(),
+                    0
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_refuses_changed_content_and_next_check_evaluates_new_requirements() {
+        let root = fixture();
+        crate::unified_keys::test_server::Scenario::new(
+            crate::unified_keys::test_server::Mode::Capable,
+        )
+        .install(&root);
+        write_skill(&root, "alpha", "");
+        write_session_at(&root, "header.payload.signature", USER_A).unwrap();
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", SECRET, None, 1).unwrap();
+        let environment = resolve_env_at(&root, &root.join("skills"), &root.join("envs"), "alpha")
+            .await
+            .unwrap();
+        fs::write(
+            root.join("skills/alpha/SKILL.md"),
+            "---\nmetadata:\n  skillhub:\n    env:\n      - key: NEW_API_KEY\n---\n",
+        )
+        .unwrap();
+        assert!(environment
+            .run("/bin/sh", &["-c".into(), "exit 42".into()])
+            .unwrap_err()
+            .starts_with("ENV_CONTENT_CHANGED"));
+        let environment = resolve_env_at(&root, &root.join("skills"), &root.join("envs"), "alpha")
+            .await
+            .unwrap();
+        assert!(environment.values.is_empty());
+        assert_eq!(
+            environment
+                .run("/bin/sh", &["-c".into(), "test -z \"$NEW_API_KEY\"".into()])
+                .unwrap(),
+            0
+        );
+        assert!(crate::unified_keys::test_server::Scenario::calls(&root)
+            .iter()
+            .any(|r| r == "sync"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_single_team_without_version_and_missing_baseline_have_distinct_results() {
+        let root = fixture();
+        write_skill(
+            &root,
+            "legacy",
+            r#", "isOwn":false,"acquisitionSource":"team","teamSharedFrom":"cccccccc-cccc-4ccc-8ccc-cccccccccccc""#,
+        );
+        write_session_at(&root, "header.payload.signature", USER_A).unwrap();
+        let skill = root.join("skills/legacy");
+        let profile = super::read_profile_at(&root.join("skills"), "legacy").unwrap();
+        assert!(profile.source_version_id.is_none());
+        assert!(crate::env_declaration::require_source(&skill, &profile).is_ok());
+        let repo = git2::Repository::open(&skill).unwrap();
+        repo.find_reference(&format!("refs/skillhub/acquired/{}", "a".repeat(64)))
+            .unwrap()
+            .delete()
+            .unwrap();
+        let error = resolve_env_at(&root, &root.join("skills"), &root.join("envs"), "legacy")
+            .await
+            .err()
+            .unwrap();
+        assert!(error.starts_with("SOURCE_BASELINE_UNVERIFIED"), "{error}");
+        assert!(error.contains("联网后打开该 Skill 详情页一次"));
+        assert!(!error.contains("请求作者"));
+        for content in [
+            "# Undeclared",
+            "---\nmetadata:\n  skillhub:\n    env: []\n---\n",
+        ] {
+            fs::write(skill.join("SKILL.md"), content).unwrap();
+            let environment =
+                resolve_env_at(&root, &root.join("skills"), &root.join("envs"), "legacy")
+                    .await
+                    .unwrap();
+            assert!(environment.values.is_empty());
+            assert_eq!(
+                environment
+                    .run("/bin/sh", &["-c".into(), "exit 0".into()])
+                    .unwrap(),
+                0
+            );
+        }
+        drop(repo);
+        fs::remove_dir_all(root).unwrap();
     }
 
     async fn run_cli(root: &Path, skill: &str, script: &str) -> Result<i32, String> {
@@ -7814,25 +8822,24 @@ mod key_vault_run_tests {
     #[tokio::test]
     async fn run_outcomes_are_recorded_per_identity_without_values() {
         let root = fixture();
+        crate::unified_keys::test_server::Scenario::new(
+            crate::unified_keys::test_server::Mode::Capable,
+        )
+        .install(&root);
         write_skill(&root, "alpha", "");
         write_session_at(&root, "header.payload.signature", USER_A).expect("session");
 
-        let error = run_cli(&root, "alpha", "exit 0")
-            .await
-            .expect_err("missing key");
-        assert!(
-            error.starts_with("MISSING_KEY: FAL_KEY 需要填写"),
-            "{error}"
-        );
+        assert_eq!(run_cli(&root, "alpha", "test -z \"$FAL_KEY\"").await, Ok(0));
         let record = last_run_json(&root, USER_A, "alpha");
-        assert_eq!(record["outcome"], "failed");
-        assert_eq!(record["reasonCode"], "missing_key");
-        assert_eq!(record["keys"], serde_json::json!(["FAL_KEY"]));
+        assert_eq!(record["outcome"], "ok");
+        assert_eq!(record["reasonCode"], serde_json::Value::Null);
+        assert_eq!(record["keys"], serde_json::json!([]));
         assert_eq!(record["agent"], "claude");
         assert_eq!(record["skillId"], "alpha");
 
         // Filling the key clears the failure; the run then records ok.
-        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", SECRET, None, 1).expect("vault");
+        crate::unified_keys::add_test_key(&root, USER_A, "FAL_KEY", SECRET);
+        super::set_personal_variant_policy_at(&root, USER_A, "alpha", "FAL_KEY", None).unwrap();
         crate::last_run::clear_failures_for_keys_at(&root, USER_A, &["FAL_KEY"], None);
         assert!(crate::last_run::list_last_run_failures_at(&root, USER_A)
             .expect("list")
@@ -7842,6 +8849,13 @@ mod key_vault_run_tests {
         let record = last_run_json(&root, USER_A, "alpha");
         assert_eq!(record["reasonCode"], "exit_code");
         assert_eq!(record["exitCode"], 3);
+        let history = crate::run_history::list_at(&root, USER_A, "alpha").unwrap();
+        assert!(history
+            .iter()
+            .find(|item| item.run.exit_code == Some(3))
+            .unwrap()
+            .stderr_tail
+            .is_none());
 
         assert_eq!(
             run_cli(&root, "alpha", &format!("test \"$FAL_KEY\" = {SECRET}")).await,
@@ -7869,26 +8883,204 @@ mod key_vault_run_tests {
 
         // Another identity has its own records.
         write_session_at(&root, "other.payload.signature", USER_B).expect("session B");
-        run_cli(&root, "alpha", "exit 0")
-            .await
-            .expect_err("B has no key");
-        assert_eq!(
-            last_run_json(&root, USER_B, "alpha")["reasonCode"],
-            "missing_key"
-        );
+        assert_eq!(run_cli(&root, "alpha", "test -z \"$FAL_KEY\"").await, Ok(0));
+        assert_eq!(last_run_json(&root, USER_B, "alpha")["outcome"], "ok");
         assert_eq!(
             last_run_json(&root, USER_A, "alpha")["reasonCode"],
             "spawn_failed"
         );
 
-        for entry in fs::read_dir(root.join("runtime").join("last-run").join(USER_A))
-            .expect("records")
+        for entry in walkdir::WalkDir::new(root.join("runtime").join("last-run").join(USER_A))
+            .into_iter()
             .flatten()
+            .filter(|entry| entry.file_type().is_file())
         {
             let text = fs::read_to_string(entry.path()).expect("read record");
             assert!(!text.contains(SECRET), "{text}");
         }
+        assert!(crate::unified_keys::test_server::Scenario::calls(&root)
+            .iter()
+            .any(|r| r == "sync"));
         fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn records_before_descendant_closes_stderr_and_forwards_all_output() {
+        const ROOT_ENV: &str = "SKILLHUB_RUN_HISTORY_CHILD_ROOT";
+        if let Some(root) = std::env::var_os(ROOT_ENV) {
+            let root = PathBuf::from(root);
+            let script =
+                "printf 'before:%s\\n' \"$FAL_KEY\" >&2; (sleep 3; printf 'after\\n' >&2) & exit 2";
+            assert_eq!(run_cli(&root, "alpha", script).await, Ok(2));
+            return;
+        }
+        let root = fixture();
+        write_skill(&root, "alpha", "");
+        write_session_at(&root, "header.payload.signature", USER_A).expect("session");
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", SECRET, None, 1).expect("vault");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "runtime_env::key_vault_run_tests::records_before_descendant_closes_stderr_and_forwards_all_output", "--nocapture"])
+            .env(ROOT_ENV, &root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn().unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let history = loop {
+            let records = crate::run_history::list_at(&root, USER_A, "alpha").unwrap();
+            if let Some(record) = records
+                .into_iter()
+                .find(|record| record.stderr_tail.is_some())
+            {
+                break record;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "record not written before descendant exits"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "reader must continue forwarding"
+        );
+        assert_eq!(last_run_json(&root, USER_A, "alpha")["at"], history.run.at);
+        let summary = history.stderr_tail.unwrap();
+        assert!(summary.contains("[已隐藏]"));
+        assert!(!summary.contains(SECRET));
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(stderr.contains(&format!("before:{SECRET}")));
+        assert!(stderr.contains("after\n"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn capture_only_pipes() {
+        const CHILD_ENV: &str = "SKILLHUB_TEST_STDERR_IS_PIPE";
+        if let Ok(expected) = std::env::var(CHILD_ENV) {
+            assert_eq!(super::stderr_is_pipe(), expected == "yes");
+            return;
+        }
+        let root = fixture();
+        let file = fs::File::create(root.join("stderr")).unwrap();
+        for (stderr, expected) in [
+            (std::process::Stdio::piped(), "yes"),
+            (std::process::Stdio::from(file), "no"),
+            (std::process::Stdio::null(), "no"),
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runtime_env::key_vault_run_tests::capture_only_pipes",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, expected)
+                .stdout(std::process::Stdio::piped())
+                .stderr(stderr)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn file_stderr_does_not_wait_for_descendant() {
+        const ROOT_ENV: &str = "SKILLHUB_TEST_FILE_STDERR_ROOT";
+        if let Some(root) = std::env::var_os(ROOT_ENV) {
+            assert_eq!(
+                run_cli(&PathBuf::from(root), "alpha", "sleep 3 & exit 2").await,
+                Ok(2)
+            );
+            return;
+        }
+        let root = fixture();
+        write_skill(&root, "alpha", "");
+        write_session_at(&root, "header.payload.signature", USER_A).unwrap();
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", SECRET, None, 1).unwrap();
+        let stderr = fs::File::create(root.join("stderr")).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime_env::key_vault_run_tests::file_stderr_does_not_wait_for_descendant",
+                "--nocapture",
+            ])
+            .env(ROOT_ENV, &root)
+            .stdout(std::process::Stdio::null())
+            .stderr(stderr)
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("file stderr waited for descendant");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            crate::run_history::list_at(&root, USER_A, "alpha").unwrap()[0]
+                .stderr_tail
+                .is_none()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sigint_stops_child_but_parent_records_exit() {
+        const ROOT_ENV: &str = "SKILLHUB_TEST_SIGINT_ROOT";
+        if let Some(root) = std::env::var_os(ROOT_ENV) {
+            let root = PathBuf::from(root);
+            let marker = root.join("child-pid");
+            let script = format!("echo $$ > '{}'; exec sleep 10", marker.display());
+            assert_eq!(run_cli(&root, "alpha", &script).await, Ok(130));
+            return;
+        }
+        let root = fixture();
+        write_skill(&root, "alpha", "");
+        write_session_at(&root, "header.payload.signature", USER_A).unwrap();
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", SECRET, None, 1).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runtime_env::key_vault_run_tests::sigint_stops_child_but_parent_records_exit",
+                "--nocapture",
+            ])
+            .env(ROOT_ENV, &root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let pid = loop {
+            if let Ok(value) = fs::read_to_string(root.join("child-pid")) {
+                if let Ok(pid) = value.trim().parse::<i32>() {
+                    break pid;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "child did not start");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(last_run_json(&root, USER_A, "alpha")["exitCode"], 130);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -7909,13 +9101,33 @@ mod key_vault_run_tests {
 
         key_vault::delete_vault_key_at(&root, USER_A, "FAL_KEY").expect("revoke");
         for skill in ["alpha", "beta"] {
-            let error = run_checks_value(&root, skill)
-                .await
-                .expect_err("revoked key is missing");
-            assert!(error.contains("FAL_KEY"), "{error}");
-            assert!(!error.contains(SECRET));
+            assert_eq!(
+                run_checks_value(&root, skill).await,
+                Ok(1),
+                "revoked value is not injected"
+            );
         }
         fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[tokio::test]
+    async fn corrupt_unrelated_legacy_input_does_not_block_a_safe_declared_skill() {
+        let root = fixture();
+        write_skill(&root, "alpha", "");
+        write_session_at(&root, "fake.token", USER_A).unwrap();
+        let good = account_env_path_at(&root.join("envs"), USER_A, "alpha");
+        crate::commands::write_private_file(&good, &format!("FAL_KEY={SECRET}\n")).unwrap();
+        let bad = account_env_path_at(&root.join("envs"), USER_A, "broken");
+        crate::commands::write_private_file(&bad, "FAL_KEY=fake\n").unwrap();
+        fs::write(&bad, [0xff, 0xfe]).unwrap();
+        assert_eq!(run_checks_value(&root, "alpha").await, Ok(0));
+        assert!(good.exists() && bad.exists());
+        assert!(!crate::unified_keys::exists(&root, USER_A).unwrap());
+        assert!(root
+            .join("runtime/key-migration-errors")
+            .join(format!("{USER_A}.json"))
+            .exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -7953,6 +9165,10 @@ mod key_vault_run_tests {
     #[tokio::test]
     async fn per_skill_values_are_migrated_before_the_first_run_with_the_same_result() {
         let root = fixture();
+        crate::unified_keys::test_server::Scenario::new(
+            crate::unified_keys::test_server::Mode::NoCapability,
+        )
+        .install(&root);
         write_skill(&root, "alpha", "");
         write_skill(&root, "beta", "");
         write_session_at(&root, "header.payload.signature", USER_A).expect("session");
@@ -7967,9 +9183,14 @@ mod key_vault_run_tests {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
         assert_eq!(run_checks_value(&root, "alpha").await, Ok(0));
         assert!(!path.exists(), "migrated per-Skill entry is removed");
-        assert!(key_vault::migration_marker_path_at(&root, USER_A).exists());
-        // The value filled for alpha is now usable by beta as well.
+        assert!(crate::unified_keys::migration_complete(&root, USER_A).unwrap());
+        // A first cloud-space binding requires a current complete snapshot or explicit choice.
+        assert_eq!(run_checks_value(&root, "beta").await, Ok(1));
+        super::set_personal_variant_policy_at(&root, USER_A, "beta", "FAL_KEY", None).unwrap();
         assert_eq!(run_checks_value(&root, "beta").await, Ok(0));
+        assert!(crate::unified_keys::test_server::Scenario::calls(&root)
+            .iter()
+            .any(|r| r == "health"));
         fs::remove_dir_all(root).expect("remove fixture");
     }
 
@@ -7985,13 +9206,11 @@ mod key_vault_run_tests {
 
         // Deny = nothing stored: every attempt fails with NEEDS_CONSENT.
         for _ in 0..2 {
-            let error = run_checks_value(&root, "market")
-                .await
-                .expect_err("consent required");
-            assert!(error.starts_with("NEEDS_CONSENT: "), "{error}");
-            assert!(error.contains("FAL_KEY") && error.contains("Skill market"));
-            assert!(error.contains("APP 会弹出授权窗"));
-            assert!(!error.contains(SECRET));
+            assert_eq!(
+                run_checks_value(&root, "market").await,
+                Ok(1),
+                "unconsented key is omitted"
+            );
             let requests = key_vault::list_consent_requests_at(
                 &root,
                 &root.join("skills"),
@@ -8000,7 +9219,10 @@ mod key_vault_run_tests {
             )
             .expect("requests");
             assert_eq!(requests.len(), 1);
-            assert_eq!(requests[0].keys, vec!["FAL_KEY"]);
+            assert_eq!(
+                requests[0].keys,
+                vec![crate::unified_keys::resolve_at(&root, USER_A, "FAL_KEY", None).unwrap()]
+            );
             key_vault::dismiss_consent_request_at(&root, USER_A, "market").expect("deny");
         }
 
@@ -8015,24 +9237,18 @@ mod key_vault_run_tests {
         )
         .expect("once");
         assert_eq!(run_checks_value(&root, "market").await, Ok(0));
-        assert!(run_checks_value(&root, "market")
-            .await
-            .expect_err("once grant consumed")
-            .starts_with("NEEDS_CONSENT"));
+        assert_eq!(run_checks_value(&root, "market").await, Ok(1));
         assert!(
             key_vault::read_meta_at(&root, USER_A).expect("meta").keys["FAL_KEY"]
                 .allowed_skills
                 .is_empty()
         );
 
-        // 以后不再询问 bypasses; switching it back off asks again.
+        // The existing global flag continues to allow owned keys, never shared records.
         key_vault::set_key_auto_allow_at(&root, USER_A, true, None, 5).expect("auto");
         assert_eq!(run_checks_value(&root, "market").await, Ok(0));
         key_vault::set_key_auto_allow_at(&root, USER_A, false, None, 6).expect("auto off");
-        assert!(run_checks_value(&root, "market")
-            .await
-            .expect_err("asks again")
-            .starts_with("NEEDS_CONSENT"));
+        assert_eq!(run_checks_value(&root, "market").await, Ok(1));
 
         // 允许 is remembered.
         key_vault::grant_key_access_at(&root, USER_A, "market", "FAL_KEY", false, 7)
@@ -8051,7 +9267,7 @@ mod key_vault_run_tests {
         assert_eq!(run_checks_value(&root, "alpha").await, Ok(0));
 
         write_session_at(&root, "b.header.signature", USER_B).expect("session B");
-        assert!(run_checks_value(&root, "alpha").await.is_err());
+        assert_eq!(run_checks_value(&root, "alpha").await, Ok(1));
         let b_rows =
             key_vault::list_vault_keys_at(&root, &root.join("skills"), &root.join("envs"), USER_B)
                 .expect("B list");
@@ -8105,6 +9321,7 @@ mod key_vault_run_tests {
     fn write_aliased_skill(root: &Path, id: &str, extra: &str) {
         let skill = root.join("skills").join(id);
         fs::create_dir_all(&skill).expect("create managed skill");
+        let sha = crate::env_declaration::write_fixture(&skill, &["FAL_API_KEY"]);
         fs::write(
             skill.join(".skillhub.json"),
             format!(
@@ -8112,6 +9329,14 @@ mod key_vault_run_tests {
             ),
         )
         .expect("write profile");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(skill.join(".skillhub.json")).unwrap()).unwrap();
+        json["skillhub"]["acquisitionPackageSha256"] = serde_json::json!(sha);
+        fs::write(
+            skill.join(".skillhub.json"),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .unwrap();
     }
 
     async fn run_checks_alias(root: &Path, skill: &str) -> Result<i32, String> {
@@ -8130,13 +9355,8 @@ mod key_vault_run_tests {
     async fn run_injects_a_vault_key_under_the_alias_the_skill_declares() {
         let root = fixture();
         write_aliased_skill(&root, "alpha", "");
-        write_session_at(&root, "header.payload.signature", USER_A).expect("session");
-        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", SECRET, None, 1).expect("vault");
-        let error = run_checks_alias(&root, "alpha")
-            .await
-            .expect_err("no alias yet");
-        assert!(error.contains("FAL_API_KEY 需要填写"), "{error}");
-
+        write_session_at(&root, "header.payload.signature", USER_A).unwrap();
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", SECRET, None, 1).unwrap();
         key_vault::set_vault_key_aliases_at(
             &root,
             USER_A,
@@ -8144,28 +9364,15 @@ mod key_vault_run_tests {
             vec!["FAL_API_KEY".into()],
             2,
         )
-        .expect("alias");
+        .unwrap();
         assert_eq!(run_checks_alias(&root, "alpha").await, Ok(0));
-        // Usage is recorded for the key itself.
-        let rows =
-            key_vault::list_vault_keys_at(&root, &root.join("skills"), &root.join("envs"), USER_A)
-                .expect("list");
-        assert!(rows[0].last_used_at.is_some());
-        assert_eq!(rows[0].used_by_skills[0].declared_key, "FAL_API_KEY");
-
-        key_vault::set_vault_key_aliases_at(&root, USER_A, "FAL_KEY", Vec::new(), 3)
-            .expect("unlink");
-        let error = run_checks_alias(&root, "alpha")
-            .await
-            .expect_err("alias removed");
-        assert!(error.contains("FAL_API_KEY 需要填写"), "{error}");
-        assert!(!error.contains(SECRET));
-        fs::remove_dir_all(root).expect("remove fixture");
+        key_vault::set_vault_key_aliases_at(&root, USER_A, "FAL_KEY", Vec::new(), 3).unwrap();
+        // Split aliases update independently.
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", "fake-rotated", None, 4).unwrap();
+        assert_eq!(run_checks_alias(&root, "alpha").await, Ok(0));
+        fs::remove_dir_all(root).unwrap();
     }
 
-    /// #294: a key turned off for one Skill behaves as if the vault had no
-    /// value for it; other Skills keep using it, and turning it back on
-    /// restores the run (allowing a store Skill without a consent prompt).
     #[tokio::test]
     async fn a_vault_key_turned_off_for_a_skill_is_missing_until_turned_back_on() {
         let root = fixture();
@@ -8193,14 +9400,7 @@ mod key_vault_run_tests {
             3,
         )
         .expect("turn off");
-        let error = run_cli(&root, "alpha", "exit 0")
-            .await
-            .expect_err("blocked key is missing");
-        assert!(
-            error.starts_with("MISSING_KEY: FAL_KEY 需要填写"),
-            "{error}"
-        );
-        assert!(!error.contains(SECRET));
+        assert_eq!(run_cli(&root, "alpha", "test -z \"$FAL_KEY\"").await, Ok(0));
         assert_eq!(run_checks_value(&root, "beta").await, Ok(0));
 
         key_vault::set_vault_key_skill_access_at(
@@ -8228,11 +9428,11 @@ mod key_vault_run_tests {
             5,
         )
         .expect("turn off market");
-        let error = run_checks_alias(&root, "market")
-            .await
-            .expect_err("blocked alias is missing");
-        assert!(!error.starts_with("NEEDS_CONSENT"), "{error}");
-        assert!(error.contains("FAL_API_KEY 需要填写"), "{error}");
+        assert_eq!(
+            run_checks_alias(&root, "market").await,
+            Ok(1),
+            "disabled alias is never injected"
+        );
         assert!(key_vault::list_consent_requests_at(
             &root,
             &root.join("skills"),
@@ -8244,7 +9444,7 @@ mod key_vault_run_tests {
         key_vault::set_vault_key_skill_access_at(
             &root,
             USER_A,
-            "FAL_KEY",
+            "FAL_API_KEY",
             "market",
             market.as_ref(),
             true,
@@ -8269,13 +9469,10 @@ mod key_vault_run_tests {
             2,
         )
         .expect("alias");
-        let error = run_checks_alias(&root, "market")
-            .await
-            .expect_err("consent required");
-        assert!(error.starts_with("NEEDS_CONSENT: "), "{error}");
-        assert!(
-            error.contains("FAL_KEY") && !error.contains("FAL_API_KEY"),
-            "{error}"
+        assert_eq!(
+            run_checks_alias(&root, "market").await,
+            Ok(1),
+            "unconsented alias is never injected"
         );
         let requests = key_vault::list_consent_requests_at(
             &root,
@@ -8284,24 +9481,24 @@ mod key_vault_run_tests {
             key_vault::now_ms(),
         )
         .expect("requests");
-        assert_eq!(requests[0].keys, vec!["FAL_KEY"]);
-        // 仅这次 for FAL_KEY covers the Skill that declares FAL_API_KEY, once.
+        assert_eq!(
+            requests[0].keys,
+            vec![crate::unified_keys::resolve_at(&root, USER_A, "FAL_API_KEY", None).unwrap()]
+        );
+        // Split aliases have their own exact-ID consent after migration.
         key_vault::grant_key_access_at(
             &root,
             USER_A,
             "market",
-            "FAL_KEY",
+            "FAL_API_KEY",
             true,
             key_vault::now_ms(),
         )
         .expect("once");
         assert_eq!(run_checks_alias(&root, "market").await, Ok(0));
-        assert!(run_checks_alias(&root, "market")
-            .await
-            .expect_err("once grant consumed")
-            .starts_with("NEEDS_CONSENT"));
-        // 允许 for FAL_KEY is remembered for the alias as well.
-        key_vault::grant_key_access_at(&root, USER_A, "market", "FAL_KEY", false, 5)
+        assert_eq!(run_checks_alias(&root, "market").await, Ok(1));
+        // Persistent consent applies to the independent alias key only.
+        key_vault::grant_key_access_at(&root, USER_A, "market", "FAL_API_KEY", false, 5)
             .expect("allow");
         assert_eq!(run_checks_alias(&root, "market").await, Ok(0));
         assert!(key_vault::list_consent_requests_at(
@@ -8399,13 +9596,12 @@ mod key_vault_run_tests {
     }
 
     #[tokio::test]
-    async fn run_follows_the_policy_variant_and_falls_back_after_delete() {
+    async fn run_preserves_migrated_variant_and_never_falls_back_after_delete() {
         let root = fixture();
         write_skill(&root, "alpha", "");
         write_skill(&root, "beta", "");
-        write_session_at(&root, "header.payload.signature", USER_A).expect("session");
-        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", "fake-default", None, 1)
-            .expect("default");
+        write_session_at(&root, "header.payload.signature", USER_A).unwrap();
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", "fake-default", None, 1).unwrap();
         let work = key_vault::create_vault_key_variant_at(
             &root,
             USER_A,
@@ -8415,41 +9611,16 @@ mod key_vault_run_tests {
             None,
             2,
         )
-        .expect("work");
+        .unwrap();
         super::set_personal_variant_policy_at(&root, USER_A, "alpha", "FAL_KEY", Some(&work))
-            .expect("policy");
+            .unwrap();
         assert_eq!(run_expects(&root, "alpha", "fake-work").await, Ok(0));
         assert_eq!(run_expects(&root, "beta", "fake-default").await, Ok(0));
-        // Usage is recorded per value.
-        let rows =
-            key_vault::list_vault_keys_at(&root, &root.join("skills"), &root.join("envs"), USER_A)
-                .expect("list");
-        assert!(rows.iter().all(|row| row.last_used_at.is_some()));
-        // 「设为默认」 moves beta; an explicit unlabelled choice stays put.
-        key_vault::set_vault_default_variant_at(&root, USER_A, "FAL_KEY", Some(&work))
-            .expect("default work");
-        assert_eq!(run_expects(&root, "beta", "fake-work").await, Ok(0));
-        super::set_personal_variant_policy_at(&root, USER_A, "beta", "FAL_KEY", None)
-            .expect("explicit unlabelled");
+        key_vault::set_vault_default_variant_at(&root, USER_A, "FAL_KEY", Some(&work)).unwrap();
+        key_vault::delete_vault_key_variant_at(&root, USER_A, "FAL_KEY", Some(&work)).unwrap();
+        assert_eq!(run_expects(&root, "alpha", "fake-default").await, Ok(1));
         assert_eq!(run_expects(&root, "beta", "fake-default").await, Ok(0));
-        key_vault::set_vault_default_variant_at(&root, USER_A, "FAL_KEY", None)
-            .expect("default back");
-        let home = key_vault::create_vault_key_variant_at(
-            &root,
-            USER_A,
-            "FAL_KEY",
-            "个人",
-            "fake-home",
-            None,
-            3,
-        )
-        .expect("home");
-        key_vault::delete_vault_key_variant_at(&root, USER_A, "FAL_KEY", Some(&work))
-            .expect("drop work");
-        // The policy still names V1: it falls back to the default silently.
-        assert_eq!(run_expects(&root, "alpha", "fake-default").await, Ok(0));
-        assert_eq!(home, "V2");
-        fs::remove_dir_all(root).expect("remove fixture");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[tokio::test]
@@ -8471,19 +9642,12 @@ mod key_vault_run_tests {
         .expect("work");
         key_vault::grant_key_access_at(&root, USER_A, "market", "FAL_KEY", false, 3)
             .expect("allow default");
-        assert_eq!(run_expects(&root, "market", "fake-default").await, Ok(0));
         super::set_personal_variant_policy_at(&root, USER_A, "market", "FAL_KEY", Some(&work))
             .expect("policy");
-        let error = run_expects(&root, "market", "fake-work")
-            .await
-            .expect_err("variant needs its own consent");
-        assert!(
-            error.starts_with("NEEDS_CONSENT: 「Skill market」想使用你的钥匙 FAL_KEY · 公司；"),
-            "{error}"
-        );
         assert_eq!(
-            crate::last_run::classify_run_failure(&error).1,
-            vec!["FAL_KEY".to_string()]
+            run_expects(&root, "market", "fake-work").await,
+            Ok(1),
+            "variant requires its own consent"
         );
         let requests = key_vault::list_consent_requests_at(
             &root,
@@ -8492,7 +9656,10 @@ mod key_vault_run_tests {
             key_vault::now_ms(),
         )
         .expect("requests");
-        assert_eq!(requests[0].keys, vec!["FAL_KEY__V1"]);
+        assert_eq!(
+            requests[0].keys,
+            vec![crate::unified_keys::resolve_at(&root, USER_A, "FAL_KEY", Some("V1")).unwrap()]
+        );
         key_vault::grant_key_access_at(&root, USER_A, "market", "FAL_KEY__V1", false, 4)
             .expect("allow variant");
         assert_eq!(run_expects(&root, "market", "fake-work").await, Ok(0));
@@ -8500,59 +9667,30 @@ mod key_vault_run_tests {
     }
 
     #[tokio::test]
-    async fn converting_an_override_keeps_the_run_identical() {
+    async fn migration_converts_override_directly_and_keeps_the_run_identical() {
         let root = fixture();
         write_skill(&root, "alpha", "");
-        write_session_at(&root, "header.payload.signature", USER_A).expect("session");
-        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", "fake-default", None, 1)
-            .expect("default");
-        key_vault::migrate_vault_locked_at(&root, &root.join("envs"), USER_A, 1).expect("migrate");
+        write_session_at(&root, "header.payload.signature", USER_A).unwrap();
+        key_vault::set_vault_key_at(&root, USER_A, "FAL_KEY", "fake-default", None, 1).unwrap();
         let path = account_env_path_at(&root.join("envs"), USER_A, "alpha");
-        fs::create_dir_all(path.parent().expect("parent")).expect("env dir");
-        fs::set_permissions(
-            path.parent().expect("parent"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .expect("private dir");
-        fs::write(&path, "FAL_KEY=fake-own\n").expect("override");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o700)).unwrap();
+        crate::commands::write_private_file(&path, "FAL_KEY=fake-own\n").unwrap();
         assert_eq!(run_expects(&root, "alpha", "fake-own").await, Ok(0));
-        assert_eq!(
-            crate::commands::convert_override_to_variant_at(
-                &root,
-                &root.join("envs"),
-                USER_A,
-                "beta",
-                "FAL_KEY",
-                "公司",
-                2,
-            ),
-            Err("这个 Skill 没有单独填写的 FAL_KEY".into())
-        );
-        let variant = crate::commands::convert_override_to_variant_at(
+        assert!(!path.exists());
+        assert!(crate::commands::convert_override_to_variant_at(
             &root,
             &root.join("envs"),
             USER_A,
             "alpha",
             "FAL_KEY",
             "公司",
-            2,
+            2
         )
-        .expect("convert");
-        assert_eq!(variant, "V1");
-        assert!(!path.exists(), "override removed");
-        assert_eq!(
-            super::personal_variant_choices_at(&root, USER_A, "alpha"),
-            BTreeMap::from([("FAL_KEY".to_string(), Some("V1".to_string()))])
-        );
+        .is_err());
         assert_eq!(run_expects(&root, "alpha", "fake-own").await, Ok(0));
-        let rows =
-            key_vault::list_vault_keys_at(&root, &root.join("skills"), &root.join("envs"), USER_A)
-                .expect("list");
-        assert_eq!(rows[1].label.as_deref(), Some("公司"));
-        assert!(rows[1].used_by_skills[0].in_use);
-        assert!(rows[0].override_skills.is_empty());
-        fs::remove_dir_all(root).expect("remove fixture");
+        assert!(crate::unified_keys::migration_complete(&root, USER_A).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

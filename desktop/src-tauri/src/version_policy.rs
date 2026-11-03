@@ -733,6 +733,38 @@ mod tests {
     }
 
     #[test]
+    fn cli_snapshot_records_the_agent_as_author() {
+        let (home, root) = fixture();
+        let lock = crate::skill_lock::lock_skill_dir_at(
+            &home.join(if crate::official_channel::CHANNEL == "dev" {
+                ".skillhub-dev"
+            } else {
+                ".skillhub"
+            }),
+            "demo",
+        )
+        .unwrap();
+        let mut profile = crate::SkillHubProfile::default();
+        fs::write(root.join("SKILL.md"), "# first\n").unwrap();
+        crate::commands::save_snapshot_with_version_by_at(
+            &root,
+            &mut profile,
+            "搜索优化",
+            None,
+            None,
+            "SkillHub Agent",
+        )
+        .unwrap();
+        let repo = git2::Repository::open(&root).unwrap();
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(commit.author().name().ok(), Some("SkillHub Agent"));
+        drop(commit);
+        drop(repo);
+        drop(lock);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn sync_carrier_reuses_exact_saved_ancestor_label_without_claiming_its_formal_identity() {
         let (home, root) = fixture();
         let _lock = crate::skill_lock::lock_skill_dir_at(

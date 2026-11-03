@@ -88,9 +88,10 @@ test('通用 keeps the page subtitle short and uses the shared segmented control
   assert.equal(settings.match(/<SegmentedControl mode="radiogroup" size="sm"/g)?.length, 2)
 })
 
-test('「以后不再询问，有能用的就用」 is a role="switch" bound to the vault setting', () => {
-  assert.equal(SETTINGS_KEY_COPY.autoAllowTitle, '以后不再询问，有能用的就用')
-  assert.equal(SETTINGS_KEY_COPY.autoAllowDescription, '开启后，商店或团队来源的 Skill 使用你的钥匙时不再弹窗确认。你的钥匙仍只给声明了它的 Skill。')
+test('owner-only automatic consent remains a role="switch" bound to the vault setting', () => {
+  assert.equal(SETTINGS_KEY_COPY.autoAllowTitle, '自动允许使用本人拥有的钥匙')
+  assert.match(SETTINGS_KEY_COPY.autoAllowDescription, /共享钥匙仍需单独允许/)
+  assert.doesNotMatch(settings, /!unifiedVault\.context\.enabled && <div className="settings-row settings-switch-row"/)
   assert.match(settings, /<b id="settings-auto-allow-title">\{SETTINGS_KEY_COPY\.autoAllowTitle\}<\/b>/)
   assert.match(settings, /<Switch checked=\{autoAllow\}[^\n]*aria-labelledby="settings-auto-allow-title"/)
   assert.match(settings, /await getKeyVaultSettings\(accountUserId\)/)

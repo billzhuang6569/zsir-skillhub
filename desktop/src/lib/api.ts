@@ -613,6 +613,7 @@ export const apiUpdateFeedbackStatus = (id: string, status: FeedbackStatus): Pro
 
 export type ApiHealth = {
   status: string; timestamp?: string; version?: string; capabilities?: string[]
+  buildId?: string; migrationMarker?: string; instance?: { id: string; publicKey: string }
   profile?: 'official' | 'selfhost'
   auth?: { password: boolean; yitanOidc: boolean; registration: 'open' | 'invite' | 'closed' }
   features?: { ai: boolean; avatars: boolean; marketplace: boolean; localAiLeases?: boolean }
@@ -988,6 +989,12 @@ export const apiAnalysisSubmit = (skillIds: string[], space: SpaceHandle): Promi
 export const apiAnalysisBatch = (id: string, space: SpaceHandle): Promise<AnalysisBatch> =>
   apiFetch(`/skills/analysis/batches/${encodeURIComponent(id)}`, { space })
 export const apiInstanceOverview = (space: SpaceHandle): Promise<InstanceOverview> => apiFetch('/instance/settings/overview', { space })
+/** Uses the native session/identity checks and the captured instance, unlike the startup media probe. */
+export async function apiInstanceHealth(space: SpaceHandle): Promise<ApiHealth> {
+  const response = await apiResponse('/health', { space, timeoutMs: 10000 })
+  if (!response.ok) throw await responseError(response)
+  return response.json() as Promise<ApiHealth>
+}
 export const apiInstanceMembers = (offset: number, space: SpaceHandle): Promise<{ total: number; members: InstanceMember[] }> =>
   apiFetch(`/instance/settings/members?offset=${offset}&limit=100`, { space })
 export const apiInstanceRole = (id: string, role: InstanceMember['role'], space: SpaceHandle): Promise<InstanceMember> =>

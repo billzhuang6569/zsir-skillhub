@@ -4,6 +4,12 @@ description: 对一探 SkillHub 的真实导入、Agent 投影、环境变量和
 category: 开发与工程
 version: 1.0.0
 labels: [验收, Mac, SkillHub]
+metadata:
+  skillhub:
+    env:
+      - key: SKILLHUB_QA_TOKEN
+        required: true
+        description: SkillHub 运行注入验收
 ---
 
 # SkillHub 正式版验收

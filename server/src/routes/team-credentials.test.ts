@@ -105,6 +105,35 @@ describe('team key vault routes', () => {
     app = undefined
   })
 
+  it.each(['active', 'revoked'])('blocks all old writes/restores against a switched %s credential', async status => {
+    mockDb.credentialAuditEvent.count.mockResolvedValue(30)
+    mockDb.teamCredential.findUnique.mockResolvedValue({ id: CREDENTIAL_ID, teamId: TEAM_ID, envKey: KEY, status, currentRevision: 1, createdById: HOLDER_ID, switchedAt: new Date() })
+    app = await buildApp()
+    for (const [method, suffix, payload] of [['PUT', '', { value: SECRET }], ['DELETE', '', undefined], ['PUT', '/aliases', { aliases: ['OTHER_KEY'] }], ['PUT', `/exclusions/${SKILL_ID}`, undefined], ['DELETE', `/exclusions/${SKILL_ID}`, undefined]] as const) {
+      const response = await app.inject({ method, url: `/api/teams/${TEAM_ID}/credentials/${KEY}${suffix}`, headers: { 'x-test-user': HOLDER_ID }, ...(payload ? { payload } : {}) })
+      expect(response.statusCode).toBe(409)
+      expect(response.json().reasonCode).toBe('KEY_MODEL_UPGRADE_REQUIRED')
+    }
+    expect(mockDb.teamCredentialVersion.create).not.toHaveBeenCalled()
+    expect(mockDb.teamCredential.update).not.toHaveBeenCalled()
+  })
+
+  it('never recreates a switched alias through the old PUT, including a stopped credential', async () => {
+    mockDb.teamCredential.findUnique.mockResolvedValue(null)
+    mockDb.teamCredentialAlias.findFirst.mockResolvedValue({ credential: {
+      envKey: KEY, switchedAt: new Date(),
+    } })
+    app = await buildApp()
+    const response = await app.inject({
+      method: 'PUT', url: `/api/teams/${TEAM_ID}/credentials/OLD_ALIAS`,
+      headers: { 'x-test-user': MEMBER_ID }, payload: { value: SECRET },
+    })
+    expect(response.statusCode).toBe(409)
+    expect(response.json().reasonCode).toBe('KEY_MODEL_UPGRADE_REQUIRED')
+    expect(mockDb.teamCredential.create).not.toHaveBeenCalled()
+    expect(mockDb.teamCredentialVersion.create).not.toHaveBeenCalled()
+  })
+
   it('lets any active member put a key, encrypts it under the team AAD and never echoes it', async () => {
     app = await buildApp()
     const response = await app.inject({
@@ -321,7 +350,9 @@ describe('team key vault routes', () => {
     expect(response.json()).toEqual({ error: expect.stringContaining('FAL_API_KEY'), reasonCode: 'alias_conflict', key: 'FAL_API_KEY' })
     expect(response.body).not.toContain(SECRET)
     expect(mockDb.teamCredentialAlias.findFirst).toHaveBeenCalledWith(expect.objectContaining({
-      where: { teamId: TEAM_ID, envKey: 'FAL_API_KEY', credential: { status: 'active' } },
+      where: { teamId: TEAM_ID, envKey: 'FAL_API_KEY', credential: {
+        OR: [{ status: 'active' }, { switchedAt: { not: null } }],
+      } },
     }))
     expect(mockDb.teamCredential.create).not.toHaveBeenCalled()
     expect(mockDb.teamCredentialVersion.create).not.toHaveBeenCalled()
@@ -345,7 +376,7 @@ describe('team key vault routes', () => {
       expect(response.json()).toEqual({ key: KEY, teamId: TEAM_ID, aliases: ['FAL_API_KEY', 'FAL_TOKEN'] })
       expect(mockLocks.lockTeamMutation).toHaveBeenCalledWith(mockDb, TEAM_ID)
       expect(mockDb.teamCredential.findFirst).toHaveBeenCalledWith(expect.objectContaining({
-        where: { teamId: TEAM_ID, status: 'active', envKey: { in: ['FAL_API_KEY', 'FAL_TOKEN'] }, id: { not: CREDENTIAL_ID } },
+        where: { teamId: TEAM_ID, envKey: { in: ['FAL_API_KEY', 'FAL_TOKEN'] }, id: { not: CREDENTIAL_ID }, OR: [{ status: 'active' }, { switchedAt: { not: null } }] },
       }))
       expect(mockDb.teamCredentialAlias.deleteMany).toHaveBeenCalledWith({
         where: { credentialId: CREDENTIAL_ID, envKey: { notIn: ['FAL_API_KEY', 'FAL_TOKEN'] } },

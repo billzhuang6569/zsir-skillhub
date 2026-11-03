@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { apiLogout, apiLogoutAll, apiUpdateProfile, sameSpace, ApiError } from '../lib/api.js'
+import { browserCacheStorage, clearTeamSharedCache } from '../lib/team-shared-cache.js'
 import {
   cancelYitanPortalAuth,
   authState,
@@ -141,19 +142,27 @@ export default function AccountSettings() {
 
   const signOut = async (): Promise<void> => {
     const previousSpace = useStore.getState().authSpace
+    const previousUserId = useStore.getState().currentUser?.id
+    // Signing out forgets this account's cached team lists (#629).
+    const forgetCaches = (): void => {
+      if (previousSpace && previousUserId) clearTeamSharedCache(browserCacheStorage(), previousSpace.spaceId, previousUserId)
+    }
     setSigningOut(true)
     try {
       if (capabilities.profile === 'official') await apiLogoutAll()
       else await apiLogout()
       const state = await authState()
+      forgetCaches()
       if (!state.userId && !state.pending) clearAuthSession()
       toast('已退出所有设备，服务端旧会话已全部撤销')
     } catch (requestError: unknown) {
       if (requestError instanceof ApiError && requestError.status === 401) {
         const state = await authState()
+        forgetCaches()
         if (!state.userId && !state.pending) clearAuthSession()
         toast('登录状态已失效，已清理本机账号', 'warn')
       } else if (messageOf(requestError).startsWith('本机 skillhub 命令同步失败：') && sameSpace(useStore.getState().authSpace, previousSpace)) {
+        forgetCaches()
         clearAuthSession()
         promptForAuth({ reason: '服务端已退出，但本机账号同步失败，请重新登录', intent: { kind: 'account' } })
         toast('服务端已退出，但本机账号同步失败', 'warn')

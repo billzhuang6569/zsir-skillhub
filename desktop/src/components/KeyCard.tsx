@@ -71,7 +71,7 @@ export function MenuButton({ label, items, children, className = 'ico-btn', disa
       aria-controls={open ? menuId : undefined}
       disabled={disabled}
       onClick={() => setOpen((value) => !value)}
-      onKeyDown={(event) => { if (event.key === 'ArrowDown' && !open) { event.preventDefault(); setOpen(true) } }}
+      onKeyDown={(event) => { if (event.key === 'ArrowDown' || event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) { event.preventDefault(); event.stopPropagation(); setOpen(true) } }}
     >{children}</button>
     {open && <div ref={menuRef} id={menuId} className={`key-menu key-menu-${align}`} role="menu" aria-label={label} onKeyDown={onMenuKeyDown}>
       {items.map((item) => <button

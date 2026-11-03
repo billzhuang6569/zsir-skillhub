@@ -21,6 +21,12 @@ export async function lockSkillMutation(
   await acquireMutationLock(transaction, `skillhub:skill:${skillId}`)
 }
 
+// Global order: ExternalIdentity -> User -> Skill -> Team -> Key; sort IDs
+// within a scope. Key holders must never acquire a Team/User/Skill lock later.
+export async function lockKeyMutation(transaction: AdvisoryLockClient, keyId: string): Promise<void> {
+  await acquireMutationLock(transaction, `skillhub:key:${keyId}`)
+}
+
 export async function lockMarketplaceTopicMutation(transaction: AdvisoryLockClient, topicId: string): Promise<void> {
   await acquireMutationLock(transaction, `skillhub:marketplace-topic:${topicId}`)
 }
@@ -52,9 +58,9 @@ export async function lockSkillTeamMutation(
   skillId: string,
   teamId: string
 ): Promise<void> {
-  // Global multi-scope order is ExternalIdentity -> User -> Skill -> Team.
+  // Global multi-scope order is ExternalIdentity -> User -> Skill -> Team -> Key.
   // Callers that also need ExternalIdentity/User acquire those before entering
-  // this helper; Team lifecycle writers only acquire Team, so no cycle forms.
+  // this helper; Team lifecycle writers acquire Team then Key, so no cycle forms.
   await lockSkillMutation(transaction, skillId)
   await lockTeamMutation(transaction, teamId)
 }

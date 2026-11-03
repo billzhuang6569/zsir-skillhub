@@ -186,11 +186,11 @@ export type PersonalKeyMenuId = 'replace' | 'alias' | 'setDefault' | 'addVariant
  * ⋯ menu of a personal card: 关联变量名 only on the unlabelled card (aliases
  * belong to the name), 设为默认 on non-default cards, 重命名标签 on labelled ones.
  */
-export function personalKeyMenuIds(key: Pick<VaultKey, 'variant' | 'isDefault' | 'variants'>): PersonalKeyMenuId[] {
+export function personalKeyMenuIds(key: Pick<VaultKey, 'variant' | 'isDefault' | 'variants' | 'keyId'>): PersonalKeyMenuId[] {
   const labelled = variantOf(key) !== null
   const ids: PersonalKeyMenuId[] = ['replace']
-  if (ownsNameSettings(key)) ids.push('alias')
-  if (!isDefaultVariant(key)) ids.push('setDefault')
+  if (key.keyId || ownsNameSettings(key)) ids.push('alias')
+  if (!key.keyId && !isDefaultVariant(key)) ids.push('setDefault')
   ids.push('addVariant')
   if (labelled) ids.push('renameLabel')
   ids.push('revoke')
@@ -227,7 +227,7 @@ export function resolveKeyIdentity(identity: string, vault: readonly VaultKey[],
   const carried = display?.trim() || null
   const row = vault.find((key) => {
     const variant = variantOf(key)
-    return variant !== null && identity.toUpperCase() === `${key.key}__${variant}`.toUpperCase()
+    return key.keyId === identity || variant !== null && identity.toUpperCase() === `${key.key}__${variant}`.toUpperCase()
   })
   if (row) return { key: row.key, variant: variantOf(row), display: carried ?? vaultKeyDisplayName(row) }
   const match = SYNTHETIC_VARIANT.exec(identity)
@@ -470,12 +470,12 @@ export const KEY_TABS: readonly KeyTab[] = [
 ]
 
 // Same sentence as EMPTY_COPY.keysNone in state-copy.ts (kept literal so this module stays import-free for tests).
-export const KEYS_EMPTY_COPY = '还没有钥匙。安装需要钥匙的 Skill 后，在它的详情里填写，这里就会出现。'
+export const KEYS_EMPTY_COPY = '还没有钥匙。可以直接添加一把，不需要先有 Skill。同名钥匙保持各自独立。'
 
 export const KEYS_PAGE_COPY = {
   title: '钥匙',
-  personalSubtitle: '个人钥匙以明文保存在这台电脑上，不会自动上传',
-  teamSubtitle: '团队钥匙加密保存在一探 SkillHub，团队成员运行 Skill 时会用到',
+  personalSubtitle: '账号钥匙由 Server 加密保存并同步到本机加密缓存，默认只有本人可用。旧值在确认前显示「仅在本机 · 待确认上传」；仅本机空间只在这台电脑加密保存',
+  teamSubtitle: '钥匙由创建者拥有并共享给团队；创建者退团后，对该团队的共享失效。各把独立更新，不自动更换选择',
   tabsLabel: '钥匙归属',
   noPurpose: '未填写用途',
   skillsTitle: '可以用这把钥匙的 Skill',
@@ -522,7 +522,7 @@ export const KEYS_PAGE_COPY = {
   teamReadOnlyHint: '只有放钥匙的人和团队负责人可以启用或停用',
   // #320 团队钥匙「换新值」与「撤销」的说明
   teamReplace: '换新值',
-  teamReplaceHint: '换新值后，团队里用到它的 Skill 下次运行就会改用新值，旧值不再使用。',
+  teamReplaceHint: '更新你已共享给该团队的同名钥匙，首次共享才新建；存在多把时请先选择，网络重试不会重复创建。',
   teamReplaceSource: '新值取自你「个人」里的同名钥匙，请先确认那里已经是新值。',
   teamReplaceNeedsMine: '你的「个人」里还没有这把钥匙。先在「个人」里填写新值，再回来替换。',
   teamReplaceFromMine: '用我的个人钥匙替换',
@@ -630,8 +630,8 @@ export function personalKeyCardView(key: VaultKey, accountAutoAllow = false, now
     variant,
     label: variant === null ? null : key.label ?? null,
     isDefault: isDefaultVariant(key),
-    grouped: hasVariants(key),
-    aliasesEditable: ownsNameSettings(key),
+    grouped: !key.keyId && hasVariants(key),
+    aliasesEditable: !!key.keyId || ownsNameSettings(key),
     aliases: aliasesOf(key),
     purpose: purpose ?? KEYS_PAGE_COPY.noPurpose,
     lastUsed: formatKeyLastUsed(key.lastUsedAt, now),

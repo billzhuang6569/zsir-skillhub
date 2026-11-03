@@ -40,6 +40,8 @@ button.notification-item:focus-visible { outline: 2px solid var(--color-brand); 
 .notification-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 4px; padding-right: 14px; }
 .notification-title { color: var(--color-ink); font-size: 13px; font-weight: 600; line-height: 1.45; overflow-wrap: anywhere; }
 .notification-item.read .notification-title { font-weight: 500; }
+.notification-read-target { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.notification-read-target:focus-visible { position: static; width: auto; height: auto; clip-path: none; padding: 2px 8px; border-radius: 6px; color: var(--color-brand); font-size: 12px; outline: 2px solid var(--color-brand); outline-offset: 2px; }
 .notification-desc { color: var(--color-muted); font-size: 12.5px; line-height: 1.5; overflow-wrap: anywhere; }
 .notification-item.unread .notification-desc { color: var(--color-ink); }
 .notification-code { padding: 0 4px; border-radius: 5px; background: var(--color-surface-sunken); color: var(--color-ink); font: 500 0.95em var(--font-code); }

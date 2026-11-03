@@ -29,6 +29,7 @@ export default function KeyInstallGuide() {
     const open = (event: Event): void => {
       const detail = (event as CustomEvent<KeyGuideRequest | undefined>).detail
       if (!detail?.skillId) return
+      if (!useStore.getState().skills.find(item => item.id === detail.skillId)?.envDeps.some(dependency => !dependency.pending)) return
       rememberKeyGuideShown(detail.skillId)
       setSkillId(detail.skillId)
     }
@@ -39,11 +40,15 @@ export default function KeyInstallGuide() {
   // Another account never inherits an open guide.
   useEffect(() => { setSkillId(null) }, [accountUserId])
 
-  if (!skill || !skill.localPath || skill.envDeps.length === 0) return null
-  return <KeyInstallGuideDialog skill={skill} onClose={() => setSkillId(null)} />
+  if (!skill || !skill.localPath) return null
+  const declaredSkill = { ...skill, envDeps: skill.envDeps.filter(dependency => !dependency.pending) }
+  if (declaredSkill.envDeps.length === 0) return null
+  return <KeyInstallGuideDialog skill={declaredSkill} onClose={() => setSkillId(null)} />
 }
 
 function KeyInstallGuideDialog({ skill, onClose }: { skill: LocalSkill; onClose: () => void }) {
+  const [page, setPage] = useState(0)
+  const [busy, setBusy] = useState(false)
   const currentUser = useStore((state) => state.currentUser)
   const replaceSkill = useStore((state) => state.replaceSkill)
   const policy = useSkillKeyPolicy(skill)
@@ -56,22 +61,23 @@ function KeyInstallGuideDialog({ skill, onClose }: { skill: LocalSkill; onClose:
   const summary = keyGuideSummary(statuses)
   const title = `「${skill.displayName}」需要的钥匙`
 
-  return <FocusTrapDialog className="modal-layer above-sheet" label={title} onEscape={onClose}>
+  return <FocusTrapDialog className="modal-layer above-sheet" label={title} onEscape={onClose} escapeDisabled={busy}>
     <div className="modal-card key-guide-card">
       <div className="modal-head">
         <div><span className="eyebrow">安装完成</span><h2>{title}</h2></div>
-        <button type="button" className="ico-btn" onClick={onClose} aria-label="关闭钥匙引导"><Icon name="x" size={16} /></button>
+        <button type="button" className="ico-btn" disabled={busy} onClick={onClose} aria-label="关闭钥匙引导"><Icon name="x" size={16} /></button>
       </div>
       <p className={`key-guide-summary${summary.allReady ? ' ready' : ''}`} role="status">
         {summary.allReady && <Icon name="check" size={14} />}
         {policy.loading && policy.rows.length === 0 ? '正在检查钥匙…' : policy.error ? '钥匙状态读取失败' : summary.title}
         {policy.error && <button type="button" className="link-button" onClick={policy.reload}>重试</button>}
       </p>
-      <KeyRequirementList skill={skill} role={role} policy={policy} replaceSkill={(updated) => replaceSkill(skill.id, updated)} variant="guide" />
+      <KeyRequirementList skill={{ ...skill, envDeps: skill.envDeps.slice(page * 2, page * 2 + 2) }} role={role} policy={policy} replaceSkill={(updated) => replaceSkill(skill.id, updated)} variant="guide" onBusyChange={setBusy} />
+      {skill.envDeps.length > 2 && <div className="unified-actions"><button type="button" className="btn btn-soft" disabled={busy || page === 0} onClick={() => setPage(page - 1)}>上一页</button><span>第 {page + 1} / {Math.ceil(skill.envDeps.length / 2)} 页</span><button type="button" className="btn btn-soft" disabled={busy || (page + 1) * 2 >= skill.envDeps.length} onClick={() => setPage(page + 1)}>下一页</button></div>}
       <div className="modal-actions">
         {summary.allReady
-          ? <button type="button" className="btn btn-primary" onClick={onClose}>完成</button>
-          : <button type="button" className="btn btn-ghost" onClick={onClose}>稍后再说</button>}
+          ? <button type="button" className="btn btn-primary" autoFocus disabled={busy} onClick={onClose}>完成</button>
+          : <button type="button" className="btn btn-ghost" autoFocus disabled={busy} onClick={onClose}>稍后再说</button>}
       </div>
     </div>
   </FocusTrapDialog>

@@ -47,7 +47,9 @@
       { "name": "brand-line", "scope": "desktop", "value": { "light": "rgba(24,89,230,.32)", "dark": "rgba(107,151,255,.36)" }, "usage": "Brand-coloured hairline around brand-tint fills." },
       { "name": "warning-line", "scope": "desktop", "value": { "light": "rgba(180,83,9,.30)", "dark": "rgba(242,179,91,.32)" }, "usage": "Hairline around warning-tint fills." },
       { "name": "danger-tint", "scope": "desktop", "value": { "light": "rgba(196,43,28,.08)", "dark": "rgba(255,138,122,.12)" }, "usage": "Fill behind danger text (load errors, failed states)." },
-      { "name": "danger-line", "scope": "desktop", "value": { "light": "rgba(196,43,28,.30)", "dark": "rgba(255,138,122,.32)" }, "usage": "Hairline around danger-tint fills." }
+      { "name": "danger-line", "scope": "desktop", "value": { "light": "rgba(196,43,28,.30)", "dark": "rgba(255,138,122,.32)" }, "usage": "Hairline around danger-tint fills." },
+      { "name": "tooltip", "scope": "desktop", "value": "#14213d", "usage": "Dark ink fill for the key handle hint in both themes." },
+      { "name": "on-tooltip", "scope": "desktop", "value": "#ffffff", "usage": "White text on the dark key handle hint in both themes." }
     ]
   },
   "type": {
@@ -84,7 +86,20 @@
     { "name": "space-5", "value": "24px", "usage": "Card padding, page gutter." },
     { "name": "space-6", "value": "32px", "usage": "Gap between grid sections." },
     { "name": "space-7", "value": "48px", "usage": "Space between page sections." },
-    { "name": "space-8", "value": "64px", "usage": "Large hero padding." }
+    { "name": "space-8", "value": "64px", "usage": "Large hero padding." },
+    {"name": "stroke-hairline", "value": "1px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "stroke-control", "value": "1.5px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "stroke-focus", "value": "2px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "stroke-flow", "value": "2.5px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "focus-ring-width", "value": "3px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "key-canvas-min-height", "value": "480px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "key-canvas-height", "value": "62vh", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "key-value-width", "value": "280px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "key-variable-width", "value": "240px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "key-variable-min-height", "value": "80px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "key-value-height", "value": "36px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "key-skill-chip-width", "value": "210px", "usage": "Confirmed key UI geometry and control detail."},
+    {"name": "letter-spacing-secret", "value": ".12em", "usage": "Confirmed key UI geometry and control detail."}
   ]},
   "radius": { "tokens": [
     { "name": "radius-sm", "value": "10px", "usage": "Nav links, tabs, dropdown triggers, icon buttons." },
@@ -99,6 +114,13 @@
     { "name": "shadow-sheet", "scope": "desktop", "value": { "light": "0 40px 90px -24px rgba(22,25,45,.3), 0 6px 18px rgba(22,25,45,.07)", "dark": "0 40px 90px -24px rgba(0,0,0,.6), 0 6px 18px rgba(0,0,0,.3)" }, "usage": "Large side sheet and modal shadow." }
   ]},
   "motion": { "tokens": [
+    {"name": "motion-key-reposition", "value": "240ms", "scope": "desktop", "usage": "Keys page Skill cards glide between variable relations."},
+    {"name": "motion-key-fade", "value": "180ms", "scope": "desktop", "usage": "Keys page departing Skill cards and relation lines fade quietly."},
+    {"name": "ease-key-reposition", "value": "cubic-bezier(.23, 1, .32, 1)", "scope": "desktop", "usage": "Strong ease-out for Keys page Skill card repositioning."},
+    {"name": "motion-key-flow", "value": "1100ms", "scope": "desktop", "usage": "Key canvas motion and quiet control feedback."},
+    {"name": "key-edge-dash", "value": "8 6", "scope": "desktop", "usage": "Key canvas motion and quiet control feedback."},
+    {"name": "key-edge-offset", "value": "-28", "scope": "desktop", "usage": "Key canvas motion and quiet control feedback."},
+    {"name": "key-control-idle-opacity", "value": ".35", "scope": "desktop", "usage": "Key canvas motion and quiet control feedback."},
     { "name": "motion-fast", "scope": "desktop", "value": "140ms", "usage": "Colour, border and opacity feedback on hover and press." },
     { "name": "motion-base", "scope": "desktop", "value": "200ms", "usage": "Hover lift of cards and rows, side sheet open/close, Toast enter/exit." },
     { "name": "ease-standard", "scope": "desktop", "value": "cubic-bezier(.32, .72, .24, 1)", "usage": "Standard easing for every transition and entrance." }

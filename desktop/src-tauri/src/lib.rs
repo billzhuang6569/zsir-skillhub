@@ -26,6 +26,7 @@ mod cli_operations;
 mod cli_server;
 mod cli_team;
 mod commands;
+mod env_declaration;
 mod env_detect;
 mod key_vault;
 mod last_run;
@@ -39,6 +40,8 @@ pub mod official_channel;
 mod onboarding;
 mod platform_fs;
 mod portal_auth;
+mod public_release_history;
+mod run_history;
 mod runtime_env;
 mod server_request;
 mod skill_document;
@@ -46,6 +49,9 @@ mod skill_lock;
 mod spaces;
 mod system_skill;
 mod team_keys;
+mod unified_keys;
+mod vault_crypto;
+mod version_note;
 mod version_policy;
 mod windows_agent_discovery;
 pub use commands::*;
@@ -232,6 +238,10 @@ pub struct SkillVersion {
     pub changelog: Option<String>,
     pub git_hash: Option<String>,
     pub date: String,
+    #[serde(default)]
+    pub created_at_unix: Option<i64>,
+    #[serde(default)]
+    pub source: Option<String>,
     pub is_current: bool,
     pub original_label: Option<String>,
     pub receipt_id: Option<String>,
@@ -1638,6 +1648,8 @@ pub fn run() {
             local_inference::local_inference_run,
             local_inference::local_inference_cancel,
             server_request::current_space,
+            public_release_history::fetch_public_release_history,
+            public_release_history::public_release_history_status,
             server_request::test_space_connection,
             app_links::normalize_invite_server,
             server_request::begin_space_switch,
@@ -1730,12 +1742,16 @@ pub fn run() {
             commands::suggest_vault_key_alias,
             commands::grant_key_access,
             commands::list_last_run_failures,
+            commands::list_run_history,
+            commands::clear_run_history,
             commands::clear_last_run_failure,
             commands::revoke_key_access,
             commands::set_vault_key_skill_access,
             commands::list_key_consent_requests,
             commands::dismiss_key_consent_request,
             commands::sync_env_dependencies,
+            commands::read_skill_env_declaration,
+            commands::declare_skill_env,
             commands::read_env_declarations,
             commands::write_env_declarations,
             commands::check_shell_integration,
@@ -1747,6 +1763,27 @@ pub fn run() {
             runtime_env::set_skill_env_source,
             runtime_env::provide_personal_env_to_team,
             team_keys::list_team_keys,
+            unified_keys::list_unified_keys,
+            unified_keys::set_unified_key_tags,
+            unified_keys::sync_unified_keys,
+            unified_keys::create_unified_key,
+            unified_keys::update_unified_key,
+            unified_keys::delete_unified_key,
+            unified_keys::share_unified_key,
+            unified_keys::unshare_unified_key,
+            unified_keys::confirm_legacy_key_upload,
+            unified_keys::key_resolver::resolve_skill_keys,
+            unified_keys::ui::unified_key_ui_context,
+            unified_keys::ui::unified_key_usage,
+            unified_keys::ui::unified_key_leave_impact,
+            unified_keys::key_resolver::select_skill_key,
+            unified_keys::key_resolver::use_skill_key,
+            unified_keys::recovery::reset_unified_key_cache,
+            unified_keys::recovery::restore_key_backup,
+            unified_keys::recovery::rotate_vault_data_key,
+            unified_keys::recovery::export_vault_data_key,
+            unified_keys::recovery::delete_key_recovery,
+            unified_keys::recovery::vault_key_generations,
             team_keys::put_team_key,
             team_keys::delete_team_key,
             team_keys::set_team_key_exclusion,
@@ -1789,7 +1826,7 @@ pub fn run() {
     });
 }
 
-const CLI_USAGE: &str = "用法：\n  skillhub --version\n  skillhub server show [--json]\n  skillhub server use <url|official|local> [--json]\n  skillhub status [--json]\n  skillhub doctor [--json]\n  skillhub auth status [--refresh] [--json]\n  skillhub app open [--json]\n  skillhub update check [--json]\n  skillhub agent list [--json]\n  skillhub skill --help\n  skillhub marketplace --help\n  skillhub team --help\n  skillhub feedback --help\n  skillhub env --help\n  skillhub sync --help\n  skillhub run <skill-id> -- <program> [args...]";
+const CLI_USAGE: &str = "用法：\n  skillhub --version\n  skillhub server show [--json]\n  skillhub server use <url|official|local> [--json]\n  skillhub status [--json]\n  skillhub doctor [--json]\n  skillhub auth status [--refresh] [--json]\n  skillhub app open [--json]\n  skillhub update check [--json]\n  skillhub agent list [--json]\n  skillhub skill --help\n  skillhub marketplace --help\n  skillhub team --help\n  skillhub feedback --help\n  skillhub env --help\n  skillhub sync --help\n  skillhub keys --help\n  skillhub run <skill-id> -- <program> [args...]";
 
 fn cli_help(args: &[String]) -> Option<String> {
     let root_help = matches!(
@@ -1836,6 +1873,7 @@ fn cli_help(args: &[String]) -> Option<String> {
         Some("feedback") => Some(cli_feedback::FEEDBACK_USAGE.to_string()),
         Some("run") => Some(runtime_env::RUN_USAGE.to_string()),
         Some("sync") => Some(library_sync::SYNC_USAGE.to_string()),
+        Some("keys") => Some("skillhub keys reset-cloud --confirm\nskillhub keys rotate-data-key --confirm\nskillhub keys generations\nskillhub keys export-data-key --destination <绝对路径> [--generation <代号>] --passphrase-stdin\nskillhub keys restore --backup <路径> --confirm [--generation <代号>] [--key-file <文件> --passphrase-stdin]\nskillhub keys recovery-delete --path <明文恢复目录> --confirm".into()),
         _ => None,
     }
 }
@@ -1892,6 +1930,7 @@ pub fn run_cli(args: &[String]) -> i32 {
                 | "feedback"
                 | "env"
                 | "sync"
+                | "keys"
         )
     ) {
         return cli::CliCommandOutput::failure(
@@ -2004,6 +2043,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         return runtime
             .block_on(cli_auth::execute_auth_cli(args))
             .write_to_stdout();
+    }
+    if let Some(output) = runtime.block_on(unified_keys::recovery::execute_keys_cli(args)) {
+        return output.write_to_stdout();
     }
     if let Some(output) = runtime.block_on(library_sync::execute_sync_cli(args)) {
         return output.write_to_stdout();

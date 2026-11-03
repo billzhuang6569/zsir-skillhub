@@ -252,6 +252,8 @@ mod tests {
             "skillhub run <skill-id> -- <program>",
             "skillhub env status",
             "skillhub env request --skill-id",
+            "skillhub env declare",
+            "skillhub env set",
         ];
         for command in required_commands {
             assert!(
@@ -262,6 +264,22 @@ mod tests {
                 guidance.contains(command),
                 "bundled Skill guidance is missing {command}"
             );
+        }
+        for phrase in [
+            "实际值可以稍后在 SkillHub 填写",
+            "用户在本次对话里明确提供实际值",
+            "完成后不再提及值",
+            "未配置，未注入",
+            "declared_empty",
+            "NEEDS_AUTHOR_OR_PERSONAL_COPY",
+            "SOURCE_AMBIGUOUS",
+            "SERVER_UPGRADE_REQUIRED",
+            "新增需求",
+            "未知退出",
+            "限流",
+            "不会自动跟随原版更新",
+        ] {
+            assert!(guidance.contains(phrase), "Manager 缺少 {phrase}");
         }
 
         for obsolete_claim in [
@@ -295,6 +313,9 @@ mod tests {
 
         assert!(index.contains("CLI 或 Agent 投影故障"));
         assert!(index.contains("空间与服务器"));
+        assert!(index.contains("仅当用户询问云端状态或其他设备看不到时"));
+        assert!(guidance.contains("不要接着查 `sync status` 或运行 `sync`"));
+        assert!(guidance.contains("上传数 0 或缺少云端 ID"));
         assert!(!index.contains("本 Skill 的前提不成立"));
         let support = bundled_files
             .iter()

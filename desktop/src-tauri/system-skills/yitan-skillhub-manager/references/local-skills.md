@@ -42,7 +42,7 @@ skillhub sync --retry --json
 
 `sync status` 只读取当前会话的本机同步记录，不执行上传、下载，也不替代 Server 账号验证。需要联网操作时先按账号文档验证当前账号。`sync` 与 APP 共用同步引擎；`--retry` 请求重试，不能理解为无条件覆盖冲突。它们没有 preflight / apply：先说明会同步当前账号的变更，取得已有或本次明确授权后执行，再查询状态并检查逐项问题，不把 `ok: true` 等同于所有条目完成。
 
-登录后加入当前账号的 Skill，其编辑和导入可能继续同步到其他设备；游客、其他账号遗留或来源不明的本机文件不会仅因存在而自动加入当前账号，应通过 APP 明确加入。切号时停止原账号任务，重新查询状态，不复用旧条目关联。遇正在同步的冲突先等现有同步结束，不绕开锁或反复启动命令。
+登录后加入当前账号的 Skill 由 APP 自动上传；APP 未运行时下次启动后上传。游客、其他账号遗留或来源不明的本机文件不会仅因存在而自动加入当前账号，应通过 APP 明确加入。切号时停止原账号任务，重新查询状态，不复用旧条目关联。遇正在同步的冲突先等现有同步结束，不绕开锁或反复启动命令。
 
 ## 导入与安装到 Agent
 
@@ -56,6 +56,14 @@ skillhub skill install apply --skill-id "<local-skill-id>" --agent "<agent-key>"
 ```
 
 多个 Agent 需要为每个目标重复 `--agent`。如果 preflight 报告真实冲突，先让用户选择；只有用户明确要求替换时，apply 才添加 `--replace-conflicts`。导入 apply 必须重复 preflight 使用的 `--skill-id`（若有）。
+
+用户要求加入或上传到 SkillHub 时，按 `import apply` 结果的 `data.ownership` 回复，不要接着查 `sync status` 或运行 `sync`，也不要把上传数 0 或缺少云端 ID 当作未完成：
+
+- `ownership: "account"`（`cloudUpload: "automatic"`）：任务完成，回复「已加入账号库，APP 会自动上传」；APP 未运行时下次启动后上传。
+- `ownership: "local"` 或 `"guest"`（`cloudUpload: "notApplicable"`）：如实告知已导入本机、不会自动上传；游客需先在 APP 登录并加入账号。
+- `ownership: "unknown"`（`syncCheckRequired` 为 `null`）：导入已完成但无法确认归属，请用户在 APP 中查看，不要自行运行同步。
+
+仅当用户询问云端状态或其他设备看不到时才排查同步（较旧的自部署 Server 可能不支持账号同步，这时其他设备会看不到）。
 
 ## 删除与回收站
 
@@ -98,7 +106,7 @@ skillhub skill uninstall apply --skill-id "<local-skill-id>" --plan-digest "<64-
 2. 获取预检计划，检查目标 Skill、Agent、来源、冲突、文件范围和可恢复性。
 3. 向用户展示计划；覆盖、批量、删除、恢复或来源变化必须取得明确确认。
 4. 只执行 CLI 返回的计划标识/摘要；若返回 `PLAN_STALE`，重新预检。
-5. 执行后重新查询，而不是只相信进程退出。
+5. 根据操作结果复核；导入成功无需再查询同步状态，其他操作按上面的对应指引复核。
 
 删除普通 Skill 应进入回收站。系统 Manager 不能停用、卸载、删除、Fork 或导入为普通 Skill。
 

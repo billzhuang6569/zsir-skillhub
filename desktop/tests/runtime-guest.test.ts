@@ -24,7 +24,7 @@ test('guest identity is persistent while team environment sources still require 
   assert.match(runtime, /activate_guest_session_at\(root\)/)
   assert.match(runtime, /团队环境变量需要先在 SkillHub APP 登录/)
   assert.match(runtime, /auth_token: Option<String>/)
-  assert.match(runtime, /copy_guest_runtime_state_at\(root, &guest_user_id, user_id\)/)
+  assert.match(runtime, /copy_guest_runtime_state_at\(root, managed_root, &session, &guest_user_id, user_id\)/)
 })
 
 test('guest runtime changes preserve the registered avatar upload command', () => {

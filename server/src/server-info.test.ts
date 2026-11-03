@@ -124,7 +124,7 @@ describe('public server information', () => {
   it('uses the checked-in server package version in public status payloads', () => {
     const now = new Date('2026-08-03T00:00:00.000Z')
 
-    expect(SERVER_VERSION).toBe('0.34.0')
+    expect(SERVER_VERSION).toBe('0.35.0')
     expect(publicServiceInfo('ready', now, releaseMetadata)).toEqual({
       profile: 'yitan-official',
       auth: { password: true, yitanOidc: false, registration: 'open' },
@@ -132,7 +132,7 @@ describe('public server information', () => {
       features: { marketplace: true, ai: false, avatars: false },
       minClientVersion: null,
       status: 'ready',
-      version: '0.34.0',
+      version: '0.35.0',
       buildId: releaseMetadata.buildId,
       migrationMarker: releaseMetadata.migrationMarker,
       capabilities: [
@@ -146,6 +146,7 @@ describe('public server information', () => {
         'skills.source-url.v1',
         'skills.version-mutation-digest.v1',
         'runtime.env.v1',
+        'keys.unified.v1',
         'marketplace.public.v1',
         'marketplace.moderation.v1',
         'marketplace.discovery.v2',
@@ -174,8 +175,8 @@ describe('public server information', () => {
     expect(SERVER_CAPABILITIES).not.toContain('credentials.native-consent.v1')
   })
 
-  it('uses the enrichment migration as the current readiness marker', () => {
-    expect(SERVER_MIGRATION_MARKER).toBe('20261024160000_skill_enrichment')
+  it('uses the unified keys migration as the current readiness marker', () => {
+    expect(SERVER_MIGRATION_MARKER).toBe('20261031120000_unified_keys')
   })
 
   it('rejects malformed or unrelated package manifests', () => {

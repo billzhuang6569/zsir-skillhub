@@ -772,6 +772,19 @@ fn git_versions_from_view(repo_path: &Path, view: &SkillVersionView) -> Vec<Skil
                             changelog: Some(msg.clone()),
                             git_hash: Some(oid.to_string()),
                             date: dt.clone(),
+                            created_at_unix: Some(time),
+                            source: if commit.author().email().ok() == Some("skillhub@local") {
+                                match commit.author().name().ok() {
+                                    Some("SkillHub Agent") => Some("agent".into()),
+                                    Some("SkillHub Local") => Some("local".into()),
+                                    _ if msg.lines().next() == Some("Agent 自动保存改进") => {
+                                        Some("agent".into())
+                                    }
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            },
                             is_current,
                             original_label: mapped.map(|m| m.original_label.clone()),
                             receipt_id: receipt.map(|r| r.receipt_id.clone()),
@@ -2306,8 +2319,9 @@ fn refresh_skill_projection_at(
         .map_err(|_| "canonical SKILL.md 不是有效 UTF-8".to_string())?;
     let canonical_source = fs::canonicalize(&source).map_err(|error| error.to_string())?;
     let root = ensure_projection_root_at(skillhub_root, skill_id)?;
-    let mut env_keys = profile
-        .env_dependencies
+    let declaration = crate::env_declaration::parse(&canonical_skill_md);
+    let mut env_keys = declaration
+        .entries
         .iter()
         .map(|dependency| dependency.key.clone())
         .collect::<Vec<_>>();
@@ -2457,11 +2471,17 @@ pub(crate) fn request_runtime_env_dependency_at(
     if profile.is_system {
         return Err("SkillHub Manager 是受保护的系统 Skill，不能登记环境变量需求".into());
     }
-    let already_declared = profile
-        .env_dependencies
+    let declaration = crate::env_declaration::read(&root)?;
+    let already_declared = declaration
+        .entries
         .iter()
         .any(|dependency| dependency.key == key);
-    if !already_declared {
+    if !already_declared
+        && !profile
+            .env_dependencies
+            .iter()
+            .any(|dependency| dependency.key == key)
+    {
         if profile.env_dependencies.len() >= 100 {
             return Err("该 Skill 的环境变量依赖已达上限".into());
         }
@@ -3397,6 +3417,16 @@ fn persist_skill_env_values_at(
     if values.is_empty() {
         return Ok(());
     }
+    let encrypted = env_root
+        .parent()
+        .map(|root| crate::unified_keys::exists(root, runtime_user_id))
+        .transpose()?
+        .unwrap_or(false);
+    if encrypted {
+        let root = env_root.parent().ok_or("无法确定钥匙目录")?;
+        let _keys = crate::runtime_env::acquire_key_lock_at(root, runtime_user_id)?;
+        return crate::unified_keys::import_at(root, runtime_user_id, skill_id, values);
+    }
     fs::create_dir_all(env_root).map_err(|error| error.to_string())?;
     fs::set_permissions(env_root, fs::Permissions::from_mode(0o700))
         .map_err(|error| error.to_string())?;
@@ -3433,7 +3463,7 @@ fn merge_profile_env_dependencies(
             origin: Some(crate::env_detect::ORIGIN_DETECTED.into()),
             confidence: Some(crate::env_detect::EnvConfidence::High.as_str().into()),
             obtain: None,
-            pending: None,
+            pending: Some(true),
         });
     }
     profile.env_dependencies = existing.into_values().collect();
@@ -3506,6 +3536,9 @@ fn staged_env_declarations(stage: &Path) -> Vec<crate::skill_document::EnvDeclar
         .unwrap_or_default()
 }
 
+#[cfg(test)]
+// Only the unix symlink tests call this.
+#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn merge_missing_env_values_from_file(
     source: &Path,
     destination: &Path,
@@ -5107,10 +5140,46 @@ fn read_edit_session_at(
     Ok(session)
 }
 
+fn edit_projection_changed(
+    skillhub_root: &Path,
+    managed_root: &Path,
+    skill_id: &str,
+) -> Result<bool, String> {
+    let root = projection_root_at(skillhub_root, skill_id);
+    if !root.exists() {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(&root).map_err(|error| error.to_string())? {
+        let path = entry.map_err(|error| error.to_string())?.path();
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(valid_generation_name)
+        {
+            let (marker, generation) =
+                projection_generation_at(skillhub_root, managed_root, skill_id, &path)
+                    .ok_or("无法安全读取 Agent 投影，请在 SkillHub 中检查")?;
+            let projected = read_owned_projection_file(
+                &generation.join("SKILL.md"),
+                MAX_SKILL_FILE_BYTES as usize,
+                false,
+                "Agent 投影 SKILL.md",
+            )?;
+            if !projection_resources_match(&marker, &generation)
+                || sha256_hex(&projected) != marker.rendered_skill_md_sha256
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn finish_skill_edit_at(
     skillhub_root: &Path,
     managed_root: &Path,
     session_id: &str,
+    note: &crate::version_note::VersionNote,
 ) -> Result<FinishSkillEditOutput, String> {
     let session = read_edit_session_at(skillhub_root, session_id)?;
     let current = crate::runtime_env::runtime_session_snapshot_at(skillhub_root).ok();
@@ -5131,7 +5200,6 @@ fn finish_skill_edit_at(
     {
         return Err("编辑期间账号已切换，请在当前账号重新 prepare-edit".into());
     }
-    let _lock = crate::skill_lock::lock_skill_dir_at(skillhub_root, &session.skill_id)?;
     validate_skill_id(&session.skill_id)?;
     reject_system_skill_mutation(&session.skill_id)?;
     let canonical = managed_root.join(&session.skill_id);
@@ -5140,8 +5208,29 @@ fn finish_skill_edit_at(
     if Path::new(&session.working_copy_path) != expected_canonical {
         return Err("Skill 编辑会话指向的工作副本已变化".into());
     }
-    reconcile_skill_projection_at(skillhub_root, managed_root, &session.skill_id)?;
+    let message = note.format();
+    if message.is_err() {
+        let changed = fingerprint_hex(&canonical)? != session.baseline_fingerprint
+            || edit_projection_changed(skillhub_root, managed_root, &session.skill_id)?;
+        if changed {
+            return Err(crate::version_note::ERROR.into());
+        }
+    }
+    let _lock = crate::skill_lock::lock_skill_dir_at(skillhub_root, &session.skill_id)?;
+    if fs::canonicalize(&canonical).map_err(|error| format!("Skill 工作副本已经不存在: {error}"))?
+        != expected_canonical
+    {
+        return Err("Skill 编辑会话指向的工作副本已变化".into());
+    }
+    if message.is_ok() {
+        reconcile_skill_projection_at(skillhub_root, managed_root, &session.skill_id)?;
+    }
     let changed = fingerprint_hex(&canonical)? != session.baseline_fingerprint;
+    if message.is_err()
+        && (changed || edit_projection_changed(skillhub_root, managed_root, &session.skill_id)?)
+    {
+        return Err("编辑内容在预检后发生变化，请重新核对".into());
+    }
     let mut profile = read_profile_at_path(&canonical)?;
     let _lease = version_session_lease_at(skillhub_root, &profile)?;
     source_edits::preserve_acquisition_version(&canonical, &mut profile)?;
@@ -5154,12 +5243,13 @@ fn finish_skill_edit_at(
         let version = crate::version_policy::allocate(profile.version_metadata.high_water, None)?;
         profile.version = version.clone();
         profile.updated_at = Some(chrono_from_secs(unix_timestamp_now()? as i64));
-        create_numbered_snapshot_at(
+        create_numbered_snapshot_with_source_at(
             &canonical,
             &mut profile,
             &version,
             "auto",
-            "Agent 自动保存改进",
+            message.as_deref().map_err(|error| error.to_string())?,
+            "SkillHub Agent",
         )?;
         refresh_skill_projection_at(skillhub_root, managed_root, &session.skill_id)?;
     } else if normalized {
@@ -5210,11 +5300,20 @@ pub fn execute_skill_management_cli(args: &[String]) -> Option<Result<String, St
                 serde_json::to_string(&output).map_err(|error| error.to_string())
             }
             Some("finish-edit") => {
-                repair_system_manager()?;
                 let session_id = args
                     .get(2)
                     .ok_or("用法：skillhub skill finish-edit <session-id> [--json]")?;
-                let output = finish_skill_edit_at(&skillhub_dir(), &skills_dir(), session_id)?;
+                let mut note = crate::version_note::VersionNote::default();
+                for pair in args[3..].windows(2) {
+                    if matches!(
+                        pair[0].as_str(),
+                        "--title" | "--feature" | "--improve" | "--fix"
+                    ) {
+                        note.push(&pair[0], &pair[1]);
+                    }
+                }
+                let output =
+                    finish_skill_edit_at(&skillhub_dir(), &skills_dir(), session_id, &note)?;
                 serde_json::to_string(&output).map_err(|error| error.to_string())
             }
             _ => {
@@ -5363,7 +5462,18 @@ fn build_local_skill_with(
     // A key is configured when this Skill has its own value or the account
     // key vault holds one under that name or as an alias (names only;
     // consent is reported by the policy rows).
-    let vault_keys = if profile.env_dependencies.is_empty() {
+    let declaration = crate::env_declaration::read(&skill_path(skill_id)).ok();
+    let display_dependencies = declaration
+        .as_ref()
+        .map(|declaration| declaration.display_dependencies(&profile.env_dependencies))
+        .unwrap_or_else(|| {
+            let mut suggestions = profile.env_dependencies.clone();
+            for suggestion in &mut suggestions {
+                suggestion.pending = Some(true);
+            }
+            suggestions
+        });
+    let vault_keys = if display_dependencies.is_empty() {
         BTreeMap::new()
     } else {
         active_account
@@ -5380,18 +5490,47 @@ fn build_local_skill_with(
             })
             .unwrap_or_default()
     };
-    let env_deps: Vec<EnvDep> = profile
-        .env_dependencies
+    let unified_resolutions = active_account.as_deref().and_then(|user| {
+        let session = crate::runtime_env::runtime_session_snapshot().ok()?;
+        let root = session.storage_root(&skillhub_dir());
+        match crate::unified_keys::exists(&root, user) {
+            Ok(false) => None,
+            _ => Some(
+                declaration
+                    .as_ref()
+                    .and_then(|declaration| {
+                        crate::unified_keys::key_resolver::local_status_at(
+                            &root,
+                            user,
+                            skill_id,
+                            &profile,
+                            declaration,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default(),
+            ),
+        }
+    });
+    let env_deps: Vec<EnvDep> = display_dependencies
         .iter()
         .map(|e| {
             let env_file = active_account
                 .as_deref()
                 .and_then(|user_id| crate::runtime_env::account_env_path(user_id, skill_id).ok());
-            let configured = vault_keys.contains_key(&e.key)
-                || env_file.is_some_and(|env_file| {
-                    fs::read_to_string(&env_file)
-                        .is_ok_and(|contents| env_contents_has_key(&contents, &e.key))
-                });
+            let configured = if let Some(rows) = &unified_resolutions {
+                e.pending != Some(true)
+                    && rows
+                        .iter()
+                        .any(|row| row.env_name == e.key && row.configured_id().is_some())
+            } else {
+                e.pending != Some(true)
+                    && (vault_keys.contains_key(&e.key)
+                        || env_file.is_some_and(|env_file| {
+                            fs::read_to_string(&env_file)
+                                .is_ok_and(|contents| env_contents_has_key(&contents, &e.key))
+                        }))
+            };
             EnvDep {
                 key: e.key.clone(),
                 description: e.description.clone(),
@@ -7188,12 +7327,24 @@ pub fn disable_skill(skill_id: String, agent: String) -> Result<(), String> {
 }
 
 /// Import a skill from a local directory or zip
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportedSkill {
+    #[serde(flatten)]
+    pub skill: LocalSkill,
+    pub import_warnings: Vec<String>,
+    #[serde(skip)]
+    key_import: crate::unified_keys::ImportOutcome,
+    #[serde(skip)]
+    source_env_preserved: bool,
+}
+
 fn import_skill_blocking(
     path: String,
     skill_id: Option<String>,
     replace_conflicts: Option<bool>,
     plan_digest: Option<String>,
-) -> Result<LocalSkill, String> {
+) -> Result<ImportedSkill, String> {
     // Attributed to the account signed in now; committed only if it still is (#91).
     let attribution = crate::runtime_env::ImportAttribution::begin();
     let src = PathBuf::from(&path);
@@ -7201,7 +7352,7 @@ fn import_skill_blocking(
         return Err(format!("Path not found: {path}"));
     }
     let (temporary_root, source_root) = prepare_import_source(&src)?;
-    let import_result = (|| -> Result<LocalSkill, String> {
+    let import_result = (|| -> Result<ImportedSkill, String> {
         reject_installed_system_manager_import(&source_root)?;
         let skill_id = import_skill_id_for_source(
             &src,
@@ -7328,8 +7479,13 @@ fn import_skill_blocking(
             },
         );
         let _ = fs::remove_dir_all(&transaction_root);
-        committed?;
-        Ok(build_local_skill(&skill_id))
+        let key_import = committed?;
+        Ok(ImportedSkill {
+            skill: build_local_skill(&skill_id),
+            import_warnings: Vec::new(),
+            key_import,
+            source_env_preserved: src.is_dir() && src.join(".env").is_file(),
+        })
     })();
     if let Some(temporary) = temporary_root {
         let _ = fs::remove_dir_all(temporary);
@@ -7353,26 +7509,56 @@ fn commit_imported_skill_at(
     skill_id: &str,
     env_values: &BTreeMap<String, String>,
     after_rename: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
+) -> Result<crate::unified_keys::ImportOutcome, String> {
     let _session = attribution.commit_at(skillhub_root)?;
     let identity = attribution.runtime_user_id();
-    if identity.is_none() && !env_values.is_empty() {
+    let declaration = crate::env_declaration::read(staged)?;
+    let declared = declaration
+        .entries
+        .iter()
+        .map(|d| d.key.clone())
+        .collect::<BTreeSet<_>>();
+    let filtered = env_values
+        .iter()
+        .filter(|(env, _)| declared.contains(*env))
+        .map(|(env, value)| (env.clone(), value.clone()))
+        .collect::<BTreeMap<_, _>>();
+    if identity.is_none() && !filtered.is_empty() {
         return Err(
             "导入开始时 SkillHub 账号正在切换，无法确定本机配置属于哪个账号；请稍后重新导入".into(),
         );
     }
+    let hints = env_values
+        .keys()
+        .filter(|env| !declared.contains(*env))
+        .map(|env| format!("{env} 未在 SKILL.md 声明，未创建钥匙；请先确认需求"))
+        .collect::<Vec<_>>();
+    // Validate identity, permissions and key material before publishing the folder.
+    // Key storage is optional for import: its failure must never leave a half-import.
+    let prepared = if filtered.is_empty() {
+        None
+    } else {
+        identity.map(|user| {
+            attribution.storage_root(skillhub_root).and_then(|root| {
+                crate::unified_keys::prepare_import(skillhub_root, &root, user, &filtered)
+            })
+        })
+    };
     fs::rename(staged, destination).map_err(|error| format!("无法提交已导入 Skill: {error}"))?;
     after_rename()?;
-    if let Some(identity) = identity {
-        let data_root = attribution.storage_root(skillhub_root)?;
-        let data_env_root = if data_root == skillhub_root {
-            env_root.to_path_buf()
-        } else {
-            data_root.join("envs")
-        };
-        persist_skill_env_values_at(&data_env_root, identity, skill_id, env_values)?;
+    let mut outcome = crate::unified_keys::ImportOutcome::default();
+    if let Some(prepared) = prepared {
+        let saved = prepared.and_then(|prepared| prepared.save(skill_id, &declared, &filtered));
+        match saved {
+            Ok(saved) => outcome = saved,
+            Err(error) => outcome.warnings.push(format!(
+                "Skill 已导入，钥匙值未保存，请在钥匙页添加：{error}"
+            )),
+        }
     }
-    Ok(())
+    outcome.warnings.extend(hints);
+    let _ = env_root;
+    Ok(outcome)
 }
 
 /// Projection and adoption of an imported Skill; on failure the new managed
@@ -7425,12 +7611,19 @@ pub async fn import_skill(
     skill_id: Option<String>,
     replace_conflicts: Option<bool>,
     plan_digest: Option<String>,
-) -> Result<LocalSkill, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+) -> Result<ImportedSkill, String> {
+    let mut imported = tauri::async_runtime::spawn_blocking(move || {
         import_skill_blocking(path, skill_id, replace_conflicts, plan_digest)
     })
     .await
-    .map_err(|error| format!("Skill 后台导入任务异常结束: {error}"))?
+    .map_err(|error| format!("Skill 后台导入任务异常结束: {error}"))??;
+    imported.import_warnings = std::mem::take(&mut imported.key_import).finish().await;
+    if imported.source_env_preserved && !imported.import_warnings.is_empty() {
+        imported
+            .import_warnings
+            .push("源文件夹的 .env 仍保留，可在确认声明后补填；导入没有修改源文件".into());
+    }
+    Ok(imported)
 }
 
 fn zip_entry_type_is_supported(unix_mode: Option<u32>, is_directory: bool) -> bool {
@@ -7686,6 +7879,14 @@ pub fn get_skill_versions_blocking(skill_id: String) -> Result<Vec<SkillVersion>
 
 /// Commit current state as a new version snapshot
 fn create_skill_snapshot_at_path(path: &Path, message: &str) -> Result<(), String> {
+    create_skill_snapshot_with_author_at_path(path, message, "SkillHub")
+}
+
+fn create_skill_snapshot_with_author_at_path(
+    path: &Path,
+    message: &str,
+    author: &str,
+) -> Result<(), String> {
     let repo = crate::version_policy::init_repository(path).map_err(|error| error.to_string())?;
     ensure_git_excludes(path).map_err(|error| error.to_string())?;
     let mut index = repo.index().map_err(|e| e.to_string())?;
@@ -7697,7 +7898,7 @@ fn create_skill_snapshot_at_path(path: &Path, message: &str) -> Result<(), Strin
     let tree_id = index.write_tree().map_err(|e| e.to_string())?;
     let tree = repo.find_tree(tree_id).map_err(|e| e.to_string())?;
     crate::version_policy::tree_content(&repo, &tree)?;
-    let sig = git2::Signature::now("SkillHub", "skillhub@local").map_err(|e| e.to_string())?;
+    let sig = git2::Signature::now(author, "skillhub@local").map_err(|e| e.to_string())?;
     let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
     if parent.as_ref().is_some_and(|p| p.tree_id() == tree_id) {
         return Ok(());
@@ -7720,23 +7921,36 @@ pub fn create_skill_snapshot_with_version(
     version: Option<String>,
     allocation: Option<String>,
 ) -> Result<(), String> {
+    create_skill_snapshot_by(skill_id, message, version, allocation, "SkillHub Local")
+}
+
+/// `author` labels the version's source in the timeline: the CLI passes
+/// "SkillHub Agent" because only Agents call `skillhub skill snapshot`.
+pub(crate) fn create_skill_snapshot_by(
+    skill_id: String,
+    message: String,
+    version: Option<String>,
+    allocation: Option<String>,
+    author: &str,
+) -> Result<(), String> {
     validate_skill_id(&skill_id)?;
     reject_system_skill_mutation(&skill_id)?;
-    let _lock = crate::skill_lock::lock_skill_dir(&skill_id)?;
-    reconcile_skill_projection_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
     let message = message.trim();
-    if message.is_empty() || message.len() > 500 {
+    if !crate::version_note::valid_message(message) {
         return Err("Version note must be between 1 and 500 characters".into());
     }
+    let _lock = crate::skill_lock::lock_skill_dir(&skill_id)?;
+    reconcile_skill_projection_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
     let root = skill_path(&skill_id);
     let mut profile = read_profile_at_path(&root)?;
     let _lease = version_session_lease(&profile)?;
-    save_snapshot_with_version_at(
+    save_snapshot_with_version_by_at(
         &root,
         &mut profile,
         message,
         version.as_deref(),
         allocation.as_deref(),
+        author,
     )?;
     if projection_root_at(&skillhub_dir(), &skill_id)
         .join("current")
@@ -7749,12 +7963,31 @@ pub fn create_skill_snapshot_with_version(
 
 /// Caller holds the Skill lock and account lease. Updating an unaccepted save
 /// changes its request identity, never its immutable Git commit.
+#[cfg(test)]
 pub(crate) fn save_snapshot_with_version_at(
     root: &Path,
     profile: &mut SkillHubProfile,
     message: &str,
     version: Option<&str>,
     allocation: Option<&str>,
+) -> Result<(), String> {
+    save_snapshot_with_version_by_at(
+        root,
+        profile,
+        message,
+        version,
+        allocation,
+        "SkillHub Local",
+    )
+}
+
+pub(crate) fn save_snapshot_with_version_by_at(
+    root: &Path,
+    profile: &mut SkillHubProfile,
+    message: &str,
+    version: Option<&str>,
+    allocation: Option<&str>,
+    author: &str,
 ) -> Result<(), String> {
     source_edits::preserve_acquisition_version(root, profile)?;
     let before_metadata = profile.version_metadata.clone();
@@ -7853,7 +8086,7 @@ pub(crate) fn save_snapshot_with_version_at(
     // A supplied auto candidate is validated against the same full-history
     // bound; it is not silently discarded in favor of a different number.
     let next = crate::version_policy::allocate(profile.version_metadata.high_water, version)?;
-    create_numbered_snapshot_at(root, profile, &next, mode, message)
+    create_numbered_snapshot_with_source_at(root, profile, &next, mode, message, author)
 }
 
 fn version_session_lease(
@@ -7921,12 +8154,31 @@ pub(crate) fn write_version_profile_at(
     write_profile_at_path(root, profile).map_err(|e| e.to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn create_numbered_snapshot_at(
     root: &Path,
     profile: &mut SkillHubProfile,
     version: &str,
     allocation: &str,
     message: &str,
+) -> Result<(), String> {
+    create_numbered_snapshot_with_source_at(
+        root,
+        profile,
+        version,
+        allocation,
+        message,
+        "SkillHub Local",
+    )
+}
+
+fn create_numbered_snapshot_with_source_at(
+    root: &Path,
+    profile: &mut SkillHubProfile,
+    version: &str,
+    allocation: &str,
+    message: &str,
+    author: &str,
 ) -> Result<(), String> {
     let (content, _) = crate::library_sync::content::local_identity(root, None)?;
     let before = crate::version_policy::head(root);
@@ -7938,9 +8190,17 @@ pub(crate) fn create_numbered_snapshot_at(
         return Ok(());
     }
     if source_edits::acquired(profile) {
-        source_edits::snapshot(root, &format!("{message}\n\nSkillHub-Version: {version}"))?;
+        source_edits::snapshot_with_author(
+            root,
+            &format!("{message}\n\nSkillHub-Version: {version}"),
+            author,
+        )?;
     } else {
-        create_skill_snapshot_at_path(root, &format!("{message}\n\nSkillHub-Version: {version}"))?;
+        create_skill_snapshot_with_author_at_path(
+            root,
+            &format!("{message}\n\nSkillHub-Version: {version}"),
+            author,
+        )?;
     }
     let hash = crate::version_policy::head(root).ok_or("无法读回版本快照")?;
     let repo = git2::Repository::open(root).map_err(|e| e.to_string())?;
@@ -8518,6 +8778,7 @@ const MAX_INSPECTED_SKILL_MD_BYTES: usize = 4 * 1024 * 1024;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillMarkdownInspection {
+    pub env_declaration: crate::env_declaration::EnvDeclarationSnapshot,
     pub has_frontmatter: bool,
     pub fields: Vec<crate::skill_document::FrontmatterField>,
     pub body: String,
@@ -8535,6 +8796,7 @@ pub fn inspect_skill_markdown(content: String) -> Result<SkillMarkdownInspection
     let document = crate::skill_document::parse_skill_document(&content);
     let lint = crate::skill_document::lint_skill_document(&document, content.len());
     Ok(SkillMarkdownInspection {
+        env_declaration: crate::env_declaration::parse(&content),
         has_frontmatter: document.has_frontmatter,
         fields: document.fields,
         body: document.body.to_string(),
@@ -9009,7 +9271,7 @@ pub enum SkillEnvScope {
 /// `scope: skill` into `~/.skillhub/envs/<user>/<skill>.env` as this Skill's
 /// own override.
 #[tauri::command]
-pub fn set_skill_env(
+pub async fn set_skill_env(
     space: crate::server_request::SpaceHandle,
     skill_id: String,
     key: String,
@@ -9017,83 +9279,27 @@ pub fn set_skill_env(
     account_user_id: Option<String>,
     scope: Option<SkillEnvScope>,
 ) -> Result<(), String> {
-    let result = set_skill_env_inner(
-        &skill_id,
-        &key,
-        &value,
-        account_user_id.as_deref(),
-        scope.unwrap_or_default(),
-        &space,
-    );
-    value.zeroize();
-    result
-}
-
-fn set_skill_env_inner(
-    skill_id: &str,
-    key: &str,
-    value: &str,
-    account_user_id: Option<&str>,
-    scope: SkillEnvScope,
-    space: &crate::server_request::SpaceHandle,
-) -> Result<(), String> {
-    validate_skill_id(skill_id)?;
-    reject_system_skill_mutation(skill_id)?;
-    if !is_valid_env_key(key) {
-        return Err("环境变量名必须为大写字母、数字和下划线".into());
-    }
-    if !read_profile_result(skill_id)?
-        .env_dependencies
-        .iter()
-        .any(|dependency| dependency.key == key)
-    {
+    validate_skill_id(&skill_id)?;
+    reject_system_skill_mutation(&skill_id)?;
+    let session = crate::runtime_env::runtime_session_snapshot()?;
+    crate::spaces::require_profile(&read_profile_result(&skill_id)?, &session)?;
+    let declaration = crate::env_declaration::read(&skills_dir().join(&skill_id))?;
+    declaration.require_valid()?;
+    if !declaration.entries.iter().any(|d| d.key == key) {
         return Err("请先把这个变量加入 Skill 的环境依赖清单".into());
     }
-    if value.is_empty() || value.len() > 16_384 || value.contains('\0') || value.contains('\n') {
-        return Err("环境变量值不能为空、不能换行，且不能超过 16 KB".into());
-    }
-    let root = skillhub_dir();
-    let env_root = envs_dir();
-    crate::key_vault::with_current_identity_at(
-        &root,
-        &env_root,
+    let _ = scope;
+    crate::unified_keys::write_personal(
+        space,
         account_user_id,
-        Some(space),
-        |root, env_root, runtime_user_id| match scope {
-            SkillEnvScope::Vault => {
-                // A declared name linked to another key (#288) refills that key.
-                let lookup = crate::key_vault::vault_lookup_names_at(root, runtime_user_id)?;
-                let vault_key = lookup.get(key).map_or(key, String::as_str);
-                crate::key_vault::set_vault_key_at(
-                    root,
-                    runtime_user_id,
-                    vault_key,
-                    value,
-                    Some(skill_id),
-                    crate::key_vault::now_ms(),
-                )?;
-                // Filling from this Skill means this Skill should use it.
-                crate::key_vault::remove_override_at(env_root, runtime_user_id, skill_id, key)?;
-                clear_run_failures_for_vault_key(root, runtime_user_id, vault_key, &[key]);
-                Ok(())
-            }
-            SkillEnvScope::Skill => {
-                persist_skill_env_values_at(
-                    env_root,
-                    runtime_user_id,
-                    skill_id,
-                    &BTreeMap::from([(key.to_string(), value.to_string())]),
-                )?;
-                crate::last_run::clear_failures_for_keys_at(
-                    root,
-                    runtime_user_id,
-                    &[key],
-                    Some(skill_id),
-                );
-                Ok(())
-            }
-        },
+        Some(skill_id),
+        key,
+        String::new(),
+        std::mem::take(&mut value),
+        None,
     )
+    .await
+    .map(|_| ())
 }
 
 /// Removes this Skill's own (override) value. The account key vault is only
@@ -9409,44 +9615,47 @@ pub async fn get_key_vault_settings(
 /// Fills or replaces a vault value: the unlabelled one, or with `variant`
 /// one labelled value of `key` (#306; an unknown variant is an error).
 #[tauri::command]
-pub fn set_vault_key(
+pub async fn set_vault_key(
     space: crate::server_request::SpaceHandle,
     key: String,
     mut value: String,
     variant: Option<String>,
     account_user_id: Option<String>,
 ) -> Result<(), String> {
-    let root = skillhub_dir();
-    let result = crate::key_vault::with_current_identity_at(
-        &root,
-        &envs_dir(),
-        account_user_id.as_deref(),
-        Some(&space),
-        |root, _env_root, user_id| {
-            match variant.as_deref() {
-                None => crate::key_vault::set_vault_key_at(
-                    root,
-                    user_id,
-                    &key,
-                    &value,
-                    None,
-                    crate::key_vault::now_ms(),
-                )?,
-                Some(variant) => crate::key_vault::set_vault_key_variant_value_at(
-                    root,
-                    user_id,
-                    &key,
-                    variant,
-                    &value,
-                    crate::key_vault::now_ms(),
-                )?,
-            }
-            clear_run_failures_for_vault_key(root, user_id, &key, &[]);
-            Ok(())
-        },
+    let identity = variant.as_deref().map_or_else(
+        || key.clone(),
+        |v| crate::key_vault::variant_entry_name(&key, v),
     );
-    value.zeroize();
-    result
+    let early = crate::unified_keys::update_unmigrated_value(
+        &skillhub_dir(),
+        &space,
+        account_user_id.as_deref(),
+        None,
+        &identity,
+        &value,
+    );
+    match early {
+        Ok(true) => {
+            value.zeroize();
+            return Ok(());
+        }
+        Err(error) => {
+            value.zeroize();
+            return Err(error);
+        }
+        Ok(false) => {}
+    }
+    crate::unified_keys::write_personal(
+        space,
+        account_user_id,
+        None,
+        key,
+        String::new(),
+        std::mem::take(&mut value),
+        variant,
+    )
+    .await
+    .map(|_| ())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -9458,62 +9667,38 @@ pub struct CreatedKeyVariant {
 
 /// 「再加一把」 (#306): a further value of `key` with a label.
 #[tauri::command]
-pub fn create_vault_key_variant(
+pub async fn create_vault_key_variant(
     space: crate::server_request::SpaceHandle,
     key: String,
     label: String,
     mut value: String,
     account_user_id: Option<String>,
 ) -> Result<CreatedKeyVariant, String> {
-    let root = skillhub_dir();
-    let result = crate::key_vault::with_current_identity_at(
-        &root,
-        &envs_dir(),
-        account_user_id.as_deref(),
-        Some(&space),
-        |root, _env_root, user_id| {
-            crate::key_vault::create_vault_key_variant_at(
-                root,
-                user_id,
-                &key,
-                &label,
-                &value,
-                None,
-                crate::key_vault::now_ms(),
-            )
-            .map(|variant| CreatedKeyVariant { variant })
-        },
-    );
-    value.zeroize();
-    result
+    crate::unified_keys::write_personal(
+        space,
+        account_user_id,
+        None,
+        key,
+        label,
+        std::mem::take(&mut value),
+        None,
+    )
+    .await
+    .map(|r| CreatedKeyVariant {
+        variant: r.metadata.key_id,
+    })
 }
 
 /// Renames the label of one labelled value of `key` (#306).
 #[tauri::command]
-pub fn set_vault_key_variant_label(
+pub async fn set_vault_key_variant_label(
     space: crate::server_request::SpaceHandle,
     key: String,
     variant: String,
     label: String,
     account_user_id: Option<String>,
 ) -> Result<(), String> {
-    let root = skillhub_dir();
-    crate::key_vault::with_current_identity_at(
-        &root,
-        &envs_dir(),
-        account_user_id.as_deref(),
-        Some(&space),
-        |root, _env_root, user_id| {
-            crate::key_vault::set_vault_key_variant_label_at(
-                root,
-                user_id,
-                &key,
-                &variant,
-                &label,
-                crate::key_vault::now_ms(),
-            )
-        },
-    )
+    crate::unified_keys::rename_personal(space, account_user_id, key, variant, label).await
 }
 
 /// 「设为默认」 (#306): `variant: None` makes the unlabelled value default.
@@ -9672,6 +9857,38 @@ pub async fn list_last_run_failures(
 }
 
 #[tauri::command]
+pub fn list_run_history(
+    space: crate::server_request::SpaceHandle,
+    skill_id: String,
+    account_user_id: Option<String>,
+) -> Result<Vec<crate::run_history::RunHistoryRecord>, String> {
+    let root = skillhub_dir();
+    crate::key_vault::with_current_identity_at(
+        &root,
+        &envs_dir(),
+        account_user_id.as_deref(),
+        Some(&space),
+        |root, _, user| crate::run_history::list_at(root, user, &skill_id),
+    )
+}
+
+#[tauri::command]
+pub fn clear_run_history(
+    space: crate::server_request::SpaceHandle,
+    skill_id: String,
+    account_user_id: Option<String>,
+) -> Result<(), String> {
+    let root = skillhub_dir();
+    crate::key_vault::with_current_identity_at(
+        &root,
+        &envs_dir(),
+        account_user_id.as_deref(),
+        Some(&space),
+        |root, _, user| crate::run_history::clear_at(root, user, &skill_id),
+    )
+}
+
+#[tauri::command]
 pub fn clear_last_run_failure(
     space: crate::server_request::SpaceHandle,
     skill_id: String,
@@ -9691,30 +9908,14 @@ pub fn clear_last_run_failure(
 
 /// Replaces the other variable names of a vault key (#288).
 #[tauri::command]
-pub fn set_vault_key_aliases(
+pub async fn set_vault_key_aliases(
     space: crate::server_request::SpaceHandle,
     key: String,
     aliases: Vec<String>,
+    variant: Option<String>,
     account_user_id: Option<String>,
 ) -> Result<(), String> {
-    let root = skillhub_dir();
-    crate::key_vault::with_current_identity_at(
-        &root,
-        &envs_dir(),
-        account_user_id.as_deref(),
-        Some(&space),
-        |root, _env_root, user_id| {
-            crate::key_vault::set_vault_key_aliases_at(
-                root,
-                user_id,
-                &key,
-                aliases,
-                crate::key_vault::now_ms(),
-            )?;
-            clear_run_failures_for_vault_key(root, user_id, &key, &[]);
-            Ok(())
-        },
-    )
+    crate::unified_keys::copy_personal_aliases(space, account_user_id, key, variant, aliases).await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -9762,22 +9963,13 @@ pub async fn suggest_vault_key_alias(
 /// value of a name removes the name; every Skill relying on it needs a value
 /// again. The default value cannot go while other values remain.
 #[tauri::command]
-pub fn delete_vault_key(
+pub async fn delete_vault_key(
     space: crate::server_request::SpaceHandle,
     key: String,
     variant: Option<String>,
     account_user_id: Option<String>,
 ) -> Result<(), String> {
-    let root = skillhub_dir();
-    crate::key_vault::with_current_identity_at(
-        &root,
-        &envs_dir(),
-        account_user_id.as_deref(),
-        Some(&space),
-        |root, _env_root, user_id| {
-            crate::key_vault::delete_vault_key_variant_at(root, user_id, &key, variant.as_deref())
-        },
-    )
+    crate::unified_keys::delete_personal(space, account_user_id, key, variant).await
 }
 
 /// 「以后不再询问，有能用的就用」 (no `key`), or the same switch for one key.
@@ -10003,9 +10195,20 @@ fn read_env_declarations_blocking(
     skill_id: String,
 ) -> Result<Vec<crate::skill_document::EnvDeclaration>, String> {
     validate_skill_id(&skill_id)?;
-    let content = fs::read_to_string(skill_path(&skill_id).join("SKILL.md"))
-        .map_err(|error| format!("无法读取 SKILL.md: {error}"))?;
-    skill_md_env_declarations(&content)
+    let declaration = crate::env_declaration::read(&skill_path(&skill_id))?;
+    declaration.require_valid()?;
+    Ok(declaration.entries)
+}
+
+#[tauri::command]
+pub fn read_skill_env_declaration(
+    skill_id: String,
+) -> Result<crate::env_declaration::EnvDeclarationSnapshot, String> {
+    validate_skill_id(&skill_id)?;
+    let profile = crate::runtime_env::read_profile_at(&skills_dir(), &skill_id)?;
+    let session = crate::runtime_env::runtime_session_snapshot()?;
+    crate::spaces::require_profile(&profile, &session)?;
+    crate::env_declaration::read(&skill_path(&skill_id))
 }
 
 /// Keys declared in the managed SKILL.md (`metadata.skillhub.env`, #251).
@@ -10024,48 +10227,147 @@ fn write_env_declarations_blocking(
 ) -> Result<LocalSkill, String> {
     validate_skill_id(&skill_id)?;
     reject_system_skill_mutation(&skill_id)?;
-    let _lock = crate::skill_lock::lock_skill_dir(&skill_id)?;
-    reconcile_skill_projection_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
-    let mut profile = read_profile_result(&skill_id)?;
-    if profile.is_own == Some(false) {
-        return Err("只有作者可以修改这个 Skill 的钥匙声明".into());
+    write_env_declarations_at(&skillhub_dir(), &skills_dir(), &skill_id, deps)?;
+    finish_env_declaration_write(&skill_id)
+}
+
+fn finish_env_declaration_write(skill_id: &str) -> Result<LocalSkill, String> {
+    let home = crate::user_home_dir().ok_or("Cannot find home dir")?;
+    let projection_name = skill_projection_name(skill_id)?;
+    let canonical = skill_path(skill_id);
+    let generated = projection_root_at(&skillhub_dir(), skill_id).join("current");
+    for (_, _, relative) in crate::known_agents() {
+        let link = home.join(relative).join(&projection_name);
+        migrate_agent_projection_link(&link, &canonical, &generated, &skillhub_dir())?;
     }
-    let skill_md = skill_path(&skill_id).join("SKILL.md");
+    Ok(build_local_skill(skill_id))
+}
+
+pub(crate) fn write_env_declarations_at(
+    root: &Path,
+    managed: &Path,
+    skill_id: &str,
+    deps: Vec<crate::skill_document::EnvDeclaration>,
+) -> Result<(), String> {
+    write_env_declarations_checked_at(root, managed, skill_id, deps, None)
+}
+
+fn write_env_declarations_checked_at(
+    root: &Path,
+    managed: &Path,
+    skill_id: &str,
+    deps: Vec<crate::skill_document::EnvDeclaration>,
+    expected_content_sha256: Option<&str>,
+) -> Result<(), String> {
+    validate_skill_id(skill_id)?;
+    reject_system_skill_mutation(skill_id)?;
+    let _lock = crate::skill_lock::lock_skill_dir_at(root, skill_id)?;
+    let path = managed.join(skill_id);
+    let mut profile = crate::runtime_env::read_profile_at(managed, skill_id)?;
+    let original_profile = profile.clone();
+    let _lease = version_session_lease_at(root, &profile)?;
+    if !crate::env_declaration::editable(&profile) {
+        return Err("NEEDS_AUTHOR_OR_PERSONAL_COPY: 请求作者补充，或明确确认创建个人副本并补充；副本独立维护，不自动跟随更新".into());
+    }
+    reconcile_skill_projection_at(root, managed, skill_id)?;
+    let skill_md = path.join("SKILL.md");
     if !fs::symlink_metadata(&skill_md).is_ok_and(|metadata| metadata.is_file()) {
         return Err("SKILL.md 不存在或不是普通文件".into());
     }
     let content =
         fs::read_to_string(&skill_md).map_err(|error| format!("无法读取 SKILL.md: {error}"))?;
+    if expected_content_sha256
+        .is_some_and(|expected| crate::env_declaration::parse(&content).content_sha256 != expected)
+    {
+        return Err("ENV_CONTENT_CHANGED: 声明确认后内容已变化，请重新核对".into());
+    }
     let declarations = crate::skill_document::validate_env_declarations(deps)?;
     let updated = crate::skill_document::write_env_declarations(&content, &declarations)?;
     if updated != content {
-        fs::write(&skill_md, &updated).map_err(|error| format!("无法写入 SKILL.md: {error}"))?;
-    }
-    // The sidecar follows the declaration: declared keys take its values and
-    // keys the author removed from it are kept as manual entries.
-    for dependency in &mut profile.env_dependencies {
-        let still_declared = declarations
-            .iter()
-            .any(|declaration| declaration.key == dependency.key);
-        if !still_declared
-            && dependency.origin.as_deref() == Some(crate::env_detect::ORIGIN_DECLARED)
-        {
-            dependency.origin = Some(crate::env_detect::ORIGIN_MANUAL.into());
-            dependency.confidence = None;
-            dependency.obtain = None;
+        // Preserve the working content before the change; numbered history uses the existing save path.
+        source_edits::snapshot(&path, "补充钥匙声明前保存内容")?;
+        if fs::read_to_string(&skill_md).map_err(|error| error.to_string())? != content {
+            return Err("ENV_CONTENT_CHANGED: 写入前内容已变化，请重新核对".into());
         }
+        write_private_file(&skill_md, &updated)?;
     }
     crate::env_detect::apply_declared_dependencies(&mut profile.env_dependencies, &declarations);
-    write_profile(&skill_id, &profile).map_err(|error| error.to_string())?;
-    let generated = refresh_skill_projection(&skill_id)?;
-    let home = crate::user_home_dir().ok_or("Cannot find home dir")?;
-    let projection_name = skill_projection_name(&skill_id)?;
-    let canonical = skill_path(&skill_id);
-    for (_, _, relative) in crate::known_agents() {
-        let link = home.join(relative).join(&projection_name);
-        migrate_agent_projection_link(&link, &canonical, &generated, &skillhub_dir())?;
+    profile.env_dependencies =
+        crate::env_declaration::parse(&updated).display_dependencies(&profile.env_dependencies);
+    if updated != content {
+        if let Err(error) = save_snapshot_with_version_by_at(
+            &path,
+            &mut profile,
+            "补充钥匙声明",
+            None,
+            Some("auto"),
+            "SkillHub Agent",
+        ) {
+            write_private_file(&skill_md, &content)?;
+            write_profile_at_path(&path, &original_profile).map_err(|error| error.to_string())?;
+            return Err(error);
+        }
+    } else {
+        write_profile_at_path(&path, &profile).map_err(|error| error.to_string())?;
     }
-    Ok(build_local_skill(&skill_id))
+    refresh_skill_projection_at(root, managed, skill_id)?;
+    Ok(())
+}
+
+/// Explicit confirmation creates a new identity; no vault policy or consent is copied.
+#[tauri::command]
+pub async fn declare_skill_env(
+    skill_id: String,
+    deps: Vec<crate::skill_document::EnvDeclaration>,
+    confirm_personal_copy: bool,
+    expected_content_sha256: String,
+) -> Result<LocalSkill, crate::env_declaration::DeclarationError> {
+    let error_id = skill_id.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        declare_skill_env_blocking(
+            skill_id,
+            deps,
+            confirm_personal_copy,
+            expected_content_sha256,
+        )
+    })
+    .await
+    .map_err(|_| crate::env_declaration::DeclarationError::new(&error_id, "后台写入失败".into()))?
+    .map_err(|error| crate::env_declaration::DeclarationError::new(&error_id, error))
+}
+
+pub(crate) fn declare_skill_env_blocking(
+    skill_id: String,
+    deps: Vec<crate::skill_document::EnvDeclaration>,
+    confirm_personal_copy: bool,
+    expected_content_sha256: String,
+) -> Result<LocalSkill, String> {
+    let deps = crate::skill_document::validate_env_declarations(deps)?;
+    if confirm_personal_copy {
+        validate_skill_id(&skill_id)?;
+        reject_system_skill_mutation(&skill_id)?;
+        let _lock = crate::skill_lock::lock_skill_dir(&skill_id)?;
+        let profile = crate::runtime_env::read_profile_at(&skills_dir(), &skill_id)?;
+        let _lease = version_session_lease(&profile)?;
+        reconcile_skill_projection_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
+        let target = source_edits::copy_personal_declared_at(
+            &skillhub_dir(),
+            &skills_dir(),
+            &skill_id,
+            &profile,
+            &expected_content_sha256,
+            &deps,
+        )?;
+        return Ok(build_local_skill(&target));
+    }
+    write_env_declarations_checked_at(
+        &skillhub_dir(),
+        &skills_dir(),
+        &skill_id,
+        deps,
+        Some(&expected_content_sha256),
+    )?;
+    finish_env_declaration_write(&skill_id)
 }
 
 /// Writes the author's confirmed keys into the managed SKILL.md frontmatter,
@@ -15037,6 +15339,7 @@ mod tests {
     fn late_edit_in_a_retired_generation_is_reconciled_and_preserved() {
         let fixture = projection_fixture("# Original\n", true);
         let retired_generation = fixture.generation();
+        fs::write(fixture.skill_root.join("resource.txt"), "new resource\n").unwrap();
         fs::write(
             fixture.skill_root.join(".skillhub.json"),
             r#"{"version":"1","skillhub":{"id":"sample","name":"sample","envDependencies":[{"key":"API_KEY","required":true},{"key":"SECOND_KEY","required":true}]}}"#,
@@ -15070,6 +15373,29 @@ mod tests {
                 .file_name()
                 .to_string_lossy()
                 .starts_with("canonical-")));
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn declaration_write_rejects_concurrent_content_without_overwriting_it() {
+        let fixture = projection_fixture("# Original\n", false);
+        let expected = crate::env_declaration::read(&fixture.skill_root)
+            .unwrap()
+            .content_sha256;
+        fs::write(fixture.skill_root.join("SKILL.md"), "# Concurrent edit\n").unwrap();
+        let error = super::write_env_declarations_checked_at(
+            &fixture.skillhub_root,
+            &fixture.managed_root,
+            "sample",
+            vec![],
+            Some(&expected),
+        )
+        .unwrap_err();
+        assert!(error.starts_with("ENV_CONTENT_CHANGED"), "{error}");
+        assert_eq!(
+            fs::read_to_string(fixture.skill_root.join("SKILL.md")).unwrap(),
+            "# Concurrent edit\n"
+        );
         fixture.cleanup();
     }
 
@@ -15120,6 +15446,13 @@ mod tests {
     fn projection_top_level_add_delete_or_retarget_conflicts() {
         for mutation in ["add", "delete", "retarget"] {
             let fixture = projection_fixture("# Original\n", true);
+            let prepared = super::prepare_skill_edit_at(
+                &fixture.skillhub_root,
+                &fixture.managed_root,
+                Some("sample"),
+                None,
+            )
+            .unwrap();
             match mutation {
                 "add" => fs::write(fixture.current.join("extra.txt"), "unexpected")
                     .expect("add top-level file"),
@@ -15133,6 +15466,23 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+            let session_path = super::edit_sessions_dir_at(&fixture.skillhub_root)
+                .join(format!("{}.json", prepared.session_id));
+            let session_before = fs::read(&session_path).unwrap();
+            let canonical_before = fs::read(fixture.skill_root.join("SKILL.md")).unwrap();
+            let result = super::finish_skill_edit_at(
+                &fixture.skillhub_root,
+                &fixture.managed_root,
+                &prepared.session_id,
+                &crate::version_note::VersionNote::default(),
+            );
+            assert_eq!(result.unwrap_err(), crate::version_note::ERROR);
+            assert_eq!(fs::read(&session_path).unwrap(), session_before);
+            assert_eq!(
+                fs::read(fixture.skill_root.join("SKILL.md")).unwrap(),
+                canonical_before
+            );
+            assert!(!fixture.conflict().exists());
             let error = reconcile_skill_projection_at(
                 &fixture.skillhub_root,
                 &fixture.managed_root,
@@ -17920,12 +18270,51 @@ labels: [验收, Mac, SkillHub]
             "# Shared Skill\n\nPersonal improvement.\n",
         )
         .expect("edit working copy");
-        let finished = finish_skill_edit_at(&skillhub_root, &managed_root, &prepared.session_id)
-            .expect("finish edit");
+        let before_profile = fs::read(skill_root.join(".skillhub.json")).unwrap();
+        let before_head = crate::version_policy::head(&skill_root);
+        assert_eq!(
+            finish_skill_edit_at(
+                &skillhub_root,
+                &managed_root,
+                &prepared.session_id,
+                &crate::version_note::VersionNote::default()
+            )
+            .unwrap_err(),
+            crate::version_note::ERROR
+        );
+        assert_eq!(
+            fs::read(skill_root.join(".skillhub.json")).unwrap(),
+            before_profile
+        );
+        assert_eq!(crate::version_policy::head(&skill_root), before_head);
+        assert!(super::edit_sessions_dir_at(&skillhub_root)
+            .join(format!("{}.json", prepared.session_id))
+            .exists());
+        let mut note = crate::version_note::VersionNote::default();
+        note.push("--title", "内容优化");
+        note.push("--improve", "改进内容");
+        let finished =
+            finish_skill_edit_at(&skillhub_root, &managed_root, &prepared.session_id, &note)
+                .expect("finish edit");
         assert!(finished.changed);
         assert!(!finished.promoted_to_personal);
         assert!(finished.source_kept);
         assert_eq!(finished.version, "2.3.1");
+        let unchanged =
+            prepare_skill_edit_at(&skillhub_root, &managed_root, Some("shared-skill"), None)
+                .unwrap();
+        let mut invalid = crate::version_note::VersionNote::default();
+        invalid.push("--title", &"长".repeat(11));
+        assert!(
+            !finish_skill_edit_at(
+                &skillhub_root,
+                &managed_root,
+                &unchanged.session_id,
+                &invalid
+            )
+            .unwrap()
+            .changed
+        );
         let profile = super::read_profile_at_path(&skill_root).expect("read promoted profile");
         assert_eq!(profile.is_own, Some(false));
         assert_eq!(
@@ -17954,6 +18343,13 @@ labels: [验收, Mac, SkillHub]
             .message()
             .unwrap_or_default()
             .contains("SkillHub-Version: 2.3.1"));
+        assert_eq!(head.author().name().ok(), Some("SkillHub Agent"));
+        let view = super::SkillVersionView::read(&skill_root, &profile.version_metadata).unwrap();
+        let rows = super::git_versions_from_view(&skill_root, &view);
+        assert!(rows.iter().any(
+            |row| row.git_hash.as_deref() == Some(&head.id().to_string())
+                && row.source.as_deref() == Some("agent")
+        ));
         drop(head);
         drop(repo);
         fs::remove_dir_all(home).expect("remove edit fixture");
@@ -18052,7 +18448,7 @@ mod import_commit_tests {
             )
             .unwrap();
             fs::create_dir_all(root.join("stage/demo")).unwrap();
-            fs::write(root.join("stage/demo/SKILL.md"), "# Demo\n").unwrap();
+            fs::write(root.join("stage/demo/SKILL.md"), "---\nmetadata:\n  skillhub:\n    env:\n      - key: API_KEY\n        required: true\n---\n# Demo\n").unwrap();
             Self { root }
         }
         fn skillhub(&self) -> PathBuf {
@@ -18088,6 +18484,7 @@ mod import_commit_tests {
                 values,
                 between,
             )
+            .map(|_| ())
         }
     }
 
@@ -18133,8 +18530,11 @@ mod import_commit_tests {
                 Ok(())
             })
             .expect("commit");
-        let stored = fs::read_to_string(fixture.env_file(USER_A)).expect("A's env file");
-        assert!(stored.contains("API_KEY") && stored.contains("secret-from-the-folder"));
+        let stored =
+            crate::unified_keys::native_value_at(&fixture.skillhub(), USER_A, "API_KEY", None)
+                .unwrap();
+        assert_eq!(stored, "secret-from-the-folder");
+        assert!(!fixture.env_file(USER_A).exists());
         assert!(!fixture.envs().join(USER_B).exists());
         assert!(
             switch_possible(&fixture.skillhub()),
@@ -18166,9 +18566,44 @@ mod import_commit_tests {
         fixture
             .commit(&guest, &secrets(), || Ok(()))
             .expect("commit as guest");
-        assert!(fixture.env_file(&guest_id_now).is_file());
+        assert_eq!(
+            crate::unified_keys::native_value_at(
+                &fixture.skillhub(),
+                &guest_id_now,
+                "API_KEY",
+                None
+            )
+            .unwrap(),
+            "secret-from-the-folder"
+        );
+        assert!(!fixture.env_file(&guest_id_now).exists());
         assert!(!fixture.envs().join(USER_B).exists());
         let _ = guest_id;
+    }
+
+    #[test]
+    fn key_storage_failure_imports_successfully_with_a_warning() {
+        let fixture = Fixture::new();
+        sign_in(&fixture.skillhub(), USER_A);
+        let attribution = ImportAttribution::begin_at(&fixture.skillhub());
+        let vault = crate::key_vault::vault_dir_at(&fixture.skillhub(), USER_A);
+        fs::create_dir_all(vault.parent().unwrap()).unwrap();
+        fs::write(&vault, "not-a-directory").unwrap();
+        let warnings = commit_imported_skill_at(
+            &fixture.skillhub(),
+            &fixture.envs(),
+            &attribution,
+            &fixture.root.join("stage/demo"),
+            &fixture.destination(),
+            "demo",
+            &secrets(),
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(fixture.destination().join("SKILL.md").is_file());
+        assert_eq!(warnings.warnings.len(), 1);
+        assert!(warnings.warnings[0].contains("值未保存，请在钥匙页添加"));
+        assert!(!fixture.env_file(USER_A).exists());
     }
 
     #[test]

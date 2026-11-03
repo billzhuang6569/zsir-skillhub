@@ -35,6 +35,8 @@ pub(crate) enum RunFailureCode {
     MissingKey,
     NeedsChoice,
     NeedsConsent,
+    NeedsOnline,
+    Syncing,
     SpawnFailed,
     ExitCode,
     Other,
@@ -86,6 +88,16 @@ pub(crate) fn classify_run_failure(message: &str) -> (RunFailureCode, Vec<String
             .strip_prefix(code)
             .and_then(|rest| rest.strip_prefix(": "))
     };
+    for (prefix, code) in [
+        ("KEY_SYNCING", RunFailureCode::Syncing),
+        ("KEY_NEEDS_ONLINE", RunFailureCode::NeedsOnline),
+        ("SERVER_UPGRADE_REQUIRED", RunFailureCode::NeedsOnline),
+        ("KEY_SKILL_SYNC_REQUIRED", RunFailureCode::NeedsOnline),
+    ] {
+        if let Some(rest) = prefixed(prefix) {
+            return (code, valid_keys(rest.split_whitespace().next()));
+        }
+    }
     if let Some(rest) = prefixed(MISSING_KEY_CODE) {
         let key = match rest.strip_prefix("缺少必需环境变量 ") {
             Some(tail) => tail.split_whitespace().next(),
@@ -93,7 +105,10 @@ pub(crate) fn classify_run_failure(message: &str) -> (RunFailureCode, Vec<String
         };
         return (RunFailureCode::MissingKey, valid_keys(key));
     }
-    if let Some(rest) = prefixed(NEEDS_CHOICE_CODE) {
+    if let Some(rest) = prefixed(NEEDS_CHOICE_CODE)
+        .or_else(|| prefixed("KEY_NEEDS_CHOICE"))
+        .or_else(|| prefixed("KEY_SELECTION_INVALID"))
+    {
         return (
             RunFailureCode::NeedsChoice,
             valid_keys(rest.split_whitespace().next()),
@@ -313,12 +328,11 @@ pub(crate) fn record_run_outcome_at(
     skill_id: &str,
     observation: &RunObservation<'_>,
     agent: Option<&str>,
-) {
-    let Some(user_id) = user_id else {
-        return;
-    };
+) -> Option<LastRunRecord> {
+    let user_id = user_id?;
     let record = build_record(skill_id, observation, agent, crate::key_vault::now_ms());
     let _ = write_last_run_at(root, user_id, &record);
+    Some(record)
 }
 
 #[cfg(test)]
@@ -336,6 +350,12 @@ mod tests {
 
     #[test]
     fn classifier_extracts_key_names_from_our_own_formats() {
+        for message in [
+            "SERVER_UPGRADE_REQUIRED: 当前选择无法复验",
+            "KEY_SKILL_SYNC_REQUIRED: 缺少实际运行版本",
+        ] {
+            assert_eq!(classify_run_failure(message).0, RunFailureCode::NeedsOnline);
+        }
         assert_eq!(
             classify_run_failure(
                 "MISSING_KEY: REPLICATE_API_TOKEN 需要填写：请在 SkillHub APP 的 Skill 详情「需要的钥匙」中填写"

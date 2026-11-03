@@ -18,6 +18,8 @@ import {
   mergeAlias,
   nextConsentRequest,
   personalKeysToShare,
+  personalKeyMenuIds,
+  resolveKeyIdentity,
   removeAlias,
   skillUsageLabel,
   teamKeyCardView,
@@ -41,6 +43,15 @@ const vaultKey = (overrides: Partial<VaultKey> = {}): VaultKey => ({
   overrideSkills: [],
   lastUsedAt: null,
   ...overrides,
+})
+
+test('independent keys use exact IDs for consent and offer aliases without a global default', () => {
+  const id = '11111111-1111-4111-8111-111111111111'
+  const row = vaultKey({ keyId: id, variant: id, isDefault: false, label: '公司' })
+  assert.deepEqual(resolveKeyIdentity(id, [row]), { key: 'FAL_KEY', variant: id, display: 'FAL_KEY · 公司' })
+  const menu = personalKeyMenuIds(row)
+  assert.ok(menu.includes('alias'))
+  assert.ok(!menu.includes('setDefault'))
 })
 
 const request = (overrides: Partial<KeyConsentRequest> = {}): KeyConsentRequest => ({
@@ -204,8 +215,8 @@ test('the team key slice resets on every account change and lives on the 钥匙 
   const settings = readFileSync(new URL('../src/pages/SettingsPage.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(settings, /TeamKeyList|settings-label">团队钥匙/)
   const page = readFileSync(new URL('../src/pages/KeysPage.tsx', import.meta.url), 'utf8')
-  assert.match(page, /const team = useTeamKeys\(\)/)
-  assert.match(page, /<TeamKeyList binding=\{team\} \/>/)
+  assert.match(page, /keysForTeam\(all, team\.id\)/)
+  assert.match(page, /<UnifiedKeyTag/)
   const tauri = readFileSync(new URL('../src/lib/tauri.ts', import.meta.url), 'utf8')
   for (const command of ['list_team_keys', 'put_team_key', 'delete_team_key', 'set_team_key_exclusion', 'team_key_usage', 'provide_personal_env_to_team']) {
     assert.match(tauri, new RegExp(`invoke(<[A-Za-z]+>)?\\('${command}'`), command)
@@ -248,7 +259,7 @@ test('alias tags render as bare mono tags after the main name, never with 「也
   const team = readFileSync(new URL('../src/components/TeamKeyList.tsx', import.meta.url), 'utf8')
   const page = readFileSync(new URL('../src/pages/KeysPage.tsx', import.meta.url), 'utf8')
   assert.match(team, /names=\{<KeyNames name=\{view\.key\} aliases=\{view\.aliases\} \/>\}/)
-  assert.match(page, /names=\{<KeyNames name=\{view\.key\} aliases=\{view\.aliases\} label=\{view\.label\} isDefault=\{view\.isDefault\} showDefault=\{view\.grouped\}/)
+  assert.doesNotMatch(page, /KeyNames|KeyAliasEditor/)
   for (const source of [card, team, page, readFileSync(new URL('../src/lib/keys.ts', import.meta.url), 'utf8')]) assert.doesNotMatch(source, /也叫/)
   const css = readFileSync(new URL('../src/components/KeyCard.css', import.meta.url), 'utf8')
   assert.match(css, /\.key-card-names \{[^}]*flex-wrap: wrap;/s)
@@ -258,7 +269,7 @@ test('alias tags render as bare mono tags after the main name, never with 「也
 
 test('alias commands are typed wrappers that send names only', () => {
   const tauri = readFileSync(new URL('../src/lib/tauri.ts', import.meta.url), 'utf8')
-  assert.match(tauri, /invoke\('set_vault_key_aliases', \{ space: await currentSpace\(\), key, aliases, accountUserId \}\)/)
+  assert.match(tauri, /invoke\('set_vault_key_aliases', \{ space: await currentSpace\(\), key, aliases, accountUserId, variant \}\)/)
   assert.match(tauri, /invoke<VaultKeyAliasSuggestion \| null>\('suggest_vault_key_alias', \{ space: await currentSpace\(\), key, accountUserId \}\)/)
   assert.match(tauri, /invoke\('set_team_key_aliases', \{ space: await currentSpace\(\), teamId, key, aliases, accountUserId \}\)/)
   assert.match(tauri, /export type VaultKeyAliasSuggestion = \{ service: string; existingKey: string \}/)
@@ -270,8 +281,8 @@ test('「共享给团队」 hands the 钥匙 page a one-shot keysPageIntent that
   assert.match(store, /keysPageIntent: KeysPageIntent \| null\n\s+setKeysPageIntent: \(intent: KeysPageIntent \| null\) => void/)
   assert.match(store, /keysPageIntent: null,\n\s+setKeysPageIntent: \(keysPageIntent\) => set\(\{ keysPageIntent \}\),/)
   const page = readFileSync(new URL('../src/pages/KeysPage.tsx', import.meta.url), 'utf8')
-  assert.match(page, /useState<KeyScope>\(\(\) => keysPageIntent\?\.tab \?\? 'personal'\)/)
-  assert.match(page, /if \(!keysPageIntent\) return\n\s+setScope\(keysPageIntent\.tab\)\n\s+if \(keysPageIntent\.key\) \{ setExpanded\(keysPageIntent\.key\); setFocusKey\(keysPageIntent\.key\) \}\n\s+setKeysPageIntent\(null\)/)
+  assert.match(page, /state\.keysPageIntent\?\.tab === 'team'/)
+  assert.match(page, /state\.setKeysPageIntent\(null\)/)
   // The auto-allow checkbox moved to 设置 › 通用 as a Switch.
   const vault = readFileSync(new URL('../src/pages/KeyVaultPage.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(vault, /type="checkbox"|setKeyAutoAllow|以后不再询问/)

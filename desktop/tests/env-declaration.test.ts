@@ -5,7 +5,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
   buildEnvReview, confirmPendingKey, declarationsWithConfirmedKey, envConfidenceLabel, envDeclarationsChanged, envDeclarationsFromDependencies,
-  envDeclarationsFromReview, envEvidenceText, envReviewIsEmpty,
+  envDeclarationsFromReview, envDependenciesForSnapshot, envEvidenceText, envReviewIsEmpty,
 } from '../src/lib/env-declaration.ts'
 import type { EnvDeclaration } from '../src/lib/tauri.ts'
 import type { EnvDep } from '../src/store/index.ts'
@@ -52,7 +52,7 @@ test('publish and new-version flows confirm declarations before packaging (#251)
   assert.ok(sync.indexOf('await reviewEnvDeclarations(') < sync.indexOf('createSkillPackage(managedSkillId)'))
   const snapshot = sheet.slice(sheet.indexOf('const openSnapshot = async'), sheet.indexOf('const openRemoteRepair ='))
   assert.match(snapshot, /await reviewEnvDeclarations\(/)
-  assert.match(sheet, /writeEnvDeclarations\(/)
+  assert.match(sheet, /declareSkillEnv\(/)
   const tauri = readFileSync(resolve(root, 'src/lib/tauri.ts'), 'utf8')
   assert.match(tauri, /invoke<LocalSkill>\('write_env_declarations', \{ skillId, deps \}\)/)
 })
@@ -103,14 +103,37 @@ test('「确认需要」 keeps the file declarations, adds the key as required a
   assert.deepEqual(writes[0]?.map((item) => item.key), ['A_KEY', 'B_KEY', 'FAL_KEY'])
 })
 
-test('the detail 钥匙 section writes declarations through writeEnvDeclarations, not a double sync (#284)', () => {
+test('the detail confirms actual declarations with a content identity, not a local overlay', () => {
   const sheet = readFileSync(resolve(root, 'src/components/SkillDetailSheet.tsx'), 'utf8')
-  assert.match(sheet, /confirmPendingKey\(dependency, \(\) => readEnvDeclarations\(managedSkillId\), \(declarations\) => \{/)
-  assert.match(sheet, /await writeEnvDeclarations\(managedSkillId, targetDeclarations\)/)
+  assert.match(sheet, /declarationsWithConfirmedKey\(snapshot.entries, dependency, required\)/)
+  assert.match(sheet, /await declareSkillEnv\(managedSkillId, written, snapshot.contentSha256\)/)
   assert.match(sheet, /disabled=\{!declarationsChanged \|\| writingBack\}/)
   assert.doesNotMatch(sheet, /TODO\(#251\)|TODO\(#250\)/)
   assert.doesNotMatch(readFileSync(resolve(root, 'src/lib/skill-keys.ts'), 'utf8'), /TODO\(#251\)|sync\(keys\.filter/)
   const keys = readFileSync(resolve(root, 'src/components/SkillKeys.tsx'), 'utf8')
   assert.match(keys, /<Tooltip content=\{evidence\}/)
   assert.match(keys, /envConfidenceLabel\(suggestion\.confidence\)/)
+})
+
+test('actual snapshot separates suggestions, removed declarations and confirmed requirements', () => {
+  const previous = [dep({ key: 'DETECTED_KEY', origin: 'detected', configured: true }), dep({ key: 'MANUAL_KEY', origin: 'manual' }), dep({ key: 'RUNTIME_KEY', origin: 'runtime_request' }), dep({ key: 'REMOVED_KEY', origin: 'declared' })]
+  for (const state of ['undeclared', 'declared_empty', 'invalid'] as const) {
+    const display = envDependenciesForSnapshot({ state, entries: [], contentSha256: 'fixture', reasonCode: state === 'invalid' ? 'ENV_DECLARATION_INVALID' : 'ENV_UNDECLARED' }, previous)
+    assert.deepEqual(display.map(entry => entry.key), ['DETECTED_KEY', 'MANUAL_KEY', 'RUNTIME_KEY'])
+    assert.ok(display.every(entry => entry.pending && !entry.configured))
+  }
+  const declared = [{ key: 'MANUAL_KEY', required: false }]
+  const display = envDependenciesForSnapshot({ state: 'declared', entries: declared, contentSha256: 'fixture', reasonCode: null }, previous)
+  assert.equal(display[0]?.pending, false)
+  assert.equal(display[0]?.required, false)
+  assert.equal(declarationsWithConfirmedKey(declared, { key: 'RUNTIME_KEY' }, false).find(entry => entry.key === 'RUNTIME_KEY')?.required, false)
+  const review = buildEnvReview([], [], previous.map(entry => ({ ...entry, pending: true })))
+  assert.deepEqual(review.detectedUndeclared.map(entry => entry.key), ['DETECTED_KEY', 'MANUAL_KEY', 'RUNTIME_KEY'])
+})
+
+test('regular imports upload only declarations from the submitted SKILL.md', () => {
+  const page = readFileSync(new URL('../src/pages/SkillsPage.tsx', import.meta.url), 'utf8')
+  const upload = page.slice(page.indexOf('async function importRealSkill('), page.indexOf('export default function'))
+  assert.match(upload, /envDependencies: \(await inspectSkillMarkdown\(skillMd\)\)\.envDeclaration\.entries/)
+  assert.doesNotMatch(upload, /envDependencies: local\.envDeps/)
 })

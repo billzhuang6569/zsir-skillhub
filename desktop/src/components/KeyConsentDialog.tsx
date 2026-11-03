@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useStore } from '../store/index.js'
+import { useUnifiedKeys } from '../lib/use-unified-keys.js'
+import { KeyDialog } from './UnifiedKeys.js'
 import FocusTrapDialog from './FocusTrapDialog.js'
 import { Icon } from './Icon.js'
 import { toast } from './Toast.js'
@@ -29,6 +31,7 @@ const CONSENT_POLL_MS = 4_000
  * value-free request; the user answers here, then the Agent retries.
  */
 export default function KeyConsentDialog() {
+  const unified = useUnifiedKeys()
   const space = useStore(state => state.activeSpace)
   const authStatus = useStore((state) => state.authStatus)
   const accountUserId = useStore((state) => state.currentUser?.id ?? null)
@@ -75,6 +78,7 @@ export default function KeyConsentDialog() {
   const queued = useMemo(() => nextConsentRequest(requests, answered), [answered, requests])
   const request = requested ?? queued
   if (!request) return null
+  if (!unified.context || unified.context.enabled) return unified.context ? <KeyDialog title={`允许「${request.skillName}」使用钥匙`} description="请在 Skill 的钥匙页核对具体钥匙和使用范围。不会全局允许其他钥匙，也不会自动重试运行。" busy={false} onClose={() => { setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null) }} actions={<><button type="button" className="btn btn-ghost" onClick={() => { setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null) }}>稍后再说</button><button type="button" className="btn btn-primary" autoFocus onClick={() => { const state = useStore.getState(); const skill = state.skills.find(s => s.id === request.skillId || s.marketplaceLocalId === request.skillId); setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null); if (!skill) { toast('这个 Skill 当前不可用，请刷新列表。', 'error'); return }; state.setView('skills'); state.openSkillSheet(skill.id, 'environment', 'env') }}>核对并允许使用</button></>}><div className="banner banner-info">选择与允许按具体钥匙和 Skill 保存，持续允许当前仅在本机记住。</div></KeyDialog> : null
 
   const answer = async (choice: ConsentChoice): Promise<void> => {
     if (!space || useStore.getState().spacePending || useStore.getState().activeSpace !== space) return

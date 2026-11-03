@@ -252,15 +252,17 @@ fn same_profile_but_unseen_source(local: &SyncProfile, remote: &SyncProfile) -> 
 /// The synced profile of a sidecar; the source is left out when the server
 /// cannot store it, so it neither uploads nor reads as a local change.
 fn synced_profile(
+    root: &Path,
     sidecar: &SkillHubProfile,
     skill_id: &str,
     source_url_synced: bool,
-) -> SyncProfile {
-    let mut profile = SyncProfile::from_sidecar(sidecar, skill_id);
+) -> Result<SyncProfile, String> {
+    let mut profile =
+        SyncProfile::from_sidecar(sidecar, skill_id, &crate::env_declaration::read(root)?)?;
     if !source_url_synced {
         profile.source_url = None;
     }
-    profile
+    Ok(profile)
 }
 
 fn new_uuid() -> String {
@@ -572,7 +574,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         Ok(LocalState {
             state: SnapshotState {
                 content,
-                profile: synced_profile(&sidecar, skill_id, self.source_url_synced),
+                profile: synced_profile(&root, &sidecar, skill_id, self.source_url_synced)?,
             },
             source_url_cleared: sidecar.source_url_cleared.clone(),
             files,
@@ -2066,7 +2068,12 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         let (source, profile, uploaded) = match plan.source.clone() {
             Some(source) => (
                 source,
-                synced_profile(&local.sidecar, &skill_id, self.source_url_synced),
+                synced_profile(
+                    &self.paths.skill(&skill_id),
+                    &local.sidecar,
+                    &skill_id,
+                    self.source_url_synced,
+                )?,
                 None,
             ),
             None => {
@@ -2410,10 +2417,11 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         operation.snapshot = SnapshotState {
             content,
             profile: synced_profile(
+                &target,
                 &sidecar,
                 &operation.original_skill_id,
                 self.source_url_synced,
-            ),
+            )?,
         };
         operation.phase = ConflictPhase::Snapshotted;
         Ok(true)
@@ -2927,8 +2935,12 @@ impl Expected {
         let source_url_synced = self.source_url_synced;
         move |root: &Path| {
             let (content, _) = local_identity(root, Some(&state.content.executable_paths))?;
-            let profile =
-                synced_profile(&library_read_profile(root)?, &skill_id, source_url_synced);
+            let profile = synced_profile(
+                root,
+                &library_read_profile(root)?,
+                &skill_id,
+                source_url_synced,
+            )?;
             Ok(content == state.content && profile == state.profile)
         }
     }

@@ -77,8 +77,8 @@ export default function TeamSkillUpdateButton({ skill }: { skill: LocalSkill }) 
         <p>{skill.authorName ?? skill.sharedBy?.displayName ?? '作者'} · {skill.teamChangelog || '暂无更新说明'}</p>
         <button className="btn btn-ghost" disabled={busy} onClick={() => void preview()}>查看区别</button>
         {diff && <pre>{diff.map(line => `${line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}${line.content}`).join('\n')}</pre>}
-        <p>更新后需要：{(skill.teamEnvDeps ?? []).map(dep => dep.key).join('、') || '无需钥匙'}</p>
-        {keys.added.length > 0 && <p>新增钥匙：{keys.added.join('、')}</p>}
+        <p>更新后需要：{(skill.teamEnvDeps ?? []).map(dep => dep.key).join('、') || '需求尚未确认'}</p>
+        {keys.added.length > 0 && <p>新增需求：{keys.added.join('、')}</p>}
         {keys.removed.length > 0 && <p>不再需要：{keys.removed.join('、')}</p>}
         {keys.changed.length > 0 && <p>要求有变化：{keys.changed.join('、')}</p>}
         {(skill.teamEnvDeps ?? []).filter(dep => keys.added.includes(dep.key) || keys.changed.includes(dep.key)).map(dep => <p key={dep.key}>{dep.key} · {dep.required ? '必需' : '可选'}{dep.description ? ` · ${dep.description}` : ''}{dep.obtain ? ` · ${dep.obtain}` : ''}</p>)}

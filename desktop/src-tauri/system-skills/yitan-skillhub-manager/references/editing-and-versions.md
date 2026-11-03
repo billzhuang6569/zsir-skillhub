@@ -22,14 +22,16 @@ skillhub skill prepare-edit --skill-id "<skill-id>" --json
 
 1. 只修改响应中的 `workingCopyPath`。公开响应不会提供 Agent 投影路径；不要自行寻找或修改投影。
 2. 完成用户要求的修改和相关验证。
-3. 仅当响应中的 `finishCommand` 以公开 `skillhub skill finish-edit` 开头时执行它；否则停止并提示用户更新或修复 SkillHub。
+3. 仅当响应中的 `finishCommand` 以公开 `skillhub skill finish-edit` 开头时使用该命令；否则停止并提示用户更新或修复 SkillHub。内容有变化时，为命令补充根据实际改动填写的标题和分类改进项。
 4. 也可以使用响应中的 `sessionId` 调用：
 
    ```sh
-   skillhub skill finish-edit "<session-id>" --json
+   skillhub skill finish-edit "<session-id>" --title "搜索优化" --improve "查找更方便" --json
    ```
 
 5. 根据完成结果报告是否变化、来源是否保留、版本号及确认状态。`finish-edit --json` 保留 `promotedToPersonal: false`，并返回 `sourceKept: true`。本机保存成功不代表账号同步或团队发布成功。
+
+标题去除首尾空白后为 1–10 个字符。至少填写一条改进项，每条最多 40 个字符，总共最多 8 条；`--feature`、`--improve`、`--fix` 可重复。新功能指以前做不到现在能做，优化指原有能力更好用，修复指以前出错现在正确。写用户能理解的结果。内容无变化时这些参数可省略。参数校验失败可修正后重跑；其他结果不确定时先复核，不自动重试。
 
 如果目标来自团队或 Marketplace，修改后仍保留来源与更新通道，APP 显示「团队共享后修改」或「商店获取后修改」。只有用户在 APP 显式选择「另存为我自己的 Skill」才创建独立个人副本，原 Skill 保持不变。若误改投影，重新 `prepare-edit` 让 SkillHub reconciliation，不要自行复制。
 
@@ -42,6 +44,7 @@ skillhub skill history --skill-id "<local-skill-id>" --json
 skillhub skill diff --skill-id "<local-skill-id>" --working --json
 skillhub skill diff --skill-id "<local-skill-id>" --from "<40-hex-commit>" --to "<40-hex-commit>" --json
 skillhub skill snapshot --skill-id "<local-skill-id>" --message "<版本说明>" --json
+skillhub skill snapshot --skill-id "<local-skill-id>" --title "搜索优化" --improve "查找更方便" --json
 skillhub skill snapshot --skill-id "<local-skill-id>" --message "<版本说明>" --version "0.1.1" --json
 skillhub skill restore-version preflight --skill-id "<local-skill-id>" --hash "<40-hex-commit>" --json
 skillhub skill restore-version apply --skill-id "<local-skill-id>" --hash "<40-hex-commit>" --plan-digest "<64-hex>" --json
@@ -64,6 +67,8 @@ APP 在导入、下载落地和维护已有条目时，为安全的已保存内�
 同一个 Git hash 可能对应多个正式版本回执。此时从 `history` 选择准确的 `receiptId`，在 `restore-version preflight` 和 `restore-version apply` 两次调用中均添加 `--receipt-id "<receipt-id>"`，并使用该预检返回的 `planDigest`。缺少身份时的歧义错误不能靠版本标签或内容哈希猜测解决。
 
 ## 声明需要的钥匙（环境变量）
+
+上传、保存发布版本或分享前，先按 [钥匙指引](credentials-runtime.md) 确认需求。已有正确声明不重复问；未确认时只询问变量名、用途和是否必需，实际值稍后在 SkillHub 填写。用户确认无需钥匙时写明确空声明；发现新变量只说“新增需求”。无权修改时请作者补充，或经明确确认创建独立维护的个人副本，不修改团队或商店原版。
 
 帮用户编写或修改 Skill 时，如果程序需要 API Key、Token 等钥匙，在 `SKILL.md` frontmatter 的 `metadata.skillhub.env` 中声明变量名，让 SkillHub、其他 Agent 和使用者都能读到。只声明钥匙；`OUTPUT_DIR` 之类的配置不要写进去，SkillHub 不管理配置，自动检测也只收录名字像钥匙的变量：
 

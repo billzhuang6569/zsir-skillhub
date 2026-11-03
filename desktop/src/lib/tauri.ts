@@ -23,11 +23,82 @@ export async function discardSkillSourceChanges(skillId: string): Promise<LocalS
 import type { ApiAuthSession } from './api.js'
 import type { AcquisitionSource, LocalSkill } from '../store/index.js'
 import type { AccountDeleteOutcome, LibraryEntryList, LibrarySyncReport, LibrarySyncStatus } from './library-sync.js'
-import { notifyEnvReadinessChanged } from './env-readiness.ts'
+import { notifyEnvReadinessChanged, refreshUnifiedKeyContext } from './env-readiness.ts'
 import type serverRoutes from './server-routes.json'
 import type { OrganizerState } from './skill-organizer.js'
 
 export type SpaceHandle = { spaceId: string; generation: number }
+export type UnifiedKeyPerson = { id: string; displayName: string }
+export type KeyCandidate = { keyId: string; envName: string; revision: number; source: string; owner: boolean; valueReady: boolean; teamId?: string; teamName?: string; providerName?: string }
+export type KeyResolution = { envName: string; selectedKeyId?: string; availableCandidates?: KeyCandidate[]; required: boolean; reasonCode: string; causeCode?: string; nextAction: string; appLocation: { skillId: string; tab: 'keys'; envName: string; teamId?: string | null; versionId?: string | null } } & (
+  | { state: 'configured'; keyId: string; source: string }
+  | { state: 'needs_choice'; candidates: KeyCandidate[] }
+  | { state: 'missing' | 'syncing' | 'optional_skipped' }
+  | { state: 'needs_consent'; keyId: string }
+  | { state: 'selection_invalid'; reason: string; previousKeyId: string }
+  | { state: 'needs_online'; reason: string }
+)
+export async function resolveSkillKeys(space: SpaceHandle, accountUserId: string, skillId: string): Promise<KeyResolution[]> {
+  return invoke<KeyResolution[]>('resolve_skill_keys', { space, accountUserId, skillId })
+}
+export async function selectSkillKey(space: SpaceHandle, accountUserId: string, skillId: string, envName: string, keyId: string): Promise<KeyResolution[]> {
+  const result = await invoke<KeyResolution[]>('select_skill_key', { space, accountUserId, skillId, envName, keyId })
+  notifyEnvReadinessChanged()
+  return result
+}
+export async function useSkillKey(space: SpaceHandle, accountUserId: string, skillId: string, envName: string, keyId: string, permission: 'once' | 'always'): Promise<KeyResolution[]> {
+  const result = await invoke<KeyResolution[]>('use_skill_key', { space, accountUserId, skillId, envName, keyId, permission })
+  notifyEnvReadinessChanged()
+  return result
+}
+export type UnifiedKeySource = { kind: 'owner' } | { kind: 'user'; sharedBy: UnifiedKeyPerson } | { kind: 'team'; teamId: string; teamName: string; sharedBy: UnifiedKeyPerson }
+export type UnifiedKey = {
+  keyId: string; envName: string; note: string; revision: number; tags?: string[]
+  owner: UnifiedKeyPerson; isOwner: boolean; sources: UnifiedKeySource[]
+  grants: Array<{ id: string; user: UnifiedKeyPerson | null; team: { id: string; name: string } | null }>
+  syncState: 'synced' | 'local_only' | 'pending_upload' | 'server_upgrade_required'; valueReady: boolean; maskedValue?: string | null; uploadError?: string | null
+}
+export type KeyAccessNotice = { id: string; keyId: string; envName: string; note: string; reason: string; createdAt: string }
+export type UnifiedKeyContext = { space: SpaceHandle; accountUserId: string; enabled: boolean; epoch: number; local: boolean; instanceId: string | null; serverLabel?: string; migrationError: string | null; keys: UnifiedKey[]; notices: KeyAccessNotice[] }
+export type KeyUsage = { days: number; usage: Array<{ actor: UnifiedKeyPerson | null; skill: { hidden: true } | { localSkill: true } | { id: string; name: string; versionId: string | null }; count: number; lastAt: string | null }>; nextCursor: string | null }
+export async function unifiedKeyContext(space: SpaceHandle): Promise<UnifiedKeyContext> { return invoke('unified_key_ui_context', { space }) }
+export async function unifiedKeyUsage(space: SpaceHandle, accountUserId: string, keyId: string, days = 30, cursor?: string): Promise<KeyUsage> { return invoke('unified_key_usage', { space, accountUserId, keyId, days, cursor }) }
+export async function unifiedKeyLeaveImpact(space: SpaceHandle, teamId: string): Promise<{ keys: Array<Pick<UnifiedKey, 'keyId' | 'envName' | 'note'>> }> { return invoke('unified_key_leave_impact', { space, teamId }) }
+export async function listUnifiedKeys(space: SpaceHandle, accountUserId: string): Promise<UnifiedKey[]> {
+  return invoke('list_unified_keys', { space, accountUserId })
+}
+export async function syncUnifiedKeys(space: SpaceHandle, accountUserId: string): Promise<UnifiedKey[]> {
+  try { return await invoke<UnifiedKey[]>('sync_unified_keys', { space, accountUserId }) }
+  finally { refreshUnifiedKeyContext() }
+}
+export async function createUnifiedKey(space: SpaceHandle, accountUserId: string, input: { operationId: string; envName: string; note: string; value: string }): Promise<UnifiedKey> {
+  return invoke('create_unified_key', { space, accountUserId, ...input })
+}
+export async function updateUnifiedKey(space: SpaceHandle, accountUserId: string, keyId: string, input: { expectedRevision: number; envName?: string; note?: string; value?: string }): Promise<UnifiedKey> {
+  return invoke('update_unified_key', { space, accountUserId, keyId, ...input })
+}
+export async function setUnifiedKeyTags(space: SpaceHandle, accountUserId: string, keyId: string, tags: string[]): Promise<void> {
+  await invoke('set_unified_key_tags', { space, accountUserId, keyId, tags })
+  refreshUnifiedKeyContext()
+}
+export async function deleteUnifiedKey(space: SpaceHandle, accountUserId: string, keyId: string): Promise<void> {
+  return invoke('delete_unified_key', { space, accountUserId, keyId })
+}
+export async function shareUnifiedKey(space: SpaceHandle, accountUserId: string, keyId: string, target: { userId: string; teamId?: never } | { teamId: string; userId?: never }): Promise<{ id: string; keyId: string; userId: string | null; teamId: string | null }> {
+  return invoke('share_unified_key', { space, accountUserId, keyId, target })
+}
+export async function unshareUnifiedKey(space: SpaceHandle, accountUserId: string, keyId: string, grantId: string): Promise<void> {
+  return invoke('unshare_unified_key', { space, accountUserId, keyId, grantId })
+}
+export async function confirmLegacyKeyUpload(space: SpaceHandle, accountUserId: string, targetInstance: string, keyIds: string[]): Promise<UnifiedKey[]> {
+  return invoke('confirm_legacy_key_upload', { space, accountUserId, targetInstance, keyIds })
+}
+export async function fetchPublicReleaseHistory(): Promise<import('./server-update.js').PublicReleaseHistory> {
+  return invoke('fetch_public_release_history')
+}
+export async function publicReleaseHistoryStatus(): Promise<import('./server-update.js').PublicReleaseHistory> {
+  return invoke('public_release_history_status')
+}
 export async function onboardingEvidence(): Promise<{ hasSession: boolean; hasManagedSkills: boolean }> {
   return invoke('onboarding_evidence')
 }
@@ -304,8 +375,8 @@ export async function importSkill(
   path: string,
   skillId: string | null = null,
   options: ImportSkillOptions = {},
-): Promise<LocalSkill> {
-  return invoke<LocalSkill>('import_skill', {
+): Promise<LocalSkill & { importWarnings: string[] }> {
+  return invoke<LocalSkill & { importWarnings: string[] }>('import_skill', {
     path,
     skillId,
     replaceConflicts: options.replaceConflicts ?? null,
@@ -413,6 +484,25 @@ export type EnvDeclaration = {
   obtain?: string
 }
 
+export type EnvDeclarationSnapshot = {
+  state: 'declared' | 'declared_empty' | 'undeclared' | 'invalid'
+  entries: EnvDeclaration[]
+  contentSha256: string
+  reasonCode: 'ENV_UNDECLARED' | 'ENV_DECLARATION_INVALID' | null
+  reason?: string | null
+}
+
+export async function readSkillEnvDeclaration(skillId: string): Promise<EnvDeclarationSnapshot> {
+  return invoke<EnvDeclarationSnapshot>('read_skill_env_declaration', { skillId })
+}
+
+/** confirmPersonalCopy requires the user to accept independent maintenance first. */
+export async function declareSkillEnv(skillId: string, deps: EnvDeclaration[], expectedContentSha256: string, confirmPersonalCopy = false): Promise<LocalSkill> {
+  const updated = await invoke<LocalSkill>('declare_skill_env', { skillId, deps, confirmPersonalCopy, expectedContentSha256 })
+  notifyEnvReadinessChanged({ skillId: updated.id })
+  return updated
+}
+
 /** 读取受管 SKILL.md 的钥匙声明；声明无效时报错。 */
 export async function readEnvDeclarations(skillId: string): Promise<EnvDeclaration[]> {
   return invoke<EnvDeclaration[]>('read_env_declarations', { skillId })
@@ -462,6 +552,7 @@ export type FrontmatterValue =
 export type SkillLintIssue = { code: string; message: string }
 
 export type SkillMarkdownInspection = {
+  envDeclaration: EnvDeclarationSnapshot
   hasFrontmatter: boolean
   fields: { key: string; value: FrontmatterValue }[]
   body: string
@@ -562,6 +653,8 @@ export type VaultKeySkill = {
 }
 
 export type VaultKey = {
+  keyId?: string
+  syncState?: UnifiedKey['syncState']
   key: string
   /** Other variable names that use this same value (#288), e.g. FAL_API_KEY for FAL_KEY. */
   aliases: string[]
@@ -660,8 +753,8 @@ export async function convertSkillOverrideToVariant(skillId: string, key: string
 }
 
 /** Replaces the alias list of one vault key (#288). Names only; errors are Chinese messages (e.g. a name taken by another key). */
-export async function setVaultKeyAliases(key: string, aliases: string[], accountUserId: string | null = null): Promise<void> {
-  await invoke('set_vault_key_aliases', { space: await currentSpace(), key, aliases, accountUserId })
+export async function setVaultKeyAliases(key: string, aliases: string[], accountUserId: string | null = null, variant: string | null = null): Promise<void> {
+  await invoke('set_vault_key_aliases', { space: await currentSpace(), key, aliases, accountUserId, variant })
   notifyEnvReadinessChanged()
 }
 
@@ -724,7 +817,7 @@ export async function listKeyConsentRequests(accountUserId: string | null = null
   return invoke<KeyConsentRequest[]>('list_key_consent_requests', { space: await currentSpace(), accountUserId })
 }
 
-export type LastRunReasonCode = 'missing_key' | 'needs_choice' | 'needs_consent' | 'spawn_failed' | 'exit_code' | 'other'
+export type LastRunReasonCode = 'missing_key' | 'needs_choice' | 'needs_consent' | 'needs_online' | 'syncing' | 'spawn_failed' | 'exit_code' | 'other'
 
 /** One `skillhub run` outcome (#292): key names and codes only, never values. */
 export type LastRunRecord = {
@@ -739,6 +832,16 @@ export type LastRunRecord = {
   /** `AGENT_DEFINITIONS` key of the Agent that ran it, when detectable. */
   agent: string | null
   message: string | null
+}
+
+export type RunHistoryRecord = LastRunRecord & { startedAt: number; durationMs: number; stderrTail: string | null }
+
+export async function listRunHistory(skillId: string, accountUserId: string | null = null): Promise<RunHistoryRecord[]> {
+  return invoke<RunHistoryRecord[]>('list_run_history', { space: await currentSpace(), skillId, accountUserId })
+}
+
+export async function clearRunHistory(skillId: string, accountUserId: string | null = null): Promise<void> {
+  await invoke('clear_run_history', { space: await currentSpace(), skillId, accountUserId })
 }
 
 /** Failed last runs of the current runtime identity, newest first. */
@@ -777,6 +880,7 @@ export type SkillEnvSourceOption =
 export type SkillEnvRowState = 'ready' | 'needs_value' | 'needs_choice'
 
 export type SkillEnvSourcePolicyRow = {
+  resolution?: KeyResolution
   key: string
   description?: string
   required: boolean
@@ -1153,4 +1257,26 @@ export async function organizerLoad(accountKey: string): Promise<unknown> {
 export async function organizerSave(accountKey: string, state: OrganizerState, space: SpaceHandle | null = organizerSpace): Promise<void> {
   if (!space) throw new Error('目录尚未加载')
   await invoke('organizer_save', { accountKey, state, space })
+}
+
+/** Clear cloud records/binding only; pending/local values and all key generations remain. */
+export async function resetUnifiedKeyCache(space: SpaceHandle, accountUserId: string, confirm: boolean): Promise<UnifiedKey[]> {
+  const keys = await invoke<UnifiedKey[]>('reset_unified_key_cache', { space, accountUserId, confirm })
+  notifyEnvReadinessChanged()
+  return keys
+}
+export async function rotateVaultDataKey(space: SpaceHandle, accountUserId: string, confirm: boolean): Promise<{ generation: string; syncError: string | null }> {
+  return invoke<{ generation: string; syncError: string | null }>('rotate_vault_data_key', { space, accountUserId, confirm })
+}
+export async function vaultKeyGenerations(space: SpaceHandle, accountUserId: string): Promise<string[]> {
+  return invoke<string[]>('vault_key_generations', { space, accountUserId })
+}
+export async function exportVaultDataKey(space: SpaceHandle, accountUserId: string, input: { generation?: string; passphrase: string; destination: string }): Promise<string> {
+  return invoke<string>('export_vault_data_key', { space, accountUserId, ...input })
+}
+export async function restoreKeyBackup(space: SpaceHandle, accountUserId: string, backupPath: string, confirm: boolean, options: { generation?: string; keyFile?: string; passphrase?: string } = {}): Promise<string> {
+  return invoke<string>('restore_key_backup', { space, accountUserId, backupPath, confirm, ...options })
+}
+export async function deleteKeyRecovery(space: SpaceHandle, accountUserId: string, recoveryPath: string, confirm: boolean): Promise<void> {
+  return invoke<void>('delete_key_recovery', { space, accountUserId, recoveryPath, confirm })
 }

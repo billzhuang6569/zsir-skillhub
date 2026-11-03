@@ -1,5 +1,5 @@
 import { fixtureSpace } from './helpers/space.ts'
-import type { SpaceHandle } from '../src/lib/tauri.ts'
+import type { EnvDeclaration, SpaceHandle } from '../src/lib/tauri.ts'
 import { serverFixture } from './helpers/server-ipc.ts'
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
@@ -30,7 +30,11 @@ function localSkill(): LocalSkill {
     labels: [], sources: [], agents: {}, installed: false, isOwn: true, installCount: 0,
     acquisitionSource: 'local', compatibleAgents: [], sharedTo: {},
     libraryAccountId: 'account', libraryEntryId: 'entry', serverId: 'server', serverOwnerId: 'account',
-    envDeps: [{ key: 'SAMPLE_KEY', description: 'sample dependency', required: true, configured: false, sharePolicy: 'none' }],
+    envDeps: [
+      { key: 'SAMPLE_KEY', description: 'stale purpose', required: true, configured: false, sharePolicy: 'none' },
+      { key: 'PENDING_KEY', required: true, pending: true, configured: false, sharePolicy: 'none' },
+      { key: 'MANUAL_KEY', required: true, origin: 'manual', configured: false, sharePolicy: 'none' },
+    ],
     versions: [{ version: '0.1.1', gitHash, isCurrent: true, date: '2026-10-06' }],
   }
 }
@@ -46,6 +50,7 @@ async function withPreparationFixture(run: (fixture: {
   failPost: (failure: 'network' | number) => void
   failRecord: () => void
   changeReceiptDuringPackaging: () => void
+  setDeclarations: (entries: EnvDeclaration[] | null) => void
 }) => Promise<void>): Promise<void> {
   const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   const originalFetch = serverFixture.fetch
@@ -59,6 +64,8 @@ async function withPreparationFixture(run: (fixture: {
   let changeReceipt = false
   let localReads = 0
   let shares = 0
+  let declarations: EnvDeclaration[] | null = [{ key: 'SAMPLE_KEY', description: 'actual purpose', required: false, obtain: 'https://example.com/keys' }]
+  const markdown = (): string => declarations === null ? '# Sample' : `---\nmetadata: ${JSON.stringify({ skillhub: { env: declarations } })}\n---\n# Sample`
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {
     __TAURI_INTERNALS__: { invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => {
       if (['current_space', 'server_request', 'cancel_server_request'].includes(command)) return serverFixture.invoke(command, args)
@@ -68,7 +75,11 @@ async function withPreparationFixture(run: (fixture: {
       }
       if (command === 'library_author_asset') return { serverId: 'server', serverOwnerId: 'account', currentVersion: '0.1.0', contentMatchesVersion: false }
       if (command === 'create_skill_package') return { base64: 'UEs=', sha256: packageSha256, size: 4 }
-      if (command === 'read_skill_md') return '# Sample'
+      if (command === 'read_skill_md') return markdown()
+      if (command === 'inspect_skill_markdown') {
+        assert.equal(args.content, markdown(), 'inspect the exact uploaded SKILL.md')
+        return { envDeclaration: { entries: declarations ?? [] } }
+      }
       if (command === 'record_skill_formal_version') {
         recorded.push(args)
         if (recordingFails) throw new Error('formal mapping failed')
@@ -95,7 +106,8 @@ async function withPreparationFixture(run: (fixture: {
       shares++
     }, shares: () => shares, sessionMatches: () => matching,
     switchAccount: () => { matching = false }, failPost: failure => { postFailure = failure },
-    failRecord: () => { recordingFails = true }, changeReceiptDuringPackaging: () => { changeReceipt = true } })
+    failRecord: () => { recordingFails = true }, changeReceiptDuringPackaging: () => { changeReceipt = true },
+    setDeclarations: entries => { declarations = entries } })
   } finally {
     serverFixture.fetch = originalFetch
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
@@ -110,10 +122,20 @@ test('shared saved receipt is materialized with its UUID and the returned formal
     await fixture.share()
     assert.equal(fixture.requests.length, 1)
     assert.equal(fixture.requests[0].body?.libraryVersionReceiptId, receiptId)
-    assert.deepEqual(fixture.requests[0].body?.envDependencies, [{ key: 'SAMPLE_KEY', description: 'sample dependency', required: true }])
+    assert.deepEqual(fixture.requests[0].body?.envDependencies, [{ key: 'SAMPLE_KEY', description: 'actual purpose', required: false, obtain: 'https://example.com/keys' }])
     assert.deepEqual(fixture.recorded, [{ skillId: 'local', versionId: formalId, gitHash }])
     assert.equal(fixture.shares(), 1)
   })
+})
+
+test('sharing undeclared or explicitly empty content never sends sidecar suggestions', async () => {
+  for (const entries of [null, []]) {
+    await withPreparationFixture(async fixture => {
+      fixture.setDeclarations(entries)
+      await fixture.share()
+      assert.deepEqual(fixture.requests[0].body?.envDependencies, [])
+    })
+  }
 })
 
 test('sharing without an accepted receipt omits the optional protocol field', async () => {

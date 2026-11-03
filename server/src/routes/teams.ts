@@ -9,6 +9,7 @@ import {
   writeCredentialLifecycleAudit,
 } from '../lib/credential-lifecycle.js'
 import { lockTeamMutation } from '../lib/mutation-lock.js'
+import { deliverKeyNotices, revokeUnifiedTeamAccess } from '../lib/unified-keys.js'
 import { authMiddleware } from '../middleware/auth.js'
 import { authorizeMediaUrl, publicImageUrl } from '../lib/media.js'
 import { recordTeamActivity } from '../lib/team-activity.js'
@@ -120,6 +121,7 @@ function toTeamSummary(team: TeamSummarySource, role: 'owner' | 'member') {
 export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
   // Auth on all routes
   fastify.addHook('onRequest', authMiddleware)
+  fastify.addHook('onResponse', async (): Promise<void> => { await deliverKeyNotices(db) })
 
   // GET /api/teams — my teams (joined + owned)
   fastify.get('/', async (req) => {
@@ -285,6 +287,7 @@ export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
         select: { userId: true },
       })
       const credentialCounts = await revokeTeamCredentialsForTeam(transaction, req.params.id, now)
+      await revokeUnifiedTeamAccess(transaction, req.params.id, String(req.id))
       await notifyRemovedTeamShares(transaction, req.params.id, req.user.id)
       await transaction.skillTeamShare.deleteMany({ where: { teamId: req.params.id } })
       await transaction.team.update({
@@ -327,6 +330,7 @@ export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
         where: { teamId: id, userId },
       })
       if (removed.count === 0) return { kind: 'not-member' } as const
+      await revokeUnifiedTeamAccess(transaction, id, String(req.id), userId)
       await revokeAuthoredTeamAssets(transaction, id, userId, req.user.id)
       await recordTeamActivity(transaction, {
         teamId: id,
@@ -373,6 +377,7 @@ export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
         where: { teamId: req.params.id, userId: req.params.uid },
       })
       if (membership.count === 0) return { kind: 'not-member' } as const
+      await revokeUnifiedTeamAccess(transaction, req.params.id, String(req.id), req.params.uid)
       await revokeAuthoredTeamAssets(transaction, req.params.id, req.params.uid, req.user.id)
       const removedUser = await transaction.user.findUnique({
         where: { id: req.params.uid },

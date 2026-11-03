@@ -1,83 +1,107 @@
-# 钥匙（环境变量）与安全运行
+# 钥匙与安全运行
 
-SkillHub 把 Skill 运行时需要的机密环境变量（API Key、Token、凭据）叫作“钥匙”；`OUTPUT_DIR`、`FAL_MODEL` 这类配置不是钥匙，SkillHub 不管理它们，怎么传给程序由 Skill 作者决定。钥匙的变量名、缺失状态和授权状态可以展示；值本身不可以进入 Agent 上下文、聊天、日志、Skill 文件、版本包或通用 CLI JSON。
+钥匙是 API Key、Token 等凭据。输出目录和模型选择等普通配置由 Skill 自己处理。通常只讨论变量名、用途和状态，不主动索取实际值，不读取私有库。用户明确提供值并同意保存时，只通过下方 `env set` 的标准输入代存。不得展示、转述值，或把值写入文件、日志、Skill 内容和 CLI 参数。
 
-## 状态
+## 查看当前需求
 
 ```sh
-skillhub env status --json
 skillhub env status --skill-id "<local-skill-id>" --json
+skillhub env status --json
 ```
 
-通过它查询每把钥匙的变量名、是否必需、是否缺失及来源状态。填写个人值、选择团队来源、编辑值或授权撤销，都必须在 APP 中完成；CLI 没有任何钥匙值写入或授权命令。唯一的写入是下文的 `env request`，它只登记变量名。
+`<local-skill-id>` 原样取自 `skillhub skill list --json` 或 `skill show` 的 `id`，不要用显示名或 Server 编号代替。按 `appLocation` 中的 Skill 编号定位到 APP 中该 Skill 的钥匙页签。
 
-## 解析顺序
+只有当前 Skill 内容中确认过的需求才能使用钥匙。自动发现、导入发现、手动记录和运行报错都只是待确认建议；添加一把同名钥匙不能代替补声明。`declaration.state` 分别表示：
 
-`skillhub run` 与 APP 的“需要的钥匙”状态使用同一固定顺序：
-
-1. 用户在 APP 中显式选择的来源（个人或某个团队）优先；显式选择的团队来源失效时直接报错，不会静默改用个人值。
-2. 未显式选择时，有个人值就用个人值：先看该 Skill 自己保存的值（`source` 为 `override`），再看用户账号级钥匙库里的同名钥匙（`source` 为 `vault`；在任一 Skill 填过一次，所有声明了同名变量的 Skill 都能用）。一把钥匙可以有多个变量名（别名，如 `FAL_KEY` / `FAL_API_KEY`）：Skill 声明的是别名时仍以它声明的名字注入，`env status` 行的 `viaKey` 给出钥匙库里的主名。同一个变量名可以存多把钥匙：第一把是默认（不带标签），其余每把都带标签（如「公司」），Skill 未指定时用默认那把，用户在 APP 中为某个 Skill 选了带标签的那把时就用它（仍以 Skill 声明的名字注入）。由带标签的那把提供时，`env status` 行会多出 `variant`（如 `V1`）与 `label`（如 `公司`）两个字段；授权与停用按每一把分别记录，`NEEDS_CONSENT` 报错里会写成 `FAL_KEY · 公司`。
-3. 没有个人值、且恰好一个团队为该变量提供了可用值时，自动采用该团队值（`env status` 中 `selection` 为 `automatic_team`）。
-4. 多个团队都提供了可用值时，需要用户在 APP 中选择一次（`authorization` 为 `needs_choice`；`run` 以 `NEEDS_CHOICE:` 开头报“有多个来源可选”）。
-5. 都没有时，需要用户在 APP 中填写（必需变量缺失时 `run` 以 `MISSING_KEY:` 开头失败并给出变量名；可选变量不注入）。
-
-每次 `skillhub run` 的结果（只含变量名、原因代码与退出码，不含值）会记在本机，APP 据此在 Skill 列表显示「上次运行失败」；`env status` 中每个 Skill 的 `lastRun` 是同一条记录（没有记录时为 `null`）。
-
-不要替用户选择来源，也不要据此向用户索取值。
-
-### 向用户解释时的说法
-
-APP 里统一叫“钥匙”，Skill 详情中的区块叫“需要的钥匙”。向用户转述 `env status` 时使用与 APP 一致的词，不要说“来源”“用户自建”“个人值”：
-
-| `env status` 字段 | 对用户说 |
+| 状态 | 对用户说明 |
 | --- | --- |
-| 变量可用，`source` 为 `vault` 或 `override` | 可用，正在使用：你的钥匙 |
-| 变量可用，`source` 为 `team`（含 `selection: automatic_team`） | 可用，正在使用：XX 团队的钥匙 |
-| `authorization` 为 `needs_choice` | 需要选择用哪把钥匙 |
-| 必需变量缺失（N 个） | 需要填写 N 把钥匙 |
-| `authorization` 为 `needs_consent` | 等待授权 |
+| `declared` | 已确认需要哪些钥匙，再查看每项状态 |
+| `declared_empty` | 作者确认不需要钥匙 |
+| `undeclared` | 尚未确认需要哪些钥匙，不能说“不需要钥匙” |
+| `invalid` | 需求说明有误，请作者修正 |
 
-请用户到 SkillHub APP 中该 Skill 的“需要的钥匙”里点“填写”或“选择”；要把钥匙共享给团队，到 APP 的“钥匙”页操作。
+每项 `state` 为 `configured` 时说“已配置”；`missing` 时说“未配置，需要填写 N 把钥匙”；`needs_choice` 时说“需要选择用哪把钥匙”；`needs_consent` 时说“待允许，请在 APP 确认”。可以说明候选是“你的钥匙”或“XX 团队的钥匙”，不要把已配置说成“正在使用”，也不代表服务已经验证它有效。
 
-### 首次使用确认（NEEDS_CONSENT）
+没有选择或使用同意时，请用户在 APP 中选择或允许，不自行挑选，不尝试通过 CLI 绕过。未配置的变量不注入；程序照常启动，其他已配置变量不受影响。已有选择失效时保留原因，不自动换另一把，不自动重试付费任务。状态查看不会替用户保存选择。
 
-商店或团队来源的 Skill 第一次使用用户钥匙库里的某把钥匙时，需要用户在 APP 中确认；用户自己的 Skill 不需要。此时 `env status` 中该变量的 `authorization` 为 `needs_consent`（该 Skill 的 `needsConsent` 列出变量名、`ready` 为 `false`），`skillhub run` 以 `NEEDS_CONSENT:` 开头的错误失败并列出变量名。APP 会弹出授权窗，请用户确认后重试。CLI 没有任何授权命令，不要尝试绕过，也不要因此向用户索取值；用户拒绝后不要反复重试。
+`ok: true` 仍须检查 `data.complete`；为 `false` 时，`data.skipped` 中的 Skill 未能查询，不能当成缺钥匙。`VALIDATION_FAILED` / `NOT_FOUND` 是查询失败，报告脱敏原因并引导在 APP 检查，不改读其他目录或凭据文件。
 
-`<local-skill-id>` 必须原样取自 `skillhub skill list --json` 或 `skill show` 返回的 `id`（受管目录名）。不要用 Skill 的显示名、投影名、Server 资产编号或 `.skillhub.json` 里的 UUID 代替；这三类编号分别属于不同身份域，可以合法地互不相同。
+`viaKey` 表示这个声明名由库中另一名字的别名匹配提供；`variant` / `label` 表示当前候选的变体编号与标签（例如“公司”），按返回的准确对象与标签解释，不按名字猜测等价关系。状态查询不证明服务接受凭据。
 
-### 怎样理解结果
+`env status` 与 `skillhub run` 独立检查：状态失败不代表值丢失，也不能单凭它断言 run 成败；实际运行以程序输出为准。`NOT_FOUND` 既可能是受管目录不存在，也可能是目录存在但缺少 `.skillhub.json`；提示用户在 APP 检查本地 Skill，不改读其他目录。
 
-- `env status` 是元数据状态：它只说明本机记录了哪些变量名、哪些有个人值或团队来源、团队授权是否仍有效。它不是供应商连通性探测，也不证明某次业务请求会成功；业务是否成功只能按目标程序自己的输出判断。
-- `ok: true` 时以 `data.complete` 为准：`false` 表示有本地记录无法安全读取而被省略，`data.skipped` 给出被省略的目录名与脱敏原因，`skillCount` 不是完整清单。此时不要把被省略的 Skill 判定为“未配置”，请用户在 APP 中检查它们。
-- `ok: false` 且 `error.code` 为 `VALIDATION_FAILED` / `NOT_FOUND`，是查询失败，不是凭据丢失。`NOT_FOUND` 同时覆盖“受管目录不存在”与“目录存在但缺少 `.skillhub.json`”两种情况；`VALIDATION_FAILED` 常见原因是 Skill 目录或 Profile 不是安全的普通文件、Profile JSON 损坏、Profile 身份无效。应报告“状态查询失败”并给出 `error.message` 的脱敏原因；禁止据此推断 Key 缺失、让用户重新输入 Key，或改读其他目录、私有存储和凭据文件。
-- `env status` 与 `skillhub run` 各自独立校验：仅凭状态查询错误不能断言 `run` 会失败，也不能据此推断凭据丢失；反之，坏 Profile、账号撤权等共同故障会让两者都失败。运行是否成功只以目标程序自己的输出判断。
+## 上传或发布前确认
 
-## 运行时发现缺少钥匙
+上传、保存发布版本或分享前，核对当前内容的需求说明。没有确认声明，或代码与声明出现变化时，结合发现的变量名询问：
 
-如果用户要求运行的程序因缺少某把钥匙（环境变量）而失败（例如报错指明缺少 `FAL_KEY`），而该变量尚未出现在 `env status` 的清单中，按下列协议处理。只登记像钥匙的名字（API Key、Token、凭据）；`OUTPUT_DIR` 这类配置项不要登记，请提示用户按 Skill 作者的说明设置：
+> 这个 Skill 是否需要钥匙？我发现可能需要 FAL_KEY。请确认变量名和用途；实际值可以稍后在 SkillHub 填写，不需要发给我。
 
-1. 登记需求（只写变量名，不读、不写任何值；未登录或游客身份也可用；重复登记是幂等的）：
+已有正确声明不重复询问全部需求；发现新变量只说明“新增需求”，不能说已经使用了某把钥匙。暂不确定时保留未确认状态，不代替用户确认不需要。
 
-   ```sh
-   skillhub env request --skill-id "<local-skill-id>" --key "<KEY>" [--reason "<简短说明>"] --json
-   ```
+用户确认后，只有本人可编辑的 Skill 才补充声明并保存版本：
 
-   `--key` 必须是 `^[A-Z][A-Z0-9_]{0,99}$` 形式的变量名；`--reason` 可选，单行、不超过 200 字，且不得包含任何值或形如 `KEY=<token>`、`token: <token>` 的内容（会被拒绝）。成功时 `data.alreadyDeclared` 表示该变量是否早已声明。
-2. 告诉用户：请在 SkillHub APP 中确认该 Skill 需要这个变量并填写或选择来源。
-3. 用户确认已在 APP 中完成后，再用同一运行入口重试一次。
+```sh
+skillhub env declare "<local-skill-id>" --key "<KEY>" --description "<用途>" --json
+```
 
-整个过程中：不读取 `.env` 或其他文件中的值，不执行 `env`、`printenv` 或任何环境枚举，不向用户索取值，也不把值写进命令、`--reason`、聊天或 Skill 文件。变量已在清单中但仍缺失时，不需要 `env request`，直接请用户在 APP 中填写或选择来源。
+旧 `--required` / `--optional` 参数继续兼容，均不阻止缺值运行。确认完全不需要钥匙时，用 `skillhub env declare "<local-skill-id>" --empty --json` 写明确空声明；已有需求时需再次确认全部移除，再加 `--replace`。再次查询状态后继续原上传或发布流程；内容又发生变化时重新核对。上传包只带需求说明，不带实际值。
 
-## 已支持的运行协议
+`NEEDS_AUTHOR_OR_PERSONAL_COPY` 时提供两条指引：“请求作者补充”或“另存为我的 Skill 并补充”。请用户打开该 Skill 的钥匙页，在建议行点击“另存为我的 Skill 并补充”；尚未声明且没有建议时点击“另存为我的 Skill”，再到副本确认需求。请用户阅读说明后亲自确认：副本是自己的 Skill，独立维护，不会自动跟随原版更新、不继承原 Skill 的选择与同意，运行时会直接使用自己的钥匙，不再逐次询问。CLI 和 Manager 不能创建副本，也不能代替用户点击确认；取消、失败或无权复制时保留待处理线索，不能说已配置，不修改团队或商店原版。
 
-当需要带着某个 Skill 的钥匙启动用户明确要求的进程时，把目标可执行程序和参数直接放在 `--` 后：
+## 运行失败怎么处理
+
+| 看到的证据 | 下一步 |
+| --- | --- |
+| 程序因缺少变量失败，或提示「未配置，未注入」 | 请用户在 APP 该 Skill 的钥匙页添加，再明确继续 |
+| `NEEDS_CHOICE` | 请用户选择具体钥匙，不自行选第一把 |
+| `<ENV> 待允许，未注入；请在 APP 确认使用` / `NEEDS_CONSENT` | 钥匙已经保存，只缺使用同意；请用户在 APP 允许，不要再次 env set |
+| 目标服务明确拒绝当前凭据 | 建议检查、更新或更换当前已选钥匙；不重复创建需求 |
+| 网络、超时、限流、额度不足 | 按实际证据说明网络、限流或余额问题，不断言钥匙无效 |
+| 未知退出或普通脚本异常 | 报告退出与脱敏证据，保留当前配置，不猜凭据原因 |
+| SkillHub 登录或共享权限无法确认 | 登录或联网复核；不能据此断言目标服务拒绝了钥匙 |
+| `SOURCE_AMBIGUOUS` | 请在 APP 确定来源或创建个人副本，不合并不同版本的需求 |
+| `SOURCE_BASELINE_UNVERIFIED` | 联网后打开该 Skill 详情页一次，再重试；不是要求作者补声明或创建副本 |
+| `ENV_CONTENT_CHANGED` | 内容已变化，重新查看新增需求并确认，再明确继续运行 |
+| `SERVER_UPGRADE_REQUIRED` | 管理员到当前实例管理的 Server 更新区；普通成员联系管理员，不执行更新 |
+
+发现未声明的缺失变量时，只登记线索：
+
+```sh
+skillhub env request --skill-id "<local-skill-id>" --key "<KEY>" --reason "<用途或脱敏原因>" --json
+```
+
+重复登记幂等，`alreadyDeclared` 只表示实际内容是否已声明。`--key` 仅允许大写字母、数字和下划线，以大写字母开头；`--reason` 单行且不超过 200 字，不含值或 `KEY=<token>`。这不会读取库中同名值。补声明与填写值是两件事，完成后由用户或 Agent 明确继续。
+
+## 用户明确同意后代存值
+
+只有用户在本次对话里明确提供实际值，并明确同意为指定 Skill 保存时，才使用：
+
+```sh
+printf '%s' '<用户明确提供并同意保存的值>' | skillhub env set "<local-skill-id>" --key "<KEY>" --json
+```
+
+POSIX Shell 的值用单引号包裹，不用双引号：值中的单引号写成 `'\''`，例如 `a'b` 写成 `'a'\''b'`，避免美元符号、反引号或命令替换被执行。
+
+PowerShell 使用单引号字符串（值中的单引号写成两个单引号）：
+
+Windows PowerShell 5.1 默认以 ASCII 将内容传给原生命令；非 ASCII 值请改用 PowerShell 7，或在 APP 中填写。
+
+```powershell
+'<用户明确提供并同意保存的值>' | skillhub env set '<local-skill-id>' --key '<KEY>' --json
+```
+
+管道追加的 CRLF 会由 CLI 去掉。不要使用 cmd 的 echo 传值。不得启用命令回显或调试日志，不把值写入临时文件，不通过 `--value` 等参数传值，不读回值，完成后不再提及值；只报告是否保存成功。没有明确同意时，请用户在 APP 该 Skill 的钥匙页添加。会话中的值不是授权读取其他钥匙的依据。
+
+`env set` 创建一把独立的本人钥匙并选给该变量；可编辑 Skill 尚未声明该变量时同时补声明，不能编辑时返回 `NEEDS_AUTHOR_OR_PERSONAL_COPY` 和 APP 定位。不自动建立个人副本、不替用户同意第三方 Skill 使用。云端账号在服务器支持时直接保存到该服务器；仅本机或旧服务器保留本机加密值。缺值或未选择均不阻止程序启动；程序报错后按证据引导，不能擅自重试付费任务。
+
+## 运行入口
+
+只运行用户明确要求、属于此 Skill 的实际程序：
 
 ```sh
 skillhub run <skill-id> -- <program> [args...]
 ```
 
-SkillHub 会在账号最终复核后直接启动该子进程，只把已授权值注入子进程环境；CLI 不输出 Shell `export`，也不把值留在当前 Shell。因此直接运行脚本（不经 `skillhub run`）时当前 Shell 看不到这些变量，这是合同的正常结果，不是凭据丢失；正确做法是把用户明确要求运行的实际程序放到 `--` 后，而不是补读旧开发目录、`.env` 文件、私有存储或重新索取 Key。目标程序的正常 stdout/stderr 仍会直接返回，因此只能执行用户明确要求且属于该 Skill 的实际程序；不得执行 `env`、`printenv`、Shell/解释器包装的环境枚举或其他读取全部环境的命令。命令失败、退出非零或账号变化时停止，不得改用已废弃的环境导出模式。
+按 Agent 投影生成的固定运行入口执行：macOS 的私有 runtime launcher，Windows 的 `%USERPROFILE%\.skillhub\runtime\bin\skillhub.cmd`。不自行猜路径，不改用其他同名程序。SkillHub 只向目标子进程注入实际声明且已允许的钥匙，不输出 Shell export，不改当前 Shell。直接运行脚本看不到这些变量时，应使用生成的入口，不补读私有存储，不执行 env、printenv 或环境枚举。目标程序输出也不能包含真实值。
 
-所有受 SkillHub 管理的 Skill（无论是否声明了钥匙）在 Agent 投影中都带有运行入口说明；没有声明依赖的 Skill 通过该入口运行时不会注入任何值。Agent 投影会按平台给出固定入口：macOS 使用 SkillHub 私有 runtime launcher，Windows 使用会等待后台 CLI 进程并透传输出和退出码的 `%USERPROFILE%\.skillhub\runtime\bin\skillhub.cmd`。应直接采用投影生成的对应命令，不要自行猜测安装路径、绕过 Windows wrapper，或改用 PATH 中的同名程序。
-
-团队钥匙必须由 Runtime 在当次运行中校验当前账号、团队成员资格和授权。它不属于个人 Skill，不能在编辑、Fork、打包、快照、分享或发布时复制。
+`lastRun` 是上次运行诊断，与当前配置状态分开；没有记录时不能制造成功记录。团队共享的钥匙值不能在编辑、复制、快照或发布时复制。CLI 的 `env set` 仅创建本人钥匙并选给指定 Skill；使用同意仍须在 APP 完成。

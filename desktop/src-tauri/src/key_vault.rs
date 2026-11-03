@@ -21,7 +21,7 @@
 //! an override wins over the vault. Values never leave this module except
 //! towards the `run` child process; every listing returns names only.
 
-#[cfg(windows)]
+#[cfg(all(windows, test))]
 use crate::platform_fs::MetadataExt;
 use crate::runtime_env::{
     account_env_path_at, acquire_exclusive_session_lease_at, ensure_private_directory,
@@ -32,7 +32,7 @@ use crate::{AcquisitionSource, SkillHubProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
@@ -104,11 +104,12 @@ pub(crate) fn migration_report_path_at(root: &Path, user_id: &str) -> PathBuf {
     vault_dir_at(root, user_id).join("vaultMigrationReport.json")
 }
 
+#[cfg(test)]
 fn migration_backup_root_at(root: &Path) -> PathBuf {
     root.join("env-import-backups")
 }
 
-fn ensure_vault_dir_at(root: &Path, user_id: &str) -> Result<PathBuf, String> {
+pub(crate) fn ensure_vault_dir_at(root: &Path, user_id: &str) -> Result<PathBuf, String> {
     validate_user_id(user_id)?;
     ensure_private_directory(&keys_root_at(root))?;
     let directory = vault_dir_at(root, user_id);
@@ -320,7 +321,7 @@ impl Default for VaultMeta {
 }
 
 impl VaultMeta {
-    fn allows(&self, skill_id: &str, key: &str) -> bool {
+    pub(crate) fn allows(&self, skill_id: &str, key: &str) -> bool {
         self.auto_allow
             || self.keys.get(key).is_some_and(|entry| {
                 entry.auto_allow || entry.allowed_skills.iter().any(|id| id == skill_id)
@@ -461,6 +462,7 @@ impl VaultMeta {
 }
 
 pub(crate) fn read_meta_at(root: &Path, user_id: &str) -> Result<VaultMeta, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
     validate_user_id(user_id)?;
     let path = vault_meta_path_at(root, user_id);
     if fs::symlink_metadata(&path).is_err() {
@@ -484,7 +486,7 @@ pub(crate) fn read_meta_at(root: &Path, user_id: &str) -> Result<VaultMeta, Stri
     {
         return Err("本机钥匙库元数据无效".into());
     }
-    if meta.has_aliases() {
+    if meta.has_aliases() && !encrypted {
         let vault_names = vault_key_names_at(root, user_id)?;
         check_aliases(&meta, &vault_names).map_err(|_| "本机钥匙库元数据无效".to_string())?;
     }
@@ -558,7 +560,7 @@ struct VaultUsage {
     last_used_at: BTreeMap<String, u64>,
 }
 
-fn read_usage_at(root: &Path, user_id: &str) -> BTreeMap<String, u64> {
+pub(crate) fn read_usage_at(root: &Path, user_id: &str) -> BTreeMap<String, u64> {
     let path = vault_usage_path_at(root, user_id);
     if fs::symlink_metadata(&path).is_err() {
         return BTreeMap::new();
@@ -598,7 +600,11 @@ pub(crate) fn read_vault_values_at(
     user_id: &str,
     allowed: Option<&BTreeSet<String>>,
 ) -> Result<BTreeMap<String, String>, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
     validate_user_id(user_id)?;
+    if encrypted {
+        return crate::unified_keys::legacy_values(root, user_id, allowed);
+    }
     read_private_env_values(&vault_env_path_at(root, user_id), allowed)
         .map_err(|_| "本机钥匙库无法安全读取，请在 SkillHub APP 的钥匙页检查".to_string())
 }
@@ -606,6 +612,10 @@ pub(crate) fn read_vault_values_at(
 /// Every entry of `vault.env`, synthetic variant entries (`NAME__V<n>`)
 /// included. Names only.
 pub(crate) fn vault_entry_names_at(root: &Path, user_id: &str) -> Result<BTreeSet<String>, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::names_at(root, user_id);
+    }
     let mut values = read_vault_values_at(root, user_id, None)?;
     let keys = values.keys().cloned().collect();
     zeroize_map(&mut values);
@@ -645,6 +655,13 @@ pub(crate) fn vault_lookup_names_for_skill_at(
     user_id: &str,
     skill_id: &str,
 ) -> Result<BTreeMap<String, String>, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return Ok(crate::unified_keys::names_at(root, user_id)?
+            .into_iter()
+            .map(|n| (n.clone(), n))
+            .collect());
+    }
     let entries = vault_entry_names_at(root, user_id)?;
     let meta = read_meta_at(root, user_id)?;
     let choices = crate::runtime_env::personal_variant_choices_at(root, user_id, skill_id);
@@ -712,6 +729,10 @@ pub(crate) fn vault_serving_for_skill_at(
     declared: &BTreeSet<String>,
     choices: &VariantChoices,
 ) -> Result<BTreeMap<String, VaultServing>, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::serving_at(root, user_id, skill_id, declared);
+    }
     let entries = vault_entry_names_at(root, user_id)?;
     let names = main_names(&entries);
     let meta = read_meta_at(root, user_id)?;
@@ -738,6 +759,15 @@ pub(crate) fn variant_options_for_names_at(
     user_id: &str,
     declared: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, Vec<KeyVariantOption>>, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return declared
+            .iter()
+            .map(|env| {
+                crate::unified_keys::variants_at(root, user_id, env).map(|v| (env.clone(), v))
+            })
+            .collect();
+    }
     let entries = vault_entry_names_at(root, user_id)?;
     let names = main_names(&entries);
     let meta = read_meta_at(root, user_id)?;
@@ -761,6 +791,10 @@ pub(crate) fn variant_exists_for_name_at(
     declared: &str,
     variant: Option<&str>,
 ) -> Result<bool, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return Ok(crate::unified_keys::resolve_at(root, user_id, declared, variant).is_ok());
+    }
     if let Some(variant) = variant {
         validate_variant_id(variant)?;
     }
@@ -845,11 +879,27 @@ pub(crate) fn copy_migration_keys_at(
     mapping: &BTreeMap<String, String>,
     receipt: &str,
 ) -> Result<(), String> {
+    let encrypted_1 = crate::unified_keys::exists(source_root, source_user)?;
+    let encrypted_0 = crate::unified_keys::exists(target_root, target_user)?;
     validate_migration_choices(choices)?;
     validate_user_id(source_user)?;
     validate_user_id(target_user)?;
     if source_root == target_root && source_user == target_user {
         return Err("MIGRATION_SAME_IDENTITY".into());
+    }
+    if encrypted_0 {
+        return crate::unified_keys::copy_space_keys_at(
+            source_root,
+            source_user,
+            target_root,
+            target_user,
+            choices,
+            mapping,
+            receipt,
+        );
+    }
+    if encrypted_1 {
+        return Err("MIGRATION_TARGET_VAULT_NOT_READY: 请先完成目标账号的加密迁移".into());
     }
     if !migration_marker_path_at(target_root, target_user).is_file() {
         return Err("MIGRATION_TARGET_VAULT_NOT_READY".into());
@@ -1059,6 +1109,7 @@ fn scrub_json(value: &mut serde_json::Value) {
 }
 
 pub(crate) fn apply_migration_key_journal(root: &Path, user: &str) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user)?;
     let journal = vault_dir_at(root, user).join("skill-migration.pending.json");
     if !journal.exists() {
         return Ok(());
@@ -1072,6 +1123,12 @@ pub(crate) fn apply_migration_key_journal(root: &Path, user: &str) -> Result<(),
         BTreeMap<String, String>,
     ) = read_private_json(&journal)?;
     let result = (|| {
+        if encrypted {
+            crate::unified_keys::recover_space_journal_at(
+                root, user, &receipt, &names, &desired, &values, &journal,
+            )?;
+            return fs::remove_file(&journal).map_err(|_| "MIGRATION_KEY_WRITE".into());
+        }
         let receipt_path = migration_key_receipt(root, user, &receipt)?;
         if receipt_path.exists() && read_private_json::<bool>(&receipt_path)? {
             return fs::remove_file(journal).map_err(|_| "MIGRATION_KEY_WRITE".into());
@@ -1390,6 +1447,16 @@ mod skill_migration_tests {
 /// the same line editor as the per-Skill files. Returns whether the file
 /// still holds any assignment afterwards.
 fn edit_env_file(path: &Path, edits: &[(&str, Option<&str>)]) -> Result<bool, String> {
+    if path.file_name().is_some_and(|name| name == "vault.env") {
+        if let Some((root, user)) = path
+            .parent()
+            .and_then(|dir| Some((dir.parent()?.parent()?, dir.file_name()?.to_str()?)))
+        {
+            if crate::unified_keys::exists(root, user)? {
+                return crate::unified_keys::legacy_edit(root, user, edits);
+            }
+        }
+    }
     let mut contents = crate::commands::read_env_file_for_update(path)?.unwrap_or_default();
     let mut result = Ok(());
     for (key, value) in edits {
@@ -1451,6 +1518,21 @@ pub(crate) struct PersonalValues {
 }
 
 impl PersonalValues {
+    pub(crate) fn insert_unified(
+        &mut self,
+        env: &str,
+        value: String,
+        source: PersonalSource,
+        identity: &str,
+        key_id: &str,
+        note: &str,
+    ) {
+        self.values.insert(env.into(), value);
+        self.sources.insert(env.into(), source);
+        self.vault_identity.insert(env.into(), identity.into());
+        self.vault_variants
+            .insert(env.into(), (key_id.into(), note.into()));
+    }
     pub(crate) fn values(&self) -> &BTreeMap<String, String> {
         &self.values
     }
@@ -1508,8 +1590,12 @@ pub(crate) fn read_personal_values_at(
     allowed: &BTreeSet<String>,
     choices: &VariantChoices,
 ) -> Result<PersonalValues, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
     validate_user_id(user_id)?;
     validate_skill_id(skill_id)?;
+    if encrypted {
+        return crate::unified_keys::personal_values(root, user_id, skill_id, allowed);
+    }
     let mut personal = PersonalValues {
         values: read_private_env_values(
             &account_env_path_at(env_root, user_id, skill_id),
@@ -1602,6 +1688,22 @@ fn read_once_grant(path: &Path) -> Option<OnceGrant> {
         }
     }
 }
+pub(crate) fn mapped_once_grant_at(root: &Path, user: &str, skill: &str, id: &str) -> Option<u64> {
+    if uuid::Uuid::parse_str(id).is_err() {
+        return None;
+    }
+    let grant: OnceGrant = read_private_json(&grant_path_at(root, user, skill, id)).ok()?;
+    (grant.version == VAULT_STORE_VERSION
+        && grant.skill_id == skill
+        && grant.key == id
+        && grant.expires_at > now_ms())
+    .then_some(grant.expires_at)
+}
+pub(crate) fn consume_mapped_once_at(root: &Path, user: &str, skill: &str, id: &str) {
+    if mapped_once_grant_at(root, user, skill, id).is_some() {
+        let _ = fs::remove_file(grant_path_at(root, user, skill, id));
+    }
+}
 
 /// Which of `vault_keys` (the vault values this run would inject) still need
 /// the user's consent for `skill_id`.
@@ -1613,6 +1715,7 @@ pub(crate) fn evaluate_consent_at(
     vault_keys: &BTreeSet<String>,
     now: u64,
 ) -> Result<ConsentOutcome, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
     let mut outcome = ConsentOutcome::default();
     if vault_keys.is_empty() || !skill_requires_consent(profile) {
         return Ok(outcome);
@@ -1620,7 +1723,12 @@ pub(crate) fn evaluate_consent_at(
     let meta = read_meta_at(root, user_id)?;
     for key in vault_keys {
         // A key turned off for this Skill (#294) is never asked for.
-        if meta.allows(skill_id, key) || meta.blocks(skill_id, key) {
+        let allowed = if encrypted {
+            crate::unified_keys::legacy_consent_allowed(root, user_id, skill_id, key)?
+        } else {
+            meta.allows(skill_id, key)
+        };
+        if allowed || meta.blocks(skill_id, key) {
             continue;
         }
         let path = grant_path_at(root, user_id, skill_id, key);
@@ -1637,12 +1745,17 @@ pub(crate) fn evaluate_consent_at(
             None => {}
         }
         outcome.pending.push(key.clone());
-        outcome.pending_display.push(meta.display_identity(key));
+        outcome.pending_display.push(if encrypted {
+            crate::unified_keys::display_at(root, user_id, key)?
+        } else {
+            meta.display_identity(key)
+        });
     }
     Ok(outcome)
 }
 
 /// `keys` are display names (`ConsentOutcome::pending_display`).
+#[cfg(test)]
 pub(crate) fn needs_consent_error(skill_name: &str, keys: &[String]) -> String {
     format!(
         "{NEEDS_CONSENT_CODE}: 「{skill_name}」想使用你的钥匙 {}；APP 会弹出授权窗，请用户确认后重试",
@@ -1667,6 +1780,7 @@ pub(crate) fn record_consent_request_at(
     keys: &[String],
     now: u64,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
     validate_skill_id(skill_id)?;
     ensure_vault_dir_at(root, user_id)?;
     ensure_private_directory(&consent_dir_at(root, user_id))?;
@@ -1676,7 +1790,11 @@ pub(crate) fn record_consent_request_at(
         .unwrap_or_default()
         .into_iter()
         .collect::<BTreeSet<_>>();
-    merged.extend(keys.iter().filter(|key| valid_env_key(key)).cloned());
+    merged.extend(
+        keys.iter()
+            .filter(|key| valid_env_key(key) || (encrypted && uuid::Uuid::parse_str(key).is_ok()))
+            .cloned(),
+    );
     write_private_json(
         &path,
         &StoredConsentRequest {
@@ -1738,6 +1856,7 @@ pub(crate) fn list_consent_requests_at(
     user_id: &str,
     now: u64,
 ) -> Result<Vec<KeyConsentRequest>, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
     validate_user_id(user_id)?;
     let directory = consent_dir_at(root, user_id);
     let Ok(entries) = fs::read_dir(&directory) else {
@@ -1767,9 +1886,17 @@ pub(crate) fn list_consent_requests_at(
             .keys
             .into_iter()
             .filter(|key| {
-                vault_keys.contains(key)
-                    && !meta.allows(&skill_id, key)
-                    && !meta.blocks(&skill_id, key)
+                if encrypted {
+                    crate::unified_keys::resolve_at(root, user_id, key, None).is_ok()
+                        && !crate::unified_keys::legacy_consent_allowed(
+                            root, user_id, &skill_id, key,
+                        )
+                        .unwrap_or(false)
+                } else {
+                    vault_keys.contains(key)
+                        && !meta.allows(&skill_id, key)
+                        && !meta.blocks(&skill_id, key)
+                }
             })
             .collect::<Vec<_>>();
         if request.skill_id != skill_id || keys.is_empty() || profile.is_none() {
@@ -1782,7 +1909,17 @@ pub(crate) fn list_consent_requests_at(
                 |profile| profile_display_name(profile, &skill_id),
             ),
             skill_id,
-            display_keys: keys.iter().map(|key| meta.display_identity(key)).collect(),
+            display_keys: keys
+                .iter()
+                .map(|key| {
+                    if encrypted {
+                        crate::unified_keys::display_at(root, user_id, key)
+                            .unwrap_or_else(|_| key.clone())
+                    } else {
+                        meta.display_identity(key)
+                    }
+                })
+                .collect(),
             keys,
             requested_at: request.requested_at,
         });
@@ -1849,6 +1986,7 @@ pub(crate) fn with_current_identity_at<T>(
     let _lease = crate::runtime_env::acquire_current_session_lease_at(root, &session)?
         .ok_or(KEY_VAULT_ACCOUNT_CHANGED)?;
     let data_root = session.storage_root(root);
+    let _key_lock = crate::runtime_env::try_key_lock_at(&data_root, &user_id)?;
     let data_env_root = if session.space_id() == "official" {
         env_root.to_path_buf()
     } else {
@@ -1859,6 +1997,7 @@ pub(crate) fn with_current_identity_at<T>(
 
 // ── Mutations (APP only; the CLI has none) ──────────────────────────────────
 
+#[cfg(test)]
 pub(crate) fn set_vault_key_at(
     root: &Path,
     user_id: &str,
@@ -1867,6 +2006,13 @@ pub(crate) fn set_vault_key_at(
     allow_skill: Option<&str>,
     now: u64,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        if let Some(skill) = allow_skill {
+            return crate::unified_keys::update_legacy_personal(root, user_id, skill, key, value);
+        }
+        return crate::unified_keys::create_at(root, user_id, key, "", value, None).map(|_| ());
+    }
     validate_vault_key(key)?;
     if !valid_personal_value(value) {
         return Err("钥匙值不能为空、不能换行，且不能超过 16 KB".into());
@@ -1912,12 +2058,17 @@ pub(crate) fn delete_vault_key_at(root: &Path, user_id: &str, key: &str) -> Resu
 /// name remains; the user picks another default first. A removed labelled
 /// value takes its consent, usage and grants along; a Skill policy naming it
 /// falls back to the default.
+#[cfg(test)]
 pub(crate) fn delete_vault_key_variant_at(
     root: &Path,
     user_id: &str,
     key: &str,
     variant: Option<&str>,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::delete_at(root, user_id, key, variant);
+    }
     validate_vault_key(key)?;
     if let Some(variant) = variant {
         validate_variant_id(variant)?;
@@ -1975,7 +2126,7 @@ pub(crate) fn delete_vault_key_variant_at(
         vec![target]
     };
     let path = vault_env_path_at(root, user_id);
-    if fs::symlink_metadata(&path).is_ok() {
+    if fs::symlink_metadata(&path).is_ok() || encrypted {
         let edits = removed
             .iter()
             .map(|identity| (identity.as_str(), None))
@@ -2029,6 +2180,10 @@ pub(crate) fn create_vault_key_variant_at(
     allow_skill: Option<&str>,
     now: u64,
 ) -> Result<String, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::create_at(root, user_id, key, label, value, allow_skill);
+    }
     validate_vault_key(key)?;
     let label = normalize_variant_label(label)?;
     if !valid_personal_value(value) {
@@ -2113,6 +2268,7 @@ fn existing_variant<'a>(
 }
 
 /// Replaces the value of one labelled value of `key`.
+#[cfg(test)]
 pub(crate) fn set_vault_key_variant_value_at(
     root: &Path,
     user_id: &str,
@@ -2121,6 +2277,11 @@ pub(crate) fn set_vault_key_variant_value_at(
     value: &str,
     now: u64,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        let id = crate::unified_keys::resolve_at(root, user_id, key, Some(variant))?;
+        return crate::unified_keys::legacy_edit(root, user_id, &[(&id, Some(value))]).map(|_| ());
+    }
     validate_vault_key(key)?;
     if !valid_personal_value(value) {
         return Err("钥匙值不能为空、不能换行，且不能超过 16 KB".into());
@@ -2143,6 +2304,7 @@ pub(crate) fn set_vault_key_variant_value_at(
     write_meta_at(root, user_id, &meta)
 }
 
+#[cfg(test)]
 pub(crate) fn set_vault_key_variant_label_at(
     root: &Path,
     user_id: &str,
@@ -2151,6 +2313,10 @@ pub(crate) fn set_vault_key_variant_label_at(
     label: &str,
     now: u64,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::label_at(root, user_id, key, Some(variant), label);
+    }
     validate_vault_key(key)?;
     let label = normalize_variant_label(label)?;
     let mut meta = read_meta_at(root, user_id)?;
@@ -2179,6 +2345,10 @@ pub(crate) fn set_vault_default_variant_at(
     key: &str,
     variant: Option<&str>,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::choose_unselected_at(root, user_id, key, variant);
+    }
     validate_vault_key(key)?;
     let entries = vault_entry_names_at(root, user_id)?;
     if !main_names(&entries).contains(key) {
@@ -2210,6 +2380,10 @@ fn resolve_identity_at(
     name: &str,
     variant: Option<&str>,
 ) -> Result<String, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::resolve_at(root, user_id, name, variant);
+    }
     let (name, variant) = match split_variant_entry(name) {
         Some((base, parsed)) if variant.is_none_or(|variant| variant == parsed) => {
             (base, Some(parsed))
@@ -2252,6 +2426,10 @@ pub(crate) fn set_key_auto_allow_variant_at(
     variant: Option<&str>,
     now: u64,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::auto_allow_at(root, user_id, key, variant, enabled);
+    }
     let mut meta = read_meta_at(root, user_id)?;
     match key {
         None => meta.auto_allow = enabled,
@@ -2293,6 +2471,7 @@ pub(crate) fn grant_key_access_variant_at(
     once: bool,
     now: u64,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
     validate_skill_id(skill_id)?;
     let key = resolve_identity_at(root, user_id, name, variant)?;
     let key = key.as_str();
@@ -2309,6 +2488,9 @@ pub(crate) fn grant_key_access_variant_at(
             },
         )?;
     } else {
+        if encrypted {
+            return crate::unified_keys::access_at(root, user_id, skill_id, key, true);
+        }
         let mut meta = read_meta_at(root, user_id)?;
         meta.allow_skill(key, skill_id, now);
         write_meta_at(root, user_id, &meta)?;
@@ -2334,6 +2516,11 @@ pub(crate) fn revoke_key_access_variant_at(
     name: &str,
     variant: Option<&str>,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        let id = crate::unified_keys::resolve_at(root, user_id, name, variant)?;
+        return crate::unified_keys::revoke_at(root, user_id, skill_id, &id);
+    }
     validate_skill_id(skill_id)?;
     let (name, variant) = match split_variant_entry(name) {
         Some((base, parsed)) if variant.is_none_or(|variant| variant == parsed) => {
@@ -2397,6 +2584,11 @@ pub(crate) fn set_vault_key_skill_access_variant_at(
     enabled: bool,
     now: u64,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        let id = crate::unified_keys::resolve_at(root, user_id, name, variant)?;
+        return crate::unified_keys::access_at(root, user_id, skill_id, &id, enabled);
+    }
     validate_skill_id(skill_id)?;
     let key = resolve_identity_at(root, user_id, name, variant)?;
     let key = key.as_str();
@@ -2434,6 +2626,7 @@ pub(crate) fn set_vault_key_skill_access_variant_at(
 /// Replaces the other variable names of the vault key `key` (#288). A name
 /// belongs to at most one key: it may not be any key's main name nor
 /// another key's alias. Duplicates in `aliases` collapse.
+#[cfg(test)]
 pub(crate) fn set_vault_key_aliases_at(
     root: &Path,
     user_id: &str,
@@ -2441,6 +2634,10 @@ pub(crate) fn set_vault_key_aliases_at(
     aliases: Vec<String>,
     now: u64,
 ) -> Result<(), String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::aliases_at(root, user_id, key, &aliases);
+    }
     validate_vault_key(key)?;
     let mut meta = read_meta_at(root, user_id)?;
     let names = vault_key_names_at(root, user_id)?;
@@ -2542,6 +2739,10 @@ pub struct VaultKeySkill {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultKeyRow {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sync_state: Option<crate::unified_keys::SyncState>,
     /// The variable name (never a synthetic `NAME__V<n>`).
     pub key: String,
     /// `None` for the unlabelled value; `V<n>` for a labelled one (#306).
@@ -2586,6 +2787,10 @@ pub(crate) fn list_vault_keys_at(
     env_root: &Path,
     user_id: &str,
 ) -> Result<Vec<VaultKeyRow>, String> {
+    let encrypted = crate::unified_keys::exists(root, user_id)?;
+    if encrypted {
+        return crate::unified_keys::rows_at(root, managed_root, user_id);
+    }
     let entries = vault_entry_names_at(root, user_id)?;
     let keys = main_names(&entries);
     let meta = read_meta_at(root, user_id)?;
@@ -2603,8 +2808,12 @@ pub(crate) fn list_vault_keys_at(
                 let Ok(profile) = read_profile_at(managed_root, &skill_id) else {
                     continue;
                 };
-                let declared = profile
-                    .env_dependencies
+                let Ok(declaration) = crate::env_declaration::read(&managed_root.join(&skill_id))
+                else {
+                    continue;
+                };
+                let declared = declaration
+                    .entries
                     .iter()
                     .filter(|dependency| lookup.contains_key(&dependency.key))
                     .collect::<Vec<_>>();
@@ -2695,6 +2904,8 @@ pub(crate) fn list_vault_keys_at(
                     .then(left.declared_key.cmp(&right.declared_key))
             });
             rows.push(VaultKeyRow {
+                key_id: None,
+                sync_state: None,
                 key: key.clone(),
                 variant: option.id.clone(),
                 label: option.label.clone(),
@@ -2760,13 +2971,17 @@ pub(crate) fn key_vault_settings_at(
     root: &Path,
     user_id: &str,
 ) -> Result<KeyVaultSettings, String> {
-    let meta = read_meta_at(root, user_id)?;
+    let auto_allow = if crate::unified_keys::exists(root, user_id)? {
+        crate::unified_keys::owner_auto_allow_at(root, user_id)?
+    } else {
+        read_meta_at(root, user_id)?.auto_allow
+    };
     let report_path = migration_report_path_at(root, user_id);
     let migration = fs::symlink_metadata(&report_path)
         .ok()
         .and_then(|_| read_private_json::<VaultMigrationReport>(&report_path).ok());
     Ok(KeyVaultSettings {
-        auto_allow: meta.auto_allow,
+        auto_allow,
         migration,
     })
 }
@@ -2775,6 +2990,7 @@ pub(crate) fn key_vault_settings_at(
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg(test)]
 struct MigrationMarker {
     version: u8,
     migrated_at: u64,
@@ -2799,6 +3015,16 @@ pub(crate) fn ensure_vault_migrated_for_at(
     expected: Option<&crate::runtime_env::RuntimeSession>,
 ) -> Result<(), String> {
     validate_user_id(user_id)?;
+    let current = read_session_at(root)?;
+    if expected.is_some_and(|expected| expected != &current) {
+        return Err(KEY_VAULT_ACCOUNT_CHANGED.into());
+    }
+    if current.user_id() == user_id
+        && !current.is_sync_pending()
+        && crate::unified_keys::migration_complete(&current.storage_root(root), user_id)?
+    {
+        return Ok(());
+    }
     let _lease = acquire_exclusive_session_lease_at(root)?;
     let session = read_session_at(root)?;
     if expected.is_some_and(|expected| *expected != session) {
@@ -2808,17 +3034,16 @@ pub(crate) fn ensure_vault_migrated_for_at(
         return Ok(());
     }
     let data_root = session.storage_root(root);
-    if fs::symlink_metadata(migration_marker_path_at(&data_root, user_id)).is_ok() {
-        return Ok(());
-    }
     let data_env_root = if session.space_id() == "official" {
         env_root.to_path_buf()
     } else {
         data_root.join("envs")
     };
-    migrate_vault_locked_at(&data_root, &data_env_root, user_id, now_ms()).map(|_| ())
+    let _key_lock = crate::runtime_env::acquire_key_lock_at(&data_root, user_id)?;
+    crate::unified_keys::migrate(&data_root, &data_env_root, &root.join("skills"), &session)
 }
 
+#[cfg(test)]
 struct ParsedOverride {
     skill_id: String,
     path: PathBuf,
@@ -2826,6 +3051,7 @@ struct ParsedOverride {
     entries: BTreeMap<String, String>,
 }
 
+#[cfg(test)]
 impl Drop for ParsedOverride {
     fn drop(&mut self) {
         self.contents.zeroize();
@@ -2833,6 +3059,7 @@ impl Drop for ParsedOverride {
     }
 }
 
+#[cfg(test)]
 fn parse_override_file(path: &Path) -> Result<(String, BTreeMap<String, String>), &'static str> {
     let metadata = fs::symlink_metadata(path).map_err(|_| "unreadable")?;
     if metadata.file_type().is_symlink() || !metadata.is_file() {
@@ -2888,6 +3115,7 @@ fn parse_override_file(path: &Path) -> Result<(String, BTreeMap<String, String>)
 /// Unsafe, unreadable or malformed files are skipped and reported. Every file
 /// that will be touched (and an existing vault) is copied to
 /// `env-import-backups/vault-migration-<ts>/` before any change.
+#[cfg(test)]
 pub(crate) fn migrate_vault_locked_at(
     root: &Path,
     env_root: &Path,
@@ -3051,6 +3279,7 @@ pub(crate) fn migrate_vault_locked_at(
 /// Login: the guest vault joins the account vault without overwriting any
 /// key the account already has. Allowed Skills come along with each new key;
 /// the account-level 「以后不再询问」 switch never does.
+#[cfg(test)]
 pub(crate) fn merge_guest_vault_at(
     root: &Path,
     guest_user_id: &str,
@@ -3311,6 +3540,14 @@ mod tests {
     #[test]
     fn ensure_migrates_once_for_the_current_identity_only() {
         let root = fixture();
+        let skill = root.join("skills/alpha");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join(".skillhub.json"),
+            r#"{"version":"1","skillhub":{"id":"alpha"}}"#,
+        )
+        .unwrap();
+        fs::write(skill.join("SKILL.md"), "---\nmetadata:\n  skillhub:\n    env:\n      - key: FAL_KEY\n        required: true\n---\n# fixture\n").unwrap();
         crate::runtime_env::test_sessions::sign_in(&root, USER_A);
         write_override(&root, USER_A, "alpha", b"FAL_KEY=fake-a\n", 0o600);
         write_override(&root, USER_B, "alpha", b"FAL_KEY=fake-b\n", 0o600);
@@ -3318,7 +3555,7 @@ mod tests {
         ensure_vault_migrated_at(&root, &root.join("envs"), USER_B).expect("skip B");
         assert!(!migration_marker_path_at(&root, USER_B).exists());
         ensure_vault_migrated_at(&root, &root.join("envs"), USER_A).expect("migrate A");
-        assert!(migration_marker_path_at(&root, USER_A).exists());
+        assert!(crate::unified_keys::migration_complete(&root, USER_A).unwrap());
         // A per-Skill value written after the migration is an intentional
         // override; a second start must not fold it into the vault.
         write_override(&root, USER_A, "beta", b"FAL_KEY=fake-override\n", 0o600);
@@ -3330,7 +3567,19 @@ mod tests {
             1
         );
         assert!(root.join("envs").join(USER_A).join("beta.env").exists());
-        assert_eq!(vault_values(&root, USER_A)["FAL_KEY"], "fake-a");
+        assert_eq!(
+            read_personal_values_at(
+                &root,
+                &root.join("envs"),
+                USER_A,
+                "alpha",
+                &BTreeSet::from(["FAL_KEY".into()]),
+                &BTreeMap::new()
+            )
+            .unwrap()
+            .values()["FAL_KEY"],
+            "fake-a"
+        );
         assert!(vault_values(&root, USER_B).is_empty());
         fs::remove_dir_all(root).expect("remove fixture");
     }
@@ -3468,6 +3717,7 @@ mod tests {
         let managed = root.join("skills");
         for (id, name) in [("alpha", "Alpha"), ("beta", "Beta")] {
             fs::create_dir_all(managed.join(id)).expect("skill dir");
+            crate::env_declaration::write_fixture(&managed.join(id), &["FAL_KEY"]);
             fs::write(
                 managed.join(id).join(".skillhub.json"),
                 format!(r#"{{"version":"1","skillhub":{{"id":"{id}","displayName":"{name}","envDependencies":[{{"key":"FAL_KEY","description":"fal.ai","required":true}}]}}}}"#),
@@ -3518,6 +3768,7 @@ mod tests {
 
     fn write_profile(managed: &Path, id: &str, key: &str) {
         fs::create_dir_all(managed.join(id)).expect("skill dir");
+        crate::env_declaration::write_fixture(&managed.join(id), &[key]);
         fs::write(
             managed.join(id).join(".skillhub.json"),
             format!(r#"{{"version":"1","skillhub":{{"id":"{id}","displayName":"Skill {id}","isOwn":false,"acquisitionSource":"marketplace","envDependencies":[{{"key":"{key}","description":"fal.ai","required":true}}]}}}}"#),
@@ -3737,6 +3988,7 @@ mod tests {
         let managed = root.join("skills");
         write_profile(&managed, "market", "FAL_API_KEY");
         fs::create_dir_all(managed.join("own")).expect("own dir");
+        crate::env_declaration::write_fixture(&managed.join("own"), &["FAL_KEY"]);
         fs::write(
             managed.join("own").join(".skillhub.json"),
             r#"{"version":"1","skillhub":{"id":"own","displayName":"Zed own","envDependencies":[{"key":"FAL_KEY","required":true}]}}"#,
@@ -4295,6 +4547,7 @@ mod tests {
         let managed = root.join("skills");
         write_profile(&managed, "market", "FAL_API_KEY");
         fs::create_dir_all(managed.join("own")).expect("own dir");
+        crate::env_declaration::write_fixture(&managed.join("own"), &["FAL_KEY"]);
         fs::write(
             managed.join("own").join(".skillhub.json"),
             r#"{"version":"1","skillhub":{"id":"own","displayName":"Zed own","envDependencies":[{"key":"FAL_KEY","required":true}]}}"#,

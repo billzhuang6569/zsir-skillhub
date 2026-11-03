@@ -31,12 +31,16 @@ pub(crate) const ANALYZE_USAGE: &str = concat!(
 pub(crate) const ENV_USAGE: &str = concat!(
     "用法：\n",
     "  skillhub env status [--skill-id <local-skill-id>] [--json]\n",
-    "  skillhub env request --skill-id <local-skill-id> --key <KEY> [--reason <text>] [--json]"
+    "  skillhub env request --skill-id <local-skill-id> --key <KEY> [--reason <text>] [--json]\n",
+    "  skillhub env declare <local-skill-id> (--key <KEY> [--required|--optional] [--description <text>] | --empty [--replace]) [--json]\n",
+    "  skillhub env set <local-skill-id> --key <KEY> [--note <text>] [--json] < <stdin>"
 );
 
 const ANALYZE_COMMAND: &str = "skill analyze";
 const ENV_STATUS_COMMAND: &str = "env status";
 const ENV_REQUEST_COMMAND: &str = "env request";
+const ENV_DECLARE_COMMAND: &str = "env declare";
+const ENV_SET_COMMAND: &str = "env set";
 const MAX_ENV_REQUEST_REASON_CHARS: usize = 200;
 const DEFAULT_ENV_REQUEST_REASON: &str = "Agent 运行时发现需要";
 const PLAN_SCHEMA_VERSION: u8 = 1;
@@ -55,6 +59,16 @@ enum AnalyzeMode {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum OperationArgs {
+    EnvSet {
+        local_skill_id: String,
+        key: String,
+        note: String,
+    },
+    EnvDeclare {
+        local_skill_id: String,
+        entry: Option<crate::skill_document::EnvDeclaration>,
+        replace: bool,
+    },
     Analyze {
         local_skill_id: String,
         mode: AnalyzeMode,
@@ -237,6 +251,8 @@ pub(crate) fn is_operations_command(args: &[String]) -> bool {
         (Some("skill"), Some("analyze"))
             | (Some("env"), Some("status"))
             | (Some("env"), Some("request"))
+            | (Some("env"), Some("declare"))
+            | (Some("env"), Some("set"))
     )
 }
 
@@ -249,6 +265,16 @@ pub(crate) async fn execute_operations_cli(args: &[String]) -> Option<CliCommand
         Err(command) => return Some(usage_failure(command)),
     };
     Some(match parsed {
+        OperationArgs::EnvSet {
+            local_skill_id,
+            key,
+            note,
+        } => execute_env_set(local_skill_id, key, note).await,
+        OperationArgs::EnvDeclare {
+            local_skill_id,
+            entry,
+            replace,
+        } => execute_env_declare(local_skill_id, entry, replace),
         OperationArgs::Analyze {
             local_skill_id,
             mode,
@@ -270,7 +296,448 @@ fn parse_args(args: &[String]) -> Result<OperationArgs, &'static str> {
         (Some("skill"), Some("analyze")) => parse_analyze_args(args),
         (Some("env"), Some("status")) => parse_env_status_args(args),
         (Some("env"), Some("request")) => parse_env_request_args(args),
+        (Some("env"), Some("declare")) => parse_env_declare_args(args),
+        (Some("env"), Some("set")) => parse_env_set_args(args),
         _ => Err(ANALYZE_COMMAND),
+    }
+}
+
+fn parse_env_set_args(args: &[String]) -> Result<OperationArgs, &'static str> {
+    let id = args
+        .get(2)
+        .filter(|id| valid_skill_id(id))
+        .ok_or(ENV_SET_COMMAND)?;
+    let mut key = None;
+    let mut note = None;
+    let mut json = false;
+    let mut index = 3;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--key" if key.is_none() => {
+                key = Some(
+                    args.get(index + 1)
+                        .filter(|key| valid_env_key(key))
+                        .ok_or(ENV_SET_COMMAND)?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--note" if note.is_none() => {
+                note = Some(
+                    args.get(index + 1)
+                        .filter(|note| {
+                            note.chars().count() <= 500 && !note.chars().any(char::is_control)
+                        })
+                        .ok_or(ENV_SET_COMMAND)?
+                        .clone(),
+                );
+                index += 2;
+            }
+            "--json" if !json => {
+                json = true;
+                index += 1;
+            }
+            _ => return Err(ENV_SET_COMMAND),
+        }
+    }
+    Ok(OperationArgs::EnvSet {
+        local_skill_id: id.clone(),
+        key: key.ok_or(ENV_SET_COMMAND)?,
+        note: note.unwrap_or_default(),
+    })
+}
+
+fn read_env_set_value(reader: &mut impl std::io::Read) -> Result<Zeroizing<String>, String> {
+    let mut value = Zeroizing::new(String::new());
+    reader
+        .take(65_537)
+        .read_to_string(&mut value)
+        .map_err(|_| "无法从标准输入读取钥匙值")?;
+    if value.ends_with('\n') {
+        value.pop();
+        if value.ends_with('\r') {
+            value.pop();
+        }
+    }
+    if value.is_empty() || value.len() > 65_536 || !crate::runtime_env::valid_personal_value(&value)
+    {
+        return Err("钥匙值为空、过长或格式无效".into());
+    }
+    Ok(value)
+}
+
+#[cfg(unix)]
+struct InputEcho(libc::termios);
+#[cfg(unix)]
+impl InputEcho {
+    fn hide() -> Result<Self, String> {
+        let mut original = std::mem::MaybeUninit::uninit();
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, original.as_mut_ptr()) } != 0 {
+            return Err("无法关闭标准输入回显".into());
+        }
+        let original = unsafe { original.assume_init() };
+        let mut hidden = original;
+        hidden.c_lflag &= !(libc::ECHO | libc::ICANON | libc::ISIG);
+        hidden.c_cc[libc::VMIN] = 1;
+        hidden.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &hidden) } != 0 {
+            return Err("无法关闭标准输入回显".into());
+        }
+        Ok(Self(original))
+    }
+}
+#[cfg(unix)]
+impl Drop for InputEcho {
+    fn drop(&mut self) {
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.0);
+        }
+    }
+}
+#[cfg(windows)]
+struct InputEcho(windows_sys::Win32::Foundation::HANDLE, u32);
+#[cfg(windows)]
+impl InputEcho {
+    fn hide() -> Result<Self, String> {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+            ENABLE_PROCESSED_INPUT, STD_INPUT_HANDLE,
+        };
+        let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let mut mode = 0;
+        if unsafe { GetConsoleMode(handle, &mut mode) } == 0
+            || unsafe {
+                SetConsoleMode(
+                    handle,
+                    mode & !(ENABLE_ECHO_INPUT | ENABLE_LINE_INPUT | ENABLE_PROCESSED_INPUT),
+                )
+            } == 0
+        {
+            return Err("无法关闭标准输入回显".into());
+        }
+        Ok(Self(handle, mode))
+    }
+}
+#[cfg(windows)]
+impl Drop for InputEcho {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::System::Console::FlushConsoleInputBuffer(self.0);
+            windows_sys::Win32::System::Console::SetConsoleMode(self.0, self.1);
+        }
+    }
+}
+fn read_tty_value(reader: &mut impl std::io::Read) -> Result<Zeroizing<String>, String> {
+    let mut bytes = Zeroizing::new(Vec::<u8>::with_capacity(65_537));
+    loop {
+        let mut byte = [0];
+        if reader.read(&mut byte).map_err(|_| "无法读取钥匙值")? == 0 {
+            break;
+        }
+        match byte[0] {
+            3 | 26 => return Err("INPUT_CANCELLED: 已取消输入".into()),
+            b'\r' | b'\n' => break,
+            8 | 127 => {
+                while let Some(byte) = bytes.last_mut() {
+                    let leading = *byte & 0xc0 != 0x80;
+                    byte.zeroize();
+                    bytes.pop();
+                    if leading {
+                        break;
+                    }
+                }
+            }
+            0..=31 => return Err("钥匙值不能包含控制字符".into()),
+            byte => {
+                bytes.push(byte);
+                if bytes.len() > 65_536 {
+                    return Err("钥匙值过长".into());
+                }
+            }
+        }
+    }
+    let value = read_env_set_value(&mut bytes.as_slice())?;
+    if value.chars().any(char::is_control) {
+        return Err("钥匙值不能包含控制字符".into());
+    }
+    Ok(value)
+}
+fn stdin_env_set_value() -> Result<Zeroizing<String>, String> {
+    use std::io::IsTerminal as _;
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        let _echo = InputEcho::hide()?;
+        eprintln!("请输入钥匙值，输入不显示；按回车保存，Ctrl-C 取消：");
+        let value = read_tty_value(&mut stdin.lock());
+        eprintln!();
+        value
+    } else {
+        read_env_set_value(&mut stdin.lock())
+    }
+}
+fn env_set_error_code(error: &str) -> Option<&'static str> {
+    let error = error.trim();
+    let error = if error.len() > 4
+        && error.as_bytes()[..3].iter().all(u8::is_ascii_digit)
+        && error.as_bytes()[3] == b' '
+    {
+        &error[4..]
+    } else {
+        error
+    };
+    let code = error.split([':', ' ']).next()?;
+    [
+        "KEY_NEEDS_ONLINE",
+        "KEY_NETWORK_ERROR",
+        "KEY_SERVICE_UNAVAILABLE",
+        "KEY_ACCESS_DENIED",
+        "KEY_DELETED",
+        "KEY_REVOKED",
+        "KEY_SELECTION_INVALID",
+        "KEY_OPERATION_CONFLICT",
+        "KEY_REVISION_CONFLICT",
+        "KEY_CACHE_CHANGED",
+        "KEY_AUTHORIZATION_INVALID",
+        "KEY_SNAPSHOT_REJECTED",
+        "KEY_REVISION_ROLLBACK",
+        "KEY_MIGRATION_REQUIRED",
+        "KEY_INSTANCE_CHANGED",
+        "KEY_SKILL_IDENTITY_INVALID",
+        "KEY_SKILL_SYNC_REQUIRED",
+        "VAULT_KEY_MISSING",
+        "VAULT_KEY_INSECURE",
+        "VAULT_KEY_IO",
+        "VAULT_UNREADABLE",
+        "INPUT_CANCELLED",
+        "UNAUTHORIZED",
+        "ENV_UNDECLARED",
+        "ENV_CONTENT_CHANGED",
+        "ENV_DECLARATION_INVALID",
+        "SERVER_UPGRADE_REQUIRED",
+        "SOURCE_BASELINE_UNVERIFIED",
+        "SOURCE_AMBIGUOUS",
+    ]
+    .into_iter()
+    .find(|known| *known == code)
+}
+async fn execute_env_set(id: String, key: String, note: String) -> CliCommandOutput {
+    let result = async {
+        let session = crate::runtime_env::runtime_session_snapshot()?;
+        let space = crate::server_request::SpaceHandle {
+            space_id: session.space_id().into(),
+            generation: session.generation(),
+        };
+        let value = stdin_env_set_value()?;
+        {
+            let _lease =
+                crate::runtime_env::acquire_current_session_lease_at(&skillhub_dir(), &session)?
+                    .ok_or(crate::spaces::STALE)?;
+            let snapshot = crate::env_declaration::read(&skills_dir().join(&id))?;
+            snapshot.require_valid()?;
+            if !snapshot.entries.iter().any(|entry| entry.key == key) {
+                let mut entries = snapshot.entries;
+                entries.push(crate::skill_document::EnvDeclaration {
+                    key: key.clone(),
+                    required: true,
+                    description: (!note.is_empty()).then(|| note.clone()),
+                    obtain: None,
+                });
+                crate::commands::declare_skill_env_blocking(
+                    id.clone(),
+                    entries,
+                    false,
+                    snapshot.content_sha256,
+                )?;
+            }
+        }
+        crate::unified_keys::set_personal_for_skill(
+            space,
+            session.user_id().into(),
+            id.clone(),
+            key.clone(),
+            note,
+            value,
+        )
+        .await
+    }
+    .await;
+    match result {
+        Ok(key_id) => CliCommandOutput::success(
+            ENV_SET_COMMAND,
+            local_account(),
+            json!({"localSkillId":id,"key":key,"keyId":key_id,"valuesExposed":false,"appLocation":{"skillId":id,"tab":"keys","envName":key}}),
+            vec![],
+            vec![],
+        ),
+        Err(error) => {
+            let native_code = env_set_error_code(&error);
+            let error = crate::env_declaration::DeclarationError::new(&id, error);
+            CliCommandOutput::failure(
+                ENV_SET_COMMAND,
+                local_account(),
+                if let Some(code) = native_code {
+                    CliErrorCode::KeyFailure(code)
+                } else if error.code == "NEEDS_AUTHOR_OR_PERSONAL_COPY" {
+                    CliErrorCode::NeedsAuthorOrPersonalCopy
+                } else {
+                    CliErrorCode::ValidationFailed
+                },
+                "保存未完成，请在 APP 的此 Skill 钥匙页检查声明、账号与钥匙状态",
+                EXIT_CONFLICT,
+                vec![format!(
+                    "{}（Skill {} → 钥匙页签 → {}）",
+                    native_code.unwrap_or(error.code),
+                    id,
+                    key
+                )],
+            )
+        }
+    }
+}
+
+fn parse_env_declare_args(args: &[String]) -> Result<OperationArgs, &'static str> {
+    let id = args
+        .get(2)
+        .filter(|id| valid_skill_id(id))
+        .ok_or(ENV_DECLARE_COMMAND)?;
+    let mut key = None;
+    let mut required = None;
+    let mut description = None;
+    let mut empty = false;
+    let mut replace = false;
+    let mut json_requested = false;
+    let mut index = 3;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--key" if key.is_none() => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|value| valid_env_key(value))
+                    .ok_or(ENV_DECLARE_COMMAND)?;
+                key = Some(value.clone());
+                index += 2;
+            }
+            "--description" if description.is_none() => {
+                let value = args
+                    .get(index + 1)
+                    .filter(|value| valid_env_request_reason(value))
+                    .ok_or(ENV_DECLARE_COMMAND)?;
+                description = Some(value.clone());
+                index += 2;
+            }
+            "--required" | "--optional" if required.is_none() => {
+                required = Some(args[index] == "--required");
+                index += 1;
+            }
+            "--empty" if !empty => {
+                empty = true;
+                index += 1;
+            }
+            "--replace" if !replace => {
+                replace = true;
+                index += 1;
+            }
+            "--json" if !json_requested => {
+                json_requested = true;
+                index += 1;
+            }
+            _ => return Err(ENV_DECLARE_COMMAND),
+        }
+    }
+    let entry = if empty {
+        if key.is_some() || required.is_some() || description.is_some() {
+            return Err(ENV_DECLARE_COMMAND);
+        }
+        None
+    } else {
+        if replace {
+            return Err(ENV_DECLARE_COMMAND);
+        }
+        Some(crate::skill_document::EnvDeclaration {
+            key: key.ok_or(ENV_DECLARE_COMMAND)?,
+            required: required.unwrap_or(true),
+            description,
+            obtain: None,
+        })
+    };
+    Ok(OperationArgs::EnvDeclare {
+        local_skill_id: id.clone(),
+        entry,
+        replace,
+    })
+}
+
+fn execute_env_declare(
+    id: String,
+    entry: Option<crate::skill_document::EnvDeclaration>,
+    replace: bool,
+) -> CliCommandOutput {
+    let result = (|| {
+        let snapshot = crate::env_declaration::read(&skills_dir().join(&id))?;
+        if entry.is_none()
+            && snapshot.state == crate::env_declaration::DeclarationState::Declared
+            && !replace
+        {
+            return Err("DECLARATION_REPLACE_REQUIRED: 此 Skill 已有需求；确认全部移除时请使用 --empty --replace".into());
+        }
+        let mut entries = if entry.is_some() {
+            snapshot.require_valid()?;
+            snapshot.entries
+        } else {
+            Vec::new()
+        };
+        if let Some(mut entry) = entry {
+            if let Some(previous) = entries.iter().find(|previous| previous.key == entry.key) {
+                entry.obtain = previous.obtain.clone();
+                if entry.description.is_none() {
+                    entry.description = previous.description.clone();
+                }
+            }
+            entries.retain(|existing| existing.key != entry.key);
+            entries.push(entry);
+        }
+        crate::commands::declare_skill_env_blocking(
+            id.clone(),
+            entries,
+            false,
+            snapshot.content_sha256,
+        )
+    })();
+    match result {
+        Ok(skill) => CliCommandOutput::success(
+            ENV_DECLARE_COMMAND,
+            local_account(),
+            json!({
+                "localSkillId": skill.id,
+                "declaration": crate::env_declaration::read(&skills_dir().join(&skill.id)).ok(),
+                "appLocation": { "skillId": skill.id, "tab": "keys" },
+                "personalCopyCreated": false,
+                "valuesExposed": false,
+            }),
+            vec![],
+            vec!["请在 SkillHub APP 的此 Skill 钥匙页签填写、选择或允许使用钥匙".into()],
+        ),
+        Err(error) => {
+            let error = crate::env_declaration::DeclarationError::new(&id, error);
+            CliCommandOutput::failure(
+                ENV_DECLARE_COMMAND,
+                local_account(),
+                if error.code == "NEEDS_AUTHOR_OR_PERSONAL_COPY" {
+                    CliErrorCode::NeedsAuthorOrPersonalCopy
+                } else if error.code == "ENV_CONTENT_CHANGED" {
+                    CliErrorCode::EnvContentChanged
+                } else {
+                    CliErrorCode::ValidationFailed
+                },
+                error.message,
+                EXIT_CONFLICT,
+                error
+                    .next_actions
+                    .into_iter()
+                    .map(|action| format!("{action}（Skill {id} → 钥匙页签）"))
+                    .collect(),
+            )
+        }
     }
 }
 
@@ -459,7 +926,7 @@ fn local_account() -> CliAccount {
 }
 
 fn usage_failure(command: &'static str) -> CliCommandOutput {
-    let usage = if command == ENV_STATUS_COMMAND || command == ENV_REQUEST_COMMAND {
+    let usage = if command.starts_with("env ") {
         ENV_USAGE
     } else {
         ANALYZE_USAGE
@@ -1335,6 +1802,9 @@ fn read_personal_env_keys_at(
     local_skill_id: &str,
     allowed: &BTreeSet<String>,
 ) -> Result<BTreeSet<String>, ()> {
+    if allowed.is_empty() {
+        return Ok(BTreeSet::new());
+    }
     let path =
         crate::runtime_env::account_env_path_under(envs_root, account_user_id, local_skill_id)
             .map_err(|_| ())?;
@@ -1435,12 +1905,7 @@ fn profile_targets_at(
                 continue;
             }
         };
-        if !profile.env_dependencies.is_empty() {
-            result.targets.push((local_skill_id, profile));
-        }
-        if result.targets.len() > MAX_ENV_SKILLS {
-            return Err(ProfileReadError::TooMany);
-        }
+        result.targets.push((local_skill_id, profile));
     }
     result.targets.sort_by(|left, right| left.0.cmp(&right.0));
     result.skipped.sort_by(|left, right| {
@@ -1498,7 +1963,13 @@ fn env_http_failure(
     if let Err(error) = guard.verify_current() {
         return auth_guard_failure(ENV_STATUS_COMMAND, error);
     }
-    let (code, message, exit_code) = if status == StatusCode::FORBIDDEN {
+    let (code, message, exit_code) = if status == StatusCode::UPGRADE_REQUIRED {
+        (
+            CliErrorCode::ServerUpgradeRequired,
+            "服务器需升级；管理员请到实例管理的 Server 更新区，成员请联系管理员",
+            EXIT_CONFLICT,
+        )
+    } else if status == StatusCode::FORBIDDEN {
         (
             CliErrorCode::PermissionDenied,
             "当前账号无权读取该 Skill 的环境变量来源状态",
@@ -1523,7 +1994,14 @@ fn env_http_failure(
         code,
         message,
         exit_code,
-        vec!["请在 SkillHub APP 的钥匙页核对状态".into()],
+        vec![if status == StatusCode::UPGRADE_REQUIRED {
+            format!(
+                "当前实例 {} → 实例管理 → Server 更新区；普通成员联系管理员",
+                guard.session().space_id()
+            )
+        } else {
+            "请在 SkillHub APP 的钥匙页核对状态".into()
+        }],
     )
 }
 
@@ -1532,6 +2010,8 @@ async fn fetch_runtime_options(
     guard: &CliAuthGuard,
     account: CliAccount,
     server_skill_id: &str,
+    source_version_id: Option<&str>,
+    team_id: Option<&str>,
 ) -> Result<RuntimeEnvOptions, CliCommandOutput> {
     let mut url = api_url(guard, "runtime/env/options").map_err(|_| {
         CliCommandOutput::failure(
@@ -1545,6 +2025,12 @@ async fn fetch_runtime_options(
     })?;
     url.query_pairs_mut()
         .append_pair("skillId", server_skill_id);
+    if let Some(id) = source_version_id {
+        url.query_pairs_mut().append_pair("sourceVersionId", id);
+    }
+    if let Some(id) = team_id {
+        url.query_pairs_mut().append_pair("teamId", id);
+    }
     let token = guard
         .token_for_request()
         .map_err(|error| auth_guard_failure(ENV_STATUS_COMMAND, error))?;
@@ -1706,6 +2192,19 @@ fn env_rows(
                 "source": source,
                 "selection": selection,
                 "authorization": authorization,
+                "state": match authorization {
+                    "needs_consent" => "needs_consent",
+                    "needs_choice" => "needs_choice",
+                    _ if missing => "missing",
+                    _ => "configured",
+                },
+                "reasonCode": match authorization {
+                    "needs_consent" => "NEEDS_CONSENT",
+                    "needs_choice" => "NEEDS_CHOICE",
+                    "unavailable" => "SELECTION_UNAVAILABLE",
+                    _ if missing => "MISSING_KEY",
+                    _ => "CONFIGURED",
+                },
             });
             if let Some(team_value) = team_value {
                 row.as_object_mut()
@@ -1766,10 +2265,30 @@ impl EnvStatusRoots {
 /// fixture so the full command response can be asserted without a Server.
 trait EnvStatusSession {
     fn user_id(&self) -> &str;
+    fn can_query_server(&self) -> bool {
+        true
+    }
+    async fn unified_status(
+        &self,
+        roots: &EnvStatusRoots,
+        skill: &str,
+        profile: &SkillHubProfile,
+        declaration: &crate::env_declaration::EnvDeclarationSnapshot,
+    ) -> Result<Vec<crate::unified_keys::key_resolver::Resolution>, String> {
+        crate::unified_keys::key_resolver::local_status_at(
+            &roots.skillhub_root,
+            self.user_id(),
+            skill,
+            profile,
+            declaration,
+        )
+    }
     async fn runtime_options(
         &self,
         account: CliAccount,
         server_skill_id: &str,
+        source_version_id: Option<&str>,
+        team_id: Option<&str>,
     ) -> Result<RuntimeEnvOptions, CliCommandOutput>;
     fn verify_current(&self) -> Result<(), CliCommandOutput>;
 }
@@ -1779,17 +2298,93 @@ struct LiveEnvStatusSession<'a> {
     client: Client,
 }
 
+struct LocalEnvStatusSession(crate::runtime_env::RuntimeSession);
+
+impl EnvStatusSession for LocalEnvStatusSession {
+    fn user_id(&self) -> &str {
+        self.0.user_id()
+    }
+    fn can_query_server(&self) -> bool {
+        false
+    }
+    async fn unified_status(
+        &self,
+        roots: &EnvStatusRoots,
+        skill: &str,
+        _profile: &SkillHubProfile,
+        _declaration: &crate::env_declaration::EnvDeclarationSnapshot,
+    ) -> Result<Vec<crate::unified_keys::key_resolver::Resolution>, String> {
+        crate::unified_keys::key_resolver::status_at(
+            &skillhub_dir(),
+            &roots.managed_root,
+            &self.0,
+            skill,
+        )
+        .await
+    }
+    async fn runtime_options(
+        &self,
+        _account: CliAccount,
+        _server_skill_id: &str,
+        _source_version_id: Option<&str>,
+        _team_id: Option<&str>,
+    ) -> Result<RuntimeEnvOptions, CliCommandOutput> {
+        unreachable!("local status never queries a server")
+    }
+    fn verify_current(&self) -> Result<(), CliCommandOutput> {
+        crate::runtime_env::acquire_current_session_lease(&self.0)
+            .ok()
+            .flatten()
+            .map(|_| ())
+            .ok_or_else(|| {
+                CliCommandOutput::failure(
+                    ENV_STATUS_COMMAND,
+                    local_account(),
+                    CliErrorCode::AccountChanged,
+                    "当前身份已变化，请重试",
+                    EXIT_CONFLICT,
+                    vec![],
+                )
+            })
+    }
+}
+
 impl EnvStatusSession for LiveEnvStatusSession<'_> {
     fn user_id(&self) -> &str {
         self.guard.user_id()
+    }
+    async fn unified_status(
+        &self,
+        roots: &EnvStatusRoots,
+        skill: &str,
+        _profile: &SkillHubProfile,
+        _declaration: &crate::env_declaration::EnvDeclarationSnapshot,
+    ) -> Result<Vec<crate::unified_keys::key_resolver::Resolution>, String> {
+        crate::unified_keys::key_resolver::status_at(
+            &skillhub_dir(),
+            &roots.managed_root,
+            self.guard.session(),
+            skill,
+        )
+        .await
     }
 
     async fn runtime_options(
         &self,
         account: CliAccount,
         server_skill_id: &str,
+        source_version_id: Option<&str>,
+        team_id: Option<&str>,
     ) -> Result<RuntimeEnvOptions, CliCommandOutput> {
-        fetch_runtime_options(&self.client, self.guard, account, server_skill_id).await
+        fetch_runtime_options(
+            &self.client,
+            self.guard,
+            account,
+            server_skill_id,
+            source_version_id,
+            team_id,
+        )
+        .await
     }
 
     fn verify_current(&self) -> Result<(), CliCommandOutput> {
@@ -1800,6 +2395,31 @@ impl EnvStatusSession for LiveEnvStatusSession<'_> {
 }
 
 async fn execute_env_status(local_skill_id: Option<String>) -> CliCommandOutput {
+    if let Ok(session) = crate::runtime_env::runtime_session_snapshot() {
+        let data_root = session.storage_root(&skillhub_dir());
+        let native_cache = !matches!(
+            crate::unified_keys::exists(&data_root, session.user_id()),
+            Ok(false)
+        );
+        if matches!(session.deployment(), crate::spaces::Deployment::Local)
+            || session.auth_token().is_none()
+            || native_cache
+        {
+            let data_root = session.storage_root(&skillhub_dir());
+            let roots = EnvStatusRoots {
+                managed_root: skills_dir(),
+                envs_root: data_root.join("envs"),
+                skillhub_root: data_root,
+            };
+            return env_status_report(
+                &LocalEnvStatusSession(session),
+                local_account(),
+                local_skill_id.as_deref(),
+                &roots,
+            )
+            .await;
+        }
+    }
     let (guard, account) = match verified_guard(ENV_STATUS_COMMAND).await {
         Ok(value) => value,
         Err(output) => return output,
@@ -1839,33 +2459,35 @@ async fn env_status_report<S: EnvStatusSession>(
     local_skill_id: Option<&str>,
     roots: &EnvStatusRoots,
 ) -> CliCommandOutput {
-    let ProfileTargets { targets, skipped } =
-        match profile_targets_at(&roots.managed_root, local_skill_id) {
-            Ok(targets) => targets,
-            Err(ProfileReadError::Missing) => {
-                return CliCommandOutput::failure(
-                    ENV_STATUS_COMMAND,
-                    account,
-                    CliErrorCode::NotFound,
-                    ProfileReadError::Missing.message(),
-                    EXIT_USAGE,
-                    vec!["请用 skillhub skill list --json 确认本地 Skill 的 id".into()],
-                )
-            }
-            Err(error) => {
-                return CliCommandOutput::failure(
-                    ENV_STATUS_COMMAND,
-                    account,
-                    CliErrorCode::ValidationFailed,
-                    error.message(),
-                    EXIT_INTERNAL,
-                    vec![
+    let ProfileTargets {
+        targets,
+        mut skipped,
+    } = match profile_targets_at(&roots.managed_root, local_skill_id) {
+        Ok(targets) => targets,
+        Err(ProfileReadError::Missing) => {
+            return CliCommandOutput::failure(
+                ENV_STATUS_COMMAND,
+                account,
+                CliErrorCode::NotFound,
+                ProfileReadError::Missing.message(),
+                EXIT_USAGE,
+                vec!["请用 skillhub skill list --json 确认本地 Skill 的 id".into()],
+            )
+        }
+        Err(error) => {
+            return CliCommandOutput::failure(
+                ENV_STATUS_COMMAND,
+                account,
+                CliErrorCode::ValidationFailed,
+                error.message(),
+                EXIT_INTERNAL,
+                vec![
                     "这是状态查询失败，不代表环境变量缺失；请在 SkillHub APP 中检查该本地 Skill"
                         .into(),
                 ],
-                )
-            }
-        };
+            )
+        }
+    };
     let policy = match read_policy_at(&roots.skillhub_root, session.user_id()) {
         Ok(policy) => policy,
         Err(()) => {
@@ -1881,7 +2503,7 @@ async fn env_status_report<S: EnvStatusSession>(
     };
     let mut output = Vec::new();
     let mut server_target_count = 0_usize;
-    for (skill_id, profile) in targets {
+    for (skill_id, mut profile) in targets {
         if !crate::sidecar_identity_matches_directory(profile.id.as_deref(), &skill_id) {
             return CliCommandOutput::failure(
                 ENV_STATUS_COMMAND,
@@ -1892,6 +2514,54 @@ async fn env_status_report<S: EnvStatusSession>(
                 vec!["请在 SkillHub APP 中修复该 Skill".into()],
             );
         }
+        let declaration = match crate::env_declaration::read(&roots.managed_root.join(&skill_id)) {
+            Ok(declaration) => declaration,
+            Err(_) => {
+                if local_skill_id.is_none() {
+                    skipped.push(SkippedProfile {
+                        local_skill_id: Some(skill_id),
+                        reason: "declaration_unreadable",
+                    });
+                    continue;
+                }
+                return CliCommandOutput::failure(
+                    ENV_STATUS_COMMAND,
+                    account,
+                    CliErrorCode::ValidationFailed,
+                    "ENV_DECLARATION_UNREADABLE: 无法安全读取实际 SKILL.md",
+                    EXIT_INTERNAL,
+                    vec![format!("Skill {skill_id} → 钥匙页签")],
+                );
+            }
+        };
+        let source_error =
+            crate::env_declaration::require_source(&roots.managed_root.join(&skill_id), &profile)
+                .err();
+        if local_skill_id.is_none()
+            && declaration.entries.is_empty()
+            && declaration.state != crate::env_declaration::DeclarationState::Invalid
+            && declaration
+                .display_dependencies(&profile.env_dependencies)
+                .is_empty()
+        {
+            continue;
+        }
+        if output.len() >= MAX_ENV_SKILLS {
+            return CliCommandOutput::failure(
+                ENV_STATUS_COMMAND,
+                account,
+                CliErrorCode::ValidationFailed,
+                ProfileReadError::TooMany.message(),
+                EXIT_INTERNAL,
+                vec![],
+            );
+        }
+        let suggestions = declaration.display_dependencies(&profile.env_dependencies).into_iter().filter(|entry| entry.pending == Some(true)).map(|entry| json!({ "key": entry.key, "state": "undeclared", "reasonCode": "ENV_UNDECLARED", "pending": true })).collect::<Vec<_>>();
+        profile.env_dependencies = if source_error.is_none() {
+            declaration.dependencies()
+        } else {
+            vec![]
+        };
         if profile.env_dependencies.len() > 100
             || !profile.env_dependencies.iter().all(|dependency| {
                 valid_env_key(&dependency.key)
@@ -1921,6 +2591,61 @@ async fn env_status_report<S: EnvStatusSession>(
                 EXIT_INTERNAL,
                 vec!["请在 SkillHub APP 中修复该 Skill Profile".into()],
             );
+        }
+        match crate::unified_keys::exists(&roots.skillhub_root, session.user_id()) {
+            Ok(true) => {
+                let resolutions = match session
+                    .unified_status(roots, &skill_id, &profile, &declaration)
+                    .await
+                {
+                    Ok(rows) => rows,
+                    Err(_) => {
+                        return CliCommandOutput::failure(
+                            ENV_STATUS_COMMAND,
+                            account,
+                            CliErrorCode::ValidationFailed,
+                            "KEY_STATUS_UNAVAILABLE: 无法安全读取当前钥匙状态",
+                            EXIT_INTERNAL,
+                            vec![format!("Skill {skill_id} → 钥匙页签")],
+                        )
+                    }
+                };
+                let ready = resolutions
+                    .iter()
+                    .all(|r| !r.required || r.configured_id().is_some())
+                    && source_error.is_none()
+                    && matches!(
+                        declaration.state,
+                        crate::env_declaration::DeclarationState::Declared
+                            | crate::env_declaration::DeclarationState::DeclaredEmpty
+                    );
+                let rows = resolutions
+                    .iter()
+                    .map(|r| {
+                        let mut value = serde_json::to_value(r).unwrap_or_default();
+                        value["key"] = json!(r.env_name);
+                        value["missing"] = json!(r.configured_id().is_none());
+                        value
+                    })
+                    .collect::<Vec<_>>();
+                output.push(json!({"localSkillId":skill_id,"declaration":declaration,"suggestions":suggestions,
+                    "appLocation":{"skillId":skill_id,"tab":"keys"},"ready":ready,"dependencies":rows,
+                    "requiredMissing":resolutions.iter().filter(|r|r.required && r.configured_id().is_none()).count(),
+                    "needsConsent":resolutions.iter().filter(|r|matches!(r.state,crate::unified_keys::key_resolver::State::NeedsConsent{..})).map(|r|&r.env_name).collect::<Vec<_>>(),
+                    "lastRun":crate::last_run::read_last_run_at(&roots.skillhub_root,session.user_id(),&skill_id)}));
+                continue;
+            }
+            Ok(false) => {}
+            Err(_) => {
+                return CliCommandOutput::failure(
+                    ENV_STATUS_COMMAND,
+                    account,
+                    CliErrorCode::ValidationFailed,
+                    "VAULT_UNREADABLE: 本机钥匙索引不可读",
+                    EXIT_INTERNAL,
+                    vec![format!("Skill {skill_id} → 钥匙页签")],
+                )
+            }
         }
         let overrides = match read_personal_env_keys_at(
             &roots.envs_root,
@@ -2042,10 +2767,18 @@ async fn env_status_report<S: EnvStatusSession>(
             },
             None => None,
         };
-        let options = if let Some(server_skill_id) = server_skill_id.as_deref() {
+        let options = if let Some(server_skill_id) = server_skill_id
+            .as_deref()
+            .filter(|_| !allowed.is_empty() && session.can_query_server())
+        {
             server_target_count += 1;
             match session
-                .runtime_options(account.clone(), server_skill_id)
+                .runtime_options(
+                    account.clone(),
+                    server_skill_id,
+                    crate::env_declaration::runtime_source_version(&profile),
+                    profile.team_shared_from.as_deref(),
+                )
                 .await
             {
                 Ok(options) => Some(options),
@@ -2083,10 +2816,15 @@ async fn env_status_report<S: EnvStatusSession>(
         });
         output.push(json!({
             "localSkillId": skill_id,
+            "declaration": declaration,
+            "reasonCode": source_error.as_ref().map(|error| if error.starts_with("SOURCE_BASELINE_UNVERIFIED") { "SOURCE_BASELINE_UNVERIFIED" } else { "SOURCE_AMBIGUOUS" }).or(declaration.reason_code),
+            "nextActions": source_error.as_ref().map(|error| if error.starts_with("SOURCE_BASELINE_UNVERIFIED") { "联网后打开该 Skill 详情页一次" } else { "在 SkillHub APP 确定此 Skill 的来源" }),
+            "suggestions": suggestions,
+            "appLocation": { "skillId": skill_id, "tab": "keys" },
             "serverSkillId": server_skill_id,
             "skillAccess": if options.is_some() { "authorized" } else { "local_only" },
             "serverProfileInSync": server_profile_in_sync,
-            "ready": required_missing == 0 && consent_keys.is_empty(),
+            "ready": required_missing == 0 && consent_keys.is_empty() && source_error.is_none() && matches!(declaration.state, crate::env_declaration::DeclarationState::Declared | crate::env_declaration::DeclarationState::DeclaredEmpty),
             "requiredMissing": required_missing,
             "needsConsent": consent_keys,
             "dependencies": rows,
@@ -2111,7 +2849,7 @@ async fn env_status_report<S: EnvStatusSession>(
             "complete": skipped.is_empty(),
             "skipped": skipped,
             "valuesExposed": false,
-            "accountValidated": true,
+            "accountValidated": session.can_query_server(),
             "serverValidated": server_target_count > 0,
         }),
         warnings,
@@ -2212,7 +2950,9 @@ fn env_request_report(
             "alreadyDeclared": already_declared,
             "required": declared.as_ref().map(|dependency| dependency.required),
             "origin": declared.as_ref().and_then(|dependency| dependency.origin.clone()),
-            "pending": declared.as_ref().and_then(|dependency| dependency.pending).unwrap_or(false),
+            "pending": !already_declared,
+            "reasonCode": if already_declared { "ALREADY_DECLARED" } else { "ENV_UNDECLARED" },
+            "appLocation": { "skillId": local_skill_id, "tab": "keys" },
             "projectionRefreshed": true,
             "valuesExposed": false,
         }),
@@ -2257,6 +2997,7 @@ mod tests {
         RuntimeEnvOptions, RuntimeTeamSource, SkippedProfile, StoredEnvSource, StoredSourcePolicy,
         ANALYZE_COMMAND,
     };
+    use super::{env_set_error_code, read_env_set_value, read_tty_value};
     use crate::cli::{CliAccount, EXIT_NETWORK};
     use crate::key_vault::PersonalSource;
     use crate::{EnvDepRaw, SkillHubProfile};
@@ -2359,6 +3100,130 @@ mod tests {
         assert!(!is_operations_command(&strings(&[
             "skill", "install", "writer", "--json"
         ])));
+    }
+
+    #[test]
+    fn tty_cancel_and_short_error_codes_are_value_free() {
+        assert!(read_tty_value(&mut b"fake-value\x03".as_slice())
+            .unwrap_err()
+            .starts_with("INPUT_CANCELLED"));
+        assert_eq!(
+            &**read_tty_value(&mut b"fake-x\x7fy\n".as_slice()).unwrap(),
+            "fake-y"
+        );
+        for code in [
+            "KEY_NEEDS_ONLINE",
+            "VAULT_KEY_MISSING",
+            "VAULT_KEY_INSECURE",
+            "INPUT_CANCELLED",
+        ] {
+            assert_eq!(
+                env_set_error_code(&format!("{code}: private details")),
+                Some(code)
+            );
+        }
+        assert_eq!(
+            env_set_error_code("409 KEY_OPERATION_CONFLICT"),
+            Some("KEY_OPERATION_CONFLICT")
+        );
+        assert_eq!(env_set_error_code("unknown value must not echo"), None);
+    }
+    #[test]
+    fn tty_rejects_control_input_and_handles_bounded_utf8() {
+        for byte in 0..=31 {
+            if [b'\r', b'\n', 8].contains(&byte) {
+                continue;
+            }
+            assert!(
+                read_tty_value(&mut [b'x', byte, b'\n'].as_slice()).is_err(),
+                "control byte {byte}"
+            );
+        }
+        assert_eq!(
+            &**read_tty_value(&mut "值\u{7f}好\r".as_bytes()).unwrap(),
+            "好"
+        );
+        assert_eq!(
+            &**read_tty_value(&mut b"fake-value\n".as_slice()).unwrap(),
+            "fake-value"
+        );
+        assert!(read_tty_value(&mut vec![b'x'; 65_537].as_slice()).is_err());
+        assert!(read_tty_value(&mut "fake\u{85}\n".as_bytes()).is_err());
+    }
+    #[test]
+    fn env_set_accepts_only_stdin_values_and_never_parses_a_value_argument() {
+        assert!(matches!(
+            parse_args(&strings(&[
+                "env", "set", "writer", "--key", "API_KEY", "--note", "work", "--json"
+            ])),
+            Ok(OperationArgs::EnvSet { .. })
+        ));
+        for flags in [
+            vec!["--value", "fake-value"],
+            vec!["--key", "API_KEY", "--value", "fake-value"],
+            vec!["--key", "API_KEY", "--key", "OTHER_KEY"],
+            vec!["--key", "invalid"],
+        ] {
+            let mut args = strings(&["env", "set", "writer"]);
+            args.extend(strings(&flags));
+            assert!(parse_args(&args).is_err());
+        }
+        assert_eq!(
+            &**read_env_set_value(&mut "fake-value\r\n".as_bytes()).unwrap(),
+            "fake-value"
+        );
+        assert_eq!(
+            &**read_env_set_value(&mut " fake-value ".as_bytes()).unwrap(),
+            " fake-value "
+        );
+        for value in ["", "\n", "\r\n", "fake\nvalue"] {
+            assert!(read_env_set_value(&mut value.as_bytes()).is_err());
+        }
+    }
+    #[test]
+    fn declaration_parser_defaults_legacy_flag_and_requires_copy_confirmation() {
+        assert!(matches!(
+            parse_args(&strings(&["env", "declare", "writer", "--empty"])),
+            Ok(OperationArgs::EnvDeclare {
+                entry: None,
+                replace: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(&strings(&[
+                "env",
+                "declare",
+                "writer",
+                "--key",
+                "FAL_KEY",
+                "--optional",
+                "--description",
+                "Generate images"
+            ])),
+            Ok(OperationArgs::EnvDeclare {
+                entry: Some(_),
+                replace: false,
+                ..
+            })
+        ));
+        for flags in [
+            vec!["--empty", "--key", "FAL_KEY"],
+            vec!["--key", "FAL_KEY", "--required", "--optional"],
+            vec![
+                "--key",
+                "FAL_KEY",
+                "--required",
+                "--description",
+                "token=secret-value-do-not-print",
+            ],
+            vec!["--value", "secret-value-do-not-print"],
+            vec!["--empty", "--confirm-personal-copy"],
+        ] {
+            let mut args = strings(&["env", "declare", "writer"]);
+            args.extend(strings(&flags));
+            assert!(parse_args(&args).is_err());
+        }
     }
 
     #[test]
@@ -2866,13 +3731,13 @@ mod tests {
             )
         };
 
-        for attempt in 0..3 {
+        for _attempt in 0..3 {
             let (json, exit) = request("FAL_KEY", None);
             assert_eq!(exit, 0, "{json}");
             assert_eq!(json["ok"], true);
             assert_eq!(json["command"], "env request");
             assert_eq!(json["account"]["state"], "guest");
-            assert_eq!(json["data"]["alreadyDeclared"], attempt > 0);
+            assert_eq!(json["data"]["alreadyDeclared"], false);
             assert_eq!(json["data"]["origin"], "runtime_request");
             assert_eq!(json["data"]["pending"], true);
             assert_eq!(json["data"]["valuesExposed"], false);
@@ -2909,7 +3774,7 @@ mod tests {
             .expect("read projection marker"),
         )
         .expect("parse projection marker");
-        assert!(marker["envKeys"]
+        assert!(!marker["envKeys"]
             .as_array()
             .expect("env keys")
             .iter()
@@ -3164,7 +4029,7 @@ mod tests {
             .iter()
             .map(|(id, _)| id.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(targets, ["davinci-edit-master", "legacy-skill"]);
+        assert_eq!(targets, ["davinci-edit-master", "legacy-skill", "no-env"]);
         assert_eq!(
             result.skipped,
             vec![
@@ -3254,6 +4119,8 @@ mod tests {
             &self,
             _account: crate::cli::CliAccount,
             _server_skill_id: &str,
+            _source_version_id: Option<&str>,
+            _team_id: Option<&str>,
         ) -> Result<RuntimeEnvOptions, crate::cli::CliCommandOutput> {
             panic!("fixtures have no serverId, so the Server is never consulted")
         }
@@ -3295,6 +4162,15 @@ mod tests {
             std::fs::create_dir_all(&skill).unwrap();
             std::fs::write(skill.join("SKILL.md"), "# fixture\n").unwrap();
             std::fs::write(skill.join(".skillhub.json"), sidecar_json).unwrap();
+            let sha = crate::env_declaration::write_fixture(&skill, &["FIXTURE_API_KEY"]);
+            if let Ok(mut json) = serde_json::from_str::<serde_json::Value>(sidecar_json) {
+                json["skillhub"]["acquisitionPackageSha256"] = json!(sha);
+                std::fs::write(
+                    skill.join(".skillhub.json"),
+                    serde_json::to_vec(&json).unwrap(),
+                )
+                .unwrap();
+            }
         }
         // Personal env files are private storage: the reader insists on
         // owner-only permissions, as the APP writes them.
@@ -3346,6 +4222,96 @@ mod tests {
         assert_eq!(skill["dependencies"][0]["missing"], false);
         assert_eq!(skill["dependencies"][0]["source"], "override");
         assert_eq!(json["warnings"], json!([]));
+    }
+
+    #[test]
+    fn status_separates_undeclared_empty_and_invalid_with_a_matching_stored_value() {
+        let home = home_with(
+            &[("writer", &sidecar(Some("writer"), "writer", ""))],
+            &["writer"],
+        );
+        let root = super::EnvStatusRoots::under(home.path())
+            .managed_root
+            .join("writer");
+        for (content, state, ready) in [
+            ("# No declaration", "undeclared", false),
+            (
+                "---\nmetadata:\n  skillhub:\n    env: []\n---\n",
+                "declared_empty",
+                true,
+            ),
+            (
+                "---\nmetadata:\n  skillhub:\n    env: invalid\n---\n",
+                "invalid",
+                false,
+            ),
+        ] {
+            std::fs::write(root.join("SKILL.md"), content).unwrap();
+            let (json, exit) = status(&home, Some("writer"));
+            assert_eq!(exit, 0);
+            let skill = &json["data"]["skills"][0];
+            assert_eq!(skill["declaration"]["state"], state);
+            assert_eq!(skill["dependencies"], json!([]));
+            assert_eq!(skill["ready"], ready);
+            assert_eq!(skill["suggestions"][0]["state"], "undeclared");
+            assert_eq!(skill["appLocation"]["tab"], "keys");
+        }
+    }
+
+    #[test]
+    fn full_status_counts_only_relevant_skills_and_skips_unreadable_documents() {
+        let home = home_with(
+            &[
+                ("declared", &sidecar(Some("declared"), "declared", "")),
+                ("invalid", &sidecar(Some("invalid"), "invalid", "")),
+                ("suggested", &sidecar(Some("suggested"), "suggested", "")),
+                ("unreadable", &sidecar(Some("unreadable"), "unreadable", "")),
+            ],
+            &[],
+        );
+        let roots = super::EnvStatusRoots::under(home.path());
+        std::fs::write(
+            roots.managed_root.join("invalid/SKILL.md"),
+            "---\nmetadata:\n  skillhub:\n    env: invalid\n---\n",
+        )
+        .unwrap();
+        std::fs::write(
+            roots.managed_root.join("suggested/SKILL.md"),
+            "# Undeclared",
+        )
+        .unwrap();
+        std::fs::remove_file(roots.managed_root.join("unreadable/SKILL.md")).unwrap();
+        for index in 0..=super::MAX_ENV_SKILLS {
+            let id = format!("unrelated-{index}");
+            let path = roots.managed_root.join(&id);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("SKILL.md"),
+                "---\nmetadata:\n  skillhub:\n    env: []\n---\n",
+            )
+            .unwrap();
+            std::fs::write(path.join(".skillhub.json"), format!(r#"{{"version":"1","skillhub":{{"id":"{id}","name":"{id}","envDependencies":[]}}}}"#)).unwrap();
+        }
+        let (json, exit) = status(&home, None);
+        assert_eq!(exit, 0);
+        assert_eq!(json["data"]["skillCount"], 3);
+        assert_eq!(json["data"]["complete"], false);
+        assert!(json["data"]["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["localSkillId"] == "unreadable"
+                && entry["reason"] == "declaration_unreadable"));
+        let skills = json["data"]["skills"].as_array().unwrap();
+        assert!(skills
+            .iter()
+            .any(|entry| entry["declaration"]["state"] == "invalid"));
+        let suggested = skills
+            .iter()
+            .find(|entry| entry["localSkillId"] == "suggested")
+            .unwrap();
+        assert_eq!(suggested["reasonCode"], "ENV_UNDECLARED");
+        assert_eq!(suggested["dependencies"], json!([]));
     }
 
     #[test]
