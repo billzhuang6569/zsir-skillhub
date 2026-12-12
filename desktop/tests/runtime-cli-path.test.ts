@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import test from 'node:test'
 import { createElement, type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -20,7 +20,7 @@ test('Windows notice always renders and has no copy command', () => {
   const html = renderToStaticMarkup(Notice({ guidance: { message: '新打开的终端才会看到 skillhub', command: null } }))
   assert.match(html, /新打开的终端才会看到 skillhub/)
   assert.doesNotMatch(html, /<button|<code/)
-  assert.match(page, /id="settings-help"[^]*runtimeCliStatus\?\.pathGuidance && <div className="settings-row"><RuntimeCliPathNotice/)
+  assert.match(page, /<RuntimeCliPathNotice guidance=\{runtimeCliStatus\?\.pathGuidance/)
   const styles = readFileSync(new URL('../src/pages/SettingsPage.css', import.meta.url), 'utf8')
   assert.match(styles, /\.cli-path-notice span, \.cli-path-notice code \{[^}]*white-space: normal;[^}]*overflow-wrap: anywhere/)
 })
@@ -42,15 +42,15 @@ test('bash and fish commands render verbatim and copy with success and error fee
     ]) {
       const tree = Notice({ guidance: { message: `默认 shell 为 ${shell}`, command } })
       assert.match(renderToStaticMarkup(tree), new RegExp(`默认 shell 为 ${shell}`))
-      const content = (tree.props as { children: ReactElement[] }).children[1]
+      const content = (tree.props as { children: ReactElement[] }).children[0]
       const children = (content.props as { children: ReactElement[] }).children
-      assert.equal((children[2].props as { children: string }).children, command)
-      ;(children[3].props as { onClick: () => void }).onClick()
+      assert.match(renderToStaticMarkup(children[2]), /<code>/)
+      ;(children[2].props as { onClick: () => void }).onClick()
       await new Promise(resolve => setImmediate(resolve))
       assert.equal(copied, command)
-      assert.equal(messages.at(-1), 'PATH 命令已复制')
+      assert.equal(messages.at(-1), 'PATH command copied')
       denied = true
-      ;(children[3].props as { onClick: () => void }).onClick()
+      ;(children[2].props as { onClick: () => void }).onClick()
       await new Promise(resolve => setImmediate(resolve))
       assert.match(messages.at(-1) ?? '', /clipboard denied/)
       denied = false

@@ -1,5 +1,7 @@
+import MotionPresence from './MotionPresence.js'
 import { cloneElement, useEffect, useId, useRef, useState, type ReactElement, type ReactNode } from 'react'
 import './Tooltip.css'
+import AnchoredPopover from './AnchoredPopover.js'
 
 export type TooltipPlacement = 'bottom' | 'top'
 export type TooltipAlign = 'start' | 'center' | 'end'
@@ -39,6 +41,7 @@ export function Tooltip({
 }: TooltipProps) {
   const id = useId()
   const [open, setOpen] = useState(false)
+  const anchor = useRef<HTMLSpanElement>(null)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
   const clear = () => {
@@ -55,7 +58,7 @@ export function Tooltip({
   }
   const hide = () => {
     clear()
-    setOpen(false)
+    timer.current = setTimeout(() => setOpen(false), 100)
   }
 
   useEffect(() => clear, [])
@@ -68,11 +71,12 @@ export function Tooltip({
     return () => window.removeEventListener('keydown', onKey)
   }, [open])
 
-  const trigger = cloneElement(children, { 'aria-describedby': disabled ? undefined : id })
+  const trigger = cloneElement(children, { 'aria-describedby': disabled || !open ? undefined : id })
   const classes = ['ui-tip-anchor', className].filter(Boolean).join(' ')
 
   return (
     <span
+      ref={anchor}
       className={classes}
       data-placement={placement}
       data-align={align}
@@ -85,16 +89,20 @@ export function Tooltip({
       }}
     >
       {trigger}
-      {!disabled && (
+      <MotionPresence>{!disabled && open && <AnchoredPopover anchor={anchor} className="ui-tip-portal" placement={placement} align={align}>
         <span
           id={id}
           role="tooltip"
           className={`ui-tip${open ? ' ui-tip-open' : ''}${interactive ? ' ui-tip-interactive' : ''}`}
           aria-hidden={!open}
+          onMouseEnter={clear}
+          onMouseLeave={hide}
+          onFocusCapture={clear}
+          onBlurCapture={hide}
         >
           {typeof content === 'string' ? <span className="ui-tip-text">{content}</span> : content}
         </span>
-      )}
+      </AnchoredPopover>}</MotionPresence>
     </span>
   )
 }

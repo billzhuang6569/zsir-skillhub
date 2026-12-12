@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { registerHooks } from 'node:module'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
@@ -67,7 +67,7 @@ function setup(existing = false, spaceId = 'official'): void {
   global.onboardingHarness = harness
   Object.defineProperty(globalThis, 'window', { configurable: true, value: new EventTarget() })
 }
-function render(): ReactNode { harness.cursor = 0; return Onboarding() }
+function render(): ReactNode { harness.cursor = 0; return (Onboarding() as ReactElement<{ children: ReactNode }>).props.children }
 async function settle(): Promise<void> {
   for (const effect of harness.effects.splice(0)) { const cleanup = effect(); if (cleanup) harness.cleanups.push(cleanup) }
   await new Promise(resolve => setImmediate(resolve))
@@ -111,7 +111,7 @@ for (const spaceId of ['local', 'selfhost-a']) test(`tour stays visible and trac
   const tree = draw()
   const card = elements(tree).find(item => item.props.className === 'modal-card tour-card')!
   assert.deepEqual(card.props.style, { left: '50%', top: '50%', transform: 'translate(-50%, -50%)' })
-  assert.match(text(tree), /跳过导览上一步下一站/)
+  assert.match(text(tree), /Skip tourBackNext/)
   let focused = 0, cardWidth = 440
   ;(card as ReactElement & { ref: { current: unknown } }).ref.current = {
     getBoundingClientRect: () => ({ width: cardWidth, height: 220 }),
@@ -141,12 +141,12 @@ for (const spaceId of ['local', 'selfhost-a']) test(`tour stays visible and trac
     tick()
     highlight = elements(draw()).find(item => item.props.className === 'tour-highlight')!
     assert.equal((highlight.props.style as { left: number }).left, left)
-    if (id !== 'keys') { click(draw(), '下一站'); draw(); await settle() }
+    if (id !== 'keys') { click(draw(), 'Next'); draw(); await settle() }
   }
   assert.deepEqual(views, ['skills', 'skills', 'marketplace', 'keys'])
   assert.ok(!queries.includes('[data-tour="cli"]'))
   assert.equal(queries.includes('[data-tour="teams"]'), spaceId !== 'local')
-  click(draw(), '上一步'); draw(); await settle()
+  click(draw(), 'Back'); draw(); await settle()
   targets.delete('[data-tour="marketplace"]')
   tick()
   t.mock.timers.tick(1499)
@@ -166,12 +166,12 @@ test('fresh install can skip everything without changing deployment or enabling 
   setup()
   const originalSpace = harness.state.activeSpace
   render(); await settle()
-  click(render(), '跳过'); await settle()
-  click(render(), '跳过'); await settle()
+  click(render(), 'Skip'); await settle()
+  click(render(), 'Skip'); await settle()
   const tour = render() as ReactElement<{ onDone: () => void }>
   assert.equal((tour.type as Function).name, 'FeatureTour')
   tour.props.onDone()
-  click(render(), '跳过')
+  click(render(), 'Skip')
   assert.equal(render(), null)
   assert.equal(harness.state.activeSpace, originalSpace)
   assert.deepEqual(harness.calls, [])
@@ -185,9 +185,9 @@ test('existing users only dismiss one upgrade card and retain their space and ac
   harness.state.currentUser = user
   const originalSpace = harness.state.activeSpace
   render(); await settle()
-  assert.match(text(render()), /开源与自部署/)
-  assert.equal(elements(render()).find(item => item.type === 'button' && text(item.props.children as ReactNode) === '知道了')?.props.autoFocus, true)
-  click(render(), '知道了')
+  assert.match(text(render()), /Open source & self-hosting/)
+  assert.equal(elements(render()).find(item => item.type === 'button' && text(item.props.children as ReactNode) === 'Got it')?.props.autoFocus, true)
+  click(render(), 'Got it')
   assert.equal(render(), null)
   assert.equal(harness.state.currentUser, user)
   assert.equal(harness.state.activeSpace, originalSpace)
@@ -200,16 +200,16 @@ test('each current space is marked and cannot be selected again', async () => {
     render(); await settle()
     const tree = elements(render())
     const rows = tree.filter(item => item.props.className === 'settings-row')
-    assert.deepEqual(rows.map(row => elements(row).find(item => item.type === 'b')?.props.children).map(children => Children.toArray(children as ReactNode)[0]), ['一探官方', '仅本机', '自部署'])
+    assert.deepEqual(rows.map(row => elements(row).find(item => item.type === 'b')?.props.children).map(children => Children.toArray(children as ReactNode)[0]), ['Yitan Official', 'Local only', 'Self-hosted'])
     assert.equal(tree.filter(item => item.props.className === 'chip chip-accent').length, 1)
-    assert.ok(elements(rows[0]).some(item => item.props.className === 'chip chip-accent' && text(item.props.children as ReactNode) === '推荐'))
-    assert.match(text(render()), /不选择将继续使用一探官方；三种方式都可主动浏览官方商店。/)
-    assert.equal(tree.filter(item => item.props.className === 'chip' && text(item.props.children as ReactNode) === '当前').length, 1)
-    assert.equal(tree.find(item => item.type === 'button' && text(item.props.children as ReactNode) === '当前')?.props.disabled, true)
-    assert.equal(tree.filter(item => item.type === 'button' && text(item.props.children as ReactNode) === '选择').length, 2)
+    assert.ok(elements(rows[0]).some(item => item.props.className === 'chip chip-accent' && text(item.props.children as ReactNode) === 'Recommended'))
+    assert.match(text(render()), /If you skip this, Yitan Official remains selected\. You can browse the official store in any mode\./)
+    assert.equal(tree.filter(item => item.props.className === 'chip' && text(item.props.children as ReactNode) === 'Current').length, 1)
+    assert.equal(tree.find(item => item.type === 'button' && text(item.props.children as ReactNode) === 'Current')?.props.disabled, true)
+    assert.equal(tree.filter(item => item.type === 'button' && text(item.props.children as ReactNode) === 'Select').length, 2)
     const originalSpace = harness.state.activeSpace
-    click(render(), '下一步'); await settle()
-    assert.match(text(render()), /发现本机 Agent/)
+    click(render(), 'Next'); await settle()
+    assert.match(text(render()), /Discover local agents/)
     assert.equal(harness.state.activeSpace, originalSpace)
     assert.deepEqual(harness.calls, [])
     cleanup()
@@ -229,11 +229,11 @@ test('every combination of installation evidence shows upgrade once or welcomes 
       render(); await settle()
       if (dismissed) assert.equal(render(), null)
       else if (flags) {
-        assert.match(text(render()), /开源与自部署/)
-        assert.doesNotMatch(text(render()), /选择使用方式/)
-        click(render(), '知道了')
+        assert.match(text(render()), /Open source & self-hosting/)
+        assert.doesNotMatch(text(render()), /Choose how to use SkillHub/)
+        click(render(), 'Got it')
         assert.equal(render(), null)
-      } else assert.match(text(render()), /选择使用方式/)
+      } else assert.match(text(render()), /Choose how to use SkillHub/)
       cleanup()
     }
   }
@@ -241,7 +241,7 @@ test('every combination of installation evidence shows upgrade once or welcomes 
 test('connection stays mounted while pending; committed destination owns mode completion and reload progress', async () => {
   setup()
   render(); await settle()
-  const choose = elements(render()).filter(item => item.type === 'button' && text(item.props.children as ReactNode) === '选择')
+  const choose = elements(render()).filter(item => item.type === 'button' && text(item.props.children as ReactNode) === 'Select')
   ;(choose[0].props.onClick as () => void)()
   harness.state.spacePending = true
   const connection = render() as ReactElement<{ target: string; onConnected: (space: { spaceId: string; generation: number }) => void }>
@@ -258,12 +258,12 @@ test('resumed admin can skip AI without enabling paid inference, then replay fro
   harness.state.currentUser = { id: 'admin', marketplaceRole: 'admin' }
   harness.preferences.set(GUIDE_PROGRESS_KEY, JSON.stringify({ step: 'ai', spaceId: 'selfhost-a' }))
   render(); await settle()
-  click(render(), '暂不配置')
+  click(render(), 'Not now')
   assert.deepEqual(harness.calls, [])
   assert.equal(harness.preferences.get(completionKey('ai', 'selfhost-a')), '1')
   assert.equal(harness.preferences.get(completionKey('ai', 'official')), undefined)
   window.dispatchEvent(new Event('skillhub-show-onboarding'))
-  assert.match(text(render()), /选择使用方式/)
+  assert.match(text(render()), /Choose how to use SkillHub/)
   cleanup()
 })
 test('upgrade dismissal remains effective on the next launch', async () => {
@@ -282,8 +282,8 @@ test('leaving AI or switching identity cancels a pending probe and discards its 
     let resolveProbe!: (result: { probes: Array<{ agent: string; available: boolean }> }) => void
     harness.pendingProbe = new Promise(resolve => { resolveProbe = resolve })
     render(); await settle(); render(); await settle()
-    click(render(), '检测可用性')
-    if (action === 'skip') click(render(), '暂不配置')
+    click(render(), 'Check availability')
+    if (action === 'skip') click(render(), 'Not now')
     else {
       harness.state.activeSpace = { spaceId: 'local', generation: 2 }
       harness.state.currentUser = null
@@ -292,7 +292,7 @@ test('leaving AI or switching identity cancels a pending probe and discards its 
     assert.deepEqual(harness.calls, ['probe', 'cancel'])
     resolveProbe({ probes: [{ agent: 'claude', available: true }] })
     await settle()
-    assert.doesNotMatch(text(render()), /Claude Code 可用/)
+    assert.doesNotMatch(text(render()), /Claude Code available/)
     assert.equal(harness.preferences.get(completionKey('ai', 'local')), undefined)
     cleanup()
   }

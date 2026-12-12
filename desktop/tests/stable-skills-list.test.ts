@@ -7,6 +7,10 @@ import { reconcileSkillList, sameListData, sameSkillIdentity } from '../src/lib/
 import { cloudLibrarySkills } from '../src/lib/cloud-library.ts'
 import { reconcileTeamAccess } from '../src/lib/skills.ts'
 import { reconcileLocalSkillRefresh } from '../src/lib/ui-helpers.ts'
+import { runSkillsLoad } from '../src/lib/skills-load.ts'
+import { issueForSkill } from '../src/lib/skill-library.ts'
+import { matchesDeploymentAgents } from '../src/lib/deployment-skills.ts'
+import type { DeploymentSnapshot } from '../src/lib/deployments.ts'
 import type { LocalSkill, Team } from '../src/store/index.ts'
 import type { LibraryEntryList } from '../src/lib/library-sync.ts'
 
@@ -18,6 +22,7 @@ const hooks = registerHooks({ resolve(specifier, context, nextResolve) {
   return nextResolve(specifier, context)
 } })
 const { useStore } = await import('../src/store/index.ts')
+const { acceptDeployments } = await import('../src/lib/deployments.ts')
 hooks.deregister()
 
 const space = { spaceId: 'official', generation: 1 }
@@ -37,6 +42,67 @@ const selectedId = (): string | null => {
   return sheet?.kind === 'skill' ? sheet.skillId : null
 }
 const list: LibraryEntryList = { space, userId: 'A', entries: [{ entryId: 'e', name: 'same-name', displayName: '展示名', revision: 1, deleted: false, localSkillId: null, serverSkillId: 's' }] }
+
+const deployment = (state: DeploymentSnapshot['rows'][number]['state'] = 'active'): DeploymentSnapshot => ({
+  generation: 1, devicePolicy: { autoEnableMode: 'library_only', defaultAgents: [] },
+  rows: [{ assetKey: 'entry:e', skillId: 'folder', agentKey: 'claude', slot: 'same-name', intent: 'enabled', state, error: null }],
+})
+
+test('slow refresh retains every row and its known deployment state at every store publication', async () => {
+  const local = skill({ id: 'folder', libraryEntryId: 'e', libraryAccountId: 'A', localPath: '/folder', agents: { claude: 'on' } })
+  useStore.setState({ activeSpace: space, spacePending: false, skills: [local], deployments: deployment() })
+  let finishLocal!: (skills: LocalSkill[]) => void
+  let finishCloud!: (skills: LocalSkill[]) => void
+  const pendingLocal = new Promise<LocalSkill[]>(resolve => { finishLocal = resolve })
+  const pendingCloud = new Promise<LocalSkill[]>(resolve => { finishCloud = resolve })
+  const frames: LocalSkill[][] = []
+  const stop = useStore.subscribe(state => { frames.push(state.skills) })
+  const publish = (rows: LocalSkill[]): void => {
+    useStore.getState().setSkills(cloudLibrarySkills(rows, list, 'A'))
+  }
+  try {
+    const load = runSkillsLoad({ local: () => pendingLocal, unmanaged: async () => [], owned: () => pendingCloud }, {
+      isCurrent: () => true, messageOf: String,
+      publishLocal: rows => { if (rows) publish(rows) }, publishOwned: publish,
+      publishOwnedFailure: () => undefined, publishError: () => undefined,
+    })
+    frames.push(useStore.getState().skills)
+    // Ledger arrives before the file scan, as happens on a library-change event.
+    acceptDeployments(deployment(), space)
+    finishLocal([{ ...local, agents: { claude: 'broken' } }])
+    const result = await load
+    frames.push(useStore.getState().skills)
+    // Inventory and cloud phases publish independently, while the Server is slow.
+    publish(useStore.getState().skills)
+    finishCloud([{ ...local, agents: {} }])
+    await result.cloud
+    for (const frame of frames) {
+      assert.equal(frame.length, 1)
+      assert.equal(frame[0].agents.claude, 'on')
+      assert.equal(issueForSkill(frame[0], undefined, false, true, null), null)
+      assert.equal(matchesDeploymentAgents(frame[0], ['claude'], useStore.getState().deployments), true)
+    }
+    acceptDeployments(deployment('projection_broken'), space)
+    assert.equal(issueForSkill(useStore.getState().skills[0], undefined, false, true, null)?.label, 'Installation problem')
+  } finally { stop(); useStore.setState({ skills: [], deployments: null }) }
+})
+
+test('Agent filtering uses enabled ledger rows, stable entry identity, multi-select union and clear', () => {
+  const a = skill({ id: 'library:e', libraryEntryId: 'e', agents: {} })
+  const b = skill({ id: 'other', agents: { codex: 'on', claude: 'off' } })
+  const c = skill({ id: 'unconfirmed', agents: { claude: 'broken' } })
+  const skills = [a, b, c]
+  const visible = (selected: string[], snapshot = deployment()): string[] => skills.filter(skill => matchesDeploymentAgents(skill, selected, snapshot)).map(skill => skill.id)
+  assert.deepEqual(visible(['claude']), ['library:e'])
+  assert.deepEqual(visible(['codex']), ['other'])
+  assert.deepEqual(visible(['claude', 'codex']), ['library:e', 'other'])
+  assert.deepEqual(visible([]), ['library:e', 'other', 'unconfirmed'])
+  assert.deepEqual(visible(['cursor']), [])
+  assert.deepEqual(visible(['claude'], { ...deployment(), rows: deployment().rows.map(row => ({ ...row, state: 'off', intent: 'disabled' })) }), [])
+  assert.deepEqual(visible(['claude'], deployment('waiting_for_agent')), ['library:e'])
+  assert.equal(issueForSkill(skill({ agents: {} }), undefined, false, true, null), null)
+  assert.equal(issueForSkill(skill({ agents: { claude: null } }), undefined, false, true, null), null)
+})
 
 test('equal DTOs share arrays/rows while keys, permissions, sync and display changes propagate', () => {
   const previous = [skill()]

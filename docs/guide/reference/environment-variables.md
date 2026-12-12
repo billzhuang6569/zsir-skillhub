@@ -68,6 +68,7 @@ sidebar: { order: 3 }
 | `YITAN_OIDC_JWKS_URL` | 内置官方预设 | 签名公钥地址 |
 | `YITAN_OIDC_AUDIENCE` | skillhub-api | API audience |
 | `YITAN_OIDC_ALLOWED_AZP` | skillhub-desktop,skillhub-web | 允许的客户端，非空、去重 |
+| `YITAN_OIDC_DEVICE_ALLOWED_AZP` | 空 | 官方实例显式允许免 nonce 的独立 Device Flow public client，逗号分隔、去重；禁止 desktop/web client，门户另需启用设备授权 |
 | `YITAN_OIDC_CLOCK_TOLERANCE_SECONDS` | 5 | 时钟容差，0–60 秒 |
 | `YITAN_OIDC_MAX_TOKEN_AGE_SECONDS` | 600 | token 最大年龄，300–900 秒 |
 | `YITAN_OIDC_LINK_MAX_AUTH_AGE_SECONDS` | 600 | 关联时最大认证年龄，60–900 秒 |
@@ -128,6 +129,7 @@ AI 并发至少为 2 时，头像生成并发不能超过 AI 并发减一；AI �
 | `SKILL_VERSION_WRITES_PER_HOUR` | 30 | 版本写入限制，1–1000 |
 | `MIGRATION_WRITES_PER_HOUR` | 1200 | 迁移 POST 预算，1–100000 |
 | `LIBRARY_CARD_UPLOADS_PER_HOUR` | 240 | 卡片上传限制，1–10000 |
+| `LIBRARY_MAX_REVISIONS_PER_ENTRY` | 2000 | 每个库条目的修订数量上限，1–100000 |
 | `LIBRARY_CARD_DOWNLOADS_PER_MINUTE` | 120 | 卡片下载限制，1–10000 |
 | `MARKETPLACE_DOWNLOADS_PER_MINUTE` | 60 | 商店下载限制，1–1000 |
 | `FEEDBACK_ATTEMPTS_PER_HOUR` | 10 | 反馈提交限制，1–1000 |

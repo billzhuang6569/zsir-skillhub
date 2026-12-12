@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -14,58 +14,56 @@ const detail = readFileSync(resolve(desktopRoot, 'src/components/SkillDetailShee
 const detailStyles = readFileSync(resolve(desktopRoot, 'src/components/SkillDetailSheet.css'), 'utf8')
 
 test('My Skills uses a persistent directory and automatically selects a visible managed Skill', () => {
-  assert.match(skillsPage, /<SkillLibraryList skills=\{skills\}/)
+  assert.match(skillsPage, /<SkillLibraryList skills=\{filtered\}/)
   assert.match(skillsPage, /orderSkills\(managedSkills\.filter/)
   assert.match(skillsPage, /orderSkillsByName\(unmanagedSkills\.filter/)
   assert.match(skillsPage, /filtered\.some\(\(skill\) => skill\.id === sheet\.skillId\)/)
   assert.match(skillsPage, /openSkillSheet\(firstSkill\.id\)/)
-  assert.match(skillsPage, /告诉 SkillHub 你想找什么/)
-  assert.doesNotMatch(skillsPage, />目录<\/span>/)
+  assert.match(skillsPage, /placeholder="Search skills or tags…/)
+  assert.match(skillsPage, /skillhub:open-import-modal/)
 })
 
-test('Skill workspace keeps the directory and non-modal detail side by side', () => {
-  assert.match(app, /className=\{`app-workspace\$\{skillWorkspaceAvailable \|\| localSkillWorkspace \? ' skill-browser-open' : ''\}`\}/)
+test('Skill workspace keeps the directory and floating inset inspector with draggable resizer side by side', () => {
+  assert.match(app, /className=\{`app-workspace\$\{skillWorkspaceAvailable \|\| localSkillWorkspace \? ' skill-browser-open' : ''\}/)
+  assert.match(app, /className=\{`inspector-resizer\$\{inspectorResizing \? ' dragging' : ''\}`\}/)
   assert.match(app, /<SkillDetailSheet\s+mode="workspace"/)
   assert.match(app, /localSkillWorkspace && <LocalSkillPreviewPanel/)
   assert.match(detail, /<section className="detail-sheet workspace on"/)
-  assert.match(detail, /mode === 'overlay' && <button className="ico-btn sh-close"/)
-  assert.match(detailStyles, /\.detail-sheet\.workspace\s*\{[^}]*position:\s*relative;[^}]*border-radius:\s*0;/s)
+  assert.match(detail, /<button type="button" className="ico-btn sm" onClick=\{closeSheet\}[^>]*aria-label="Close inspector"/)
+  assert.match(detailStyles, /\.detail-sheet\.workspace\s*\{[^}]*border-radius:\s*var\(--radius-panel\);[^}]*position:\s*relative;/s)
 })
 
-test('Skill directory rows expose compact identity, Agent state, issues, and vertical keyboard navigation', () => {
+test('Skill directory rows expose compact identity, Agent state, issues, inset selected ring, and vertical keyboard navigation', () => {
+  assert.match(list, /className="skill-library-list"/)
   assert.match(list, /role="listbox"/)
   assert.match(list, /role="option"/)
   assert.match(list, /nextRovingIndex\(index, skills\.length, event\.key, 'vertical'\)/)
   assert.match(list, /<AgentBrandIcon/)
   assert.match(list, /issueForSkill/)
-  assert.match(list, /activeAgentEntries\(skill\.agents\)/)
+  assert.match(list, /orderedAgentEntries\(skill\.agents\)/)
+  assert.match(list, /data-row-agent=\{agentKey\}/)
   assert.match(list, /supportedAgentKeys\.has\(agentKey\)/)
-  assert.match(list, /skill-library-no-agent">未安装/)
   assert.match(app, /refreshAgentCapabilities\(\)/)
   assert.match(agentDetection, /setAgentCapabilities\(agents\)/)
   assert.match(skillsPage, /platformAgents\.map\(\(agent\) => agent\.key\)/)
   assert.doesNotMatch(skillsPage, /import \{[^}]*AGENT_KEYS/)
-  assert.match(listStyles, /\.skill-library-row\s*\{[^}]*grid-template-columns:/s)
-  assert.match(listStyles, /\.skill-library-row\.selected::before/)
+  assert.match(listStyles, /\.skill-library-row\s*\{[^}]*display:\s*flex;/s)
+  // Anti-clipping guardrail: selected rows use inset obsidian ring, never outer outline.
+  assert.match(listStyles, /\.skill-library-row\.selected\s*\{[^}]*border-color:\s*var\(--color-obsidian\);[^}]*box-shadow:\s*inset 0 0 0 0\.75px var\(--color-obsidian\)/s)
 })
 
-test('Skill directory avatar owns one stable geometry and preserves its shared outline', () => {
-  assert.match(list, /size=\{44\}/)
-  assert.match(list, /avatarUrl=\{skill.avatarUrl\}/)
-  assert.match(listStyles, /--skill-library-avatar-size:\s*48px/)
-  assert.match(listStyles, /\.skill-library-avatar-wrap\s*\{[^}]*display:\s*grid;[^}]*place-items:\s*center;[^}]*width:\s*var\(--skill-library-avatar-size\);[^}]*height:\s*var\(--skill-library-avatar-size\);/s)
-  assert.match(listStyles, /\.skill-library-avatar-wrap\.team-shared\s*\{\s*box-shadow: inset 0 0 0 2px var\(--color-brand\);\s*\}/)
-  assert.match(listStyles, /\.skill-library-avatar\s*\{[^}]*width:\s*44px\s*!important;[^}]*height:\s*44px\s*!important;/s)
-  assert.doesNotMatch(listStyles, /@media[^}]+\.skill-library-avatar\s*\{[^}]*width:/s)
+test('Skill directory avatar owns one stable geometry and uses rotating conic-gradient aura when team-shared', () => {
+  assert.match(list, /function SkillRowAvatar\(/)
+  assert.match(list, /useMediaUrl\(skill\.avatarUrl\)/)
+  assert.match(listStyles, /\.skill-av\s*\{[^}]*width:\s*36px;[^}]*height:\s*36px;[^}]*display:\s*grid;[^}]*place-items:\s*center;/s)
+  assert.match(listStyles, /\.skill-av\.shared::after\s*\{[^}]*conic-gradient\(from var\(--aura-angle\)/s)
+  assert.match(listStyles, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.skill-av\.shared::after \{ animation: none; \}/)
+  assert.doesNotMatch(listStyles, /@media[^}]+\.skill-av\s*\{[^}]*width:/s)
 })
 
-test('team sharing is static and explained without replacing download progress', () => {
-  assert.doesNotMatch(listStyles, /shared-avatar-ring|\.team-shared::(?:before|after)/)
-  assert.match(list, /title=\{teamShared \? '已共享到团队' : undefined\}/)
-  assert.match(list, /aria-label=\{`查看 \$\{title.primary\}\$\{teamShared \? '，已共享到团队' : ''\}/)
-  assert.match(list, /role=\{transfer \? 'progressbar' : undefined\}/)
-  assert.match(list, /aria-valuenow=\{transfer && fraction !== null \? Math.round\(fraction \* 100\) : undefined\}/)
-  assert.match(listStyles, /\.skill-library-avatar-wrap\.downloading > \.skill-library-avatar \{ filter: grayscale\(1\); opacity: \.48; \}/)
-  assert.match(listStyles, /\.skill-library-avatar-wrap\.indeterminate \.skill-avatar-download-track > span \{[^}]*animation: skill-download-sweep 1\.4s ease-in-out infinite;/)
-  assert.match(list, /className="skill-avatar-color-reveal" style=\{\{ clipPath:/)
+test('team sharing is explained cleanly alongside inline download progress', () => {
+  assert.match(list, /title=\{shared \? 'Shared with team' : undefined\}/)
+  assert.match(list, /aria-label=\{`Inspect \$\{title\.primary\}\$\{teamShared \? ', shared with team' : ''\}`\}/)
+  assert.match(list, /className="prog-track"><span className="prog-fill" style=\{\{ width: `\$\{pct \?\? 35\}%` \}\}/)
+  assert.match(listStyles, /\.prog-fill\s*\{[^}]*background:\s*var\(--color-obsidian\);/)
 })

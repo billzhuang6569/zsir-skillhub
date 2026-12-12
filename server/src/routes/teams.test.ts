@@ -36,6 +36,7 @@ const mockMutationLocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../db.js', () => ({ db: mockDb }))
+vi.mock('../lib/change-proposals.js', () => ({ closeChangeProposals: vi.fn().mockResolvedValue(undefined) }))
 vi.mock('../lib/credential-lifecycle.js', () => mockCredentialLifecycle)
 const mockUnifiedKeys = vi.hoisted(() => ({ revokeUnifiedTeamAccess: vi.fn(), deliverKeyNotices: vi.fn() }))
 vi.mock('../lib/unified-keys.js', () => mockUnifiedKeys)

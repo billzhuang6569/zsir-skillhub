@@ -1,5 +1,11 @@
+import MotionPresence, { MotionSurface } from './MotionPresence.js'
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import { useCatalogOffline } from '../lib/use-catalog-offline.js'
+import { projectionErrorCode } from '../lib/projection-errors.js'
+import ProjectionRebuildModal from './ProjectionRebuildModal.js'
+import AgentEnablementModal from './AgentEnablementModal.js'
 import CatalogPublish from './CatalogPublish.js'
+import StoreSubmissionDialog from './StoreSubmissionDialog.js'
 import TeamSkillUpdateButton from './TeamSkillUpdateButton.js'
 import TeamSkillPushButton from './TeamSkillPushButton.js'
 import FileDiffReview from './FileDiffReview.js'
@@ -20,8 +26,9 @@ import { acquireMarketplaceSkill } from '../lib/marketplace-acquisition.js'
 import { acquireTeamSkill } from '../lib/team-skill-acquisition.js'
 import { OFFICIAL_ENDPOINTS } from '../lib/official-endpoints.js'
 import { userMessage } from '../lib/user-message.js'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
-import { descriptionOverflows } from '../lib/description-overflow.js'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { createPortal } from 'react-dom'
+import { computePopoverPosition } from '../lib/popover-position.js'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { classifyMarkdownLink, isMarkdownPath, renderSkillMarkdown } from '../lib/markdown.js'
 import { resolveSkillFromSources, useStore } from '../store/index.js'
@@ -30,6 +37,8 @@ import { UserChip } from './UserChip.js'
 import { SourceUrlLink } from './SourceUrlLink.js'
 import { validateSourceUrl, SOURCE_URL_MAX_LENGTH } from '../lib/source-url.js'
 import { SkillAvatarIcon } from './SkillAvatarIcon.js'
+import VersionChip from './VersionChip.js'
+import { skillUpdateVersions } from '../lib/skill-update-visual.js'
 import { EditorialLabels } from './EditorialLabels.js'
 import { MarketplaceBadges } from './SkillCard.js'
 import { editorialLabelsBesideBadges, storeDetailStats } from '../lib/store-home.js'
@@ -95,6 +104,7 @@ import DeleteSkillDialog, { type DeleteScope } from './DeleteSkillDialog.js'
 import { disableAgentLabel, disabledToastMessage, sharedProjectionAgents, sharedProjectionNote } from '../lib/skill-lifecycle-ui.js'
 import { blankDragRegion } from './WindowDragRegion.js'
 import FocusTrapDialog from './FocusTrapDialog.js'
+import { useInspectorDismiss } from './InspectorPresence.js'
 import { EmptyState, LoadError, Skeleton, SkeletonBlock } from './StateViews.js'
 import { EMPTY_COPY, LOADING_COPY, RETRY_LABEL, loadFailedMessage } from '../lib/state-copy.js'
 import { SkillKeyGraph } from './SkillKeyGraph.js'
@@ -115,23 +125,43 @@ import { findLocalSkillByManagedId, hydrateDownloadedSkill, remoteManagedSkillId
 import {
   skillVersionInputError, skillSnapshotSuggestedVersion, skillSnapshotAllocation, skillSnapshotInputError, skillVersionDisplay, mergeSkillVersionHistory,
 } from '../lib/versioning.js'
-import { SkillProfileCatalog, SkillProfileLabels, SkillQuickAccessButton } from './SkillTagPopover.js'
+import { SkillProfileCatalog, SkillProfileLabels, SkillQuickAccessButton, toggleSkillQuickAccess } from './SkillTagPopover.js'
+import { isInQuickAccess, skillOrganizerKey, tagsForSkill } from '../lib/skill-organizer.js'
+import { Switch } from './Switch.js'
 import './store/StoreUI.css'
 import './SkillControls.css'
 import './SkillDetailSheet.css'
+import SkillClassification from './SkillClassification.js'
 import RunLogTab from './RunLogTab.js'
 import { listRunHistory } from '../lib/tauri.js'
 
 const TABS: { key: SkillDetailTab; label: string; icon: IconName }[] = [
-  { key: 'profile', label: '概览', icon: 'info' },
-  { key: 'details', label: '详情', icon: 'doc' },
-  { key: 'environment', label: '钥匙', icon: 'key-round' },
-  { key: 'versions', label: '版本', icon: 'hist' },
-  { key: 'logs', label: '日志', icon: 'activity' },
+  { key: 'profile', get label() { return t("Overview") }, icon: 'info' },
+  { key: 'details', get label() { return t("Files") }, icon: 'doc' },
+  { key: 'environment', get label() { return t("Keys") }, icon: 'key-round' },
+  { key: 'versions', get label() { return t("Versions") }, icon: 'hist' },
+  { key: 'logs', get label() { return t("Runs") }, icon: 'activity' },
 ]
 type InstallStep = 'agents' | 'confirm' | 'running' | 'done'
 type SkillConfirmation = 'uninstall' | 'sync' | 'delete' | null
-const PROFILE_CATEGORIES = ['协作与办公', '自动化与集成', '搜索与研究', '内容与创作', '开发与工程', '数据与分析', '其他']
+const PROFILE_CATEGORIES = [
+  '\u534f\u4f5c\u4e0e\u529e\u516c',
+  '\u81ea\u52a8\u5316\u4e0e\u96c6\u6210',
+  '\u641c\u7d22\u4e0e\u7814\u7a76',
+  '\u5185\u5bb9\u4e0e\u521b\u4f5c',
+  '\u5f00\u53d1\u4e0e\u5de5\u7a0b',
+  '\u6570\u636e\u4e0e\u5206\u6790',
+  '\u5176\u4ed6',
+]
+const PROFILE_CATEGORY_LABELS: Record<string, string> = {
+  get '\u534f\u4f5c\u4e0e\u529e\u516c'() { return t("Office & Productivity") },
+  get '\u81ea\u52a8\u5316\u4e0e\u96c6\u6210'() { return t("Automation & Integrations") },
+  get '\u641c\u7d22\u4e0e\u7814\u7a76'() { return t("Search & Research") },
+  get '\u5185\u5bb9\u4e0e\u521b\u4f5c'() { return t("Content & Creative") },
+  get '\u5f00\u53d1\u4e0e\u5de5\u7a0b'() { return t("Engineering & Code") },
+  get '\u6570\u636e\u4e0e\u5206\u6790'() { return t("Data & Analytics") },
+  get '\u5176\u4ed6'() { return t("Other") },
+}
 let teamShareJobSequence = 0
 const activeSyncJobs = new Set<string>()
 function messageOf(error: unknown): string { return userMessage(error) }
@@ -140,9 +170,7 @@ type EnvReviewOutcome = { ok: boolean; skill?: LocalSkill }
 type EnvReviewState = { skillId: string; review: EnvReview; before: EnvDeclarationSnapshot; checked: Set<string>; resolve: (outcome: EnvReviewOutcome) => void }
 
 /**
- * 发布 / 新版本前的钥匙声明确认清单（#251）。`reviewEnvDeclarations` 读取 SKILL.md
- * 声明与检测建议；三列都为空时直接放行，否则弹窗让作者勾选，确认后只改写
- * `metadata.skillhub.env` 再继续发布。未勾选项不写入。
+ * Key declaration review before publish/snapshot (#251).
  */
 function useEnvDeclarationReview(): { reviewEnvDeclarations: (skillId: string, envDeps: EnvDep[]) => Promise<EnvReviewOutcome>; envReviewElement: ReactNode } {
   const [state, setState] = useState<EnvReviewState | null>(null)
@@ -152,9 +180,9 @@ function useEnvDeclarationReview(): { reviewEnvDeclarations: (skillId: string, e
     let suggestions: EnvSuggestion[]
     try {
       [snapshot, suggestions] = await Promise.all([readSkillEnvDeclaration(skillId), detectEnvVarSuggestions(skillId)])
-      if (snapshot.state === 'invalid') throw new Error(snapshot.reason ?? '需求说明有误，请修正后重试')
+      if (snapshot.state === 'invalid') throw new Error(snapshot.reason ?? t("Invalid key declarations; fix and try again"))
     } catch (error: unknown) {
-      toast(`钥匙声明检查未完成：${messageOf(error)}`, 'error')
+      toast(t("Key declaration check failed: {value}", { value: messageOf(error) }), 'error')
       return { ok: false }
     }
     const review = buildEnvReview(snapshot.entries, suggestions, envDeps)
@@ -174,7 +202,7 @@ function useEnvDeclarationReview(): { reviewEnvDeclarations: (skillId: string, e
     if (state.before.state === 'undeclared' || envDeclarationsChanged(state.before.entries, deps)) {
       setBusy(true)
       try { written = await declareSkillEnv(state.skillId, deps, state.before.contentSha256) }
-      catch (error: unknown) { toast(`写入 SKILL.md 声明失败：${messageOf(error)}`, 'error'); return }
+      catch (error: unknown) { toast(t("Failed to write declarations to SKILL.md: {value}", { value: messageOf(error) }), 'error'); return }
       finally { setBusy(false) }
     }
     state.resolve({ ok: true, skill: written })
@@ -190,31 +218,31 @@ function useEnvDeclarationReview(): { reviewEnvDeclarations: (skillId: string, e
   const column = (title: string, hint: string, rows: EnvReviewRow[]): ReactNode => <section className="env-review-column" aria-label={title}>
     <h3>{title}<span className="env-review-count">{rows.length}</span></h3>
     <p className="env-review-hint">{hint}</p>
-    {rows.length === 0 ? <p className="env-review-empty">无</p> : <ul className="env-review-list">{rows.map((row) => <li key={row.key}>
+    {rows.length === 0 ? <p className="env-review-empty">{t("None")}</p> : <ul className="env-review-list">{rows.map((row) => <li key={row.key}>
       <label className="env-review-row">
         <input type="checkbox" checked={state?.checked.has(row.key) ?? false} disabled={busy} onChange={() => toggle(row.key)} />
         <span className="env-review-main">
           <b className="mono">{row.key}</b>
-          <span className="env-review-meta">{row.confidence ? ` · 置信度 ${row.confidence}` : ''}{row.description ? ` · ${row.description}` : ''}</span>
-          {row.obtain && <span className="env-review-meta mono">获取：{row.obtain}</span>}
-          {row.evidence.length > 0 && <span className="env-review-meta">证据：{row.evidence.slice(0, 2).join('；')}</span>}
+          <span className="env-review-meta">{row.confidence ? t(" · confidence {confidence}", { confidence: row.confidence }) : ''}{row.description ? ` · ${row.description}` : ''}</span>
+          {row.obtain && <span className="env-review-meta mono">{t("Source:")} {row.obtain}</span>}
+          {row.evidence.length > 0 && <span className="env-review-meta">{t("Evidence:")} {row.evidence.slice(0, 2).join('; ')}</span>}
         </span>
       </label>
     </li>)}</ul>}
   </section>
-  const envReviewElement = state && <FocusTrapDialog className="modal-layer above-sheet" label="确认需要的钥匙" onEscape={() => void finish(false)} escapeDisabled={busy}>
+  const envReviewElement = state && <FocusTrapDialog className="modal-layer above-sheet" label={t("Confirm required keys")} onEscape={() => void finish(false)} escapeDisabled={busy}>
     <div className="modal-card env-review-modal">
-      <div className="modal-head"><div><span className="eyebrow">发布前确认</span><h2>这个 Skill 需要哪些钥匙？</h2></div><button className="ico-btn" onClick={() => void finish(false)} disabled={busy} aria-label="关闭钥匙确认"><Icon name="x" size={16} /></button></div>
-      <p className="modal-copy">勾选这个 Skill 确实需要的钥匙；只记录变量名和用途，不包含值。未勾选任何项表示确认不需要钥匙。</p>
+      <div className="modal-head"><div><span className="eyebrow">{t("Pre-publish check")}</span><h2>{t("Which keys does this skill require?")}</h2></div><button className="ico-btn" onClick={() => void finish(false)} disabled={busy} aria-label={t("Close key confirmation")}><Icon name="x" size={16} /></button></div>
+      <p className="modal-copy">{t("Select the keys this skill actually requires. Only variable names and purposes are saved — never secret values. Leave everything unchecked if no keys are needed.")}</p>
       <div className="env-review-columns">
-        {column('已声明', 'SKILL.md 中已有，且检测也找到了', state.review.declared)}
-        {column('检测到但未声明', '代码或依赖里用到，建议声明', state.review.detectedUndeclared)}
-        {column('已声明但未检测到', '可能由 SDK 隐式读取，确认仍需要再保留', state.review.declaredUndetected)}
+        {column(t("Declared"), t("Present in SKILL.md and confirmed by scan"), state.review.declared)}
+        {column(t("Detected, not declared"), t("Referenced in code or dependencies; consider declaring"), state.review.detectedUndeclared)}
+        {column(t("Declared, not detected"), t("May be read implicitly by an SDK; keep if still needed"), state.review.declaredUndetected)}
       </div>
-      <div className="modal-actions"><button className="btn btn-ghost" onClick={() => void finish(false)} disabled={busy}>取消</button><button className="btn btn-primary" onClick={() => void finish(true)} disabled={busy}>{busy ? '写入中…' : '确认并继续'}</button></div>
+      <div className="modal-actions"><button className="btn btn-ghost" onClick={() => void finish(false)} disabled={busy}>{t("Cancel")}</button><button className="btn btn-primary" onClick={() => void finish(true)} disabled={busy}>{busy ? t("Saving…") : t("Confirm & Continue")}</button></div>
     </div>
   </FocusTrapDialog>
-  return { reviewEnvDeclarations, envReviewElement }
+  return { reviewEnvDeclarations, envReviewElement: <MotionPresence>{envReviewElement}</MotionPresence> }
 }
 
 function localManagedSkillId(skill: LocalSkill): string { return skill.marketplaceLocalId ?? skill.id }
@@ -281,6 +309,7 @@ function isTeamDetailSkill(skill: LocalSkill): boolean {
 }
 
 function SkillDetailTitle({ skill, onCopyName, problem: problemButton }: { skill: LocalSkill; onCopyName: () => void; problem?: ReactNode }) {
+  useI18n()
   const preference = useStore((state) => state.skillTitlePreference)
   const title = skillListText(skill, preference)
   // Team Skills show the version as a brand mono tag right after the name (#295 board 9).
@@ -292,24 +321,32 @@ function SkillDetailTitle({ skill, onCopyName, problem: problemButton }: { skill
       <h2 className="sh-store-title"><span className={preference === 'skill-name' ? 'skill-primary-name' : undefined} title={title.primary}>{title.primary}</span><MarketplaceBadges badges={skill.marketplaceBadges} />{version && <span className="sh-title-version mono">{version}</span>}</h2>
       <div className="sh-title-actions">
         <TeamSkillUpdateButton skill={skill} />
-        <button type="button" className="rawname sh-store-copy" title={`复制 Skill 名称：${skill.name}`} aria-label={`复制 Skill 名称 ${skill.name}`} onClick={onCopyName}><Icon name="doc" size={16} /></button>
+        <button type="button" className="rawname sh-store-copy" title={t("Copy skill name: {name}", { name: skill.name })} aria-label={t("Copy skill name {name}", { name: skill.name })} onClick={onCopyName}><Icon name="doc" size={16} /></button>
         {pinnable && <SkillQuickAccessButton skill={skill} />}
         {problemButton}
       </div>
     </div>
     <p className={`sh-store-subtitle${title.secondary ? preference === 'ai-title' ? ' mono' : '' : ' placeholder'}`} title={title.secondary || undefined}>{title.secondary || UNANALYSED_SKILL_NAME}</p>
-    {skill.teamUnshared && <p>团队已停止共享 · 本机副本保留</p>}
-    {skill.teamUpdateStatus === 'account_mismatch' && <p>当前账号与获取此 Skill 的账号不一致，不能更新。</p>}
+    {skill.teamUnshared && <p>{t("Team stopped sharing · local copy kept")}</p>}
+    {skill.teamUpdateStatus === 'account_mismatch' && <p>{t("Signed-in account does not match the account that acquired this skill; cannot update.")}</p>}
   </>
 }
 
-/** Four-up stats strip; a value the Server did not report is not shown. Uploader / version / 更新于 now live in the origin line. */
+const STORE_STAT_LABEL_EN: Record<string, string> = {
+  installs: 'Installs',
+  users: 'Active Users',
+  downloads: 'Downloads',
+  listed: 'Published',
+}
+
+/** Four-up stats strip; a value the Server did not report is not shown. */
 function StoreDetailFacts({ skill }: { skill: LocalSkill }) {
+  useI18n()
   const stats = storeDetailStats(skill)
   return <>
-    {stats.length > 0 && <dl className="sh-store-stats" aria-label="Skill 数据">
+    {stats.length > 0 && <dl className="sh-store-stats" aria-label={t("Skill metrics")}>
       {stats.map((stat) => <div key={stat.key} className="sh-store-stat">
-        <dt><span className="sh-store-stat-icon" aria-hidden="true"><Icon name={stat.icon} size={16} strokeWidth={1.75} /></span>{stat.label}</dt>
+        <dt><span className="sh-store-stat-icon" aria-hidden="true"><Icon name={stat.icon} size={13} strokeWidth={1.75} /></span>{STORE_STAT_LABEL_EN[stat.key] ?? stat.label}</dt>
         <dd>{stat.value}</dd>
       </div>)}
     </dl>}
@@ -318,14 +355,15 @@ function StoreDetailFacts({ skill }: { skill: LocalSkill }) {
 
 /** `来源 · 作者 <UserChip> · 更新于 <time> · 来源 <link>` under the description, for every Skill (#289 board 1, #330). */
 function SkillOriginLineView({ skill }: { skill: LocalSkill }) {
+  useI18n()
   const currentUserId = useStore((state) => state.currentUser?.id ?? null)
   const teams = useStore((state) => state.teams)
   const teamName = skill.teamSharedFrom ? teams.find((team) => team.id === skill.teamSharedFrom)?.name : undefined
   const line = skillOriginLine(skill, { currentUserId, teamName, storeListing: isMarketplaceCatalogSource(skill) })
   return <p className="sh-origin">
     <span className="sh-origin-source">{line.source}</span>
-    {line.author && <><span className="sh-origin-dot" aria-hidden="true">·</span><span className="sh-origin-author">{line.author.label}<UserChip name={line.author.name} me={line.author.me} /></span></>}
-    {line.updated && <><span className="sh-origin-dot" aria-hidden="true">·</span><span className="sh-origin-updated">更新于 {line.updated}</span></>}
+    {line.author && <><span className="sh-origin-dot" aria-hidden="true">·</span><span className="sh-origin-author">{t(line.author.label)}<UserChip name={line.author.name} me={line.author.me} /></span></>}
+    {line.updated && <><span className="sh-origin-dot" aria-hidden="true">·</span><span className="sh-origin-updated">{t("Updated")} {line.updated}</span></>}
     <SourceUrlLink url={skill.sourceUrl} leadingDot onOpen={(href) => void openUrl(href).catch((reason: unknown) => toast(messageOf(reason), 'error'))} />
   </p>
 }
@@ -337,19 +375,44 @@ function SkillOriginLineView({ skill }: { skill: LocalSkill }) {
  * 「复制诊断信息」. Escape / outside click close it and return focus to the icon.
  */
 function SkillProblemButton({ skill, onRepair }: { skill: LocalSkill; onRepair: (agents: string[]) => void }) {
+  useI18n()
   const lastRun = useStore((state) => state.lastRunFailures[skill.id] ?? null)
   const [open, setOpen] = useState(false)
+  const inspectorActive = useInspectorDismiss(() => setOpen(false))
+  const [coords, setCoords] = useState<{ left: number; top: number } | null>(null)
   const rootRef = useRef<HTMLSpanElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const panelRef = useRef<HTMLDivElement>(null)
   const broken = orderedAgentEntries(skill.agents).filter(([, status]) => status === 'broken').map(([agent]) => agent)
   const count = broken.length + (skill.isOrphan ? 1 : 0)
   useEffect(() => { setOpen(false) }, [skill.id])
+  useLayoutEffect(() => {
+    if (!open) { setCoords(null); return }
+    const position = (): void => {
+      const trigger = buttonRef.current
+      const panel = panelRef.current
+      if (!trigger || !panel) return
+      setCoords(computePopoverPosition(trigger.getBoundingClientRect(), panel.getBoundingClientRect(), {
+        preferredSide: 'bottom',
+        align: 'end',
+        gap: 6,
+        margin: 12,
+      }))
+    }
+    position()
+    window.addEventListener('resize', position)
+    window.addEventListener('scroll', position, true)
+    return () => {
+      window.removeEventListener('resize', position)
+      window.removeEventListener('scroll', position, true)
+    }
+  }, [open])
   useEffect(() => {
     if (!open) return
     panelRef.current?.querySelector<HTMLButtonElement>('button')?.focus()
     const closeOutside = (event: PointerEvent): void => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
+      const target = event.target as Node
+      if (!rootRef.current?.contains(target) && !panelRef.current?.contains(target)) setOpen(false)
     }
     const closeOnEscape = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
@@ -369,23 +432,34 @@ function SkillProblemButton({ skill, onRepair }: { skill: LocalSkill; onRepair: 
   const copyDiagnostics = (): void => {
     void listRunHistory(localManagedSkillId(skill), useStore.getState().currentUser?.id ?? null)
       .catch(() => [])
-      .then((runs) => navigator.clipboard.writeText(`${skillDiagnosticsText(skill, lastRun)}${runs.length ? `\n最近运行：\n${runs.slice(0, 5).map((run) => `  ${new Date(run.at).toLocaleString()} · ${run.outcome === 'ok' ? '成功' : `失败（${run.message ?? '未知原因'}）`}`).join('\n')}` : ''}`))
-      .then(() => toast('已复制诊断信息'))
-      .catch((error: unknown) => toast(`复制失败：${messageOf(error)}`, 'error'))
+      .then((runs) => navigator.clipboard.writeText(`${skillDiagnosticsText(skill, lastRun)}${runs.length ? `\nRecent runs:\n${runs.slice(0, 5).map((run) => `  ${new Date(run.at).toLocaleString()} · ${run.outcome === 'ok' ? 'Succeeded' : t("Failed ({value})", { value: run.message ?? 'unknown reason' })}`).join('\n')}` : ''}`))
+      .then(() => toast(t("Diagnostics copied")))
+      .catch((error: unknown) => toast(t("Copy failed: {value}", { value: messageOf(error) }), 'error'))
   }
   return <span className="sh-problem" ref={rootRef}>
-    <button ref={buttonRef} type="button" className="sh-problem-button" aria-label={`有 ${count} 个问题，查看详情`} aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen((value) => !value)}><Icon name="circle-alert" size={16} /></button>
-    {open && <div ref={panelRef} className="sh-problem-popover" role="dialog" aria-modal="false" aria-label="问题详情">
-      <b className="sh-problem-title"><Icon name="circle-alert" size={14} />{projection ? 'Agent 投影没有刷新' : 'Skill 资料暂不可用'}</b>
-      <p>{projection
-        ? '投影的身份、权限、硬链接或 current 链接无效。为了安全，SkillHub 保留了原来的投影，没有覆盖。'
-        : 'SkillHub 暂时读不到这个 Skill 的资料。为了安全，本机文件和 Agent 投影保持原样，没有覆盖。'}</p>
-      {projection && <p className="sh-problem-agents">{broken.map((agent) => agentDisplayName(agent)).join('、')}</p>}
-      <div className="sh-problem-actions">
-        {projection && skill.localPath && <button type="button" className="btn btn-primary btn-sm" onClick={() => { setOpen(false); onRepair(broken) }}><Icon name="wrench" size={13} />重新修复</button>}
-        <button type="button" className="btn btn-ghost btn-sm" onClick={copyDiagnostics}><Icon name="copy" size={13} />复制诊断信息</button>
-      </div>
-    </div>}
+    <button ref={buttonRef} type="button" className="sh-problem-button" aria-label={t("{count} {value2}, view details", { count: count, value2: count === 1 ? 'issue' : 'issues' })} aria-expanded={open} aria-haspopup="dialog" onClick={() => setOpen((value) => !value)}><Icon name="circle-alert" size={16} /></button>
+    <MotionPresence>{open && inspectorActive && createPortal(
+      <MotionSurface><div
+        ref={panelRef}
+        className="sh-problem-popover"
+        role="dialog"
+        aria-modal="false"
+        aria-label={t("Issue details")}
+        data-nested-popover
+        style={coords ? { left: coords.left, top: coords.top } : { left: -9999, top: -9999, visibility: 'hidden' }}
+      >
+        <b className="sh-problem-title"><Icon name="circle-alert" size={14} />{projection ? t("Projection not refreshed") : t("Skill metadata unavailable")}</b>
+        <p>{projection
+          ? t("Projection identity, permissions, or link is invalid. SkillHub preserved the existing folder without overwriting.")
+          : t("SkillHub cannot read this skill’s metadata right now. Local files and agent links remain untouched.")}</p>
+        {projection && <p className="sh-problem-agents">{broken.map((agent) => agentDisplayName(agent)).join(', ')}</p>}
+        <div className="sh-problem-actions">
+          {projection && skill.localPath && <button type="button" className="btn btn-obsidian btn-sm" onClick={() => { setOpen(false); onRepair(broken) }}><Icon name="wrench" size={12} />{t("Retry Repair")}</button>}
+          <button type="button" className="btn btn-white btn-sm" onClick={copyDiagnostics}><Icon name="copy" size={12} />{t("Copy Diagnostics")}</button>
+        </div>
+      </div></MotionSurface>,
+      document.body,
+    )}</MotionPresence>
   </span>
 }
 
@@ -408,7 +482,8 @@ function sameAgentPreflightState(left: ImportSkillPreflight, right: ImportSkillP
 
 type SkillDetailMode = 'overlay' | 'workspace'
 
-export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: string; tab: SkillDetailTab; focus?: SkillDetailFocus; mode?: SkillDetailMode }) {
+function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: string; tab: SkillDetailTab; focus?: SkillDetailFocus; mode?: SkillDetailMode }) {
+  useI18n()
   const profile = useSpaceCapabilities().profile
   const {
     skills, teamSkills, marketplaceSkills, setSkills, setMarketplaceSkills, replaceSkill: replaceSkillInStore,
@@ -417,26 +492,12 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   const skill = resolveSkillFromSources(skillId, view === 'team-skills' ? teamSkills ?? [] : skills, marketplaceSkills)
   const sourceSpace = useStore(state => state.authSpace)
   const versionSpace = useStore(state => state.authSpace ?? state.activeSpace)
-  const descriptionRef = useRef<HTMLParagraphElement>(null)
-  const [descriptionOverflow, setDescriptionOverflow] = useState(false)
+  const [expandedDescriptions, setExpandedDescriptions] = useState<Set<string>>(new Set())
+  const descriptionExpanded = expandedDescriptions.has(skillId)
   const [descriptionOpen, setDescriptionOpen] = useState(false)
   useLayoutEffect(() => {
     setDescriptionOpen(false)
-    const element = descriptionRef.current
-    if (!element) {
-      setDescriptionOverflow(false)
-      return
-    }
-    const measure = (): void => setDescriptionOverflow(descriptionOverflows(element))
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(element)
-    window.addEventListener('resize', measure)
-    return () => {
-      observer.disconnect()
-      window.removeEventListener('resize', measure)
-    }
-  }, [skillId, skill?.description, mode])
+  }, [skillId])
   const unanalysed = profile === 'selfhost' && skill?.serverAnalysisStatus === 'unanalysed'
   const detailTabs = TABS.filter((item) => item.key === 'logs'
     ? Boolean(skill && (skill.localPath || skill.isSystem) && currentUser)
@@ -458,8 +519,14 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   const [deleteError, setDeleteError] = useState<string | null>(null)
   const [syncBusy, setSyncBusy] = useState(false)
   const bodyRef = useRef<HTMLDivElement>(null)
-  const manageMenuRef = useRef<HTMLDetailsElement>(null)
+  const [manageMenuOpen, setManageMenuOpen] = useState(false)
+  const inspectorActive = useInspectorDismiss(() => setManageMenuOpen(false))
+  const [manageMenuCoords, setManageMenuCoords] = useState<{ left: number; top: number } | null>(null)
+  const manageBtnRef = useRef<HTMLButtonElement>(null)
+  const managePanelRef = useRef<HTMLDivElement>(null)
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
+  const tabListRef = useRef<HTMLDivElement>(null)
+  const [tabGlider, setTabGlider] = useState<{ x: number; w: number; ready: boolean }>({ x: 0, w: 0, ready: false })
   const snapshotIntent = useRef<string | null>(null)
   const [snapshotRequest, setSnapshotRequest] = useState(0)
   const [versionDialogBusy, setVersionBusy] = useState(false)
@@ -526,14 +593,47 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       if (generation === agentLoadGenerationRef.current) setAgentsLoading(false)
     }
   }
+  useEffect(() => { setManageMenuOpen(false) }, [skillId])
+  useLayoutEffect(() => {
+    if (!manageMenuOpen) { setManageMenuCoords(null); return }
+    const position = (): void => {
+      const trigger = manageBtnRef.current
+      const panel = managePanelRef.current
+      if (!trigger || !panel) return
+      setManageMenuCoords(computePopoverPosition(trigger.getBoundingClientRect(), panel.getBoundingClientRect(), {
+        preferredSide: 'top',
+        align: 'end',
+        gap: 6,
+        margin: 10,
+      }))
+    }
+    position()
+    window.addEventListener('resize', position)
+    window.addEventListener('scroll', position, true)
+    return () => {
+      window.removeEventListener('resize', position)
+      window.removeEventListener('scroll', position, true)
+    }
+  }, [manageMenuOpen])
   useEffect(() => {
+    if (!manageMenuOpen) return
     const closeManageMenuOutside = (event: PointerEvent): void => {
-      const menu = manageMenuRef.current
-      if (menu?.open && !menu.contains(event.target as Node)) menu.open = false
+      const target = event.target as Node
+      if (!manageBtnRef.current?.contains(target) && !managePanelRef.current?.contains(target)) setManageMenuOpen(false)
+    }
+    const closeOnEscape = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      event.stopPropagation()
+      setManageMenuOpen(false)
+      manageBtnRef.current?.focus()
     }
     document.addEventListener('pointerdown', closeManageMenuOutside)
-    return () => document.removeEventListener('pointerdown', closeManageMenuOutside)
-  }, [])
+    document.addEventListener('keydown', closeOnEscape, true)
+    return () => {
+      document.removeEventListener('pointerdown', closeManageMenuOutside)
+      document.removeEventListener('keydown', closeOnEscape, true)
+    }
+  }, [manageMenuOpen])
   useEffect(() => {
     if (skill?.isSystem && tab !== 'profile' && tab !== 'details') {
       setSheetTab('profile')
@@ -555,6 +655,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   useEffect(() => {
     if (!focus) return
     if (focus.startsWith('run:')) return
+    if (focus === 'sync') { setConfirmation('sync'); setSheetTab('profile'); return }
     if (focus === 'install' || focus.startsWith('install:')) {
       const preferredAgent = focus.startsWith('install:') ? focus.slice('install:'.length) : null
       void openInstall(preferredAgent ? [preferredAgent] : undefined)
@@ -589,6 +690,27 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   const sourceCheckId = skill ? localManagedSkillId(skill) : ''
   const sourceUnknown = Boolean(skill?.localPath && (skill.acquisitionSource === 'team' || skill.acquisitionSource === 'marketplace' || skill.catalogOrigin) && (skill.sourceModifiedFiles == null || skill.sourcePackageReady === false))
   const sourceChecking = sourceUnknown && (sourceCheck?.id !== sourceCheckId || sourceCheck.space !== sourceSpace || sourceCheck.pending)
+  // The retained Inspector can outlive its source when navigation changes.
+  // Every hook must still run on that render, even if the Skill is missing.
+  const organizer = useStore((state) => state.organizer)
+  const organizerReady = useStore((state) => Boolean(state.organizerAccount))
+  const skillInLibrary = useStore((state) => state.skills.some((item) => item.id === skillId))
+  const activeTabIndex = Math.max(0, detailTabs.findIndex((item) => item.key === tab))
+  const keyAttention = skill && !skill.isSystem ? envDepsNeedingAttention(skill.envDeps.filter(dependency => !dependency.pending)) : 0
+  useLayoutEffect(() => {
+    if (!skill) return
+    const updateGlider = (): void => {
+      const btn = tabRefs.current[activeTabIndex]
+      if (!btn) { setTabGlider((current) => (current.ready ? { ...current, ready: false } : current)); return }
+      setTabGlider({ x: btn.offsetLeft, w: btn.offsetWidth, ready: true })
+    }
+    updateGlider()
+    const list = tabListRef.current
+    if (!list || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver(updateGlider)
+    observer.observe(list)
+    return () => observer.disconnect()
+  }, [activeTabIndex, detailTabs.length, skill?.id, hasVersionChanges, keyAttention])
   useEffect(() => {
     if (!sourceUnknown) return
     let active = true
@@ -612,6 +734,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   if (!skill) return null
   const sourceUpdateReason = sourceUpdateBlockReason(skill, sourceChecking)
   const versionDisplay = skillVersionDisplay(skill)
+  const updateVisual = skillUpdateVersions(skill)
   const managedSkillId = localManagedSkillId(skill)
   const marketAction = marketplaceAction(skill)
   const acquireFromStore = async (update = false): Promise<void> => {
@@ -631,7 +754,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       replaceSkillInStore(local.id, local, true)
       setMarketUpdateOpen(false)
       if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'completed').catch(() => undefined)
-      toast(update ? 'Skill 已更新' : '已加入我的 Skills')
+      toast(update ? t("Skill updated") : t("Added to My Skills"))
       if (!update) offerKeyInstallGuide(local)
     } catch (error: unknown) { if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'failed').catch(() => undefined); toast(messageOf(error), 'error') }
     finally { setMarketBusy(false) }
@@ -708,24 +831,24 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
         acquired = { id: localId, acquisitionSource: 'team', envDeps: currentAsset.envDeps }
         replaceSkillInStore(skill.id, currentAsset, true)
       } else if (!skill.localPath) {
-        if (!skill.serverId) throw new Error('该资产缺少服务端标识，无法下载')
+        if (!skill.serverId) throw new Error(t("This skill is missing a server ID and cannot be downloaded"))
         const serverOwnerId = skill.serverOwnerId ?? currentUser?.id
-        if (!serverOwnerId) throw new Error('该资产缺少服务端归属信息，无法安全下载')
+        if (!serverOwnerId) throw new Error(t("This skill is missing server ownership info and cannot be safely downloaded"))
         const marketplaceInstall = isMarketplaceCatalogSource(skill)
         const acquisitionSource = marketplaceInstall ? 'marketplace' : skill.teamSharedFrom ? 'team' : 'local'
         if (acquisitionSource === 'team' && !currentUser?.id) {
-          throw new Error('安装团队 Skill 前请先登录当前账号')
+          throw new Error(t("Sign in before installing team skills"))
         }
         const packageData = marketplaceInstall
           ? await apiDownloadMarketplacePackage(skill.serverId)
           : await apiDownloadSkillPackage(skill.serverId, installSpace, skill.teamSharedFrom)
         if (marketplaceInstall) {
           if (!skill.marketplacePackageSha256) {
-            throw new Error('商店审核版本缺少固定包校验值，请刷新后重试')
+            throw new Error(t("Store release is missing a package checksum. Refresh and try again."))
           }
           if (packageData.sha256.toLowerCase() !== skill.marketplacePackageSha256.toLowerCase()
             || packageData.version !== skill.version) {
-            throw new Error('商店版本已更新，本次未安装任何内容，请刷新后重新确认')
+            throw new Error(t("Store version changed; nothing was installed. Refresh and confirm again."))
           }
         }
         const downloadedSkill = { ...skill, installCount: skill.installCount + 1 }
@@ -764,7 +887,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
         replacementRecoveryId = undefined
         await restoreMarketplaceStateAfterRollback()
         setInstallPreflight(plan)
-        setActionError('商店审核版本与 Agent 中同名 Skill 的内容不同，请确认后备份并安装。')
+        setActionError(t("Store release differs from an existing skill with the same name in your agent. Confirm to back up and install."))
         setInstallStep('confirm')
         return
       }
@@ -781,7 +904,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       if (refreshed) replaceSkillInStore(localId, reconcileLocalSkillRefresh(currentAsset, refreshed), true)
       setInstallStep('done')
       if (marketplaceIntentId) void apiFinishMarketplaceInstallIntent(marketplaceIntentId, 'completed').catch(() => undefined)
-      toast(`「${skill.displayName}」已真实安装`)
+      toast(t("\"{displayName}\" installed", { displayName: skill.displayName }))
       // Store and team installs join the account library right away.
       requestLibrarySync()
       if (acquired) offerKeyInstallGuide(acquired)
@@ -792,9 +915,9 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
         try {
           await rollbackMarketplaceReplacement(replacementRecoveryId)
           await restoreMarketplaceStateAfterRollback()
-          message = `${message}。已自动恢复更新前版本`
+          message = `${message}. Previous version restored automatically`
         } catch (rollbackError: unknown) {
-          message = `${message}。自动恢复未完成：${messageOf(rollbackError)}`
+          message = `${message}. Automatic restore failed: ${messageOf(rollbackError)}`
         }
         setInstallPreflight(null)
         setInstallStep('agents')
@@ -807,26 +930,26 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   const remove = async (): Promise<void> => {
     if (lifecycleBusy) return
     setLifecycleBusy(true)
-    try { await uninstallSkill(managedSkillId); await refreshLocal(); setConfirmation(null); toast('已从所有工具移除，SkillHub 中仍保留') }
-    catch (error: unknown) { toast(`移除失败：${messageOf(error)}`, 'error') }
+    try { await uninstallSkill(managedSkillId); await refreshLocal(); setConfirmation(null); toast(t("Disabled in all agents; kept in SkillHub")) }
+    catch (error: unknown) { toast(t("Disable failed: {value}", { value: messageOf(error) }), 'error') }
     finally { setLifecycleBusy(false) }
   }
   const syncToServer = async (announce = true): Promise<LocalSkill | null> => {
     if (!capabilities.uploads || !skill.localPath) return null
     if (!currentUser) {
       setConfirmation(null)
-      promptForAuth({ reason: '登录后可由 AI 完善资料，并同步到云端或团队' })
+      promptForAuth({ reason: t("Sign in to enrich with AI and sync to cloud or teams") })
       return null
     }
     const accountUserId = currentUser.id
     const accountSpace = readAuthSpace()
     if (!accountSpace) {
-      toast('登录状态已失效，请重新登录', 'error')
+      toast(t("Session expired. Sign in again."), 'error')
       return null
     }
     const jobKey = `${accountSpace.spaceId}:${accountSpace.generation}:${accountUserId}:${managedSkillId}`
     if (activeSyncJobs.has(jobKey)) {
-      if (announce) toast('这个 Skill 正在重新同步')
+      if (announce) toast(t("This skill is already syncing"))
       return null
     }
     activeSyncJobs.add(jobKey)
@@ -841,10 +964,10 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
         // GUI, the CLI and other devices all map to one server Skill.
         if (skill.libraryAccountId !== accountUserId || !skill.libraryEntryId) {
           requestLibrarySync()
-          throw new Error('这个 Skill 正在同步到账号，请稍后再试')
+          throw new Error(t("This skill is still syncing to your account. Try again shortly."))
         }
         const asset = await libraryAuthorAsset(managedSkillId)
-        if (!sessionStillMatches()) throw new Error('登录账号已经切换，请重试')
+        if (!sessionStillMatches()) throw new Error(t("Account switched. Try again."))
         const published = {
           ...skill,
           serverId: asset.serverId,
@@ -855,21 +978,20 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
           isOwn: true,
         }
         replaceSkill(published)
-        if (announce) toast(`「${skill.displayName}」已发布为我的 Skill`)
+        if (announce) toast(t("\"{displayName}\" published to My Skills", { displayName: skill.displayName }))
         return published
       }
-      if (!capabilities.ai) throw new Error('此服务器未提供无需 AI 的旧版上传方式，请使用账号同步库')
-      // 发布前确认钥匙声明（#251）：写回 SKILL.md 后才打包，包内自带声明。
+      if (!capabilities.ai) throw new Error(t("This server does not support legacy upload without AI; use account library sync"))
       const reviewed = await reviewEnvDeclarations(managedSkillId, skill.envDeps)
       if (!reviewed.ok) return null
       if (reviewed.skill) replaceSkill(reconcileLocalSkillRefresh(skill, reviewed.skill))
-      if (!sessionStillMatches()) throw new Error('登录账号已经切换，请重试')
+      if (!sessionStillMatches()) throw new Error(t("Account switched. Try again."))
       const [skillMd, packageData, deviceAvatarId] = await Promise.all([
         readSkillMd(managedSkillId), createSkillPackage(managedSkillId), ensureSkillAvatarIdentity(managedSkillId),
       ])
       const declaration = (await inspectSkillMarkdown(skillMd)).envDeclaration
-      if (declaration.state === 'invalid') throw new Error(declaration.reason ?? '需求说明有误，请修正后重试')
-      if (!sessionStillMatches()) throw new Error('登录账号已经切换，请重试')
+      if (declaration.state === 'invalid') throw new Error(declaration.reason ?? t("Invalid key declarations; fix and try again"))
+      if (!sessionStillMatches()) throw new Error(t("Account switched. Try again."))
       // The avatar is registered under the account's stable identity from the
       // first server-side registration on; the device id travels as an alias.
       const avatarIdentity = avatarIdentityFor(skill, currentUser.id, deviceAvatarId)
@@ -880,7 +1002,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
         envDependencies: declaration.entries,
         aiAnalysisConsent: true, packageBase64: packageData.base64, packageSha256: packageData.sha256,
       }, accountSpace)
-      if (!sessionStillMatches()) throw new Error('登录账号已经切换，未写入本机云端关联')
+      if (!sessionStillMatches()) throw new Error(t("Account switched; cloud link was not saved locally"))
       const updated = await updateSkillProfile(managedSkillId, {
         serverId: result.skill.id, serverOwnerId: result.skill.authorId,
         displayName: result.skill.displayName, description: result.skill.description,
@@ -888,7 +1010,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
         triggerScenarios: result.skill.triggerScenarios, compatibleAgents: result.skill.compatibleAgents,
         version: result.skill.currentVersion,
       }, accountSpace)
-      if (!sessionStillMatches()) throw new Error('登录账号已经切换，请重新同步当前账号')
+      if (!sessionStillMatches()) throw new Error(t("Account switched; re-sync in the active account"))
       const normalized = {
         ...updated,
         accountSyncRequired: undefined,
@@ -898,10 +1020,10 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       }
       replaceSkill(normalized)
       const analysisMessage = importAnalysisMessage(result.analysis)
-      if (announce) toast(`「${result.skill.displayName}」已同步；${analysisMessage}`)
+      if (announce) toast(t("\"{displayName}\" synced; {analysisMessage}", { displayName: result.skill.displayName, analysisMessage: analysisMessage }))
       return normalized
     } catch (error: unknown) {
-      toast(`同步失败：${messageOf(error)}`, 'error')
+      toast(t("Sync failed: {value}", { value: messageOf(error) }), 'error')
       return null
     } finally {
       activeSyncJobs.delete(jobKey)
@@ -937,7 +1059,7 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
         requestLibrarySync()
       } catch (error: unknown) {
         // Nothing was sent this time; an earlier attempt's result is not known here.
-        setDeleteError(`这次没有发出删除请求：${messageOf(error)}`)
+        setDeleteError(t("Delete request was not sent: {value}", { value: messageOf(error) }))
       } finally { setLifecycleBusy(false) }
       return
     }
@@ -952,9 +1074,9 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
       setSkills(useStore.getState().skills.filter((item) => item.id !== managedSkillId))
       setConfirmation(null)
       closeSheet()
-      toast(`「${skill.displayName}」已移入本机回收站`)
+      toast(t("\"{displayName}\" moved to local Trash", { displayName: skill.displayName }))
     } catch (error: unknown) {
-      toast(`移入回收站未完整完成：${messageOf(error)}`, 'error')
+      toast(t("Failed to move to Trash: {value}", { value: messageOf(error) }), 'error')
     } finally { setLifecycleBusy(false) }
   }
 
@@ -967,72 +1089,250 @@ export default function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay'
   const detailTeamName = detailTeamId
     ? teams.find((team) => team.id === detailTeamId)?.name
     : undefined
-  const keyAttention = skill.isSystem ? 0 : envDepsNeedingAttention(skill.envDeps.filter(dependency => !dependency.pending))
   const teamDetail = isTeamDetailSkill(skill)
   const copySkillName = (): void => {
-    void navigator.clipboard.writeText(skill.name).then(() => toast('Skill 名称已复制')).catch((error: unknown) => toast(`复制失败：${messageOf(error)}`, 'error'))
+    void navigator.clipboard.writeText(skill.name).then(() => toast(t("Copied · {name}", { name: skill.name }))).catch((error: unknown) => toast(t("Copy failed: {value}", { value: messageOf(error) }), 'error'))
   }
+  const isPinned = isInQuickAccess(organizer, { kind: 'skill', ref: skillOrganizerKey(skill, currentUser?.id ?? null) })
+  const pinnable = skillInLibrary && !isMarketplaceCatalogSource(skill) && !isTeamDetailSkill(skill)
+  const isStoreDrawer = isMarketplaceCatalogSource(skill)
+  const heroTitle = skill.displayName || skill.name
+  const heroOrigin = detailTeamName ?? (isStoreDrawer ? (skill.authorName ?? t("Store")) : skill.acquisitionSource === 'team' ? t("Team") : t("Personal"))
+  const heroLongDesc = Boolean(skill.description && skill.description.length > 78)
+
   const detailContent = <>
-    {offlineAt && isMarketplaceCatalogSource(skill) && <div className="banner" role="status">{catalogOfflineMessage(offlineAt)}；{CATALOG_INSTALL_OFFLINE}</div>}
-      {marketUpdateOpen && <ConfirmModal title={`更新「${skill.displayName}」？`} description={`从 ${skill.marketplaceLocalVersion} 更新到 ${skill.version}。当前版本完整备份到回收站，保留已有 Agent 安装与配置。`} confirmLabel="备份并更新" busy={marketBusy} onCancel={() => setMarketUpdateOpen(false)} onConfirm={() => void acquireFromStore(true)} />}
-      <div className="sh-head" {...blankDragRegion()}>{mode === 'overlay' && <button className="ico-btn sh-close" onClick={closeSheet} title="关闭" aria-label="关闭 Skill 详情"><Icon name="x" size={17} /></button>}<div className="sh-id" {...blankDragRegion()}>
-        {isMarketplaceCatalogSource(skill)
-          ? <SkillAvatarIcon className="sh-cat-icon sh-store-avatar" avatarUrl={skill.avatarUrl} status={skill.avatarStatus} size={64} />
-          : <SkillAvatarControl key={skill.id} skill={skill} />}<div className="sh-idtx" {...blankDragRegion()}><SkillDetailTitle skill={skill} onCopyName={copySkillName} problem={<SkillProblemButton skill={skill} onRepair={(brokenAgents) => void openInstall(brokenAgents)} />} />{skill.description && <><p ref={descriptionRef} className="sh-desc">{skill.description}</p>{descriptionOverflow && <button type="button" className="connection-link sh-desc-more" aria-haspopup="dialog" onClick={(event) => { event.currentTarget.focus(); setDescriptionOpen(true) }}>更多</button>}</>}{isMarketplaceCatalogSource(skill) && <EditorialLabels labels={editorialLabelsBesideBadges(skill.marketplaceEditorialLabels, skill.marketplaceBadges)} limit={0}/>}<div className="sh-meta" {...blankDragRegion()}>{unanalysed && <span className="chip">未分析</span>}{skill.category && <span className="tsh-tag">{skill.category}</span>}{skill.labels.slice(0, 3).map((label) => <span key={label} className="tsh-tag">{label}</span>)}{!teamDetail && <span className="tsh-tag tsh-tag-brand mono">{versionDisplay.label}</span>}{skill.versionStatus === 'pending' && <span className="tsh-tag">待确认</span>}{skill.hasWorkingCopy && <span className="tsh-tag">已修改</span>}{skill.formalLabel && skill.formalLabel !== skill.version && <span className="tsh-tag">来源版本 {skill.formalLabel}</span>}{detailTeamName && <span className="tsh-tag"><Icon name="team" size={13} strokeWidth={1.75} className="tsh-icon" />来自 {detailTeamName}</span>}</div><SkillOriginLineView skill={skill} />{isMarketplaceCatalogSource(skill) && <StoreDetailFacts skill={skill} />}{versionDisplay.problem && <p className="banner banner-error" role="status">{versionDisplay.problem}</p>}<AvatarStatusRow skill={skill} /></div>
-        <div className="sh-act" {...blankDragRegion()}>{skill.localPath && !skill.isSystem && <details ref={manageMenuRef} className="skill-manage-menu"><summary className="btn btn-ghost">管理 Skill</summary><div><button className="btn btn-ghost" onClick={() => { manageMenuRef.current?.removeAttribute('open'); setConfirmation('uninstall') }}>在所有 Agent 停用</button><button className="btn btn-ghost" onClick={() => { manageMenuRef.current?.removeAttribute('open'); setUnmanageOpen(true) }}>取消 SkillHub 托管</button><button className="btn btn-danger-soft" onClick={() => { manageMenuRef.current?.removeAttribute('open'); setDeleteError(null); setConfirmation('delete') }}>删除…</button></div></details>}{hasVersionChanges && <button type="button" className="btn btn-soft btn-sm sh-create-version" aria-haspopup="dialog" disabled={versionBusy && headerVersionTask?.phase !== 'failed'} onClick={requestSnapshot}>{headerVersionTask?.phase === 'failed' ? '查看创建状态' : versionTaskBlocks(headerVersionTask) ? '正在创建…' : '创建新版本'}</button>}{skill.isSystem ? <span className="tsh-tag tsh-tag-brand"><Icon name="check" size={13} strokeWidth={1.75} className="tsh-icon" />系统自动维护</span> : isMarketplaceCatalogSource(skill) ? <button className={`btn btn-ghost btn-lg${marketAction.update ? ' marketplace-update' : ''}`} title={offlineAt ? CATALOG_INSTALL_OFFLINE : marketAction.update ? sourceUpdateReason ?? undefined : undefined} disabled={Boolean(offlineAt) || marketBusy || (marketAction.update && Boolean(sourceUpdateReason)) || (marketAction.joined && !marketAction.update)} onClick={() => marketAction.update ? setMarketUpdateOpen(true) : void acquireFromStore()}>{marketBusy ? '处理中…' : marketAction.update && sourceChecking ? '核验中…' : marketAction.label}</button> : !skill.localPath && (skill.marketplaceReplacementLocalId
-          ? <button className="btn btn-primary btn-lg" onClick={() => void openInstall()}><Icon name="import" size={15} />更新到商店审核版本</button>
-          // #295 board 9: a 36px brand icon button 「获取到本机」 replaces the 「下载并安装」 text button.
-          : <button type="button" className="btn btn-primary sh-get-btn" aria-label="获取到本机" title="获取到本机" onClick={() => void openInstall()}><Icon name="download" size={17} /></button>)}</div>
-      </div><div className="sh-tabs" role="tablist" aria-label="Skill 详情栏目" {...blankDragRegion()}>{detailTabs.map((item, index) => <button key={item.key} ref={(element) => { tabRefs.current[index] = element }} id={`skill-detail-tab-${item.key}`} role="tab" aria-selected={tab === item.key} aria-controls={`skill-detail-panel-${item.key}`} tabIndex={tab === item.key ? 0 : -1} className={`sh-tab${tab === item.key ? ' on' : ''}`} onClick={() => setSheetTab(item.key)} onKeyDown={(event) => onTabKeyDown(event, index)}><Icon name={item.icon} size={14} /><span>{item.label}</span>{item.key === 'versions' && hasVersionChanges && <span className="sh-tab-change-dot" role="img" aria-label="有未保存为版本的修改" title="有未保存为版本的修改" />}{item.key === 'environment' && keyAttention > 0 && <span className="sh-tab-count" aria-label={`${keyAttention} 把钥匙需要处理`}>{keyAttention}</span>}</button>)}</div></div>
-      <div className="sh-body" ref={bodyRef} id={`skill-detail-panel-${tab}`} role="tabpanel" aria-labelledby={`skill-detail-tab-${tab}`} tabIndex={0}>
-        {skill.localPath && <SourceEdits key={managedSkillId} skill={skill} replaceSkill={replaceSkill} checking={sourceChecking} baselineError={sourceCheck?.id === managedSkillId ? sourceCheck.error : null} />}
-        {tab === 'profile' && <ProfileTab skill={skill} installedAgents={agents} agentsLoading={agentsLoading} replaceSkill={replaceSkill} onRefresh={() => refreshLocal()} onRepairAgent={(agent) => void openInstall([agent])} onSync={(announce) => syncToServer(announce)} onRequestSync={() => currentUser ? activeSyncJobs.has(`${currentUser.id}:${managedSkillId}`) ? toast('这个 Skill 正在重新同步') : setConfirmation('sync') : promptForAuth({ reason: '登录后可由 AI 完善资料，并同步到云端或团队' })} syncBusy={syncBusy} onDelete={() => { setDeleteError(null); setConfirmation('delete') }} showDiscussion={view !== 'skills'} discussionTargetId={focus?.startsWith('comment:') ? focus.slice('comment:'.length) : undefined} />}
+    {offlineAt && isStoreDrawer && <div className="banner banner-warn" role="status">{catalogOfflineMessage(offlineAt)} · {CATALOG_INSTALL_OFFLINE}</div>}
+    <MotionPresence>{marketUpdateOpen && <ConfirmModal title={t("Update \"{displayName}\"?", { displayName: skill.displayName })} description={t("Updating from {marketplaceLocalVersion} to {version}. Current files will be backed up to Trash while keeping existing agent installs and keys.", { marketplaceLocalVersion: skill.marketplaceLocalVersion ?? "?", version: skill.version })} confirmLabel={t("Backup & Update")} busy={marketBusy} onCancel={() => setMarketUpdateOpen(false)} onConfirm={() => void acquireFromStore(true)} />}</MotionPresence>
+
+    <div className="sh-head" {...blankDragRegion()}>
+      <div className="insp-head" {...blankDragRegion()}>
+        <SkillAvatarIcon avatarUrl={skill.avatarUrl} size={32} className="skill-av sm" hasUpdate={Boolean(updateVisual)} />
+        <h2 title={heroTitle}>{heroTitle}</h2>
+        <div className="insp-actions">
+          <TeamSkillUpdateButton skill={skill} />
+          <SkillProblemButton skill={skill} onRepair={(brokenAgents) => void openInstall(brokenAgents)} />
+          <button type="button" className="ico-btn sm" title={t("Copy slug: {name}", { name: skill.name })} aria-label={t("Copy slug {name}", { name: skill.name })} onClick={copySkillName}>
+            <Icon name="copy" size={12} />
+          </button>
+          {pinnable && organizerReady && (
+            <button type="button" className="ico-btn sm" title={isPinned ? t("Unpin") : t("Pin to Quick Access")} aria-label={isPinned ? t("Unpin from Quick Access") : t("Pin to Quick Access")} onClick={() => toggleSkillQuickAccess(skill)}>
+              <Icon name="star" size={12} />
+            </button>
+          )}
+          {skill.localPath && !skill.isSystem && (
+            <button type="button" className="ico-btn sm" title={t("Delete or unmanage")} aria-label={t("Delete skill")} onClick={() => { setDeleteError(null); setConfirmation('delete') }}>
+              <Icon name="trash-2" size={12} />
+            </button>
+          )}
+          {(
+            <button type="button" className="ico-btn sm" onClick={closeSheet} title={t("Close")} aria-label={t("Close inspector")}>
+              <Icon name="x" size={13} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!isStoreDrawer && (
+        <div ref={tabListRef} className="sh-tabs" role="tablist" aria-label={t("Skill inspector tabs")} {...blankDragRegion()}>
+          {tabGlider.ready && <span className="sh-tab-glider" aria-hidden="true" style={{ width: tabGlider.w, transform: `translateX(${tabGlider.x}px)` }} />}
+          {detailTabs.map((item, index) => (
+            <button
+              key={item.key}
+              ref={(element) => { tabRefs.current[index] = element }}
+              id={`skill-detail-tab-${item.key}`}
+              role="tab"
+              aria-selected={tab === item.key}
+              aria-controls={`skill-detail-panel-${item.key}`}
+              tabIndex={tab === item.key ? 0 : -1}
+              className={`sh-tab${tab === item.key ? ' on' : ''}`}
+              onClick={() => setSheetTab(item.key)}
+              onKeyDown={(event) => onTabKeyDown(event, index)}
+            >
+              <span>{item.label}</span>
+              {item.key === 'versions' && hasVersionChanges && <span className="sh-tab-change-dot" role="img" aria-label={t("Unsaved changes")} title={t("Unsaved changes")} />}
+              {item.key === 'environment' && keyAttention > 0 && <span className="sh-tab-count" aria-label={t("{keyAttention} keys need attention", { keyAttention: keyAttention })}>{keyAttention}</span>}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+
+    <div className="sh-body" ref={bodyRef} id={`skill-detail-panel-${tab}`} role="tabpanel" aria-labelledby={`skill-detail-tab-${tab}`} tabIndex={0}>
+      <div key={`${skill.id}:${tab}`} className="sh-body-panel">
+        {(tab === 'profile' || isStoreDrawer) && (
+          <div className="insp-hero">
+            <div className="kicker">
+              <VersionChip current={updateVisual?.current ?? versionDisplay.label} next={updateVisual?.next} />
+              <span>· {heroOrigin}</span>
+              {skill.hasWorkingCopy && <span>{t("· Modified")}</span>}
+            </div>
+            <h3 className="mono" title={skill.name}>{skill.name}</h3>
+            {skill.description && (
+              <>
+                <p className={`insp-hero-desc${!heroLongDesc || descriptionExpanded ? ' expanded' : ''}`}>{skill.description}</p>
+                {heroLongDesc && (
+                  <button type="button" className="insp-more-btn" aria-expanded={descriptionExpanded} onClick={() => setExpandedDescriptions((previous) => { const next = new Set(previous); if (next.has(skillId)) next.delete(skillId); else next.add(skillId); return next })}>
+                    <span>{descriptionExpanded ? t("Less") : t("More")}</span>
+                    <Icon name={descriptionExpanded ? 'chevron-up' : 'chevron-down'} size={10} />
+                  </button>
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {isStoreDrawer && <StoreDetailFacts skill={skill} />}
+        {versionDisplay.problem && <p className="banner banner-warn" role="status"><Icon name="info" size={13} /><span>{versionDisplay.problem}</span></p>}
+        {skill.localPath && tab === 'profile' && <SourceEdits key={managedSkillId} skill={skill} replaceSkill={replaceSkill} checking={sourceChecking} baselineError={sourceCheck?.id === managedSkillId ? sourceCheck.error : null} />}
+
+        {tab === 'profile' && (
+          <ProfileTab
+            skill={skill}
+            installedAgents={agents}
+            agentsLoading={agentsLoading}
+            keyAttention={keyAttention}
+            onOpenKeys={() => setSheetTab('environment')}
+            replaceSkill={replaceSkill}
+            onRefresh={() => refreshLocal()}
+            onRepairAgent={(agent) => void openInstall([agent])}
+            onSync={(announce) => syncToServer(announce)}
+            onRequestSync={() => currentUser ? activeSyncJobs.has(`${currentUser.id}:${managedSkillId}`) ? toast(t("Already syncing")) : setConfirmation('sync') : promptForAuth({ reason: t("Sign in to sync to cloud or teams") })}
+            syncBusy={syncBusy}
+            onDelete={() => { setDeleteError(null); setConfirmation('delete') }}
+            showDiscussion={view !== 'skills'}
+            discussionTargetId={focus?.startsWith('comment:') ? focus.slice('comment:'.length) : undefined}
+          />
+        )}
         {tab === 'details' && <DetailsTab skill={skill} />}
         {tab === 'environment' && <EnvironmentTab key={JSON.stringify([versionSpace?.spaceId, currentUser?.id, managedSkillId])} skill={skill} replaceSkill={replaceSkill} focusEnvName={focus?.startsWith('env:') ? focus.slice(4) : undefined} />}
         {tab === 'versions' && <VersionsTab key={`${versionSpace?.spaceId}:${versionSpace?.generation}:${currentUser?.id ?? 'guest'}:${managedSkillId}`} skill={skill} replaceSkill={replaceSkill} snapshotRequest={snapshotRequest} consumeSnapshotIntent={consumeSnapshotIntent} requestSnapshot={requestSnapshot} onBusyChange={setVersionBusy} />}
         {tab === 'logs' && detailTabs.some((item) => item.key === 'logs') && <RunLogTab key={`${currentUser?.id}:${managedSkillId}`} skillId={managedSkillId} accountUserId={currentUser?.id ?? null} focus={focus?.startsWith('run:') ? Number(focus.slice(4)) : undefined} onFillKeys={() => setSheetTab('environment')} />}
       </div>
+    </div>
+
+    <div className="insp-foot">
+      {skill.isSystem ? (
+        <div className="btn btn-white btn-sm full" aria-disabled="true">
+          <Icon name="check" size={13} />{t("System Managed")}
+        </div>
+      ) : isStoreDrawer ? (
+        <button
+          type="button"
+          className={`btn ${marketAction.update ? 'btn-iris' : marketAction.joined ? 'btn-installed' : 'btn-obsidian'} full`}
+          title={offlineAt ? CATALOG_INSTALL_OFFLINE : marketAction.update ? sourceUpdateReason ?? undefined : undefined}
+          disabled={Boolean(offlineAt) || marketBusy || (marketAction.update && Boolean(sourceUpdateReason)) || (marketAction.joined && !marketAction.update)}
+          onClick={() => marketAction.update ? setMarketUpdateOpen(true) : void acquireFromStore()}
+        >
+          <Icon name={marketAction.update ? 'arrow-up' : marketAction.joined ? 'check-circle' : 'download'} size={13} />
+          <span>{marketBusy ? t("Installing…") : marketAction.update && sourceChecking ? t("Checking…") : marketAction.update ? t("Update to {latestVersion}", { latestVersion: skill.version }) : marketAction.joined ? t("Installed in My Skills") : t("Add to My Skills")}</span>
+        </button>
+      ) : !skill.localPath ? (
+        <button type="button" className="btn btn-obsidian full" onClick={() => void openInstall()}>
+          <Icon name="download" size={13} />
+          <span>{skill.marketplaceReplacementLocalId ? t("Update to Store Version") : t("Install to Device")}</span>
+        </button>
+      ) : (
+        <>
+          {skill.acquisitionSource === 'team' && updateVisual ? <TeamSkillUpdateButton skill={skill} full /> : <>
+          {hasVersionChanges ? (
+            <button
+              type="button"
+              className="btn btn-obsidian full"
+              aria-haspopup="dialog"
+              disabled={versionBusy && headerVersionTask?.phase !== 'failed'}
+              onClick={requestSnapshot}
+            >
+              <Icon name="send" size={13} />
+              <span>{headerVersionTask?.phase === 'failed' ? t("View Save Status") : versionTaskBlocks(headerVersionTask) ? t("Saving Version…") : t("Save & Push Update")}</span>
+            </button>
+          ) : (
+            <button type="button" className="btn btn-obsidian full" onClick={() => void openInstall()}>
+              <Icon name="layers" size={13} />
+              <span>{t("Manage Agents")}</span>
+            </button>
+          )}
+          </>}
+          <div className="insp-foot-row">
+            <button type="button" className="btn btn-white btn-sm" onClick={() => void openSkillDir(managedSkillId).catch((error: unknown) => toast(messageOf(error), 'error'))}>
+              <Icon name="folder" size={12} />{t("Folder")}
+            </button>
+            <button
+              ref={manageBtnRef}
+              type="button"
+              className="btn btn-white btn-sm full"
+              aria-haspopup="menu"
+              aria-expanded={manageMenuOpen}
+              onClick={() => setManageMenuOpen((value) => !value)}
+            >
+              <Icon name="more-horizontal" size={12} />{t("Manage")}
+            </button>
+            <MotionPresence>{manageMenuOpen && inspectorActive && createPortal(
+              <MotionSurface><div
+                ref={managePanelRef}
+                className="skill-manage-popover"
+                role="menu"
+                aria-label={t("Manage skill")}
+                data-nested-popover
+                style={manageMenuCoords ? { left: manageMenuCoords.left, top: manageMenuCoords.top } : { left: -9999, top: -9999, visibility: 'hidden' }}
+              >
+                <button type="button" role="menuitem" onClick={() => { setManageMenuOpen(false); setConfirmation('uninstall') }}>
+                  <Icon name="x" size={13} /><span>{t("Disable in all agents")}</span>
+                </button>
+                <button type="button" role="menuitem" onClick={() => { setManageMenuOpen(false); setUnmanageOpen(true) }}>
+                  <Icon name="unlink-2" size={13} /><span>{t("Unmanage")}</span>
+                </button>
+                <hr role="separator" />
+                <button type="button" role="menuitem" className="danger" onClick={() => { setManageMenuOpen(false); setDeleteError(null); setConfirmation('delete') }}>
+                  <Icon name="trash-2" size={13} /><span>{t("Delete…")}</span>
+                </button>
+              </div></MotionSurface>,
+              document.body,
+            )}</MotionPresence>
+          </div>
+        </>
+      )}
+    </div>
   </>
   return <>
-    {mode === 'workspace'
-      ? <section className="detail-sheet workspace on" aria-label={`${skill.displayName} 详情`}>{detailContent}</section>
-      : <FocusTrapDialog className="detail-sheet on pop-in" label={`${skill.displayName} 详情`} onEscape={closeSheet}>{detailContent}</FocusTrapDialog>}
-    {descriptionOpen && <FocusTrapDialog className="modal-layer above-sheet" label={`${skill.displayName} 完整描述`} onEscape={() => setDescriptionOpen(false)}>
+    <MotionPresence duration={220}>{mode === 'workspace'
+      ? <section className="detail-sheet workspace on" aria-label={t("{displayName} details", { displayName: skill.displayName })}>{detailContent}</section>
+      : <FocusTrapDialog className="detail-sheet on pop-in" label={t("{displayName} details", { displayName: skill.displayName })} onEscape={closeSheet}>{detailContent}</FocusTrapDialog>}</MotionPresence>
+    <MotionPresence>{descriptionOpen && <FocusTrapDialog className="modal-layer above-sheet" label={t("{displayName} full description", { displayName: skill.displayName })} onEscape={() => setDescriptionOpen(false)}>
       <div className="modal-card sh-description-modal">
-        <div className="modal-head"><h2>{skill.displayName}</h2><button type="button" className="ico-btn" onClick={() => setDescriptionOpen(false)} aria-label="关闭完整描述"><Icon name="x" size={16} /></button></div>
+        <div className="modal-head"><h2>{skill.displayName}</h2><button type="button" className="ico-btn" onClick={() => setDescriptionOpen(false)} aria-label={t("Close description")}><Icon name="x" size={16} /></button></div>
         <p className="modal-copy" tabIndex={0}>{skill.description}</p>
       </div>
-    </FocusTrapDialog>}
-    {installOpen && <FocusTrapDialog className="modal-layer above-sheet" label={`安装 ${skill.displayName}`} onEscape={() => setInstallOpen(false)} escapeDisabled={installStep === 'running'}><div className="modal-card skill-dialog compact"><div className="modal-head"><div><span className="eyebrow">安装 Skill · {installStep === 'agents' ? '1/4' : installStep === 'confirm' ? '2/4' : installStep === 'running' ? '3/4' : '4/4'}</span><h2>{skill.displayName}</h2></div><button className="ico-btn" onClick={() => installStep !== 'running' && setInstallOpen(false)} disabled={installStep === 'running'} aria-label="关闭安装对话框"><Icon name="x" size={16} /></button></div>
-      {installStep === 'agents' && <><p className="modal-copy">选择要安装到的工具。</p>{agentsLoading ? <SkeletonBlock layout="rows" count={2} compact label={LOADING_COPY.installAgents} /> : installAgents.length === 0 ? <EmptyState variant="inline" copy={EMPTY_COPY.installNoAgents} /> : <div className="agent-picker">{installAgents.map((agent) => <label key={agent.key} title={agentAcceptsSkillWrites(agent) ? undefined : UNCONFIRMED_SKILL_ROOT_HINT}><input type="checkbox" checked={selectedAgents.includes(agent.key)} disabled={!agentAcceptsSkillWrites(agent)} onChange={(event) => { setInstallPreflight(null); setSelectedAgents((current) => event.target.checked ? [...current, agent.key] : current.filter((key) => key !== agent.key)) }} /><span><b>{agent.name}</b><small>{agentAcceptsSkillWrites(agent) ? '已检测' : 'Skill 目录未确认'} · {agent.dir}</small></span></label>)}</div>}{actionError && <div className="banner banner-error"><Icon name="warn" size={14} />{actionError}</div>}<div className="modal-actions"><button className="btn btn-ghost" onClick={() => setInstallOpen(false)}>取消</button><button className="btn btn-primary" disabled={agentsLoading || installPreflightLoading || selectedAgents.length === 0} onClick={() => void reviewInstall()}>{installPreflightLoading ? '正在检查…' : '下一步'}</button></div></>}
-      {installStep === 'confirm' && <><div className="selection-box"><b>安装目标</b><span>{installAgents.filter((agent) => selectedAgents.includes(agent.key)).map((agent) => agent.name).join('、')}</span><b>数据来源</b><span>{skill.localPath ? 'SkillHub 本机文件' : isMarketplaceCatalogSource(skill) ? '商店版本' : '云端版本'}</span></div>{skill.marketplaceReplacementLocalId && <div className="banner banner-info"><Icon name="hist" size={14} /><div><b>更新到商店审核版本</b><span>当前托管目录会先完整备份到设置中的回收站。下载、校验或新版本准备失败时，现有 Skill 和 Agent 投影不会变化。</span></div></div>}{adoptionAgentNames.length > 0 && <div className={`banner import-conflict-note ${installPreflight?.hasConflicts ? 'banner-warn' : 'banner-info'}`}><Icon name={installPreflight?.hasConflicts ? 'warn' : 'info'} size={14} /><div><b>{adoptionAgentNames.join('、')} 中已有同名 Skill</b><span>{installPreflight?.hasConflicts ? '内容与当前 SkillHub 版本不同。继续后会先备份原目录，再以当前版本安装；可在设置的回收站恢复。' : '内容与当前 SkillHub 版本相同。安装时会无损备份原目录并接入 SkillHub；可在设置的回收站恢复。'}</span></div></div>}{actionError && <div className="banner banner-error"><Icon name="warn" size={14} />{actionError}</div>}<div className="modal-actions"><button className="btn btn-ghost" onClick={() => { setInstallPreflight(null); setInstallStep('agents') }}>上一步</button><button className="btn btn-primary" onClick={() => void executeInstall()}>{skill.marketplaceReplacementLocalId || installPreflight?.hasConflicts ? '备份并安装' : '确认安装'}</button></div></>}
-      {installStep === 'running' && <div className="progress-state"><div className="spin-icon" /><h3>{skill.localPath ? '正在安装…' : '正在下载、校验并安装…'}</h3></div>}
-      {installStep === 'done' && <div className="progress-state"><div className="success-mark"><Icon name="check" size={24} /></div><h3>安装完成</h3><p>已安装到所选工具。</p><button className="btn btn-primary" onClick={() => setInstallOpen(false)}>完成</button></div>}
-    </div></FocusTrapDialog>}
-    {unmanageOpen && <UnmanageSkillDialog skill={skill} agents={agents} onClose={() => setUnmanageOpen(false)} onDone={(keptInSkillHub) => {
+    </FocusTrapDialog>}</MotionPresence>
+    <MotionPresence>{installOpen && <FocusTrapDialog className="modal-layer above-sheet" label={t("Install {displayName}", { displayName: skill.displayName })} onEscape={() => setInstallOpen(false)} escapeDisabled={installStep === 'running'}><div className="modal-card skill-dialog compact"><div className="modal-head"><div><span className="eyebrow">{t("Install Skill ·")} {installStep === 'agents' ? '1/4' : installStep === 'confirm' ? '2/4' : installStep === 'running' ? '3/4' : '4/4'}</span><h2>{skill.displayName}</h2></div><button className="ico-btn" onClick={() => installStep !== 'running' && setInstallOpen(false)} disabled={installStep === 'running'} aria-label={t("Close install dialog")}><Icon name="x" size={16} /></button></div>
+      {installStep === 'agents' && <><p className="modal-copy">{t("Choose which agents to install this skill into.")}</p>{agentsLoading ? <SkeletonBlock layout="rows" count={2} compact label={LOADING_COPY.installAgents} /> : installAgents.length === 0 ? <EmptyState variant="inline" copy={EMPTY_COPY.installNoAgents} /> : <div className="agent-picker">{installAgents.map((agent) => <label key={agent.key} title={agentAcceptsSkillWrites(agent) ? undefined : UNCONFIRMED_SKILL_ROOT_HINT}><input type="checkbox" checked={selectedAgents.includes(agent.key)} disabled={!agentAcceptsSkillWrites(agent)} onChange={(event) => { setInstallPreflight(null); setSelectedAgents((current) => event.target.checked ? [...current, agent.key] : current.filter((key) => key !== agent.key)) }} /><span><b>{agent.name}</b><small>{agentAcceptsSkillWrites(agent) ? t("Detected") : t("Directory unconfirmed")} · {agent.dir}</small></span></label>)}</div>}{actionError && <div className="banner banner-error"><Icon name="warn" size={14} />{actionError}</div>}<div className="modal-actions"><button className="btn btn-ghost" onClick={() => setInstallOpen(false)}>{t("Cancel")}</button><button className="btn btn-primary" disabled={agentsLoading || installPreflightLoading || selectedAgents.length === 0} onClick={() => void reviewInstall()}>{installPreflightLoading ? t("Checking…") : t("Next")}</button></div></>}
+      {installStep === 'confirm' && <><div className="selection-box"><b>{t("Target agents")}</b><span>{installAgents.filter((agent) => selectedAgents.includes(agent.key)).map((agent) => agent.name).join(', ')}</span><b>{t("Source")}</b><span>{skill.localPath ? t("SkillHub local files") : isMarketplaceCatalogSource(skill) ? t("Store release") : t("Cloud release")}</span></div>{skill.marketplaceReplacementLocalId && <div className="banner banner-info"><Icon name="hist" size={14} /><div><b>{t("Update to Store release")}</b><span>{t("Your current managed copy will be backed up to Trash first. If download or verification fails, your existing skill and agent links stay untouched.")}</span></div></div>}{adoptionAgentNames.length > 0 && <div className={`banner import-conflict-note ${installPreflight?.hasConflicts ? 'banner-warn' : 'banner-info'}`}><Icon name={installPreflight?.hasConflicts ? 'warn' : 'info'} size={14} /><div><b>{t("Existing skill with same name in")} {adoptionAgentNames.join(', ')}</b><span>{installPreflight?.hasConflicts ? t("Contents differ from this SkillHub version. Continuing backs up the existing folder to Trash before installing.") : t("Contents match this SkillHub version. Installing backs up the original folder to Trash and links it to SkillHub.")}</span></div></div>}{actionError && <div className="banner banner-error"><Icon name="warn" size={14} />{actionError}</div>}<div className="modal-actions"><button className="btn btn-ghost" onClick={() => { setInstallPreflight(null); setInstallStep('agents') }}>{t("Back")}</button><button className="btn btn-primary" onClick={() => void executeInstall()}>{skill.marketplaceReplacementLocalId || installPreflight?.hasConflicts ? t("Backup & Install") : t("Confirm Install")}</button></div></>}
+      {installStep === 'running' && <div className="progress-state"><div className="spin-icon" /><h3>{skill.localPath ? t("Installing…") : t("Downloading, verifying & installing…")}</h3></div>}
+      {installStep === 'done' && <div className="progress-state"><div className="success-mark"><Icon name="check" size={24} /></div><h3>{t("Installed")}</h3><p>{t("Installed to the selected agents.")}</p><button className="btn btn-primary" onClick={() => setInstallOpen(false)}>{t("Done")}</button></div>}
+    </div></FocusTrapDialog>}</MotionPresence>
+    <MotionPresence>{unmanageOpen && <UnmanageSkillDialog skill={skill} agents={agents} onClose={() => setUnmanageOpen(false)} onDone={(keptInSkillHub) => {
       setUnmanageOpen(false)
       if (keptInSkillHub) {
-        toast('已把一份独立文件交给所选工具；SkillHub 中的原件继续同步')
+        toast(t("Copied a standalone copy to the selected agents; SkillHub original stays synced"))
         return
       }
       setSkills(useStore.getState().skills.filter((item) => item.id !== managedSkillId))
       closeSheet()
-      toast('已取消 SkillHub 托管，所选 Agent 自行管理这台电脑上的它')
-    }} />}
-    {confirmation === 'uninstall' && <ConfirmModal eyebrow="管理安装" title={`在所有 Agent 停用「${skill.displayName}」？`} description="只移除各 Agent 中的安装。SkillHub 中的文件、配置和版本仍保留，账号中的条目不变，可以随时重新启用。" confirmLabel="在所有 Agent 停用" busy={lifecycleBusy} destructive onCancel={() => setConfirmation(null)} onConfirm={() => void remove()} />}
-    {confirmation === 'sync' && <ConfirmModal eyebrow="重新同步" title="重新连接这个 Skill？" description="SkillHub 会分析并同步 Skill 内容。请先确认其中没有私人信息或密钥。" confirmLabel="开始重新同步" onCancel={() => setConfirmation(null)} onConfirm={() => { setConfirmation(null); void syncToServer() }} />}
+      toast(t("Unlinked from SkillHub; selected agents now manage their own local copies"))
+    }} />}</MotionPresence>
+    <MotionPresence>{confirmation === 'uninstall' && <ConfirmModal eyebrow={t("Manage Installs")} title={t("Disable \"{displayName}\" in all agents?", { displayName: skill.displayName })} description={t("Removes links from all agents only. Files, keys, and version history remain in SkillHub and can be re-enabled anytime.")} confirmLabel={t("Disable in All Agents")} busy={lifecycleBusy} destructive onCancel={() => setConfirmation(null)} onConfirm={() => void remove()} />}</MotionPresence>
+    <MotionPresence>{confirmation === 'sync' && <ConfirmModal eyebrow={t("Re-sync")} title={t("Reconnect this skill?")} description={t("SkillHub will analyze and sync this skill. Make sure it does not contain private secrets or credentials.")} confirmLabel={t("Start Re-sync")} onCancel={() => setConfirmation(null)} onConfirm={() => { setConfirmation(null); void syncToServer() }} />}</MotionPresence>
     {envReviewElement}
-    {confirmation === 'delete' && <DeleteSkillDialog skill={skill} busy={lifecycleBusy} error={deleteError} onCancel={() => setConfirmation(null)} onConfirm={(scope) => void deleteAsset(scope)} />}
+    <MotionPresence>{confirmation === 'delete' && <DeleteSkillDialog skill={skill} busy={lifecycleBusy} error={deleteError} onCancel={() => setConfirmation(null)} onConfirm={(scope) => void deleteAsset(scope)} />}</MotionPresence>
   </>
 }
 
-function ProfileTab({ skill, installedAgents, agentsLoading, replaceSkill, onRefresh, onRepairAgent, onSync, onRequestSync, syncBusy, onDelete, showDiscussion, discussionTargetId }: { skill: LocalSkill; installedAgents: AgentInfo[]; agentsLoading: boolean; replaceSkill: (skill: LocalSkill) => void; onRefresh: () => Promise<void>; onRepairAgent: (agent: string) => void; onSync: (announce?: boolean) => Promise<LocalSkill | null>; onRequestSync: () => void; syncBusy: boolean; onDelete: () => void; showDiscussion: boolean; discussionTargetId?: string }) {
+function ProfileTab({ skill, installedAgents, agentsLoading, keyAttention, onOpenKeys, replaceSkill, onRefresh, onRepairAgent, onSync, onRequestSync, syncBusy, onDelete, showDiscussion, discussionTargetId }: { skill: LocalSkill; installedAgents: AgentInfo[]; agentsLoading: boolean; keyAttention: number; onOpenKeys: () => void; replaceSkill: (skill: LocalSkill) => void; onRefresh: () => Promise<void>; onRepairAgent: (agent: string) => void; onSync: (announce?: boolean) => Promise<LocalSkill | null>; onRequestSync: () => void; syncBusy: boolean; onDelete: () => void; showDiscussion: boolean; discussionTargetId?: string }) {
+  useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const managedSkillId = localManagedSkillId(skill)
   const [busyAgent, setBusyAgent] = useState<string | null>(null)
-  // A single-Agent disable runs directly from the installed button (no
-  // confirm). `busy` covers the state read-back too, so a second click cannot
-  // submit against a stale "installed" state; the toast carries the undo.
+  const [rebuildOpen, setRebuildOpen] = useState(false)
+  const [confirmAgent, setConfirmAgent] = useState<string | null>(null)
   const toggleAgent = async (agent: string, enabled: boolean): Promise<void> => {
     if (busyAgent || skill.isSystem) return
     setBusyAgent(agent)
@@ -1040,96 +1340,127 @@ function ProfileTab({ skill, installedAgents, agentsLoading, replaceSkill, onRef
       await (enabled ? disableSkill(managedSkillId, agent) : enableSkill(managedSkillId, agent))
       await onRefresh()
       const sharedWith = sharedProjectionAgents(agent, installedAgents)
-      toast(enabled ? disabledToastMessage(agentDisplayName(agent), sharedWith) : `已安装到 ${agentDisplayName(agent)}`, 'default', enabled ? async () => { await enableSkill(managedSkillId, agent); await onRefresh() } : undefined)
+      toast(enabled ? disabledToastMessage(agentDisplayName(agent), sharedWith) : t("{value} · On", { value: agentDisplayName(agent) }), 'default', enabled ? async () => { await enableSkill(managedSkillId, agent); await onRefresh() } : undefined)
     }
-    catch (error: unknown) { toast(messageOf(error), 'error') }
+    catch (error: unknown) {
+      const code = projectionErrorCode(error)
+      if (code === 'UNMANAGED_CONFLICT') setConfirmAgent(agent)
+      else if (code === 'NEEDS_CONSENT') onOpenKeys()
+      else if (code === 'PROJECTION_BROKEN' || code === 'PROJECTION_THREE_WAY_CONFLICT') setRebuildOpen(true)
+      else toast(messageOf(error), 'error')
+    }
     finally { setBusyAgent(null) }
   }
   const visibleAgents = new Set(visibleAgentKeys(installedAgents, skill.agents))
   const agentEntries = orderedAgentEntries(skill.agents).filter(([agent]) => visibleAgents.has(agent))
-  const sharedNote = skill.isSystem ? null : sharedProjectionNote(agentEntries.filter(([, status]) => status === 'on').map(([agent]) => agent), installedAgents)
+  const activeAgentCount = agentEntries.filter(([, status]) => status === 'on').length
   const canManage = canManageSkillAsset(skill)
   const capabilities = useSpaceCapabilities()
-  const offlineAt = useCatalogOffline()
   const canRelink = capabilities.uploads && Boolean(skill.localPath && skill.accountSyncRequired)
-  return <div className="overview-content profile-content">
-    {currentUser && skill.accountSyncRequired && <section className="account-link-banner" aria-label="Skill 需要重新连接账号"><Icon name="warn" size={16} /><div><b>这个 Skill 需要重新连接你的账号</b><p>本机仍可使用，重新连接后可继续共享。</p></div>{canRelink && <button className="btn btn-warn btn-sm" disabled={syncBusy} onClick={onRequestSync}>{syncBusy ? '正在同步…' : '重新同步'}</button>}</section>}
-    {skill.isSystem && <section className="account-link-banner" aria-label="系统 Skill 说明"><Icon name="info" size={16} /><div><b>这是 SkillHub 的内置管理 Skill</b><p>让 AI 工具帮你管理 SkillHub，随应用自动维护。</p></div></section>}
-    <ProfilePanel
-      skill={skill}
-      replaceSkill={replaceSkill}
-      canManage={canManage}
-      onSync={onRequestSync}
-      onDelete={onDelete}
-      actions={<div className="profile-quick-actions">
-        <div className="profile-agent-actions" aria-label="Agent 安装状态">
-          {agentsLoading ? <span className="profile-action-loading"><span className="spin-icon" />正在检测工具</span>
-            : agentEntries.length === 0 ? <span className="profile-action-empty">未检测到 AI 工具</span>
-              : agentEntries.map(([agent, status]) => {
-                  const info = installedAgents.find((item) => item.key === agent) ?? { key: agent, name: agentDisplayName(agent), dir: '', detected: true }
-                  const state = status === 'on' ? 'installed' : status === 'broken' ? 'broken' : 'available'
-                  const label = skill.isSystem
-                    ? `${info.name} 由 SkillHub 自动维护`
-                    : state === 'installed' ? disableAgentLabel(info.name, sharedProjectionAgents(agent, installedAgents))
-                      : state === 'broken' ? `${info.name} 安装有问题，点击修复`
-                        : `安装到 ${info.name}`
-                  return <button
-                    type="button"
-                    key={agent}
-                    className={`profile-agent-button ${state}`}
-                    aria-label={label}
-                    title={label}
-                    disabled={!skill.localPath || busyAgent !== null || skill.isSystem}
-                    onClick={() => state === 'broken' ? onRepairAgent(agent) : void toggleAgent(agent, state === 'installed')}
-                  >
-                    <AgentBrandIcon agent={info} size={28} />
-                    <span className="profile-agent-state"><Icon name={skill.isSystem || state === 'installed' ? 'check' : state === 'broken' ? 'warn' : 'plus'} size={8} /></span>
-                    {busyAgent === agent && <span className="profile-agent-busy spin-icon" aria-hidden="true" />}
-                  </button>
-                })}
+  return (
+    <>
+      <MotionPresence>{rebuildOpen && <ProjectionRebuildModal skillId={managedSkillId} onClose={() => setRebuildOpen(false)} onRebuilt={onRefresh} />}</MotionPresence>
+      <MotionPresence>{confirmAgent && <AgentEnablementModal skillId={managedSkillId} agent={confirmAgent} onClose={() => setConfirmAgent(null)} onEnabled={onRefresh} />}</MotionPresence>
+      {agentEntries.some(([, status]) => status === 'broken') && <button type="button" className="btn btn-ghost" onClick={() => setRebuildOpen(true)}>{t("Force Rebuild Projection")}</button>}
+      {currentUser && skill.accountSyncRequired && (
+        <div className="banner banner-warn">
+          <Icon name="warn" size={14} />
+          <span style={{ flex: 1 }}>{t("Relink to sync with your account")}</span>
+          {canRelink && <button type="button" className="btn btn-white btn-sm" disabled={syncBusy} onClick={onRequestSync}>{syncBusy ? t("Syncing…") : t("Relink")}</button>}
         </div>
-        {sharedNote && <p className="profile-agent-note" role="note">{sharedNote}</p>}
-        {skill.localPath && <button type="button" className="profile-folder-button" title="打开文件夹" aria-label="打开 Skill 文件夹" onClick={() => void openSkillDir(managedSkillId).catch((error: unknown) => toast(messageOf(error), 'error'))}><Icon name="folder" size={16} /></button>}
-      </div>}
-    />
-    {!skill.isSystem && <SharingSection skill={skill} replaceSkill={replaceSkill} canManage={canManage} onSync={onSync} />}
-    {capabilities.account && !skill.isSystem && showDiscussion && <DiscussTab skill={skill} targetCommentId={discussionTargetId} />}
-  </div>
+      )}
+
+      {!isMarketplaceCatalogSource(skill) && (
+        <div className="insp-sec no-border">
+          <div className="insp-sec-title">
+            <span>{t("Agents")}</span>
+            <span>{activeAgentCount} {t("active")}</span>
+          </div>
+          {agentsLoading ? (
+            <span className="compact-empty">{t("Detecting agents…")}</span>
+          ) : agentEntries.length === 0 ? (
+            <span className="compact-empty">{t("No compatible agents detected")}</span>
+          ) : (
+            agentEntries.map(([agent, status]) => {
+              const info = installedAgents.find((item) => item.key === agent) ?? { key: agent, name: agentDisplayName(agent), dir: '', detected: true }
+              const checked = skill.isSystem || status === 'on'
+              const broken = status === 'broken'
+              return (
+                <div className="agent-row" key={agent}>
+                  <div className="agent-row-l">
+                    <AgentBrandIcon agent={info} size={18} />
+                    <span>{agentDisplayName(info.key)}</span>
+                    {broken && <span className="agent-status-pill">{t("Broken")}</span>}
+                  </div>
+                  {broken ? (
+                    <button type="button" className="agent-repair-btn" onClick={() => onRepairAgent(agent)}>{t("Repair")}</button>
+                  ) : (
+                    <Switch
+                      checked={checked}
+                      disabled={!skill.localPath || busyAgent !== null || skill.isSystem}
+                      busy={busyAgent === agent}
+                      aria-label={t("Toggle {value}", { value: agentDisplayName(info.key) })}
+                      onChange={() => void toggleAgent(agent, checked)}
+                    />
+                  )}
+                </div>
+              )
+            })
+          )}
+        </div>
+      )}
+
+      <ProfilePanel
+        skill={skill}
+        keyAttention={keyAttention}
+        onOpenKeys={onOpenKeys}
+        replaceSkill={replaceSkill}
+        canManage={canManage}
+        onSync={onRequestSync}
+        onDelete={onDelete}
+      />
+
+      {!skill.isSystem && !isMarketplaceCatalogSource(skill) && (
+        <SharingSection skill={skill} replaceSkill={replaceSkill} canManage={canManage} onSync={onSync} />
+      )}
+      {capabilities.account && !skill.isSystem && showDiscussion && (
+        <DiscussTab skill={skill} targetCommentId={discussionTargetId} />
+      )}
+    </>
+  )
 }
 
-function ProfilePanel({ skill, replaceSkill, canManage, onSync, onDelete, actions }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; canManage: boolean; onSync: () => void; onDelete: () => void; actions?: ReactNode }) {
-  const unanalysed = useSpaceCapabilities().profile === 'selfhost' && skill.serverAnalysisStatus === 'unanalysed'
-  const capabilities = useSpaceCapabilities()
-  const offlineAt = useCatalogOffline()
-  const versionDisplay = skillVersionDisplay(skill)
+function ProfilePanel({ skill, keyAttention, onOpenKeys, replaceSkill, canManage, onSync }: { skill: LocalSkill; keyAttention: number; onOpenKeys: () => void; replaceSkill: (skill: LocalSkill) => void; canManage: boolean; onSync: () => void; onDelete: () => void }) {
+  useI18n()
+  const classificationContext = useStore(state => state.view === 'team-skills' ? 'team' : 'personal')
+  const scopedTaxonomy = useStore(state => Boolean(state.serverInfo?.capabilities?.includes('skills.scoped-taxonomy.v1')))
+  const teams = useStore((state) => state.teams)
+  const organizer = useStore((state) => state.organizer)
   const currentUser = useStore((state) => state.currentUser)
   const ownedServerId = currentUser ? currentOwnedServerSkillId(skill, currentUser.id) : undefined
   const managedSkillId = localManagedSkillId(skill)
-  // Private tags (#323) belong to Skills in 「我的 Skills」, not store or team previews.
-  const canTag = useStore((state) => state.skills.some((item) => item.id === skill.id)) && !isMarketplaceCatalogSource(skill) && !isTeamDetailSkill(skill)
+  const canTag = useStore((state) => state.skills.some((item) => item.id === skill.id)) && !isMarketplaceCatalogSource(skill) && classificationContext === 'personal'
   const [editing, setEditing] = useState(false)
   const [displayName, setDisplayName] = useState(skill.displayName)
   const [description, setDescription] = useState(skill.description ?? '')
-  const [category, setCategory] = useState(skill.category ?? '其他')
-  const [labels, setLabels] = useState(skill.labels.join('、'))
+  const [category, setCategory] = useState(skill.category ?? 'Engineering')
+  const [labels, setLabels] = useState(skill.labels.join(', '))
   const [sourceUrl, setSourceUrl] = useState(skill.sourceUrl ?? '')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const analysisRunning = useStore((state) => Boolean(currentUser && ownedServerId && state.aiAnalysisJobs[aiAnalysisJobKey(currentUser.id, ownedServerId)]))
   useEffect(() => {
-    // Background local analysis may update the Skill while this draft is open.
     if (editing) return
     setDisplayName(skill.displayName)
     setDescription(skill.description ?? '')
-    setCategory(skill.category ?? '其他')
-    setLabels(skill.labels.join('、'))
+    setCategory(skill.category ?? 'Engineering')
+    setLabels(skill.labels.join(', '))
     setSourceUrl(skill.sourceUrl ?? '')
   }, [editing, skill.category, skill.description, skill.displayName, skill.labels, skill.sourceUrl])
+
   const save = async (): Promise<void> => {
     const normalizedName = displayName.trim()
     const normalizedLabels = labels.split(/[、,，]/).map((label) => label.trim()).filter(Boolean).slice(0, 8)
     if (!normalizedName) return
-    // Same rules as the Server; an invalid value keeps the dialog and draft open.
     const checkedSource = validateSourceUrl(sourceUrl)
     if (!checkedSource.ok) {
       setError(checkedSource.error)
@@ -1145,10 +1476,7 @@ function ProfilePanel({ skill, replaceSkill, canManage, onSync, onDelete, action
       labels: normalizedLabels,
       sourceUrl: checkedSource.value,
     }
-    // Only an edited source is written: an untouched field must not clear a
-    // source this device has not received yet (omitted = keep, #329).
     const sourceChange = checkedSource.value === (skill.sourceUrl ?? null) ? {} : { sourceUrl: checkedSource.value }
-    // A clear names the source the user saw, so only that value is kept from coming back.
     const clearedSource = checkedSource.value === null && skill.sourceUrl ? { clearedSourceUrl: skill.sourceUrl } : {}
     try {
       const saveSpace = await currentSpace()
@@ -1158,7 +1486,6 @@ function ProfilePanel({ skill, replaceSkill, canManage, onSync, onDelete, action
           description: next.description,
           category: next.category,
           labels: next.labels,
-          // Explicit null clears; omission keeps the Server value (#329).
           ...sourceChange,
         })
       }
@@ -1181,34 +1508,110 @@ function ProfilePanel({ skill, replaceSkill, canManage, onSync, onDelete, action
         replaceSkill(next)
       }
       setEditing(false)
-      toast('Skill 概览 已更新')
+      toast(t("Profile updated"))
     } catch (reason: unknown) {
       setError(messageOf(reason))
     } finally {
       setSaving(false)
     }
   }
-  const analyze = (): void => {
-    if (!ownedServerId) return onSync()
-    // The click is the explicit action: no confirmation, no sheet-wide busy
-    // state. The job keeps running after this panel unmounts.
-    void runSkillAiAnalysis(aiAnalysisEnvironment, { skill, serverId: ownedServerId })
-  }
+
+  const teamName = skill.teamSharedFrom ? teams.find((team) => team.id === skill.teamSharedFrom)?.name : undefined
+  const originLabel = isMarketplaceCatalogSource(skill) ? t("Store") : teamName ? t("Team · {teamName}", { teamName: teamName }) : t("Personal")
+  const totalEnvDeps = skill.envDeps.filter((d) => !d.pending).length
+  const collections = tagsForSkill(organizer, skillOrganizerKey(skill, currentUser?.id ?? null))
+  const sourceHost = (() => {
+    if (!skill.sourceUrl) return null
+    try {
+      const u = new URL(skill.sourceUrl)
+      return u.hostname.includes('github.com') ? 'GitHub' : u.hostname.replace(/^www\./, '')
+    } catch { return 'Link' }
+  })()
+
   return <>
-    <div className="sh-panel profile-panel"><div className="panel-title-row"><h4>Skill 概览 {unanalysed && <span className="chip">未分析</span>}</h4>{canManage && <div className="env-panel-actions">{capabilities.ai && currentUser && skill.serverId && !skill.accountSyncRequired && <button className="btn btn-ghost btn-sm" disabled={saving || analysisRunning} aria-busy={analysisRunning} onClick={analyze}><Icon name="spark" size={12} />{analysisRunning ? '分析中' : 'AI 分析'}</button>}{capabilities.ai && currentUser && (!skill.serverId || skill.accountSyncRequired) && <button className="btn btn-ghost btn-sm" disabled={saving} onClick={onSync}><Icon name="spark" size={12} />生成标签</button>}<button className="btn btn-ghost btn-sm" disabled={saving} onClick={() => setEditing(true)}><Icon name="gear" size={12} />编辑</button></div>}</div>{capabilities.ai && canManage && currentUser && skill.serverId && !skill.accountSyncRequired && <p className="profile-analysis-note" role="note">{analysisRunning ? '正在后台分析，可以继续浏览或操作其他 Skill；完成后会提示结果。' : '点击「AI 分析」会把脱敏后的 SKILL.md 发送给服务端 AI；只有返回完整有效的资料才会覆盖当前内容，失败时保留现有内容。'}</p>}<dl className="kv profile-kv"><dt>可以帮你</dt><dd>{skill.description || '未分析'}</dd><dt>什么时候会用</dt><dd>{skill.fitScenarios?.length ? skill.fitScenarios.join('、') : skill.trigger || '未分析'}</dd><dt>来源</dt><dd>{skill.sources.join(' + ')}</dd><dt>版本</dt><dd className="mono">{versionDisplay.label}{skill.versionStatus === 'pending' ? ' · 待确认' : ''}{skill.hasWorkingCopy ? ' · 已修改' : ''}{skill.formalLabel && skill.formalLabel !== skill.version ? ` · 来源版本 ${skill.formalLabel}` : ''}</dd><dt>标签</dt><dd><SkillProfileLabels skill={skill} /></dd>{canTag && <><dt>目录</dt><dd><SkillProfileCatalog skill={skill} /></dd></>}</dl>{actions}</div>
-    {editing && <FocusTrapDialog className="modal-layer above-sheet" label="编辑 Skill 概览" onEscape={() => setEditing(false)} escapeDisabled={saving}><div className="modal-card skill-dialog compact"><div className="modal-head"><div><span className="eyebrow">Skill 概览</span><h2>编辑资料</h2></div><button className="ico-btn" onClick={() => !saving && setEditing(false)} disabled={saving} aria-label="关闭 Profile 编辑"><Icon name="x" size={16} /></button></div><div className="form-stack"><label>显示名称<input autoFocus maxLength={80} value={displayName} onChange={(event) => setDisplayName(event.target.value)} /></label><label>简介<textarea rows={3} maxLength={500} value={description} onChange={(event) => setDescription(event.target.value)} /></label><label>分类<select value={category} onChange={(event) => setCategory(event.target.value)}>{PROFILE_CATEGORIES.map((item) => <option key={item}>{item}</option>)}</select></label><label>标签（用逗号或顿号分隔，最多 8 个）<input value={labels} onChange={(event) => setLabels(event.target.value)} /></label><label>来源（可选）<input type="url" inputMode="url" spellCheck={false} maxLength={SOURCE_URL_MAX_LENGTH} placeholder="https://github.com/owner/repo" value={sourceUrl} onChange={(event) => setSourceUrl(event.target.value)} /><span className="profile-source-hint">Skill 的原始网址，仅支持 http/https；清空即删除来源</span></label></div>{error && <div className="banner banner-error"><Icon name="warn" size={14} />{error}</div>}<div className="modal-actions"><button className="btn btn-ghost" onClick={() => setEditing(false)} disabled={saving}>取消</button><button className="btn btn-primary" onClick={() => void save()} disabled={saving || !displayName.trim()}>{saving ? '保存中…' : '保存资料'}</button></div></div></FocusTrapDialog>}
+    {!skill.isSystem && !isMarketplaceCatalogSource(skill) && <SkillClassification skill={skill} context={classificationContext} />}
+    <div className="insp-sec">
+      <div className="insp-sec-title">
+        <span>{t("Details")}</span>
+        {canManage && (
+          <button type="button" className="ico-btn sm" title={t("Edit Profile")} aria-label={t("Edit Profile")} onClick={() => setEditing(true)}>
+            <Icon name="edit-3" size={12} />
+          </button>
+        )}
+      </div>
+      <div className="kv-row">
+        <span className="kv-row-l"><Icon name={teamName ? 'users' : 'user'} size={12} />{t("Origin")}</span>
+        <b>{originLabel}</b>
+      </div>
+      <div className="kv-row">
+        <span className="kv-row-l"><Icon name="key-round" size={12} />{t("Keys")}</span>
+        <button
+          type="button"
+          className="kv-row-link"
+          style={{ color: keyAttention > 0 ? 'var(--color-warning)' : 'var(--color-success)' }}
+          onClick={onOpenKeys}
+        >
+          {keyAttention > 0 ? t("{keyAttention} missing", { keyAttention: keyAttention }) : totalEnvDeps > 0 ? t("{totalEnvDeps} ready", { totalEnvDeps: totalEnvDeps }) : t("None")}
+        </button>
+      </div>
+      {canTag && (!scopedTaxonomy || collections.length > 0) && (
+        <div className="kv-row">
+          <span className="kv-row-l"><Icon name="tag" size={12} />{t("Collections")}</span>
+          {collections.length > 0 ? (
+            <span className="chip">{collections.map((c) => `#${c}`).join(' ')}</span>
+          ) : (
+            !scopedTaxonomy && <SkillProfileCatalog skill={skill} />
+          )}
+        </div>
+      )}
+      {skill.sourceUrl && sourceHost && (
+        <div className="kv-row">
+          <span className="kv-row-l"><Icon name="git-branch" size={12} />{t("Source")}</span>
+          <button type="button" className="kv-row-link" onClick={() => void openUrl(skill.sourceUrl!).catch((reason: unknown) => toast(messageOf(reason), 'error'))}>
+            <span>{sourceHost}</span>
+            <Icon name="external-link" size={11} />
+          </button>
+        </div>
+      )}
+    </div>
+
+    <MotionPresence>{editing && (
+      <FocusTrapDialog className="modal-layer above-sheet" label={t("Edit Skill Profile")} onEscape={() => setEditing(false)} escapeDisabled={saving}>
+        <div className="modal-card skill-dialog compact">
+          <div className="modal-head">
+            <div><span className="eyebrow">{t("Skill Profile")}</span><h2>{t("Edit Details")}</h2></div>
+            <button type="button" className="ico-btn sm" onClick={() => !saving && setEditing(false)} disabled={saving} aria-label={t("Close")}>
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+          <div className="form-stack">
+            <label>{t("Display Name")}<input autoFocus maxLength={80} value={displayName} onChange={(event) => setDisplayName(event.target.value)} /></label>
+            <label>{t("Summary")}<textarea rows={3} maxLength={500} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
+            <label>{t("Category")}<select value={category} onChange={(event) => setCategory(event.target.value)}>{PROFILE_CATEGORIES.map((item) => <option key={item} value={item}>{PROFILE_CATEGORY_LABELS[item] ?? item}</option>)}</select></label>
+            <label>{t("Tags (comma separated)")}<input value={labels} onChange={(event) => setLabels(event.target.value)} /></label>
+            <label>{t("Source URL (optional)")}<input type="url" inputMode="url" spellCheck={false} maxLength={SOURCE_URL_MAX_LENGTH} placeholder="https://github.com/owner/repo" value={sourceUrl} onChange={(event) => setSourceUrl(event.target.value)} /></label>
+          </div>
+          {error && <div className="banner banner-error" style={{ marginTop: 10 }}><Icon name="warn" size={14} />{error}</div>}
+          <div className="modal-actions">
+            <button type="button" className="btn btn-ghost" onClick={() => setEditing(false)} disabled={saving}>{t("Cancel")}</button>
+            <button type="button" className="btn btn-obsidian" onClick={() => void save()} disabled={saving || !displayName.trim()}>{saving ? t("Saving…") : t("Save")}</button>
+          </div>
+        </div>
+      </FocusTrapDialog>
+    )}</MotionPresence>
   </>
 }
 
 function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+  if (bytes < 1024) return t("{bytes} B", { bytes: bytes })
+  if (bytes < 1024 * 1024) return t("{value} KB", { value: (bytes / 1024).toFixed(1) })
+  return t("{value} MB", { value: (bytes / 1024 / 1024).toFixed(1) })
 }
 
 function FrontmatterTable({ fields }: { fields: SkillMarkdownInspection['fields'] }) {
+  useI18n()
   if (fields.length === 0) return null
-  return <dl className="skill-frontmatter" aria-label="SKILL.md 元数据">
+  return <dl className="skill-frontmatter" aria-label={t("SKILL.md metadata")}>
     {fields.map((field) => <div key={field.key} className="skill-frontmatter-row">
       <dt className="mono">{field.key}</dt>
       <dd>{field.value.kind === 'list'
@@ -1221,6 +1624,7 @@ function FrontmatterTable({ fields }: { fields: SkillMarkdownInspection['fields'
 }
 
 function MarkdownDocument({ html, onLink }: { html: string; onLink: (href: string) => void }) {
+  useI18n()
   return <div
     className="markdown-body"
     onClick={(event) => {
@@ -1234,6 +1638,7 @@ function MarkdownDocument({ html, onLink }: { html: string; onLink: (href: strin
 }
 
 function DetailsTab({ skill }: { skill: LocalSkill }) {
+  useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const managedSkillId = localManagedSkillId(skill)
   const readableServerId = currentUser
@@ -1270,7 +1675,7 @@ function DetailsTab({ skill }: { skill: LocalSkill }) {
         }
       }
       if (skill.marketplaceSkillMd !== undefined) return skill.marketplaceSkillMd
-      if (!readableServerId) throw new Error('当前资产没有可读取的本机 SKILL.md')
+      if (!readableServerId) throw new Error(t("No local SKILL.md available to read"))
       return (await apiGetSkillSource(readableServerId, undefined, skill.teamSharedFrom)).skillMd
     }
     void load()
@@ -1330,9 +1735,9 @@ function DetailsTab({ skill }: { skill: LocalSkill }) {
   }
   const viewingSkillMd = selectedPath === 'SKILL.md'
   const markdownSelected = viewingSkillMd || isMarkdownPath(selectedPath)
-  const viewToggle = markdownSelected && <div className="document-view-toggle" role="group" aria-label="显示方式">
-    <button type="button" className={documentView === 'rendered' ? 'active' : ''} aria-pressed={documentView === 'rendered'} onClick={() => setDocumentView('rendered')}>排版</button>
-    <button type="button" className={documentView === 'source' ? 'active' : ''} aria-pressed={documentView === 'source'} onClick={() => setDocumentView('source')}>原文</button>
+  const viewToggle = markdownSelected && <div className="document-view-toggle" role="group" aria-label={t("View mode")}>
+    <button type="button" className={documentView === 'rendered' ? 'active' : ''} aria-pressed={documentView === 'rendered'} onClick={() => setDocumentView('rendered')}>{t("Preview")}</button>
+    <button type="button" className={documentView === 'source' ? 'active' : ''} aria-pressed={documentView === 'source'} onClick={() => setDocumentView('source')}>{t("Raw")}</button>
   </div>
   const skillMdContent = sourceLoading
     ? <SkeletonBlock layout="text" label={LOADING_COPY.sheetSource} />
@@ -1342,7 +1747,7 @@ function DetailsTab({ skill }: { skill: LocalSkill }) {
         ? <pre className="skill-document-source">{source}</pre>
         : <div className="skill-document-rendered">
           {inspection.lint.length > 0 && <div className="skill-lint" role="note">
-            <b><Icon name="warn" size={12} />规范提示</b>
+            <b><Icon name="warn" size={12} />{t("Lint notices")}</b>
             <ul>{inspection.lint.map((issue) => <li key={issue.code}>{issue.message}</li>)}</ul>
           </div>}
           <FrontmatterTable fields={inspection.fields} />
@@ -1351,22 +1756,52 @@ function DetailsTab({ skill }: { skill: LocalSkill }) {
   const fileContent = fileLoading
     ? <SkeletonBlock layout="text" label={LOADING_COPY.sheetFile} />
     : fileError
-      ? <LoadError variant="inline" message={loadFailedMessage('文件', fileError)} retrying={fileLoading} onRetry={reloadDocument} />
+      ? <LoadError variant="inline" message={loadFailedMessage('File', fileError)} retrying={fileLoading} onRetry={reloadDocument} />
       : !filePreview
         ? null
         : filePreview.kind === 'tooLarge'
-          ? <div className="compact-empty">文件大小 {formatFileSize(filePreview.size)}，超过 1 MB 预览上限，请打开文件夹查看。</div>
+          ? <div className="compact-empty">{t("File size")} {formatFileSize(filePreview.size)} {t("exceeds the 1 MB preview limit. Open the folder to view it.")}</div>
           : filePreview.kind === 'binary'
-            ? <div className="compact-empty">二进制文件（{formatFileSize(filePreview.size)}），不能以文本预览，请打开文件夹查看。</div>
+            ? <div className="compact-empty">{t("Binary file (")}{formatFileSize(filePreview.size)}{t(") cannot be previewed as text. Open the folder to inspect.")}</div>
             : isMarkdownPath(filePreview.path) && documentView === 'rendered'
               ? <div className="skill-document-rendered"><MarkdownDocument html={previewHtml} onLink={openLink} /></div>
               : <pre className="skill-document-source">{filePreview.content}</pre>
   const copyText = viewingSkillMd ? source : filePreview?.kind === 'text' ? filePreview.content : ''
   return <div className="details-workspace">
-    <aside className="skill-tree-panel" aria-label="Skill 文件结构"><div className="details-panel-head"><div><h3>文件结构</h3><p>{skill.localPath ? '点击文件即可预览' : '服务端资产未下载'}</p></div>{skill.localPath && !skill.isSystem && <button className="ico-btn" title="打开文件夹" aria-label="打开 Skill 文件夹" onClick={() => void openSkillDir(managedSkillId).catch((reason: unknown) => toast(messageOf(reason), 'error'))}><Icon name="folder" size={14} /></button>}</div>{treeLoading ? <SkeletonBlock layout="text" count={5} compact label={LOADING_COPY.sheetTree} /> : treeError ? <LoadError variant="inline" message={loadFailedMessage('文件结构', treeError)} retrying={treeLoading} onRetry={reloadDocument} /> : tree.length === 0 ? <EmptyState variant="inline" copy={skill.localPath ? EMPTY_COPY.sheetTreeEmpty : EMPTY_COPY.sheetTreeRemote} /> : <ul className="skill-tree-list">{tree.map((entry) => <li key={entry.path} className={entry.path === selectedPath ? 'active' : ''} style={{ paddingLeft: `${10 + entry.depth * 14}px` }} title={entry.path}>{entry.kind === 'file'
-      ? <button type="button" className="skill-tree-file" aria-current={entry.path === selectedPath ? 'true' : undefined} onClick={() => setSelectedPath(entry.path)}><Icon name="doc" size={12} /><span>{entry.name}</span></button>
-      : <><Icon name="folder" size={12} /><span>{entry.name}</span></>}</li>)}</ul>}</aside>
-    <section className="skill-document-panel" aria-label={`${selectedPath} 内容`}><div className="details-panel-head"><div><h3 className={viewingSkillMd ? '' : 'mono'}>{selectedPath}</h3><p>{viewingSkillMd ? (skill.localPath ? '本机托管文件，只读展示' : '服务端脱敏版本，只读展示') : '附带文件，只读预览'}</p></div><div className="details-head-actions">{viewToggle}{!viewingSkillMd && <button className="btn btn-ghost btn-sm" onClick={() => setSelectedPath('SKILL.md')}><Icon name="doc" size={12} />回到 SKILL.md</button>}{skill.localPath && !skill.isSystem && viewingSkillMd && <button className="btn btn-ghost btn-sm" onClick={() => void openSkillDir(managedSkillId).catch((reason: unknown) => toast(messageOf(reason), 'error'))}><Icon name="folder" size={12} />打开文件夹</button>}{copyText && <button className="btn btn-ghost btn-sm" onClick={() => void navigator.clipboard.writeText(copyText).then(() => toast(`${viewingSkillMd ? 'SKILL.md' : '文件内容'}已复制`)).catch((reason: unknown) => toast(messageOf(reason), 'error'))}><Icon name="doc" size={12} />复制</button>}</div></div>{viewingSkillMd ? skillMdContent : fileContent}</section>
+    <aside className="skill-tree-panel" aria-label={t("Skill files")}>
+      <div className="details-panel-head">
+        <h3>{t("Files")}</h3>
+        {skill.localPath && !skill.isSystem && (
+          <button type="button" className="ico-btn sm" title={t("Open folder")} aria-label={t("Open skill folder")} onClick={() => void openSkillDir(managedSkillId).catch((reason: unknown) => toast(messageOf(reason), 'error'))}>
+            <Icon name="folder" size={12} />
+          </button>
+        )}
+      </div>
+      {treeLoading ? <SkeletonBlock layout="text" count={4} compact label={LOADING_COPY.sheetTree} />
+        : treeError ? <LoadError variant="inline" message={loadFailedMessage(t("Files"), treeError)} retrying={treeLoading} onRetry={reloadDocument} />
+        : tree.length === 0 ? <EmptyState variant="inline" copy={skill.localPath ? EMPTY_COPY.sheetTreeEmpty : EMPTY_COPY.sheetTreeRemote} />
+        : <ul className="skill-tree-list">{tree.map((entry) => (
+          <li key={entry.path} className={entry.path === selectedPath ? 'active' : ''} style={{ paddingLeft: `${entry.depth * 12}px` }} title={entry.path}>
+            {entry.kind === 'file'
+              ? <button type="button" className="skill-tree-file" aria-current={entry.path === selectedPath ? 'true' : undefined} onClick={() => setSelectedPath(entry.path)}><Icon name="file-text" size={12} /><span>{entry.name}</span></button>
+              : <span className="skill-tree-file"><Icon name="folder" size={12} /><span>{entry.name}</span></span>}
+          </li>
+        ))}</ul>}
+    </aside>
+    <section className="skill-document-panel" aria-label={selectedPath}>
+      <div className="details-panel-head">
+        <h3 className="mono">{selectedPath}</h3>
+        <div className="details-head-actions">
+          {viewToggle}
+          {copyText && (
+            <button type="button" className="ico-btn sm" aria-label={t("Copy content")} title={t("Copy content")} onClick={() => void navigator.clipboard.writeText(copyText).then(() => toast('Copied')).catch((reason: unknown) => toast(messageOf(reason), 'error'))}>
+              <Icon name="copy" size={12} />
+            </button>
+          )}
+        </div>
+      </div>
+      {viewingSkillMd ? skillMdContent : fileContent}
+    </section>
   </div>
 }
 
@@ -1378,6 +1813,7 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
   requestSnapshot: () => void
   onBusyChange: (busy: boolean) => void
 }) {
+  useI18n()
   const capabilities = useSpaceCapabilities()
   const offlineAt = useCatalogOffline()
   const versionDisplay = skillVersionDisplay(skill)
@@ -1393,7 +1829,7 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
   const lastHandledRequest = useRef<number | null>(null)
   const { reviewEnvDeclarations, envReviewElement } = useEnvDeclarationReview()
   const [version, setVersion] = useState('')
-  const [changelog, setChangelog] = useState('保存当前状态')
+  const [changelog, setChangelog] = useState(t("Save current state"))
   const [restoreTarget, setRestoreTarget] = useState<{ hash: string; receiptId?: string } | null>(null)
   const [remoteVersions, setRemoteVersions] = useState<ApiSkillVersion[]>([])
   const [remoteLoading, setRemoteLoading] = useState(Boolean(remoteServerId))
@@ -1438,12 +1874,12 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
 
   const versionRows = mergeSkillVersionHistory(skill.versions, remoteVersions, skill.formalVersionId)
   const saveSnapshot = async (): Promise<void> => {
-    if (!canManage) return toast('团队共享 Skill 仅作者可以创建版本', 'error')
+    if (!canManage) return toast(t("Only the author can create versions for a team-shared skill"), 'error')
     if (!skill.localPath || !changelog.trim()) return
     const identity = versionIdentity(managedSkillId)
     const { accountId, space } = identity
     const sessionMatches = (): boolean => versionTaskKey(versionIdentity(managedSkillId)) === versionScope.current && versionTaskKey(identity) === versionScope.current
-    const assertSession = (): void => { if (!sessionMatches()) throw new Error('账号已切换，请重新打开版本窗口') }
+    const assertSession = (): void => { if (!sessionMatches()) throw new Error(t("Account switched. Re-open the version dialog.")) }
     if (busy) return
     setSnapshotError('')
     setBusy(true)
@@ -1457,7 +1893,7 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
         assertSession()
         setVersionState(state)
         publishingFormal = Boolean(serverId && !state.pendingAllocation)
-        if (state.pending && !state.pendingAllocation && !skill.hasWorkingCopy) throw new Error('当前版本选择或绑定正在等待同步，暂不能调整编号')
+        if (state.pending && !state.pendingAllocation && !skill.hasWorkingCopy) throw new Error(t("Current version binding is pending sync and cannot be renumbered yet"))
         const latestRemote = publishingFormal && serverId ? await apiGetSkillVersions(serverId) : []
         assertSession()
         const error = publishingFormal
@@ -1465,14 +1901,14 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
           : skillSnapshotInputError(version, state.highWater, allocation, state.pendingLabel)
         if (error) throw new Error(error)
       }
-      if ((publishingFormal || remoteRepair) && (!accountId || !space)) throw new Error('请重新登录后再试')
+      if ((publishingFormal || remoteRepair) && (!accountId || !space)) throw new Error(t("Sign in and try again"))
       await versionCreateTasks.start({ ...identity, version, changelog: changelog.trim(), allocation,
         serverId: publishingFormal ? serverId : undefined, repair: remoteRepair ?? undefined })
       setSnapshotOpen(false)
       setSnapshotReviewOpen(false)
     } catch (error: unknown) {
       if (!sessionMatches()) return
-      const message = `保存未完成：${messageOf(error)}`
+      const message = t("Save failed: {value}", { value: messageOf(error) })
       setSnapshotError(message)
     } finally { setBusy(false) }
   }
@@ -1490,7 +1926,7 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
       if (local) replaceSkill(reconcileLocalSkillRefresh(skill, local))
       setRestoreTarget(null)
       requestLibrarySync()
-      toast('已恢复所选内容，版本编号上界保持不变')
+      toast(t("Version restored; highest version number kept"))
     }
     catch (error: unknown) { if (sessionMatches()) toast(messageOf(error), 'error') }
     finally { setBusy(false) }
@@ -1511,7 +1947,7 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
       setVersionState(null)
       setSuggestedVersion(null)
       setVersion('')
-      setChangelog('保存检测到的本地修改')
+      setChangelog(t("Save detected local edits"))
       setSnapshotDiff(null)
       setSnapshotTree([])
       setSnapshotReviewOpen(false)
@@ -1526,7 +1962,7 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
         setSuggestedVersion(suggestion)
         setVersion(suggestion)
         setSnapshotDiff(diff)
-      } catch (error: unknown) { setSnapshotError(`读取版本状态失败：${messageOf(error)}，请关闭后重试`) }
+      } catch (error: unknown) { setSnapshotError(t("Could not read version state: {value}. Close and try again.", { value: messageOf(error) })) }
       finally { setDiffLoading(false) }
     } finally { snapshotOpening.current = false }
   }
@@ -1538,7 +1974,7 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
   const openRemoteRepair = (remote: ApiSkillVersion): void => {
     setRemoteRepair(remote)
     setVersion(remote.version)
-    setChangelog(remote.changelog?.trim() || '补全本机版本记录')
+    setChangelog(remote.changelog?.trim() || t("Backfill local version record"))
     setSnapshotDiff(null)
     setSnapshotTree([])
     setSnapshotReviewOpen(false)
@@ -1547,85 +1983,86 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
     setDiffLoading(true)
     void Promise.all([getSkillWorkingFileDiffs(managedSkillId), getSkillTree(managedSkillId).catch((): SkillTreeEntry[] => [])])
       .then(([files, tree]) => { setSnapshotDiff(files); setSnapshotTree(tree) })
-      .catch((error: unknown) => setSnapshotError(`读取内容区别失败：${messageOf(error)}，请关闭后重试`))
+      .catch((error: unknown) => setSnapshotError(t("Could not read diff: {value}. Close and try again.", { value: messageOf(error) })))
       .finally(() => setDiffLoading(false))
   }
   const openHistoryDiff = async (fromHash: string, toHash: string, title: string): Promise<void> => {
     setDiffLoading(true)
     try { setDiffView({ title, lines: await getSkillDiff(managedSkillId, fromHash, toHash) }) }
-    catch (error: unknown) { toast(`读取差异失败：${messageOf(error)}`, 'error') }
+    catch (error: unknown) { toast(t("Could not load diff: {value}", { value: messageOf(error) }), 'error') }
     finally { setDiffLoading(false) }
   }
   const repairingRemoteVersion = remoteRepair !== null
   const versionError = repairingRemoteVersion ? null
     : versionState ? versionState.pending && !versionState.pendingAllocation && !skill.hasWorkingCopy
-      ? '当前版本选择或绑定正在等待同步，暂不能调整编号'
+      ? t("Current version binding is pending sync and cannot be renumbered yet")
       : currentUser && currentOwnedServerSkillId(skill, currentUser.id) && !versionState.pendingAllocation
         ? skillVersionInputError(version, versionState.highWater)
         : skillSnapshotInputError(version, versionState.highWater, skillSnapshotAllocation(version, suggestedVersion), versionState.pendingLabel)
-      : '正在读取完整版本记录'
+      : t("Loading full version history…")
   const snapshotSubmitDisabled = diffLoading || snapshotDiff === null || Boolean(versionError) || (!repairingRemoteVersion && skill.versionStatus !== 'unversioned' && !versionState?.pendingAllocation && !snapshotDiff?.length) || !changelog.trim()
-  const snapshotSubmitLabel = repairingRemoteVersion ? '确认补全' : versionState?.pendingAllocation ? '保存编号并重新同步' : '创建版本'
-  const snapshotTitle = repairingRemoteVersion ? '补全本机版本记录' : versionState?.pendingAllocation ? '调整待确认编号' : '确认本次修改'
-  const snapshotForm = (autoFocus: boolean): ReactNode => <div className="form-stack"><label>版本号<input autoFocus={autoFocus} value={version} disabled={dialogBusy} readOnly={repairingRemoteVersion} onChange={event => setVersion(event.target.value)} placeholder="例如 0.1.1" /></label><label>变更说明<textarea rows={2} value={changelog} disabled={dialogBusy} readOnly={repairingRemoteVersion} onChange={event => setChangelog(event.target.value)} placeholder="说明本次变更" /></label></div>
+  const snapshotSubmitLabel = repairingRemoteVersion ? t("Confirm Backfill") : versionState?.pendingAllocation ? 'Save & Re-sync' : t("Create Version")
+  const snapshotTitle = repairingRemoteVersion ? t("Backfill Local Version Record") : versionState?.pendingAllocation ? t("Adjust Pending Version") : t("Confirm Changes")
+  const snapshotForm = (autoFocus: boolean): ReactNode => <div className="form-stack"><label>{t("Version")}<input autoFocus={autoFocus} value={version} disabled={dialogBusy} readOnly={repairingRemoteVersion} onChange={event => setVersion(event.target.value)} placeholder={t("e.g. 0.1.1")} /></label><label>{t("Release Notes")}<textarea rows={2} value={changelog} disabled={dialogBusy} readOnly={repairingRemoteVersion} onChange={event => setChangelog(event.target.value)} placeholder={t("Describe what changed")} /></label></div>
   const snapshotNotices = <>
-    {repairingRemoteVersion && <div className="banner banner-info">云端已有这个版本。本操作只补齐本机的版本记录，不会覆盖 Skill 文件。点击「查看区别」可审阅当前内容与本机上次记录的区别。</div>}
+    {repairingRemoteVersion && <div className="banner banner-info">{t("This version already exists in the cloud. This action backfills only the local version record without overwriting files. Click \"Review Diff\" to compare current files.")}</div>}
     {(snapshotError || versionError) && <div className="banner banner-error" role="alert">{snapshotError || versionError}</div>}
   </>
-  return <><div><div className="panel-title-row"><div><h3>版本历史</h3><p className="panel-subtitle">{canManage ? '当你的 Skill 发生变化时，SkillHub 可以保留旧版本' : '团队共享版本，仅作者可创建新版本'}</p></div></div>
-    {versionTask && (versionTaskBlocks(versionTask) || versionTask.error) && <div className={`banner ${versionTask.error ? 'banner-error' : 'banner-info'}`} role="status"><span>{versionTask.error ?? `正在创建 ${versionTask.version}…`}</span>{versionTask.phase === 'failed' && <><button className="btn btn-soft btn-sm" onClick={() => versionCreateTasks.retry(versionTask.key)}>{versionTask.result ? '补全本机记录' : '原样重试'}</button>{versionTask.serverId && !versionTask.result && <button className="btn btn-ghost btn-sm" onClick={() => setAbandonTask(versionTask.key)}>放弃本次并到版本历史核对</button>}{(versionTask.result || !versionTask.serverId) && <button className="btn btn-ghost btn-sm" onClick={() => { versionCreateTasks.deferRecord(versionTask.key); requestLibrarySync() }}>{versionTask.result ? '稍后从版本历史补全' : '重新检查版本状态'}</button>}</>}</div>}
-    {abandonTask && <ConfirmModal title="放弃本次并到版本历史核对？" description="远端可能已创建版本，本操作仅释放本机任务与快照，不会回滚远端。请在版本历史核对，并使用补全或修复流程处理本机记录。" confirmLabel="放弃本次并核对" destructive onCancel={() => setAbandonTask(null)} onConfirm={() => { versionCreateTasks.abandonUnknown(abandonTask); setAbandonTask(null); setRemoteReload(value => value + 1); requestLibrarySync() }} />}
-    {(skill.hasWorkingCopy || skill.versionStatus === 'unversioned' || skill.versionStatus === 'pending') && <div className="working-copy-banner"><span className="working-copy-icon"><Icon name="hist" size={16} /></span><div><b>{skill.hasWorkingCopy ? '当前 Skill 内容有改动' : versionDisplay.problem ? '版本记录需要处理' : skill.versionStatus === 'pending' ? '当前版本操作待确认' : '版本记录待保存'}</b><span>{skill.hasWorkingCopy ? `${skill.workingCopyChanges ?? 0} 个文件有变化` : versionDisplay.problem ?? (skill.versionStatus === 'pending' ? '账号同步尚未确认，请查看当前版本状态' : '保存当前内容后可继续管理版本')}</span></div>{canManage && <button className="btn btn-primary btn-sm" disabled={busy} onClick={requestSnapshot}>{versionTaskBlocks(versionTask) ? '正在创建…' : skill.versionStatus === 'pending' ? '查看待确认状态' : '查看区别并创建版本'}</button>}</div>}
+  return <><div><div className="panel-title-row"><div><h3>{t("Versions")}</h3><p className="panel-subtitle">{canManage ? t("Track snapshots whenever this skill changes") : t("Team shared versions — only the author can publish new versions")}</p></div></div>
+    {versionTask && (versionTaskBlocks(versionTask) || versionTask.error) && <div className={`banner ${versionTask.error ? 'banner-error' : 'banner-info'}`} role="status"><span>{versionTask.error ?? t("Creating {version}…", { version: versionTask.version })}</span>{versionTask.phase === 'failed' && <><button className="btn btn-soft btn-sm" onClick={() => versionCreateTasks.retry(versionTask.key)}>{versionTask.result ? t("Backfill Local Record") : t("Retry")}</button>{versionTask.serverId && !versionTask.result && <button className="btn btn-ghost btn-sm" onClick={() => setAbandonTask(versionTask.key)}>{t("Abandon & Check History")}</button>}{(versionTask.result || !versionTask.serverId) && <button className="btn btn-ghost btn-sm" onClick={() => { versionCreateTasks.deferRecord(versionTask.key); requestLibrarySync() }}>{versionTask.result ? t("Backfill Later") : t("Re-check Version")}</button>}</>}</div>}
+    <MotionPresence>{abandonTask && <ConfirmModal title={t("Abandon and check version history?")} description={t("A remote version may already exist. This only clears the local task without rolling back the server. Check version history to backfill or repair.")} confirmLabel={t("Abandon & Check")} destructive onCancel={() => setAbandonTask(null)} onConfirm={() => { versionCreateTasks.abandonUnknown(abandonTask); setAbandonTask(null); setRemoteReload(value => value + 1); requestLibrarySync() }} />}</MotionPresence>
+    {(skill.hasWorkingCopy || skill.versionStatus === 'unversioned' || skill.versionStatus === 'pending') && <div className="working-copy-banner"><span className="working-copy-icon"><Icon name="hist" size={16} /></span><div><b>{skill.hasWorkingCopy ? t("Local edits detected") : versionDisplay.problem ? t("Version history needs attention") : skill.versionStatus === 'pending' ? t("Version pending confirmation") : t("Version not saved yet")}</b><span>{skill.hasWorkingCopy ? t("{value} changed file{value2}", { value: skill.workingCopyChanges ?? 0, value2: currentLanguage() === 'zh-CN' ? '' : (skill.workingCopyChanges ?? 0) === 1 ? '' : 's' }) : versionDisplay.problem ?? (skill.versionStatus === 'pending' ? t("Account sync has not confirmed this version yet") : t("Save current contents to track versions"))}</span></div>{canManage && <button className="btn btn-primary btn-sm" disabled={busy} onClick={requestSnapshot}>{versionTaskBlocks(versionTask) ? t("Creating…") : skill.versionStatus === 'pending' ? t("Inspect Pending") : t("Review & Save")}</button>}</div>}
     {remoteLoading && versionRows.length === 0
       ? <SkeletonBlock layout="rows" count={3} compact label={LOADING_COPY.sheetVersions} />
-      : <>{remoteError && <LoadError message={loadFailedMessage('服务端版本', remoteError)} retrying={remoteLoading} onRetry={() => setRemoteReload((value) => value + 1)} />}{versionRows.length === 0
+      : <>{remoteError && <LoadError message={loadFailedMessage(t("Server versions"), remoteError)} retrying={remoteLoading} onRetry={() => setRemoteReload((value) => value + 1)} />}{versionRows.length === 0
         ? <EmptyState copy={canManage ? EMPTY_COPY.sheetVersionsNone : EMPTY_COPY.sheetVersionsNoneReadOnly} icon="hist" compact />
         : <div className="version-list">{versionRows.map((item) => {
           const localIndex = item.localIndex
           const older = localIndex === undefined ? undefined : skill.versions[localIndex + 1]
           const isCurrent = item.isCurrent
           const remote = item.remoteVersion
-          const source = item.source === 'agent' ? 'Agent' : item.source === 'local' ? '本机' : localIndex === undefined && remote ? (skill.teamSharedFrom ? '团队' : '其他设备') : undefined
-          const status = item.versionStatus === 'pending' ? '待确认' : item.remote || item.versionStatus === 'confirmed' ? '已同步' : item.versionStatus === 'local' ? '仅本机' : undefined
+          const source = item.source === 'agent' ? t("Agent") : item.source === 'local' ? t("Local") : localIndex === undefined && remote ? (skill.teamSharedFrom ? t("Team") : t("Other device")) : undefined
+          const status = item.versionStatus === 'pending' ? t("Pending") : item.remote || item.versionStatus === 'confirmed' ? t("Synced") : item.versionStatus === 'local' ? t("Local only") : undefined
           // Reference order: who · when, then sync state.
           const when = item.sortTime > 0 ? notificationTimeLabel(item.sortTime) : item.date
-          const metadata = [source, when, status, item.formalLabel && item.formalLabel !== item.version ? `上游 ${item.formalLabel}` : undefined].filter(Boolean).join(' · ')
-          return <VersionTimeline key={item.key} version={item.versionStatus === 'unversioned' || !item.version ? '操作记录' : item.version} versioned={item.versionStatus !== 'unversioned' && Boolean(item.version)} current={isCurrent} note={item.changelog} metadata={metadata} actions={<>
-            {canManage && skill.localPath && remote && localIndex === undefined && <button className="btn btn-warn btn-sm" disabled={busy || diffLoading} title="云端已有这个版本，但本机缺少对应记录。补全记录不会修改 Skill 文件。" onClick={() => openRemoteRepair(remote)}>补全本机记录</button>}
-            {localIndex !== undefined && item.gitHash && older?.gitHash && <button className="btn btn-ghost btn-sm" disabled={diffLoading} onClick={() => void openHistoryDiff(older.gitHash as string, item.gitHash as string, `${older.version} → ${item.version}`)}>查看区别</button>}
-            {localIndex !== undefined && !isCurrent && item.gitHash && <button className="btn btn-ghost btn-sm" onClick={() => setRestoreTarget({ hash: item.gitHash as string, receiptId: item.receiptId })}>恢复</button>}
-            {item.gitHash && <button className="btn btn-ghost btn-sm" title={`Commit ${item.gitHash}`} onClick={() => void navigator.clipboard.writeText(item.gitHash as string).then(() => toast('Commit Hash 已复制')).catch((reason: unknown) => toast(`Commit Hash 复制失败：${messageOf(reason)}`, 'error'))}>复制 Hash</button>}
+          const metadata = [source, when, status, item.formalLabel && item.formalLabel !== item.version ? t("Upstream {formalLabel}", { formalLabel: item.formalLabel }) : undefined].filter(Boolean).join(' · ')
+          return <VersionTimeline key={item.key} version={item.versionStatus === 'unversioned' || !item.version ? 'Snapshot' : item.version} versioned={item.versionStatus !== 'unversioned' && Boolean(item.version)} current={isCurrent} note={item.changelog} metadata={metadata} actions={<>
+            {canManage && skill.localPath && remote && localIndex === undefined && <button className="btn btn-warn btn-sm" disabled={busy || diffLoading} title={t("Exists in the cloud, missing local record. Backfilling will not overwrite files.")} onClick={() => openRemoteRepair(remote)}>{t("Backfill")}</button>}
+            {localIndex !== undefined && item.gitHash && older?.gitHash && <button className="btn btn-ghost btn-sm" disabled={diffLoading} onClick={() => void openHistoryDiff(older.gitHash as string, item.gitHash as string, `${older.version} → ${item.version}`)}>{t("Diff")}</button>}
+            {localIndex !== undefined && !isCurrent && item.gitHash && <button className="btn btn-ghost btn-sm" onClick={() => setRestoreTarget({ hash: item.gitHash as string, receiptId: item.receiptId })}>{t("Restore")}</button>}
+            {item.gitHash && <button className="btn btn-ghost btn-sm" title={t("Commit {gitHash}", { gitHash: item.gitHash })} onClick={() => void navigator.clipboard.writeText(item.gitHash as string).then(() => toast(t("Commit hash copied"))).catch((reason: unknown) => toast(t("Copy failed: {value}", { value: messageOf(reason) }), 'error'))}>{t("Copy hash")}</button>}
           </>} />
         })}</div>}</>}</div>
     {envReviewElement}
-    {snapshotOpen && <FocusTrapDialog className="modal-layer above-sheet" label="创建 Skill 版本" onEscape={() => setSnapshotOpen(false)} escapeDisabled={busy}
+    <MotionPresence>{snapshotOpen && <FocusTrapDialog className="modal-layer above-sheet" label={t("Create skill version")} onEscape={() => setSnapshotOpen(false)} escapeDisabled={busy}
       ariaHidden={snapshotReviewOpen}
       style={snapshotReviewOpen ? { opacity: 0, pointerEvents: 'none' } : undefined}>
-      <div className="modal-card compact"><div className="modal-head"><div><span className="eyebrow">版本历史</span><h2>{snapshotTitle}</h2></div><button className="ico-btn" onClick={() => setSnapshotOpen(false)} disabled={busy} aria-label="关闭版本对话框"><Icon name="x" size={16} /></button></div>
-        <InfoRows rows={[{ label: '变化文件', value: diffLoading ? '正在检查…' : `${snapshotDiff?.length ?? 0} 个` }]} />
-        <button type="button" className="btn btn-soft" disabled={busy || diffLoading || snapshotDiff === null} onClick={() => setSnapshotReviewOpen(true)}>查看区别</button>
+      <div className="modal-card compact"><div className="modal-head"><div><span className="eyebrow">{t("Versions")}</span><h2>{snapshotTitle}</h2></div><button className="ico-btn" onClick={() => setSnapshotOpen(false)} disabled={busy} aria-label={t("Close version dialog")}><Icon name="x" size={16} /></button></div>
+        <InfoRows rows={[{ label: t("Changed files"), value: diffLoading ? t("Checking…") : `${snapshotDiff?.length ?? 0}` }]} />
+        <button type="button" className="btn btn-soft" disabled={busy || diffLoading || snapshotDiff === null} onClick={() => setSnapshotReviewOpen(true)}>{t("Review Diff")}</button>
         {snapshotForm(true)}
         {snapshotNotices}
-        <div className="modal-actions"><button className="btn btn-ghost" onClick={() => setSnapshotOpen(false)} disabled={busy}>取消</button><button className="btn btn-primary" onClick={() => void saveSnapshot()} disabled={busy || snapshotSubmitDisabled}>{busy ? '保存中…' : snapshotSubmitLabel}</button></div>
+        <div className="modal-actions"><button className="btn btn-ghost" onClick={() => setSnapshotOpen(false)} disabled={busy}>{t("Cancel")}</button><button className="btn btn-primary" onClick={() => void saveSnapshot()} disabled={busy || snapshotSubmitDisabled}>{busy ? t("Saving…") : snapshotSubmitLabel}</button></div>
       </div>
-    </FocusTrapDialog>}
-    {snapshotOpen && snapshotReviewOpen && <FileDiffReview title={snapshotTitle} eyebrow="版本历史" files={snapshotDiff ?? []} tree={snapshotTree}
-      summary={<><VersionChange current={skill.version || '—'} next={version || '—'} /><InfoRows rows={[{ label: '变化文件', value: `${snapshotDiff?.length ?? 0} 个` }]} /></>}
+    </FocusTrapDialog>}</MotionPresence>
+    <MotionPresence>{snapshotOpen && snapshotReviewOpen && <FileDiffReview title={snapshotTitle} eyebrow={t("Versions")} files={snapshotDiff ?? []} tree={snapshotTree}
+      summary={<><VersionChange current={skill.version || '—'} next={version || '—'} /><InfoRows rows={[{ label: t("Changed files"), value: `${snapshotDiff?.length ?? 0}` }]} /></>}
       form={snapshotForm(false)} notices={snapshotNotices} busy={busy} submitDisabled={snapshotSubmitDisabled} submitLabel={snapshotSubmitLabel}
-      onBack={() => setSnapshotReviewOpen(false)} onCancel={() => { setSnapshotReviewOpen(false); setSnapshotOpen(false) }} onSubmit={() => void saveSnapshot()} />}
-    {diffView && <FocusTrapDialog className="modal-layer above-sheet" label="版本差异" onEscape={() => setDiffView(null)}><div className="modal-card skill-dialog diff-modal"><div className="modal-head"><div><span className="eyebrow">版本差异</span><h2>{diffView.title}</h2></div><button className="ico-btn" onClick={() => setDiffView(null)} aria-label="关闭版本差异"><Icon name="x" size={16} /></button></div><DiffPreview lines={diffView.lines} loading={false} /><div className="modal-actions"><button className="btn btn-primary" onClick={() => setDiffView(null)}>完成</button></div></div></FocusTrapDialog>}
-    {restoreTarget && <ConfirmModal eyebrow="版本恢复" title="恢复为这个版本？" description="当前文件会恢复为所选版本内容，现有历史和版本编号上界保持不变。" confirmLabel="确认恢复" onCancel={() => setRestoreTarget(null)} onConfirm={() => void restore(restoreTarget)} busy={busy} />}
+      onBack={() => setSnapshotReviewOpen(false)} onCancel={() => { setSnapshotReviewOpen(false); setSnapshotOpen(false) }} onSubmit={() => void saveSnapshot()} />}</MotionPresence>
+    <MotionPresence>{diffView && <FocusTrapDialog className="modal-layer above-sheet" label={t("Version diff")} onEscape={() => setDiffView(null)}><div className="modal-card skill-dialog diff-modal"><div className="modal-head"><div><span className="eyebrow">{t("Version Diff")}</span><h2>{diffView.title}</h2></div><button className="ico-btn" onClick={() => setDiffView(null)} aria-label={t("Close diff")}><Icon name="x" size={16} /></button></div><DiffPreview lines={diffView.lines} loading={false} /><div className="modal-actions"><button className="btn btn-primary" onClick={() => setDiffView(null)}>{t("Done")}</button></div></div></FocusTrapDialog>}</MotionPresence>
+    <MotionPresence>{restoreTarget && <ConfirmModal eyebrow={t("Restore Version")} title={t("Restore to this version?")} description={t("Current files will revert to this version while keeping existing history and version ceiling intact.")} confirmLabel={t("Restore")} onCancel={() => setRestoreTarget(null)} onConfirm={() => void restore(restoreTarget)} busy={busy} />}</MotionPresence>
   </>
 }
 
 function SourceEdits({ skill, replaceSkill, checking, baselineError }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; checking: boolean; baselineError: string | null }): ReactNode {
+  useI18n()
   const managedId = localManagedSkillId(skill)
   const [busy, setBusy] = useState(false)
   const [action, setAction] = useState<'copy' | 'discard' | null>(null)
   const [diff, setDiff] = useState<SkillDiffLine[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const unavailable = skill.sourceModifiedFiles == null || skill.sourcePackageReady === false
-  const label = sourceModificationLabel(skill) ?? (unavailable && (skill.acquisitionSource !== 'local' || skill.catalogOrigin) ? '取得时的内容不可用' : null)
+  const label = sourceModificationLabel(skill) ?? (unavailable && (skill.acquisitionSource !== 'local' || skill.catalogOrigin) ? t("Original baseline unavailable") : null)
   const [copyId, setCopyId] = useState<string | null>(null)
   const showDiff = async (): Promise<void> => {
     setBusy(true); setError(null)
@@ -1639,40 +2076,59 @@ function SourceEdits({ skill, replaceSkill, checking, baselineError }: { skill: 
     try {
       if (action === 'discard') {
         const restored = await discardSkillSourceChanges(managedId)
-        if (!current()) throw new Error('账号已切换，请刷新当前账号')
+        if (!current()) throw new Error(t("Account switched. Refresh the active account."))
         replaceSkill(restored)
       }
       else {
         const copy = copyId ? await getLocalSkill(copyId) : await saveSkillAsPersonal(managedId)
-        if (!current()) throw new Error('账号已切换，副本已保留在原账号')
-        if (!copy) throw new Error('副本已不存在，请刷新后重试')
+        if (!current()) throw new Error(t("Account switched; personal copy kept in previous account"))
+        if (!copy) throw new Error(t("Copy no longer exists. Refresh and try again."))
         setCopyId(copy.id)
         if (!useStore.getState().skills.some(item => item.id === copy.id)) useStore.getState().setSkills([...useStore.getState().skills, copy])
         if (userId && space) {
           await librarySyncRun()
-          if (useStore.getState().currentUser?.id !== userId || readAuthSpace() !== space) throw new Error('账号已切换，副本已保留')
+          if (useStore.getState().currentUser?.id !== userId || readAuthSpace() !== space) throw new Error(t("Account switched; personal copy kept"))
           await libraryAuthorAsset(copy.id)
           const updated = await getLocalSkill(copy.id)
           if (updated && useStore.getState().currentUser?.id === userId && readAuthSpace() === space) useStore.getState().replaceSkill(copy.id, updated)
         }
-        toast('已保留自己的 Skill 副本')
+        toast(t("Saved as your own personal skill copy"))
       }
       setAction(null); requestLibrarySync()
     } catch (e) { setAction(null); setError(userMessage(e)) } finally { setBusy(false) }
   }
   if (!label) return error ? <p className="banner banner-error" role="alert">{error}</p> : null
-  return <><div className="working-copy-banner source-edits-banner"><Icon name="pencil" size={16} /><div><b>{unavailable ? checking ? '正在核验取得时的内容…' : '取得时的内容不可用' : `${label}（${skill.sourceModifiedFiles} 个文件）`}</b><span>{unavailable ? checking ? '核验完成前暂不能更新。' : `${baselineError ?? '无法读取取得时的内容。'} 无法放弃修改；${skill.sourceLocalModified ? '有本机修改，请先另存为自己的 Skill 再更新。' : '没有取得后的本机修改，可以更新，也可以先另存一份。'}` : skill.acquisitionSource === 'team' ? '你的修改只在这台电脑上，团队其他人看不到。' : '你的修改只在这台电脑上，不影响商店里的 Skill。'}</span></div><div className="env-panel-actions"><button className="btn btn-ghost btn-sm" disabled={busy || skill.sourceModifiedFiles == null} onClick={() => void showDiff()}><Icon name="eye" size={14} />看看我改了什么</button><button className="btn btn-ghost btn-sm" disabled={busy || unavailable} title={unavailable ? '取得时的内容不可用，无法放弃修改；可另存为自己的 Skill。' : undefined} onClick={() => setAction('discard')}><Icon name="hist" size={14} />放弃我的修改</button><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setAction('copy')}><Icon name="copy-plus" size={14} />另存为我自己的 Skill</button></div></div>{error && <p className="banner banner-error" role="alert">{error}</p>}{action && <ConfirmModal title={action === 'copy' ? '另存为我自己的 Skill' : '放弃我的修改'} description={action === 'copy' ? `副本是你自己的 Skill，运行时会直接使用你的钥匙，不再逐次询问。副本独立维护，不会自动跟随原版更新，也不继承原 Skill 的钥匙选择与使用同意。原来的${skill.acquisitionSource === 'team' ? '团队' : '商店'} Skill 保持不变。` : '先保存当前内容到历史，再恢复取得时的内容。完整目录（包括本机配置文件）保留在回收站，可从回收站恢复。'} confirmLabel={action === 'copy' ? '另存为我自己的 Skill' : '放弃我的修改'} busy={busy} onCancel={() => setAction(null)} onConfirm={() => void apply()} />}{diff && <FocusTrapDialog className="modal-layer above-sheet" label="看看我改了什么" onEscape={() => setDiff(null)}><div className="modal-card skill-dialog diff-modal"><div className="modal-head"><h2>看看我改了什么</h2><button className="ico-btn" aria-label="关闭" onClick={() => setDiff(null)}><Icon name="x" size={16} /></button></div><DiffPreview lines={diff} loading={false} /></div></FocusTrapDialog>}</>
+  return <>
+    <div className="source-edits-banner">
+      <div className="source-edits-banner-head">
+        <Icon name="alert-circle" size={14} />
+        <span>{unavailable ? (checking ? t("Verifying source baseline…") : t("Modified after sync")) : t("Modified locally ({value} files)", { value: skill.sourceModifiedFiles ?? 0 })}</span>
+      </div>
+      <div className="source-edits-banner-actions">
+        <button type="button" className="btn btn-obsidian btn-sm" style={{ flex: 1 }} disabled={busy} onClick={() => setAction('copy')}>{t("Save Personal Copy")}</button>
+        <button type="button" className="btn btn-white btn-sm" disabled={busy || unavailable} onClick={() => setAction('discard')}>{t("Discard")}</button>
+        {skill.sourceModifiedFiles != null && (
+          <button type="button" className="btn btn-white btn-sm" disabled={busy} onClick={() => void showDiff()}>{t("Diff")}</button>
+        )}
+      </div>
+    </div>
+    {error && <p className="banner banner-error" role="alert">{error}</p>}
+    <MotionPresence>{action && <ConfirmModal title={action === 'copy' ? t("Save as Personal Copy") : t("Discard Local Edits")} description={action === 'copy' ? t("Creates an independent personal copy in My Skills without altering the shared original.") : t("Backs up your current files to Trash and restores the synced version.")} confirmLabel={action === 'copy' ? t("Save Copy") : t("Discard")} busy={busy} onCancel={() => setAction(null)} onConfirm={() => void apply()} />}</MotionPresence>
+    <MotionPresence>{diff && <FocusTrapDialog className="modal-layer above-sheet" label={t("Local Changes")} onEscape={() => setDiff(null)}><div className="modal-card skill-dialog diff-modal"><div className="modal-head"><h2>{t("Local Changes")}</h2><button type="button" className="ico-btn sm" aria-label={t("Close")} onClick={() => setDiff(null)}><Icon name="x" size={14} /></button></div><DiffPreview lines={diff} loading={false} /></div></FocusTrapDialog>}</MotionPresence>
+  </>
 }
 
 function DiffPreview({ lines, loading }: { lines: SkillDiffLine[]; loading: boolean }) {
+  useI18n()
   if (loading) return <SkeletonBlock layout="text" compact label={LOADING_COPY.sheetDiff} />
   if (lines.length === 0) return <EmptyState variant="inline" copy={EMPTY_COPY.sheetDiffNone} />
   const additions = lines.filter((line) => line.kind === 'add').length
   const deletions = lines.filter((line) => line.kind === 'del').length
-  return <div className="diff-preview"><div className="diff-summary"><span className="diff-add">+{additions}</span><span className="diff-del">-{deletions}</span><span>{lines.length} 行变更上下文</span></div><pre>{lines.map((line, index) => <span key={`${index}-${line.content.slice(0, 16)}`} className={`diff-${line.kind}`}>{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}{line.content}</span>)}</pre></div>
+  return <div className="diff-preview"><div className="diff-summary"><span className="diff-add">+{additions}</span><span className="diff-del">-{deletions}</span><span>{lines.length} {t("context lines")}</span></div><pre>{lines.map((line, index) => <span key={`${index}-${line.content.slice(0, 16)}`} className={`diff-${line.kind}`}>{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}{line.content}</span>)}</pre></div>
 }
 
 function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; focusEnvName?: string }) {
+  useI18n()
   const vault = useUnifiedKeys()
   const canManage = !skill.isSystem && (canManageSkillAsset(skill) || skill.acquisitionSource === 'local')
   const currentUser = useStore((state) => state.currentUser)
@@ -1729,8 +2185,8 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
     return result
   }} replaceSkill={replaceSkill} focusEnvName={focusEnvName} />
   if (!skill.localPath) return <div className="key-empty" id="skill-detail-env">
-    <span>安装到本机后即可填写需要的钥匙</span>
-    {skill.envDeps.length > 0 && <span>（{skill.envDeps.map((dependency) => dependency.key).join('、')}）</span>}
+    <span>{t("Install locally to configure required keys")}</span>
+    {skill.envDeps.length > 0 && <span> ({skill.envDeps.map((dependency) => dependency.key).join(', ')})</span>}
   </div>
   const persistDependencies = async (keys: string[], suggestions: EnvSuggestion[] = []): Promise<LocalSkill> => {
     const existing = new Map(skill.envDeps.map((dependency) => [dependency.key, dependency]))
@@ -1741,7 +2197,7 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
       const suggestion = suggested.get(key)
       return suggestion ? {
         key,
-        description: '由 SkillHub 静态分析检测',
+        description: t("Detected by static scan"),
         required: suggestion.confidence === 'declared' || suggestion.confidence === 'high',
         configured: false,
         sharePolicy: 'none',
@@ -1750,7 +2206,7 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
         confidence: suggestion.confidence,
       } : {
         key,
-        description: '由用户手动添加',
+        description: t("Added manually"),
         required: true,
         configured: false,
         sharePolicy: 'none',
@@ -1762,7 +2218,7 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
     const ownedServerId = currentUser ? currentOwnedServerSkillId(skill, currentUser.id) : undefined
     if (canManage && ownedServerId) {
       const actual = await readSkillEnvDeclaration(managedSkillId)
-      if (actual.state === 'invalid') throw new Error(actual.reason ?? '需求说明有误，请修正后重试')
+      if (actual.state === 'invalid') throw new Error(actual.reason ?? t("Invalid key declarations; fix and try again"))
       await apiUpdateSkill(ownedServerId, {
         envDependencies: actual.entries,
       })
@@ -1779,12 +2235,12 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
     try {
       const suggestions = await detectEnvVarSuggestions(managedSkillId)
       setDetectedSuggestions(suggestions)
-      // low 只是文档里的线索，不加入依赖清单（#250）。
+      // low confidence is a hint only and not added to declarations (#250).
       const detected = suggestions.filter((suggestion) => suggestion.confidence !== 'low').map((suggestion) => suggestion.key)
       const known = new Set(skill.envDeps.map((dependency) => dependency.key))
       const added = detected.filter((key) => !known.has(key))
       await persistDependencies([...known, ...added], suggestions)
-      setDetectResult(added.length > 0 ? `新增 ${added.join('、')}` : '没有发现新的钥匙')
+      setDetectResult(added.length > 0 ? t("Added {value}", { value: added.join(', ') }) : t("No new keys found"))
     }
     catch (error: unknown) { setDetectResult(null); toast(messageOf(error), 'error') }
     finally { setDetecting(false) }
@@ -1801,7 +2257,7 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
       replaceSkill(updated)
       setSnapshot(await readSkillEnvDeclaration(managedSkillId))
       policy.reload()
-      toast(`${key} 已确认为这个 Skill 需要的钥匙`)
+      toast(t("{key} confirmed as required for this skill", { key: key }))
     } catch (error: unknown) { toast(messageOf(error), 'error') }
   }
   const writeBack = async (): Promise<void> => {
@@ -1816,10 +2272,10 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
   const addDependency = async (): Promise<void> => {
     const normalized = newKey.trim().toUpperCase()
     if (!/^[A-Z][A-Z0-9_]{0,99}$/.test(normalized)) {
-      return setSaveError('变量名必须以大写字母开头，只能包含大写字母、数字和下划线')
+      return setSaveError(t("Variable name must start with an uppercase letter and use only A–Z, 0–9, and _"))
     }
     if (skill.envDeps.some((dependency) => dependency.key === normalized)) {
-      return setSaveError('这把钥匙已经在清单里')
+      return setSaveError(t("This key is already in the list"))
     }
     setSaving(true)
     setSaveError(null)
@@ -1827,7 +2283,7 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
       await persistDependencies([...skill.envDeps.map((dependency) => dependency.key), normalized])
       setAdding(false)
       setNewKey('')
-      toast(`${normalized} 已加入待确认建议`)
+      toast(t("{normalized} added as pending suggestion", { normalized: normalized }))
     } catch (error: unknown) { setSaveError(messageOf(error)) }
     finally { setSaving(false) }
   }
@@ -1843,7 +2299,7 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
       } else {
         await persistDependencies(skill.envDeps.filter(dependency => dependency.key !== deletingKey).map(dependency => dependency.key))
       }
-      toast(`已删除 ${deletingKey} 的声明`)
+      toast(t("Removed declaration for {deletingKey}", { deletingKey: deletingKey }))
       setDeletingKey(null)
     } catch (error: unknown) { toast(messageOf(error), 'error') }
     finally { setSaving(false) }
@@ -1865,64 +2321,65 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
       state.setView('skills')
       state.openSkillSheet(copy.id, 'environment', 'env')
       setCopyRequest(null)
-      toast(dependency ? '已另存为我的 Skill 并补充需求' : '已另存为我的 Skill，请确认需要哪些钥匙')
+      toast(dependency ? t("Saved as personal skill and added key declaration") : t("Saved as personal skill — confirm required keys"))
     } catch (error: unknown) { setSaveError(messageOf(error)) }
     finally { setSaving(false) }
   }
   return <>
     <KeysExplainer />
     <section className="key-section-head" id="skill-detail-env">
-      <div><h3>{KEYS_SECTION_TITLE}</h3><p>{KEY_COPY.sectionSubtitle}</p></div>
+      <div><h3>{t(KEYS_SECTION_TITLE)}</h3><p>{KEY_COPY.sectionSubtitle}</p></div>
       {section.shareHint && currentUser && <button type="button" className="btn btn-ghost btn-sm key-section-share" onClick={() => { setKeysPageIntent({ tab: 'personal' }); setView('keys') }}><Icon name="key-round" size={13} />{KEY_COPY.shareToTeam}</button>}
     </section>
-    {policy.error && <div className="banner banner-error key-policy-error" role="alert"><Icon name="warn" size={14} />{loadFailedMessage('钥匙状态', policy.error)}<button type="button" className="link-button" onClick={policy.reload}>{RETRY_LABEL}</button></div>}
+    {policy.error && <div className="banner banner-error key-policy-error" role="alert"><Icon name="warn" size={14} />{loadFailedMessage(t("Key status"), policy.error)}<button type="button" className="link-button" onClick={policy.reload}>{RETRY_LABEL}</button></div>}
     {declarationError && <div className="banner banner-error" role="alert">{declarationError}</div>}
-    {!snapshot && !declarationError && <SkeletonBlock layout="text" compact label="正在读取钥匙需求" />}
-    {snapshot?.state === 'declared_empty' && <div className="key-empty"><span>{requirementSkill.envDeps.some(dependency => dependency.pending) ? '作者已确认无需钥匙；以下为待确认建议' : '这个 Skill 不需要钥匙'}</span></div>}
-    {snapshot?.state === 'undeclared' && <div className="banner banner-info" role="status">尚未确认需要哪些钥匙；{requirementSkill.envDeps.length > 0 ? '下面的建议确认后才能使用。' : canManage ? '请补充需求，或确认不需要钥匙。' : '请请求作者补充需求，或另存为自己的 Skill 后确认。'}
-      {!canManage && requirementSkill.envDeps.length === 0 && !skill.isSystem && <button type="button" className="btn btn-soft btn-sm" onClick={() => { setSaveError(null); setCopyRequest({ snapshot }) }}>另存为我的 Skill</button>}
+    {!snapshot && !declarationError && <SkeletonBlock layout="text" compact label={t("Loading key declarations")} />}
+    {snapshot?.state === 'declared_empty' && <div className="key-empty"><span>{requirementSkill.envDeps.some(dependency => dependency.pending) ? t("Author confirmed no keys needed; pending suggestions below") : t("This skill requires no keys")}</span></div>}
+    {snapshot?.state === 'undeclared' && <div className="banner banner-info" role="status">{t("Required keys not confirmed yet.")} {requirementSkill.envDeps.length > 0 ? t("Confirm suggestions below before use.") : canManage ? t("Add declarations or confirm none are needed.") : t("Ask the author to declare keys, or save a personal copy to configure.")}
+      {!canManage && requirementSkill.envDeps.length === 0 && !skill.isSystem && <button type="button" className="btn btn-soft btn-sm" onClick={() => { setSaveError(null); setCopyRequest({ snapshot }) }}>{t("Save Personal Copy")}</button>}
     </div>}
-    {snapshot?.state === 'invalid' && <div className="banner banner-error" role="alert">{snapshot.reason ?? '需求说明有误，请检查并修正。'}</div>}
+    {snapshot?.state === 'invalid' && <div className="banner banner-error" role="alert">{snapshot.reason ?? t("Invalid key declaration format. Please fix and retry.")}</div>}
     {snapshot && snapshot.state !== 'invalid' && <KeyRequirementList skill={requirementSkill} role={role} policy={policy} replaceSkill={replaceSkill} onConfirmPending={canManage ? confirmPending : undefined} onCreatePersonalCopy={!canManage ? (key, required) => { setSaveError(null); setCopyRequest({ key, required, snapshot }) } : undefined} />}
     {section.authorTools && <section className="key-author-tools">
       <h4 className="key-author-heading"><Icon name="wrench" size={14} />{KEY_COPY.declarationsTitle}</h4>
       <div className="key-author-body">
         <div className="key-author-actions">
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setAdding(true); setSaveError(null) }}><Icon name="plus" size={13} />手动添加</button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={detecting} onClick={() => void detect()}><Icon name="spark" size={13} />{detecting ? '检测中…' : '重新检测'}</button>
-          <button type="button" className="btn btn-ghost btn-sm" disabled={!declarationsChanged || writingBack} title={skill.envDeps.some(entry => entry.pending) ? '请确认待确认建议' : declarationsChanged ? undefined : '声明内容没有变化'} onClick={() => void writeBack()}><Icon name="doc" size={13} />{writingBack ? '写回中…' : KEY_COPY.writeBack}</button>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setAdding(true); setSaveError(null) }}><Icon name="plus" size={13} />{t("Add manually")}</button>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={detecting} onClick={() => void detect()}><Icon name="spark" size={13} />{detecting ? t("Scanning…") : t("Re-scan")}</button>
+          <button type="button" className="btn btn-ghost btn-sm" disabled={!declarationsChanged || writingBack} title={skill.envDeps.some(entry => entry.pending) ? t("Confirm pending suggestions first") : declarationsChanged ? undefined : t("Declarations unchanged")} onClick={() => void writeBack()}><Icon name="doc" size={13} />{writingBack ? t("Writing…") : KEY_COPY.writeBack}</button>
         </div>
         {detectResult && <p className="key-author-note" role="status">{detectResult}</p>}
-        {detectedSuggestions.length > 0 && <ul className="key-detect-list" aria-label="检测结果">
+        {detectedSuggestions.length > 0 && <ul className="key-detect-list" aria-label={t("Scan results")}>
           {detectedSuggestions.map((suggestion) => <DetectedKeyRow key={suggestion.key} suggestion={suggestion} declared={skill.envDeps.some((dependency) => dependency.key === suggestion.key)} />)}
         </ul>}
-        {requirementSkill.envDeps.length > 0 && <ul className="key-author-declared" aria-label="钥匙需求与建议">
+        {requirementSkill.envDeps.length > 0 && <ul className="key-author-declared" aria-label={t("Key declarations and suggestions")}>
           {requirementSkill.envDeps.map((dependency) => <li key={dependency.key}>
             <code>{dependency.key}</code>
-            <button type="button" className="btn btn-ghost btn-sm" aria-label={`删除 ${dependency.key} 的声明`} onClick={() => setDeletingKey(dependency.key)}><Icon name="trash" size={13} />删除声明</button>
+            <button type="button" className="btn btn-ghost btn-sm" aria-label={t("Remove declaration for {key}", { key: dependency.key })} onClick={() => setDeletingKey(dependency.key)}><Icon name="trash" size={13} />{t("Remove")}</button>
           </li>)}
         </ul>}
       </div>
     </section>}
-    {adding && <FocusTrapDialog className="modal-layer above-sheet" label="手动添加钥匙" onEscape={() => setAdding(false)} escapeDisabled={saving}><div className="modal-card compact"><div className="modal-head"><div><span className="eyebrow">{KEY_COPY.declarationsTitle}</span><h2>手动添加钥匙</h2></div><button className="ico-btn" onClick={() => !saving && setAdding(false)} disabled={saving} aria-label="关闭手动添加钥匙"><Icon name="x" size={16} /></button></div><p className="modal-copy">这里只登记钥匙名称，不会把值写入 Profile 或上传到 Skill 包。</p><label className="secret-input-label"><span>钥匙名称</span><input autoFocus value={newKey} onChange={(event) => setNewKey(event.target.value.toUpperCase())} onKeyDown={(event) => { if (event.key === 'Enter') void addDependency() }} placeholder="例如 OPENAI_API_KEY" /></label>{saveError && <div className="banner banner-error"><Icon name="warn" size={14} />{saveError}</div>}<div className="modal-actions"><button className="btn btn-ghost" onClick={() => setAdding(false)} disabled={saving}>取消</button><button className="btn btn-primary" onClick={() => void addDependency()} disabled={saving || !newKey.trim()}>{saving ? '添加中…' : '添加'}</button></div></div></FocusTrapDialog>}
-    {deletingKey && <ConfirmModal eyebrow={KEY_COPY.declarationsTitle} title={`删除 ${deletingKey} 的声明？`} description="声明和这个 Skill 单独保存的值都会移除；你钥匙库里的同名钥匙不受影响。" confirmLabel="删除声明" destructive busy={saving} onCancel={() => setDeletingKey(null)} onConfirm={() => void removeDependency()} />}
-    {copyRequest && <ConfirmModal eyebrow="钥匙需求" title={copyRequest.key ? '另存为我的 Skill 并补充' : '另存为我的 Skill'} description="副本是你自己的 Skill，运行时会直接使用你的钥匙，不再逐次询问。副本独立维护，不会自动跟随原版更新，也不会继承原 Skill 的钥匙选择与使用同意；请在副本的钥匙页确认需求并配置。" confirmLabel={copyRequest.key ? '另存并补充需求' : '另存为我的 Skill'} busy={saving} onCancel={() => setCopyRequest(null)} onConfirm={() => void createPersonalCopy()}>
-      {copyRequest.key && <InfoRows rows={[{ label: '变量名', value: copyRequest.key }, { label: '用途', value: '仅补充变量声明' }]} />}
+    <MotionPresence>{adding && <FocusTrapDialog className="modal-layer above-sheet" label={t("Add key manually")} onEscape={() => setAdding(false)} escapeDisabled={saving}><div className="modal-card compact"><div className="modal-head"><div><span className="eyebrow">{KEY_COPY.declarationsTitle}</span><h2>{t("Add Key Manually")}</h2></div><button className="ico-btn" onClick={() => !saving && setAdding(false)} disabled={saving} aria-label={t("Close add key dialog")}><Icon name="x" size={16} /></button></div><p className="modal-copy">{t("Registers only the variable name — secret values are never written to your profile or skill package.")}</p><label className="secret-input-label"><span>{t("Key name")}</span><input autoFocus value={newKey} onChange={(event) => setNewKey(event.target.value.toUpperCase())} onKeyDown={(event) => { if (event.key === 'Enter') void addDependency() }} placeholder={t("e.g. OPENAI_API_KEY")} /></label>{saveError && <div className="banner banner-error"><Icon name="warn" size={14} />{saveError}</div>}<div className="modal-actions"><button className="btn btn-ghost" onClick={() => setAdding(false)} disabled={saving}>{t("Cancel")}</button><button className="btn btn-primary" onClick={() => void addDependency()} disabled={saving || !newKey.trim()}>{saving ? t("Adding…") : t("Add")}</button></div></div></FocusTrapDialog>}</MotionPresence>
+    <MotionPresence>{deletingKey && <ConfirmModal eyebrow={KEY_COPY.declarationsTitle} title={t("Remove {deletingKey} declaration?", { deletingKey: deletingKey })} description={t("Removes the declaration and any per-skill value. Keys in your personal vault are unaffected.")} confirmLabel={t("Remove Declaration")} destructive busy={saving} onCancel={() => setDeletingKey(null)} onConfirm={() => void removeDependency()} />}</MotionPresence>
+    <MotionPresence>{copyRequest && <ConfirmModal eyebrow={t("Key Requirements")} title={copyRequest.key ? t("Save Personal Copy & Declare") : t("Save as Personal Skill")} description={t("Your copy is independent, uses your own keys directly, does not auto-sync with the original, and does not inherit prior key bindings or consent. Confirm declarations in your copy.")} confirmLabel={copyRequest.key ? t("Save Copy & Declare") : t("Save Personal Copy")} busy={saving} onCancel={() => setCopyRequest(null)} onConfirm={() => void createPersonalCopy()}>
+      {copyRequest.key && <InfoRows rows={[{ label: t("Variable"), value: copyRequest.key }, { label: t("Purpose"), value: 'Add variable declaration only' }]} />}
       {saveError && <div className="banner banner-error" role="alert">{saveError}</div>}
-    </ConfirmModal>}
+    </ConfirmModal>}</MotionPresence>
     {envReviewElement}
   </>
 }
 
 function marketplaceStatusLabel(status: MarketplaceSubmissionStatus): string {
-  if (status === 'submitted') return '已提交'
-  if (status === 'under_review') return '审核中'
-  if (status === 'approved') return '已通过'
-  if (status === 'rejected') return '已驳回'
-  return '已撤回'
+  if (status === 'submitted') return t("Submitted")
+  if (status === 'under_review') return t("In Review")
+  if (status === 'approved') return 'Approved'
+  if (status === 'rejected') return 'Rejected'
+  return 'Withdrawn'
 }
 
 function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill; canManage: boolean; onSync: (announce?: boolean) => Promise<LocalSkill | null> }) {
+  useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const promptForAuth = useStore((state) => state.promptForAuth)
   const [marketplace, setMarketplace] = useState<MarketplaceState | null>(null)
@@ -1979,7 +2436,7 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
   const submissionPending = latestSubmission?.status === 'submitted' || latestSubmission?.status === 'under_review'
   const openSubmit = async (): Promise<void> => {
     if (!currentUser) {
-      promptForAuth({ reason: '登录后即可把这个 Skill 提交到 Marketplace', intent: { kind: 'share-skill', skillId: skill.id } })
+      promptForAuth({ reason: t("Sign in to submit this skill to Store"), intent: { kind: 'share-skill', skillId: skill.id } })
       return
     }
     setBusy(true)
@@ -2008,8 +2465,8 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
       setBusy(false)
     }
   }
-  const submit = async (): Promise<void> => {
-    if (!actionServerId || !selectedVersionId || !submitterNote.trim()) return
+  const submit = async (): Promise<boolean> => {
+    if (!actionServerId || !selectedVersionId || !submitterNote.trim()) return false
     setBusy(true)
     setActionError(null)
     try {
@@ -2018,10 +2475,11 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
         note: submitterNote.trim(),
       })
       setMarketplace((current) => ({ listing: current?.listing ?? null, latestSubmission: state }))
-      setSubmitOpen(false)
-      toast(listing ? '新版已提交审核，当前上架版本保持公开' : '已提交 Marketplace 审核')
+      toast(listing ? t("New version submitted for review; current listing stays live") : t("Submitted to Store for review"))
+      return true
     } catch (reason: unknown) {
       setActionError(messageOf(reason))
+      return false
     } finally {
       setBusy(false)
     }
@@ -2034,7 +2492,7 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
       const state = await apiWithdrawMarketplaceSubmission(latestSubmission.id)
       setMarketplace((current) => ({ listing: current?.listing ?? null, latestSubmission: state }))
       setConfirmAction(null)
-      toast(listing ? '新版审核已撤回，当前上架版本不受影响' : 'Marketplace 提交已撤回')
+      toast(listing ? t("Submission withdrawn; current listing unaffected") : t("Store submission withdrawn"))
     } catch (reason: unknown) {
       setActionError(messageOf(reason))
       setConfirmAction(null)
@@ -2050,7 +2508,7 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
       await apiUnpublishMarketplaceSkill(ownedServerId)
       setMarketplace((current) => ({ listing: null, latestSubmission: current?.latestSubmission ?? null }))
       setConfirmAction(null)
-      toast('已从 Marketplace 下架')
+      toast(t("Unpublished from Store"))
     } catch (reason: unknown) {
       setActionError(messageOf(reason))
       setConfirmAction(null)
@@ -2061,59 +2519,86 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
 
   if (!canManage) {
     if (!listing) return null
-    return <div className="marketplace-share-card marketplace-public-card"><span className="marketplace-share-icon"><Icon name="market" size={17} /></span><div className="marketplace-share-copy"><b>Marketplace 公开来源</b><div className="marketplace-public-meta"><span><Icon name="user" size={12} />{skill.authorName ?? 'Marketplace 作者'}</span><span className="mono"><Icon name="hist" size={12} />{listing.version}</span></div></div></div>
+    return <div className="marketplace-share-card marketplace-public-card"><span className="marketplace-share-icon"><Icon name="market" size={16} /></span><div className="marketplace-share-copy"><b>{t("Published on Store")}</b><div className="marketplace-public-meta"><span><Icon name="user" size={12} />{skill.authorName ?? t("Store Author")}</span><span className="mono"><Icon name="hist" size={12} />{listing.version}</span></div></div></div>
   }
 
-  if (!currentUser) return <div className="marketplace-share-card"><span className="marketplace-share-icon"><Icon name="market" size={17} /></span><div className="marketplace-share-copy"><b>共享到 Marketplace</b><span>公开分享需要账号；本机安装、版本和使用仍然无需登录。</span></div><button className="btn btn-ghost btn-sm" onClick={() => void openSubmit()}>登录并分享</button></div>
-  if (!ownedServerId) return <div className={`marketplace-share-card${actionError ? ' marketplace-state-error' : ''}`}><span className={`marketplace-share-icon${actionError ? ' danger' : ''}`}><Icon name={actionError ? 'warn' : 'market'} size={17} /></span><div className="marketplace-share-copy"><b>共享到 Marketplace</b><span>{actionError ?? '将自动同步到当前账号，再选择正式版本提交审核。'}</span></div><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void openSubmit()}>{busy ? '正在准备…' : actionError ? '重试' : '共享'}</button></div>
-  if (loading) return <div className="marketplace-share-card marketplace-loading" role="status" aria-live="polite"><Skeleton width={34} height={34} radius={10} /><div className="marketplace-share-copy"><b>共享到 Marketplace</b><span>正在读取上架与审核状态…</span></div></div>
-  if (error) return <div className="marketplace-share-card marketplace-state-error" role="alert"><span className="marketplace-share-icon danger"><Icon name="warn" size={16} /></span><div className="marketplace-share-copy"><b>{loadFailedMessage('Marketplace 状态')}</b><span>{error}</span></div><button className="btn btn-ghost btn-sm" onClick={() => setReload((value) => value + 1)}>{RETRY_LABEL}</button></div>
+  if (!currentUser) return <div className="marketplace-share-card"><span className="marketplace-share-icon"><Icon name="market" size={16} /></span><div className="marketplace-share-copy"><b>{t("Publish to Store")}</b><span>{t("Sign in to submit to the public catalog.")}</span></div><button className="btn btn-white btn-sm" onClick={() => void openSubmit()}>{t("Sign In")}</button></div>
+  if (!ownedServerId) return <div className={`marketplace-share-card${actionError ? ' marketplace-state-error' : ''}`}><span className={`marketplace-share-icon${actionError ? ' danger' : ''}`}><Icon name={actionError ? 'warn' : 'market'} size={16} /></span><div className="marketplace-share-copy"><b>{t("Publish to Store")}</b><span>{actionError ?? t("Syncs to cloud, then choose a version to submit.")}</span></div><button className="btn btn-white btn-sm" disabled={busy} onClick={() => void openSubmit()}>{busy ? t("Preparing…") : actionError ? t("Retry") : t("Publish")}</button></div>
+  if (loading) return <div className="marketplace-share-card marketplace-loading" role="status" aria-live="polite"><Skeleton width={32} height={32} radius={9} /><div className="marketplace-share-copy"><b>{t("Publish to Store")}</b><span>{t("Loading store status…")}</span></div></div>
+  if (error) return <div className="marketplace-share-card marketplace-state-error" role="alert"><span className="marketplace-share-icon danger"><Icon name="warn" size={16} /></span><div className="marketplace-share-copy"><b>{loadFailedMessage(t("Store status"))}</b><span>{error}</span></div><button className="btn btn-white btn-sm" onClick={() => setReload((value) => value + 1)}>{RETRY_LABEL}</button></div>
 
   const canOpenSubmission = remoteVersions.length > 0
   const primaryTitle = listing
-    ? '已在 Marketplace 上架'
+    ? t("Published on Store")
     : latestSubmission?.status === 'rejected'
-      ? 'Marketplace 审核未通过'
+      ? t("Changes Requested")
       : latestSubmission?.status === 'approved'
-        ? '已从 Marketplace 下架'
+        ? 'Unpublished'
         : submissionPending
-          ? '正在等待 Marketplace 审核'
-          : '共享到 Marketplace'
+          ? t("Pending Review")
+          : t("Publish to Store")
   const primaryDescription = listing
-    ? `上架版本 ${listing.version} · ${listing.downloadCount.toLocaleString()} 次下载`
+    ? t("v{version} · {value2} installs", { version: listing.version, value2: listing.downloadCount.toLocaleString() })
     : latestSubmission?.status === 'rejected'
-      ? `版本 ${latestSubmission.version.version} 可以修改后重新提交`
+      ? t("v{version} can be updated and resubmitted", { version: latestSubmission.version.version })
       : latestSubmission?.status === 'approved'
-        ? `版本 ${latestSubmission.version.version} 的审核记录已保留，可重新提交版本上架`
+        ? t("Previous review kept for v{version}", { version: latestSubmission.version.version })
         : submissionPending
-          ? `提交版本 ${latestSubmission?.version.version ?? ''}，审核完成前不会公开`
-          : '选择正式版本提交，审核通过后进入公开 Skill 商店。'
+          ? t("v{value} awaiting approval", { value: latestSubmission?.version.version ?? '' })
+          : t("Submit a confirmed version for public review.")
   return <>
     <div className="marketplace-share-card">
-      <span className="marketplace-share-icon"><Icon name="market" size={17} /></span>
-      <div className="marketplace-share-copy"><div className="marketplace-share-title"><b>{primaryTitle}</b>{listing && <span className="marketplace-status-chip approved">已上架</span>}{latestSubmission && !listing && <span className={`marketplace-status-chip ${latestSubmission.status}`}>{marketplaceStatusLabel(latestSubmission.status)}</span>}</div><span>{primaryDescription}</span>{latestSubmission?.status === 'rejected' && latestSubmission.reviewNote && <p className="marketplace-review-reason"><Icon name="info" size={12} />{latestSubmission.reviewNote}</p>}</div>
-      <div className="marketplace-share-actions">{listing && <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setConfirmAction('unpublish')}>下架</button>}{!submissionPending && <button className="btn btn-primary btn-sm" disabled={!canOpenSubmission || busy} title={canOpenSubmission ? undefined : '尚未读取到可提交的服务端版本'} onClick={() => void openSubmit()}>{latestSubmission?.status === 'rejected' || latestSubmission?.status === 'approved' && !listing ? '重新提交' : listing ? '提交新版' : '提交审核'}</button>}{submissionPending && <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setConfirmAction('withdraw')}>撤回审核</button>}</div>
+      <span className="marketplace-share-icon"><Icon name="market" size={16} /></span>
+      <div className="marketplace-share-copy"><div className="marketplace-share-title"><b>{primaryTitle}</b>{listing && <span className="marketplace-status-chip approved">{t("Live")}</span>}{latestSubmission && !listing && <span className={`marketplace-status-chip ${latestSubmission.status}`}>{marketplaceStatusLabel(latestSubmission.status)}</span>}</div><span>{primaryDescription}</span>{latestSubmission?.status === 'rejected' && latestSubmission.reviewNote && <p className="marketplace-review-reason"><Icon name="info" size={12} />{latestSubmission.reviewNote}</p>}</div>
+      <div className="marketplace-share-actions">{listing && <button className="btn btn-white btn-sm" disabled={busy} onClick={() => setConfirmAction('unpublish')}>{t("Unpublish")}</button>}{!submissionPending && <button className="btn btn-obsidian btn-sm" disabled={!canOpenSubmission || busy} title={canOpenSubmission ? undefined : t("No server version available yet")} onClick={() => void openSubmit()}>{latestSubmission?.status === 'rejected' || latestSubmission?.status === 'approved' && !listing ? t("Resubmit") : listing ? t("Update") : t("Submit")}</button>}{submissionPending && <button className="btn btn-white btn-sm" disabled={busy} onClick={() => setConfirmAction('withdraw')}>{t("Withdraw")}</button>}</div>
     </div>
-    {listing && latestSubmission && latestSubmission.status !== 'approved' && latestSubmission.status !== 'withdrawn' && <div className={`marketplace-submission-note ${latestSubmission.status}`}><span className={`marketplace-status-chip ${latestSubmission.status}`}>{marketplaceStatusLabel(latestSubmission.status)}</span><span>新版 {latestSubmission.version.version}{submissionPending ? ' 正在审核，当前上架版本继续公开。' : ' 未通过审核，当前上架版本继续公开。'}</span>{latestSubmission.status === 'rejected' && latestSubmission.reviewNote && <b>{latestSubmission.reviewNote}</b>}</div>}
+    {listing && latestSubmission && latestSubmission.status !== 'approved' && latestSubmission.status !== 'withdrawn' && <div className={`marketplace-submission-note ${latestSubmission.status}`}><span className={`marketplace-status-chip ${latestSubmission.status}`}>{marketplaceStatusLabel(latestSubmission.status)}</span><span>{t("Version")} {latestSubmission.version.version}{submissionPending ? t(" is in review; current listing stays live.") : t(" was not approved; current listing stays live.")}</span>{latestSubmission.status === 'rejected' && latestSubmission.reviewNote && <b>{latestSubmission.reviewNote}</b>}</div>}
     {actionError && <div className="banner banner-error marketplace-action-error" role="alert"><Icon name="warn" size={14} />{actionError}</div>}
-    {submitOpen && <FocusTrapDialog className="modal-layer above-sheet" label="提交 Skill 到 Marketplace" onEscape={() => setSubmitOpen(false)} escapeDisabled={busy}><div className="modal-card skill-dialog compact"><div className="modal-head"><div><span className="eyebrow">Marketplace 审核</span><h2>{listing ? '提交新版' : '提交到 Marketplace'}</h2></div><button className="ico-btn" disabled={busy} onClick={() => setSubmitOpen(false)} aria-label="关闭 Marketplace 提交对话框"><Icon name="x" size={16} /></button></div><p className="modal-copy">提交后由管理员审核，审核通过前不会公开。已有上架版本会继续可用。</p><div className="form-stack marketplace-submit-form"><label>正式版本<select autoFocus value={selectedVersionId} onChange={(event) => setSelectedVersionId(event.target.value)}>{remoteVersions.map((version) => <option key={version.id} value={version.id}>{version.version} · {new Date(version.createdAt).toLocaleDateString('zh-CN')}</option>)}</select></label><label>审核说明<textarea rows={4} maxLength={500} value={submitterNote} onChange={(event) => setSubmitterNote(event.target.value)} placeholder="说明这个 Skill 解决什么问题、适用场景与建议验收方式" /></label></div><div className="marketplace-disclosure"><Icon name="shield" size={15} /><div><b>将公开</b><span>Profile、脱敏后的 SKILL.md、所选版本安装包和需要的钥匙名称。</span><strong>不会公开任何钥匙的值或凭据。</strong></div></div>{actionError && <div className="banner banner-error" role="alert"><Icon name="warn" size={14} />{actionError}</div>}<div className="modal-actions"><button className="btn btn-ghost" disabled={busy} onClick={() => setSubmitOpen(false)}>取消</button><button className="btn btn-primary" disabled={busy || !selectedVersionId || !submitterNote.trim()} onClick={() => void submit()}>{busy ? '提交中…' : '提交审核'}</button></div></div></FocusTrapDialog>}
-    {confirmAction === 'withdraw' && <ConfirmModal eyebrow="Marketplace 审核" title="撤回这次提交？" description={listing ? '只会撤回正在审核的新版，当前上架版本仍会继续公开。' : '撤回后该版本不会进入 Marketplace，稍后仍可重新提交。'} confirmLabel="确认撤回" busy={busy} onCancel={() => setConfirmAction(null)} onConfirm={() => void withdraw()} />}
-    {confirmAction === 'unpublish' && <ConfirmModal eyebrow="Marketplace" title="从 Marketplace 下架？" description="下架后不会再出现在 Skill 商店；已经下载到用户本机的副本和版本历史不受影响。" confirmLabel="确认下架" destructive busy={busy} onCancel={() => setConfirmAction(null)} onConfirm={() => void unpublish()} />}
+    <MotionPresence>{submitOpen && <StoreSubmissionDialog skill={skill} versions={remoteVersions} selectedVersionId={selectedVersionId} onVersionChange={setSelectedVersionId} note={submitterNote} onNoteChange={setSubmitterNote} busy={busy} error={actionError} onSubmit={submit} onClose={() => setSubmitOpen(false)} />}</MotionPresence>
+    <MotionPresence>{confirmAction === 'withdraw' && <ConfirmModal eyebrow={t("Store Review")} title={t("Withdraw this submission?")} description={listing ? t("Only withdraws the pending update; the live listing remains public.") : t("Removes this version from the review queue. You can resubmit later.")} confirmLabel={t("Withdraw")} busy={busy} onCancel={() => setConfirmAction(null)} onConfirm={() => void withdraw()} />}</MotionPresence>
+    <MotionPresence>{confirmAction === 'unpublish' && <ConfirmModal eyebrow={t("Store")} title={t("Unpublish from Store?")} description={t("Removes this skill from the public Store. Existing local copies and version history are unaffected.")} confirmLabel={t("Unpublish")} destructive busy={busy} onCancel={() => setConfirmAction(null)} onConfirm={() => void unpublish()} />}</MotionPresence>
   </>
 }
 
 function SharingSection({ skill, replaceSkill, canManage, onSync }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; canManage: boolean; onSync: (announce?: boolean) => Promise<LocalSkill | null> }) {
-  const { teams, currentUser } = useStore()
+  useI18n()
+  const { teams, currentUser } = useStore(useShallow(state => ({ teams: state.teams, currentUser: state.currentUser })))
   const sourceTeam = teams.find((team) => team.id === skill.teamSharedFrom)
   const capabilities = useSpaceCapabilities()
   const publishMode = catalogPublishMode(capabilities.profile)
-  const offlineAt = useCatalogOffline()
   const showTeamChannel = capabilities.teams && (canManage || Boolean(skill.teamSharedFrom))
   if (!capabilities.account) return null
-  return <section className="sh-panel overview-section sharing-hub-panel" id="skill-detail-share"><div className="panel-title-row"><div><h3>共享</h3><p className="panel-subtitle">公开到 Marketplace，或只分享给指定团队</p></div></div><div className="share-channel"><div className="share-channel-heading"><Icon name="market" size={14} /><div><b>Marketplace</b><span>管理员审核后的公开 Skill 市场</span></div></div>{publishMode === 'official' && capabilities.marketplace ? <MarketplaceShareBlock skill={skill} canManage={canManage} onSync={onSync} /> : publishMode === 'selfhost' ? <CatalogPublish categories={PROFILE_CATEGORIES} key={`${skill.id}:${currentUser?.id}:${useStore.getState().activeSpace?.spaceId}`} skill={skill} /> : <p>发布需要连接一探官方或自部署服务器。</p>}</div>{showTeamChannel && <div className="share-channel team-share-channel"><div className="share-channel-heading"><Icon name="shared-skills" size={14} /><div><b>团队共享</b><span>仅所选团队成员可查看和安装</span></div></div>{canManage ? currentUser ? <TeamShareTab skill={skill} replaceSkill={replaceSkill} onSync={onSync} /> : <div className="compact-empty">登录后可以选择团队；本机安装、版本和使用不受影响。</div> : <div className="marketplace-share-card team-share-row"><span className="tava2" style={{ background: sourceTeam?.color ?? 'var(--color-brand)' }}>{(sourceTeam?.name ?? '团')[0]}</span><div className="marketplace-share-copy"><b>{sourceTeam?.name ?? '当前团队'}</b><span>共享版本 {skill.version}</span></div><span className="chip chip-ok">已共享</span></div>}</div>}</section>
+  const hasPublicListing = Boolean(skill.marketplacePublishedAt)
+  const showOfficialMarketplace = publishMode === 'official' && capabilities.marketplace && (canManage || hasPublicListing)
+  const showSelfhostCatalog = publishMode === 'selfhost' && canManage
+  const showConnectHint = publishMode !== 'official' && publishMode !== 'selfhost'
+  const showPublishBlock = showOfficialMarketplace || showSelfhostCatalog || showConnectHint
+  if (!showPublishBlock && !showTeamChannel) return null
+  return <div className="insp-sec" id="skill-detail-share">
+    <div className="insp-sec-title"><span>{t("Sharing")}</span></div>
+    <div className="sh-panel">
+      {showOfficialMarketplace
+        ? <MarketplaceShareBlock skill={skill} canManage={canManage} onSync={onSync} />
+        : showSelfhostCatalog
+          ? <CatalogPublish categories={PROFILE_CATEGORIES} key={`${skill.id}:${currentUser?.id}:${useStore.getState().activeSpace?.spaceId}`} skill={skill} />
+          : showConnectHint
+            ? <p className="compact-empty">{t("Connect to Yitan Cloud or Self-Hosted to publish.")}</p>
+            : null}
+      {showTeamChannel && (canManage
+        ? currentUser
+          ? <TeamShareTab skill={skill} replaceSkill={replaceSkill} onSync={onSync} />
+          : <div className="compact-empty">{t("Sign in to share with teams.")}</div>
+        : <div className="marketplace-share-card">
+            <span className="tava2" style={{ background: sourceTeam?.color ?? 'var(--color-iris)' }}>{(sourceTeam?.name ?? 'T')[0]}</span>
+            <div className="marketplace-share-copy"><b>{sourceTeam?.name ?? t("Team")}</b><span>{t("Shared v")}{skill.version}</span></div>
+            <span className="chip chip-ok">{t("Shared")}</span>
+          </div>)}
+    </div>
+  </div>
 }
 
 function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; onSync: (announce?: boolean) => Promise<LocalSkill | null> }) {
+  useI18n()
   const [unshareTeam, setUnshareTeam] = useState<string | null>(null)
   const teams = useStore((state) => state.teams)
   const setTeams = useStore((state) => state.setTeams)
@@ -2134,7 +2619,7 @@ function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; repl
     const accountUserId = currentUser.id
     const accountSpace = readAuthSpace()
     if (!accountSpace) {
-      toast('登录状态已失效，请重新登录', 'error')
+      toast(t("Session expired. Sign in again."), 'error')
       return
     }
     const sessionStillMatches = (): boolean => (
@@ -2168,7 +2653,7 @@ function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; repl
           teamId,
           sync: () => onSync(false),
           share: async (serverId, targetTeamId) => {
-            if (!sessionStillMatches()) throw new Error('账号已切换，请重新打开 Skill')
+            if (!sessionStillMatches()) throw new Error(t("Account switched. Re-open this skill."))
             await apiShareSkillToTeam(serverId, targetTeamId)
           },
         })
@@ -2181,14 +2666,14 @@ function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; repl
         const nextTeams = await apiGetTeams()
         if (!sessionStillMatches()) return
         setTeams(nextTeams)
-        toast(shared ? '已停止共享' : '已共享 Skill')
+        toast(shared ? t("Stopped sharing") : t("Skill shared"))
       } catch {
         if (sessionStillMatches()) {
-          toast(shared ? '已停止共享，团队统计稍后刷新' : '共享完成，团队统计稍后刷新', 'warn')
+          toast(shared ? t("Stopped sharing; team counts will refresh shortly") : t("Skill shared; team counts will refresh shortly"), 'warn')
         }
       }
     } catch (error: unknown) {
-      if (messageOf(error) !== '当前 Skill 尚未完成账号同步') toast(messageOf(error), 'error')
+      if (messageOf(error) !== 'This Skill has not finished syncing to your account') toast(messageOf(error), 'error')
     } finally {
       clearTeamShareJob(skill.id, job.id)
     }
@@ -2199,16 +2684,17 @@ function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; repl
       const shared = Boolean((skill.sharedTo ?? {})[team.id])
       const busy = shareJob?.teamId === team.id
       const needsSync = !currentUser || !currentOwnedServerSkillId(skill, currentUser.id)
-      return <div key={team.id} className="marketplace-share-card team-share-row"><span className="tava2" style={{ background: team.color }}>{team.name[0]}</span><div className="marketplace-share-copy"><b>{team.name}</b><span>{shared ? `团队版本 ${skill.sharedTo[team.id].version}` : '尚未共享'}</span></div>{shared && <TeamSkillPushButton skill={skill} team={team} />}
-        <button className={`btn btn-sm ${shared ? 'btn-soft' : 'btn-ghost'}`} disabled={Boolean(shareJob)} onClick={() => shared ? setUnshareTeam(team.id) : void toggle(team.id, false)}>{busy ? needsSync ? '正在准备…' : '正在共享…' : shared ? '停止共享' : '共享'}</button></div>
+      return <div key={team.id} className="marketplace-share-card team-share-row"><span className="tava2" style={{ background: team.color }}>{team.name[0]}</span><div className="marketplace-share-copy"><b>{team.name}</b><span>{shared ? t("Shared v{version}", { version: skill.sharedTo[team.id].version }) : t("Not shared")}</span></div><div className="marketplace-share-actions">{shared && <TeamSkillPushButton skill={skill} team={team} />}
+        <button className={`btn btn-sm ${shared ? 'btn-soft' : 'btn-white'}`} disabled={Boolean(shareJob)} onClick={() => shared ? setUnshareTeam(team.id) : void toggle(team.id, false)}>{busy ? needsSync ? t("Preparing…") : t("Sharing…") : shared ? t("Unshare") : t("Share")}</button></div></div>
     })}</div>}
-    {unshareTeam && teams.find(team => team.id === unshareTeam) && <UnshareSkillDialog skill={skill} team={teams.find(team => team.id === unshareTeam)!} onClose={() => setUnshareTeam(null)} />}
-    {capabilities.teamKeys && teams.length > 0 && skill.envDeps.length > 0 && <button type="button" className="btn btn-ghost btn-sm team-share-keys" onClick={() => { setKeysPageIntent({ tab: 'personal' }); setView('keys') }}><Icon name="key-round" size={13} />{KEY_COPY.shareKeysToTeam}</button>}
+    <MotionPresence>{unshareTeam && teams.find(team => team.id === unshareTeam) && <UnshareSkillDialog skill={skill} team={teams.find(team => team.id === unshareTeam)!} onClose={() => setUnshareTeam(null)} />}</MotionPresence>
+    {capabilities.teamKeys && teams.length > 0 && skill.envDeps.length > 0 && <button type="button" className="btn btn-white btn-sm team-share-keys" onClick={() => { setKeysPageIntent({ tab: 'personal' }); setView('keys') }}><Icon name="key-round" size={12} />{t("Share Keys to Team")}</button>}
   </>
 }
 
 function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
-  const { currentUser, promptForAuth, teams, activeTeamId } = useStore()
+  useI18n()
+  const { currentUser, promptForAuth, teams, activeTeamId } = useStore(useShallow(state => ({ currentUser: state.currentUser, promptForAuth: state.promptForAuth, teams: state.teams, activeTeamId: state.activeTeamId })))
   const [visibility, setVisibility] = useState<MarketplaceCommentVisibility>('public')
   const [teamId, setTeamId] = useState(activeTeamId ?? teams[0]?.id ?? '')
   const [comments, setComments] = useState<ApiMarketplaceComment[]>([])
@@ -2229,7 +2715,7 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
   const refresh = async (): Promise<void> => {
     if (!serverId || (visibility === 'team' && !teamId)) return
     const response = await apiGetMarketplaceComments(serverId, visibility, teamId || undefined)
-    setComments(response.items)
+    setComments(Array.isArray(response?.items) ? response.items : [])
   }
 
   useEffect(() => {
@@ -2242,7 +2728,7 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
     }
     setLoading(true)
     void apiGetMarketplaceComments(serverId, visibility, teamId || undefined)
-      .then((response) => { if (active) setComments(response.items) })
+      .then((response) => { if (active) setComments(Array.isArray(response?.items) ? response.items : []) })
       .catch((reason: unknown) => { if (active) setError(messageOf(reason)) })
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
@@ -2250,7 +2736,7 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
 
   const post = async (parentId?: string): Promise<void> => {
     if (!currentUser) {
-      promptForAuth({ reason: '登录后即可参与 Skill 商店讨论' })
+      promptForAuth({ reason: t("Sign in to join Store discussions") })
       return
     }
     const nextContent = (parentId ? replyContent : content).trim()
@@ -2266,7 +2752,7 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
       })
       if (parentId) { setReplyingId(null); setReplyContent('') } else setContent('')
       await refresh()
-      toast(parentId ? '回复已发表' : '讨论已发表')
+      toast(parentId ? t("Reply posted") : t("Comment posted"))
     } catch (reason: unknown) {
       setError(messageOf(reason))
     } finally {
@@ -2282,7 +2768,7 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
       await apiDeleteMarketplaceComment(deleting.id)
       setDeleting(null)
       await refresh()
-      toast('讨论已删除')
+      toast(t("Comment deleted"))
     } catch (reason: unknown) {
       setError(messageOf(reason))
     } finally {
@@ -2292,13 +2778,14 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
 
   const renderComment = (comment: ApiMarketplaceComment, isReply = false): ReactNode => {
     const mine = comment.userId === currentUser?.id
-    return <article key={comment.id} className={isReply ? 'comment-reply' : ''}><div className="comment-head"><b>{comment.user.displayName}</b><time>{new Date(comment.createdAt).toLocaleString()}</time><div className="comment-actions">{!isReply && currentUser && <button onClick={() => { setReplyingId(comment.id); setReplyContent('') }}>回复</button>}{mine && <button className="danger" onClick={() => setDeleting(comment)}>删除</button>}</div></div><p>{comment.content}</p>{!isReply && comment.replies?.length > 0 && <div className="comment-replies">{comment.replies.map((reply) => renderComment(reply, true))}</div>}{!isReply && replyingId === comment.id && <div className="composer comment-reply-composer"><textarea autoFocus maxLength={2000} rows={2} value={replyContent} onChange={(event) => setReplyContent(event.target.value)} placeholder={`回复 ${comment.user.displayName}…`} /><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setReplyingId(null)}>取消</button><button className="btn btn-primary btn-sm" disabled={busy || !replyContent.trim()} onClick={() => void post(comment.id)}>回复</button></div>}</article>
+    return <article key={comment.id} className={isReply ? 'comment-reply' : ''}><div className="comment-head"><b>{comment.user.displayName}</b><time>{new Date(comment.createdAt).toLocaleString()}</time><div className="comment-actions">{!isReply && currentUser && <button onClick={() => { setReplyingId(comment.id); setReplyContent('') }}>{t("Reply")}</button>}{mine && <button className="danger" onClick={() => setDeleting(comment)}>{t("Delete")}</button>}</div></div><p>{comment.content}</p>{!isReply && comment.replies?.length > 0 && <div className="comment-replies">{comment.replies.map((reply) => renderComment(reply, true))}</div>}{!isReply && replyingId === comment.id && <div className="composer comment-reply-composer"><textarea autoFocus maxLength={2000} rows={2} value={replyContent} onChange={(event) => setReplyContent(event.target.value)} placeholder={t("Reply to {displayName}…", { displayName: comment.user.displayName })} /><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setReplyingId(null)}>{t("Cancel")}</button><button className="btn btn-primary btn-sm" disabled={busy || !replyContent.trim()} onClick={() => void post(comment.id)}>{t("Reply")}</button></div>}</article>
   }
 
-  return <><section className="sh-panel overview-section marketplace-discussion" id="skill-detail-discuss"><div className="panel-title-row"><div><h3>讨论</h3><p className="panel-subtitle">选择这条讨论对谁可见</p></div><div className="discussion-scope"><button className={visibility === 'public' ? 'active' : ''} onClick={() => setVisibility('public')}>公开</button><button className={visibility === 'team' ? 'active' : ''} onClick={() => setVisibility('team')}>仅团队</button></div></div>{visibility === 'team' && <div className="discussion-team-row">{teams.length > 0 ? <label><span>团队</span><select value={teamId} onChange={(event) => setTeamId(event.target.value)}>{teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}</select></label> : <p>加入团队后，可以在这里发起仅团队可见的讨论。</p>}</div>}{loading ? <SkeletonBlock layout="rows" count={2} compact label={LOADING_COPY.sheetDiscussion} /> : comments.length === 0 ? <EmptyState variant="inline" copy={EMPTY_COPY.sheetDiscussionNone} /> : <div className="comment-list compact">{comments.map((comment) => renderComment(comment))}</div>}{error && <div className="banner banner-error"><Icon name="warn" size={14} />{error}</div>}{currentUser ? <div className="composer compact"><textarea value={content} onChange={(event) => setContent(event.target.value)} maxLength={2000} placeholder={visibility === 'public' ? '发表公开讨论…' : '只与所选团队讨论…'} rows={2} /><button className="btn btn-primary btn-sm" disabled={busy || !content.trim() || (visibility === 'team' && !teamId)} onClick={() => void post()}><Icon name="send" size={13} />发表</button></div> : <div className="compact-empty auth-inline-empty">浏览讨论无需登录。<button className="btn btn-ghost btn-sm" onClick={() => promptForAuth({ reason: '登录后即可参与 Skill 商店讨论' })}>登录参与讨论</button></div>}</section>{deleting && <ConfirmModal eyebrow="商店讨论" title="删除这条讨论？" description={deleting.replies?.length ? '这条讨论及其回复都会被删除。' : '这条讨论会被删除。'} confirmLabel="确认删除" destructive busy={busy} onCancel={() => setDeleting(null)} onConfirm={() => void remove()} />}</>
+  return <><section className="sh-panel overview-section marketplace-discussion" id="skill-detail-discuss"><div className="panel-title-row"><div><h3>{t("Discussion")}</h3><p className="panel-subtitle">{t("Choose who can see this comment")}</p></div><div className="discussion-scope"><button className={visibility === 'public' ? 'active' : ''} onClick={() => setVisibility('public')}>{t("Public")}</button><button className={visibility === 'team' ? 'active' : ''} onClick={() => setVisibility('team')}>{t("Team")}</button></div></div>{visibility === 'team' && <div className="discussion-team-row">{teams.length > 0 ? <label><span>{t("Team")}</span><select value={teamId} onChange={(event) => setTeamId(event.target.value)}>{teams.map((team) => <option key={team.id} value={team.id}>{team.name}</option>)}</select></label> : <p>{t("Join a team to post private team comments.")}</p>}</div>}{loading ? <SkeletonBlock layout="rows" count={2} compact label={LOADING_COPY.sheetDiscussion} /> : (comments ?? []).length === 0 ? <EmptyState variant="inline" copy={EMPTY_COPY.sheetDiscussionNone} /> : <div className="comment-list compact">{(comments ?? []).map((comment) => renderComment(comment))}</div>}{error && <div className="banner banner-error"><Icon name="warn" size={14} />{error}</div>}{currentUser ? <div className="composer compact"><textarea value={content} onChange={(event) => setContent(event.target.value)} maxLength={2000} placeholder={visibility === 'public' ? t("Add a public comment…") : t("Comment privately with your team…")} rows={2} /><button className="btn btn-obsidian btn-sm" disabled={busy || !content.trim() || (visibility === 'team' && !teamId)} onClick={() => void post()}><Icon name="send" size={12} />{t("Post")}</button></div> : <div className="compact-empty auth-inline-empty">{t("Sign in to join the discussion.")}<button className="btn btn-white btn-sm" onClick={() => promptForAuth({ reason: t("Sign in to participate in Store discussions") })}>{t("Sign In")}</button></div>}</section><MotionPresence>{deleting && <ConfirmModal eyebrow={t("Discussion")} title={t("Delete this comment?")} description={deleting.replies?.length ? t("This comment and its replies will be removed.") : t("This comment will be removed.")} confirmLabel={t("Delete")} destructive busy={busy} onCancel={() => setDeleting(null)} onConfirm={() => void remove()} />}</MotionPresence></>
 }
 
 function DiscussTab({ skill, targetCommentId }: { skill: LocalSkill; targetCommentId?: string }) {
+  useI18n()
   if (isPublicMarketplaceSource(skill)) return <MarketplaceDiscussTab skill={skill} />
   return <LegacyDiscussTab skill={skill} targetCommentId={targetCommentId} />
 }
@@ -2317,6 +2804,7 @@ function renderMentionedContent(content: string, mentions: readonly ApiUser[]): 
 }
 
 function LegacyDiscussTab({ skill, targetCommentId }: { skill: LocalSkill; targetCommentId?: string }) {
+  useI18n()
   const activeTeamId = useStore((state) => state.activeTeamId)
   const currentUser = useStore((state) => state.currentUser)
   const promptForAuth = useStore((state) => state.promptForAuth)
@@ -2386,7 +2874,7 @@ function LegacyDiscussTab({ skill, targetCommentId }: { skill: LocalSkill; targe
         setMentions([])
       }
       await refresh()
-      toast(parentId ? '回复已发表' : '评论已发表')
+      toast(parentId ? t("Reply posted") : t("Comment posted"))
     }
     catch (reason: unknown) { setError(messageOf(reason)) }
     finally { setBusy(false) }
@@ -2401,7 +2889,7 @@ function LegacyDiscussTab({ skill, targetCommentId }: { skill: LocalSkill; targe
       setEditContent('')
       setEditMentions([])
       await refresh()
-      toast('评论已更新')
+      toast(t("Comment updated"))
     } catch (reason: unknown) { setError(messageOf(reason)) }
     finally { setBusy(false) }
   }
@@ -2413,7 +2901,7 @@ function LegacyDiscussTab({ skill, targetCommentId }: { skill: LocalSkill; targe
       await apiDeleteComment(deleting.id)
       setDeleting(null)
       await refresh()
-      toast('评论已删除')
+      toast(t("Comment deleted"))
     } catch (reason: unknown) { setError(messageOf(reason)) }
     finally { setBusy(false) }
   }
@@ -2421,10 +2909,11 @@ function LegacyDiscussTab({ skill, targetCommentId }: { skill: LocalSkill; targe
     const mine = comment.userId === currentUser?.id || comment.user.id === currentUser?.id
     const isEditing = editingId === comment.id
     const targeted = targetCommentId === comment.id
-    return <article id={`comment-${comment.id}`} key={comment.id} className={`${isReply ? 'comment-reply ' : ''}${targeted ? 'comment-target' : ''}`.trim()}><div className="comment-head"><b>{comment.user.displayName}</b><time>{new Date(comment.createdAt).toLocaleString()}</time><div className="comment-actions">{!isReply && <button onClick={() => { setReplyingId(comment.id); setReplyContent(''); setReplyMentions([]) }}>回复</button>}{mine && <><button onClick={() => { setEditingId(comment.id); setEditContent(comment.content); setEditMentions(comment.mentions ?? []) }}>编辑</button><button className="danger" onClick={() => setDeleting(comment)}>删除</button></>}</div></div>{isEditing ? <div className="comment-edit"><MentionComposer skillId={serverId ?? ''} teamId={teamId} value={editContent} onChange={setEditContent} mentions={editMentions} onMentionsChange={setEditMentions} placeholder="修改评论…" /><div><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setEditingId(null)}>取消</button><button className="btn btn-primary btn-sm" disabled={busy || !editContent.trim()} onClick={() => void update()}>保存</button></div></div> : <p>{renderMentionedContent(comment.content, comment.mentions ?? [])}</p>}{!isReply && comment.replies?.length > 0 && <div className="comment-replies">{comment.replies.map((reply) => renderComment(reply, true))}</div>}{!isReply && replyingId === comment.id && <div className="composer comment-reply-composer"><MentionComposer skillId={serverId ?? ''} teamId={teamId} value={replyContent} onChange={setReplyContent} mentions={replyMentions} onMentionsChange={setReplyMentions} autoFocus placeholder={`回复 ${comment.user.displayName}…`} /><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setReplyingId(null)}>取消</button><button className="btn btn-primary btn-sm" disabled={busy || !replyContent.trim()} onClick={() => void post(comment.id)}>回复</button></div>}</article>
+    return <article id={`comment-${comment.id}`} key={comment.id} className={`${isReply ? 'comment-reply ' : ''}${targeted ? 'comment-target' : ''}`.trim()}><div className="comment-head"><b>{comment.user.displayName}</b><time>{new Date(comment.createdAt).toLocaleString()}</time><div className="comment-actions">{!isReply && <button onClick={() => { setReplyingId(comment.id); setReplyContent(''); setReplyMentions([]) }}>{t("Reply")}</button>}{mine && <><button onClick={() => { setEditingId(comment.id); setEditContent(comment.content); setEditMentions(comment.mentions ?? []) }}>{t("Edit")}</button><button className="danger" onClick={() => setDeleting(comment)}>{t("Delete")}</button></>}</div></div>{isEditing ? <div className="comment-edit"><MentionComposer skillId={serverId ?? ''} teamId={teamId} value={editContent} onChange={setEditContent} mentions={editMentions} onMentionsChange={setEditMentions} placeholder={t("Edit comment…")} /><div><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setEditingId(null)}>{t("Cancel")}</button><button className="btn btn-primary btn-sm" disabled={busy || !editContent.trim()} onClick={() => void update()}>{t("Save")}</button></div></div> : <p>{renderMentionedContent(comment.content, comment.mentions ?? [])}</p>}{!isReply && comment.replies?.length > 0 && <div className="comment-replies">{comment.replies.map((reply) => renderComment(reply, true))}</div>}{!isReply && replyingId === comment.id && <div className="composer comment-reply-composer"><MentionComposer skillId={serverId ?? ''} teamId={teamId} value={replyContent} onChange={setReplyContent} mentions={replyMentions} onMentionsChange={setReplyMentions} autoFocus placeholder={t("Reply to {displayName}…", { displayName: comment.user.displayName })} /><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setReplyingId(null)}>{t("Cancel")}</button><button className="btn btn-primary btn-sm" disabled={busy || !replyContent.trim()} onClick={() => void post(comment.id)}>{t("Reply")}</button></div>}</article>
   }
-  if (!serverId) return <section className="sh-panel overview-section" id="skill-detail-discuss"><div className="panel-title-row"><div><h3>讨论</h3><p className="panel-subtitle">与团队围绕这个 Skill 协作</p></div></div><div className="compact-empty auth-inline-empty">{currentUser ? '同步到 SkillHub 后即可使用真实讨论。' : '讨论属于云端协作功能，本机使用 Skill 无需登录。'}{!currentUser && <button className="btn btn-ghost btn-sm" onClick={() => promptForAuth({ reason: '登录后即可参与 Skill 讨论' })}>登录参与讨论</button>}</div></section>
-  return <><section className="sh-panel overview-section" id="skill-detail-discuss"><div className="panel-title-row"><div><h3>讨论</h3><p className="panel-subtitle">{teamId ? '当前团队的独立讨论，输入 @ 可提醒成员' : '仅 Skill 作者可见的个人讨论'}</p></div></div>{loading ? <SkeletonBlock layout="rows" count={2} compact label={LOADING_COPY.sheetDiscussion} /> : comments.length === 0 ? <EmptyState variant="inline" copy={EMPTY_COPY.sheetDiscussionNone} /> : <div className="comment-list compact">{comments.map((comment) => renderComment(comment))}</div>}{error && <div className="banner banner-error"><Icon name="warn" size={14} />{error}</div>}<div className="composer compact"><MentionComposer skillId={serverId} teamId={teamId} value={content} onChange={setContent} mentions={mentions} onMentionsChange={setMentions} placeholder={teamId ? '写点什么… 输入 @ 提醒成员' : '写点什么…'} /><button className="btn btn-primary btn-sm" disabled={busy || !content.trim()} onClick={() => void post()}><Icon name="send" size={13} />发表</button></div></section>{deleting && <ConfirmModal eyebrow="讨论" title="删除这条评论？" description={deleting.replies?.length ? '这条评论及其回复都会被删除，此操作不可撤销。' : '这条评论会被永久删除，此操作不可撤销。'} confirmLabel="确认删除" destructive busy={busy} onCancel={() => setDeleting(null)} onConfirm={() => void remove()} />}</>
+  if (!serverId) return <section className="sh-panel overview-section" id="skill-detail-discuss"><div className="panel-title-row"><div><h3>{t("Discussion")}</h3><p className="panel-subtitle">{t("Collaborate with your team on this skill")}</p></div></div><div className="compact-empty auth-inline-empty">{currentUser ? t("Sync to SkillHub to enable discussions.") : t("Discussions require a cloud account; local skills work offline.")}{!currentUser && <button className="btn btn-ghost btn-sm" onClick={() => promptForAuth({ reason: t("Sign in to join skill discussions") })}>{t("Sign In")}</button>}</div></section>
+  const commentCount = comments.reduce((total, comment) => total + 1 + (comment.replies?.length ?? 0), 0)
+  return <><section className="sh-panel overview-section insp-sec discussion-compact" id="skill-detail-discuss"><div className="insp-sec-title"><span>{t("Discussion")}</span>{!loading && <span>{commentCount}</span>}</div>{loading ? <SkeletonBlock layout="rows" count={2} compact label={LOADING_COPY.sheetDiscussion} /> : comments.length > 0 && <div className="comment-list compact">{comments.map((comment) => renderComment(comment))}</div>}{error && <div className="banner banner-error"><Icon name="warn" size={14} />{error}</div>}<div className="comment-compose"><MentionComposer singleLine skillId={serverId} teamId={teamId} value={content} onChange={setContent} mentions={mentions} onMentionsChange={setMentions} onSubmit={() => { if (!busy && content.trim()) void post() }} placeholder={teamId ? t("Reply with @mention…") : t("Write a note…")} /><button type="button" className="ico-btn sm active" aria-label={t("Post comment")} disabled={busy || !content.trim()} onClick={() => void post()}><Icon name="arrow-up" size={13} /></button></div></section><MotionPresence>{deleting && <ConfirmModal eyebrow={t("Discussion")} title={t("Delete this comment?")} description={deleting.replies?.length ? t("This comment and all its replies will be permanently deleted.") : t("This comment will be permanently deleted.")} confirmLabel={t("Delete")} destructive busy={busy} onCancel={() => setDeleting(null)} onConfirm={() => void remove()} />}</MotionPresence></>
 }
 
 
@@ -2435,6 +2924,7 @@ function LegacyDiscussTab({ skill, targetCommentId }: { skill: LocalSkill; targe
  * switch or after the sheet closed are dropped (the control is keyed per Skill).
  */
 function SkillAvatarControl({ skill }: { skill: LocalSkill }) {
+  useI18n()
   const capabilities = useSpaceCapabilities()
   const offlineAt = useCatalogOffline()
   const currentUser = useStore((state) => state.currentUser)
@@ -2458,22 +2948,23 @@ function SkillAvatarControl({ skill }: { skill: LocalSkill }) {
     setBusy(true)
     try {
       const outcome = await uploadCustomSkillAvatar(skill, image, userId, space, () => open.current)
-      if (outcome.status === 'applied') { setSource(null); toast('头像已更新') }
+      if (outcome.status === 'applied') { setSource(null); toast(t("Avatar updated")) }
     } catch (error: unknown) {
       if (open.current && useStore.getState().currentUser?.id === userId) toast(customAvatarErrorMessage(error, 'upload'), 'error')
     } finally { if (open.current) setBusy(false) }
   }
   return <>
-    <button type="button" className="sh-avatar-button" aria-label="更换头像" title="更换头像" aria-busy={busy} disabled={busy} onClick={() => void pick()}>
+    <button type="button" className="sh-avatar-button" aria-label={t("Change avatar")} title={t("Change avatar")} aria-busy={busy} disabled={busy} onClick={() => void pick()}>
       {icon}
       <span className="sh-avatar-badge" aria-hidden="true"><Icon name="camera" size={11} /></span>
       {busy && <span className="sh-avatar-progress" aria-hidden="true" />}
     </button>
-    {source && <AvatarCropDialog source={source} busy={busy} onCancel={() => { if (!busy) setSource(null) }} onConfirm={(image) => void upload(image)} />}
+    <MotionPresence>{source && <AvatarCropDialog source={source} busy={busy} onCancel={() => { if (!busy) setSource(null) }} onConfirm={(image) => void upload(image)} />}</MotionPresence>
   </>
 }
 
 function AvatarStatusRow({ skill }: { skill: LocalSkill }) {
+  useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const [busy, setBusy] = useState(false)
   const [restoreOpen, setRestoreOpen] = useState(false)
@@ -2491,17 +2982,19 @@ function AvatarStatusRow({ skill }: { skill: LocalSkill }) {
         const outcome = await restoreGeneratedSkillAvatar(skill, userId, space, () => open.current)
         if (outcome.status === 'applied') {
           setRestoreOpen(false)
-          toast('已恢复默认头像')
+          toast(t("Restored default avatar"))
         }
       } catch (error: unknown) {
         if (open.current && useStore.getState().currentUser?.id === userId) { setRestoreOpen(false); toast(customAvatarErrorMessage(error, 'restore'), 'error') }
       } finally { if (open.current) setBusy(false) }
     }
     return <p className="sh-avatar-status" role="status" data-avatar-status="custom">
-      <span>自定义头像</span>
-      <button type="button" className="link-button" disabled={busy} onClick={() => setRestoreOpen(true)}>恢复默认头像</button>
-      {restoreOpen && <ConfirmModal eyebrow="Skill 头像" title="恢复默认头像？" description="将不再使用你上传的头像。" confirmLabel="恢复默认头像" busy={busy} onCancel={() => { if (!busy) setRestoreOpen(false) }} onConfirm={() => void restore()} />}
+      <span>{t("Custom avatar")}</span>
+      <button type="button" className="link-button" disabled={busy} onClick={() => setRestoreOpen(true)}>{t("Restore default")}</button>
+      <MotionPresence>{restoreOpen && <ConfirmModal eyebrow={t("Skill Avatar")} title={t("Restore default avatar?")} description={t("Your uploaded image will no longer be used.")} confirmLabel={t("Restore Default")} busy={busy} onCancel={() => { if (!busy) setRestoreOpen(false) }} onConfirm={() => void restore()} />}</MotionPresence>
     </p>
   }
   return null
 }
+
+export default memo(SkillDetailSheet)

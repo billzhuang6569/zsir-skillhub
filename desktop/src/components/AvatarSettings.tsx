@@ -1,3 +1,5 @@
+import MotionPresence from './MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
 import { Fragment, useEffect, useRef, useState } from 'react'
 import DocHelp from './DocHelp.js'
 import { openUrl } from '@tauri-apps/plugin-opener'
@@ -19,18 +21,20 @@ import { toast } from './Toast.js'
 import './InstanceSettings.css'
 
 function StyleImage({ style, onPreview, onUnavailable }: { style: AvatarStyle; onPreview?: () => void; onUnavailable?: () => void }) {
+  useI18n()
   const url = useMediaUrl(style.preview.url)
   const [failed, setFailed] = useState(false)
   useEffect(() => { setFailed(false) }, [url])
-  const content = url && !failed ? <img src={url} alt={style.name.zh} onError={() => { setFailed(true); onUnavailable?.() }} />
-    : <span className="avatar-style-placeholder" aria-label="暂无示例图"><Icon name="image" size={24} /></span>
+  const content = url && !failed ? <img src={url} alt={style.name.en} onError={() => { setFailed(true); onUnavailable?.() }} />
+    : <span className="avatar-style-placeholder" aria-label={t("No preview available")}><Icon name="image" size={24} /></span>
   return url && !failed && onPreview
-    ? <button type="button" className="avatar-style-image" aria-label={`预览「${style.name.zh}」`} onClick={onPreview}>{content}</button>
+    ? <button type="button" className="avatar-style-image" aria-label={t("Preview {en}", { en: style.name.en })} onClick={onPreview}>{content}</button>
     : <div className="avatar-style-image">{content}</div>
 }
 
 /** The parent keys this form by space generation, account and role. No draft survives a switch. */
 export default function AvatarSettings({ space, admin, selfhost }: { space: SpaceHandle; admin: boolean; selfhost: boolean }) {
+  useI18n()
   const userId = useStore(state => state.currentUser?.id)
   const feature = useStore(state => state.serverInfo?.features?.avatars)
   const [fal, setFal] = useState<InstanceFalSettings | null>(null)
@@ -74,13 +78,13 @@ export default function AvatarSettings({ space, admin, selfhost }: { space: Spac
     } catch (failure: unknown) {
       if (!current()) return
       if (styleUnavailable(failure)) { setSelection(null); setStyles([]) }
-      else setError('无法读取头像风格，请稍后重试。')
+      else setError(t("Could not load avatar styles. Please try again."))
     }
   }
   const load = async (includeGallery = true): Promise<void> => {
     setLoading(true); setError('')
     await Promise.all([
-      selfhost && admin ? apiInstanceFal(space).then(installFal).catch(() => { if (current()) setError('无法读取 fal.ai 配置，请稍后重试。') }) : Promise.resolve(),
+      selfhost && admin ? apiInstanceFal(space).then(installFal).catch(() => { if (current()) setError(t("Could not load fal.ai settings. Please try again.")) }) : Promise.resolve(),
       includeGallery && (selfhost || feature === true) ? loadStyle() : Promise.resolve(),
     ])
     if (current()) setLoading(false)
@@ -114,7 +118,7 @@ export default function AvatarSettings({ space, admin, selfhost }: { space: Spac
     locked.current = true; setBusy(true); setError('')
     try { await action() } catch (failure: unknown) {
       if (!current()) return
-      setError(kind === 'fal' ? falError(failure) : '风格操作失败，请刷新状态后重试。')
+      setError(kind === 'fal' ? falError(failure) : t("Could not update the style. Refresh and try again."))
       if (kind === 'fal' && failure && typeof failure === 'object' && 'code' in failure && failure.code === 'ENV_OVERRIDE') {
         setForm(falForm()); setEditing(false)
         setFal(previous => previous ? { ...previous, source: 'env' } : previous)
@@ -136,7 +140,7 @@ export default function AvatarSettings({ space, admin, selfhost }: { space: Spac
     const body = { apiKey: form.apiKey, draftToken: form.draftToken! }
     setForm(falForm(form.apiKey)); setTested(false)
     const value = await apiInstanceFalSave(body, space)
-    if (current()) { installFal(value); toast('fal.ai 配置已保存') }
+    if (current()) { installFal(value); toast(t("fal.ai settings saved")) }
   }
   const prepare = async (style: AvatarStyle): Promise<void> => {
     if (!manageable || style.styleId === selection?.styleId) return
@@ -148,7 +152,7 @@ export default function AvatarSettings({ space, admin, selfhost }: { space: Spac
     const result = await apiAvatarStyleApply(styleApplyInput(preview.style.styleId, mode, includeCustom), space)
     if (!current()) return
     setPreview(null)
-    toast(mode === 'newOnly' ? `已切换为「${preview.style.name.zh}」，现有头像保持不变` : styleResultMessage(result))
+    toast(mode === 'newOnly' ? t("Switched to {en}; existing avatars are unchanged", { en: preview.style.name.en }) : styleResultMessage(result))
     requestLibrarySync(); window.dispatchEvent(new Event(LIBRARY_ENTRIES_CHANGED_EVENT))
     window.dispatchEvent(new Event(AVATAR_SELECTIONS_CHANGED_EVENT))
     await loadStyle()
@@ -156,83 +160,82 @@ export default function AvatarSettings({ space, admin, selfhost }: { space: Spac
 
   return <>
     {selfhost && <div className="settings-row settings-row-stack avatar-settings">
-      <div className="settings-row-info"><b>fal.ai API Key
+      <div className="settings-row-info"><b>{t("fal.ai API Key")}
         <span className={`inline-status ${configured ? 'online' : 'checking'}`}>
-          {fal?.source === 'env' ? '由服务器环境变量提供' : configured === undefined ? '状态未知' : configured ? '已配置' : '未配置'}
+          {fal?.source === 'env' ? t("Set by a server environment variable") : configured === undefined ? t("Status unknown") : configured ? t("Configured") : t("Not configured")}
         </span>
-      </b><span>用于生成 Skill 头像。 <DocHelp topic="fal" variant="inline" label="了解更多" /></span>
-        {admin && (fal?.source === 'env' ? <span>由服务器环境变量提供，在此不可修改</span>
-          : fal?.configured ? <span>{fal.masked} · 最近测试：{fal.lastTest ? new Date(fal.lastTest.at).toLocaleString() : '暂无记录'}</span> : null)}
-        {!admin && <span>由实例管理员配置</span>}
+      </b><span>{t("Used to generate Skill avatars.")} <DocHelp topic="fal" variant="inline" label={t("Learn more")} /></span>
+        {admin && (fal?.source === 'env' ? <span>{t("Set by a server environment variable and cannot be changed here")}</span>
+          : fal?.configured ? <span>{fal.masked} {t("· Last tested:")} {fal.lastTest ? new Date(fal.lastTest.at).toLocaleString() : t("Never")}</span> : null)}
+        {!admin && <span>{t("Configured by the instance admin")}</span>}
       </div>
       {selfhost && admin && fal && fal.source !== 'env' && <>
-        {!editing && <div className="instance-actions"><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setEditing(true)}>更换</button></div>}
+        {!editing && <div className="instance-actions"><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setEditing(true)}>{t("Change")}</button></div>}
         {editing && <fieldset className="instance-form" disabled={busy}>
-          <input id="instance-fal-key" aria-label="fal.ai API Key" placeholder="粘贴 fal.ai API Key" className="form-input" type="password" autoComplete="off" spellCheck={false} value={form.apiKey} maxLength={512} onChange={event => {
+          <input id="instance-fal-key" aria-label={t("fal.ai API Key")} placeholder={t("Paste fal.ai API key")} className="form-input" type="password" autoComplete="off" spellCheck={false} value={form.apiKey} maxLength={512} onChange={event => {
             revision.current += 1; setForm(falForm(event.target.value)); setTested(false); setError('')
           }} />
           <div className="instance-actions">
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void openUrl('https://fal.ai/dashboard/keys').catch(() => { if (current()) toast('无法打开浏览器，请稍后重试', 'error') })}>获取 API Key</button>
-            <button type="button" className="btn btn-ghost btn-sm" disabled={busy || form.apiKey.length < 16} onClick={() => void run(test, 'fal')}>测试</button>
-            <button type="button" className="btn btn-primary btn-sm" disabled={!canSaveFal(form, fal.source, busy)} onClick={() => void run(save, 'fal')}>保存</button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => void openUrl('https://fal.ai/dashboard/keys').catch(() => { if (current()) toast(t("Could not open the browser. Please try again"), 'error') })}>{t("Get an API key")}</button>
+            <button type="button" className="btn btn-ghost btn-sm" disabled={busy || form.apiKey.length < 16} onClick={() => void run(test, 'fal')}>{t("Test")}</button>
+            <button type="button" className="btn btn-primary btn-sm" disabled={!canSaveFal(form, fal.source, busy)} onClick={() => void run(save, 'fal')}>{t("Save")}</button>
           </div>
-          <p className="connection-caption">只验证 Key，不生成收费图片</p>
-          {tested && <span className="inline-status online">测试通过，10 分钟内可保存</span>}
+          <p className="connection-caption">{t("Only verifies the key; no paid images are generated")}</p>
+          {tested && <span className="inline-status online">{t("Test passed. Save within 10 minutes")}</span>}
         </fieldset>}
-        {fal.configured && <div className="instance-actions"><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setDeleting(true)}>删除</button></div>}
+        {fal.configured && <div className="instance-actions"><button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setDeleting(true)}>{t("Delete")}</button></div>}
       </>}
     </div>}
     <div className="settings-row settings-row-stack avatar-settings">
-      <div className="settings-row-info"><b>头像风格</b><span>{selfhost ? admin ? '实例内所有成员使用同一个风格。' : '当前风格由实例管理员设置' : '新生成的 Skill 头像使用这个风格；已有头像不变。'}</span></div>
-      {!selfhost && feature !== true && <span className="inline-status checking">{feature === undefined ? '状态未知' : '官方头像服务未启用'}</span>}
-      {loading && <span className="inline-status checking">正在读取配置…</span>}
+      <div className="settings-row-info"><b>{t("Avatar style")}</b><span>{selfhost ? admin ? t("All instance members use the same style.") : t("The instance admin sets the current style") : t("New Skill avatars use this style; existing avatars stay the same.")}</span></div>
+      {!selfhost && feature !== true && <span className="inline-status checking">{feature === undefined ? t("Status unknown") : t("Official avatar service is unavailable")}</span>}
+      {loading && <span className="inline-status checking">{t("Loading settings…")}</span>}
       {selection && (selfhost || feature === true) && <>
         <div className="avatar-style-grid">
           {gallery.visible.map(style => <div className="avatar-style-card" key={style.styleId}>
             <StyleImage style={style} onPreview={() => setImage(style)} />
-            <div className="settings-row-info"><b title={style.name.zh}>{style.name.zh}</b><span title={style.description.zh}>{style.description.zh}</span></div>
-            {style.styleId === selection.styleId ? <span className="inline-status online">当前风格</span>
-              : manageable && <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void run(() => prepare(style), 'style')}>使用此风格</button>}
+            <div className="settings-row-info"><b title={style.name.en}>{style.name.en}</b><span title={style.description.en}>{style.description.en}</span></div>
+            {style.styleId === selection.styleId ? <span className="inline-status online">{t("Current style")}</span>
+              : manageable && <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void run(() => prepare(style), 'style')}>{t("Use this style")}</button>}
           </div>)}
         </div>
-        {!gallery.total && <p className="connection-caption">暂无可用风格</p>}
-        {gallery.canExpand && <div className="instance-actions"><button className="btn btn-ghost btn-sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : `显示全部 ${gallery.total} 个风格`}</button></div>}
+        {!gallery.total && <p className="connection-caption">{t("No styles available")}</p>}
+        {gallery.canExpand && <div className="instance-actions"><button className="btn btn-ghost btn-sm" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? t("Show less") : t("Show all {total} styles", { total: gallery.total })}</button></div>}
       </>}
-      {error && <div className="auth-dialog-alert" role="alert">{error}<button className="btn btn-ghost btn-sm" disabled={busy || loading} onClick={() => void load()}>刷新状态</button></div>}
+      {error && <div className="auth-dialog-alert" role="alert">{error}<button className="btn btn-ghost btn-sm" disabled={busy || loading} onClick={() => void load()}>{t("Refresh")}</button></div>}
     </div>
-    {deleting && <ConfirmModal title="删除 fal.ai 配置？" description={`删除后不再生成新头像，已有头像保留${error ? `。${error}` : ''}`} confirmLabel="删除" destructive busy={busy} onCancel={() => setDeleting(false)} onConfirm={() => void run(async () => {
+    <MotionPresence>{deleting && <ConfirmModal title={t("Delete fal.ai settings?")} description={t("No new avatars will be generated. Existing avatars will be kept{value}", { value: error ? `. ${error}` : '' })} confirmLabel={t("Delete")} destructive busy={busy} onCancel={() => setDeleting(false)} onConfirm={() => void run(async () => {
       if (!admin || fal?.source === 'env') return
       await apiInstanceFalDelete(space)
       if (!current()) return
-      installFal({ configured: false, source: 'none' }); setDeleting(false); toast('fal.ai 配置已删除')
+      installFal({ configured: false, source: 'none' }); setDeleting(false); toast(t("fal.ai settings deleted"))
       installFal(await apiInstanceFal(space))
-    }, 'fal')} />}
-    {image && imageUrl && <FocusTrapDialog className="modal-layer above-sheet" label={image.name.zh} onEscape={() => setImage(null)} closeOnBackdrop>
+    }, 'fal')} />}</MotionPresence>
+    <MotionPresence>{image && imageUrl && <FocusTrapDialog className="modal-layer above-sheet" label={image.name.en} onEscape={() => setImage(null)} closeOnBackdrop>
       <div className="modal-card avatar-style-preview">
-        <div className="modal-head"><h2>{image.name.zh}</h2><button className="ico-btn" aria-label="关闭预览" onClick={() => setImage(null)}><Icon name="x" size={16} /></button></div>
-        <p className="connection-caption">{image.name.en}</p>
+        <div className="modal-head"><h2>{image.name.en}</h2><button className="ico-btn" aria-label={t("Close preview")} onClick={() => setImage(null)}><Icon name="x" size={16} /></button></div>
         <StyleImage style={image} onUnavailable={() => setImage(null)} />
-        <p className="modal-copy">{image.description.zh}</p>
-        <p className="connection-caption">授权：{image.preview.license}</p><p className="connection-caption">署名：{image.preview.attribution}</p>
+        <p className="modal-copy">{image.description.en}</p>
+        <p className="connection-caption">{t("License:")} {image.preview.license}</p><p className="connection-caption">{t("Attribution:")} {image.preview.attribution}</p>
       </div>
-    </FocusTrapDialog>}
-    {preview && <FocusTrapDialog className="modal-layer above-sheet" label={`将头像切换到「${preview.style.name.zh}」？`} onEscape={() => setPreview(null)} escapeDisabled={busy} closeOnBackdrop>
+    </FocusTrapDialog>}</MotionPresence>
+    <MotionPresence>{preview && <FocusTrapDialog className="modal-layer above-sheet" label={t("Switch avatars to {en}?", { en: preview.style.name.en })} onEscape={() => setPreview(null)} escapeDisabled={busy} closeOnBackdrop>
       <div className="modal-card compact avatar-style-confirmation">
-        <div className="modal-head"><div><span className="eyebrow">Skill 头像</span><h2>将头像切换到「{preview.style.name.zh}」？</h2>
-          <p className="connection-caption">{preview.value.scope === 'instance' ? '按整台服务器统计' : '只影响你自己的 Skill'}</p>
-        </div><button className="ico-btn" aria-label="关闭确认对话框" disabled={busy} onClick={() => setPreview(null)}><Icon name="x" size={16} /></button></div>
+        <div className="modal-head"><div><span className="eyebrow">{t("Skill avatars")}</span><h2>{t("Switch avatars to")} {preview.style.name.en}?</h2>
+          <p className="connection-caption">{preview.value.scope === 'instance' ? t("Counts cover the entire server") : t("Only affects your Skills")}</p>
+        </div><button className="ico-btn" aria-label={t("Close confirmation dialog")} disabled={busy} onClick={() => setPreview(null)}><Icon name="x" size={16} /></button></div>
         <div className="selection-box compact">{styleConfirmation(preview.value).map(row => <Fragment key={row.label}><b>{row.label}</b><span>{row.value}</span></Fragment>)}</div>
-        {preview.value.customSkipped > 0 && <label className="avatar-style-custom"><input type="checkbox" checked={includeCustom} disabled={busy} onChange={event => setIncludeCustom(event.target.checked)} />同时替换自定义头像</label>}
-        {includeCustom && preview.value.customSkipped > 0 && <p className="connection-caption">上方估算不含自定义头像；替换可能增加生成数量和费用，超出额度的部分不会排队。</p>}
+        {preview.value.customSkipped > 0 && <label className="avatar-style-custom"><input type="checkbox" checked={includeCustom} disabled={busy} onChange={event => setIncludeCustom(event.target.checked)} />{t("Also replace custom avatars")}</label>}
+        {includeCustom && preview.value.customSkipped > 0 && <p className="connection-caption">{t("The estimate excludes custom avatars. Replacing them may increase generation and costs; items over quota will not be queued.")}</p>}
         {error && <p className="auth-dialog-alert" role="alert">{error}</p>}
         <div className="modal-actions">
-          {!configured && <div className="banner banner-warn" role="status">配置 fal.ai 后才能为现有 Skill 生成新头像</div>}
-          {preview.value.needsGeneration > preview.value.coverable && <div className="banner banner-warn" role="status">超出额度的部分不会排队</div>}
-          <button className="btn btn-ghost" disabled={busy} onClick={() => setPreview(null)}>取消</button>
-          <button className="btn btn-ghost" disabled={busy} onClick={() => void run(() => apply('newOnly'), 'style')}>仅用于新头像</button>
-          <button className="btn btn-primary" disabled={busy || !configured} onClick={() => void run(() => apply('applyExisting'), 'style')}>应用到现有</button>
+          {!configured && <div className="banner banner-warn" role="status">{t("Configure fal.ai to generate new avatars for existing Skills")}</div>}
+          {preview.value.needsGeneration > preview.value.coverable && <div className="banner banner-warn" role="status">{t("Items over quota will not be queued")}</div>}
+          <button className="btn btn-ghost" disabled={busy} onClick={() => setPreview(null)}>{t("Cancel")}</button>
+          <button className="btn btn-ghost" disabled={busy} onClick={() => void run(() => apply('newOnly'), 'style')}>{t("New avatars only")}</button>
+          <button className="btn btn-primary" disabled={busy || !configured} onClick={() => void run(() => apply('applyExisting'), 'style')}>{t("Apply to existing")}</button>
         </div>
       </div>
-    </FocusTrapDialog>}
+    </FocusTrapDialog>}</MotionPresence>
   </>
 }

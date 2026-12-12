@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useState } from 'react'
 import { useStore, type LocalSkill } from '../store/index.js'
 import { UNCONFIRMED_SKILL_ROOT_HINT, agentAcceptsSkillWrites } from '../lib/agents.js'
@@ -14,6 +15,7 @@ import './SkillControls.css'
 export default function UnmanageSkillDialog({ skill, agents, onClose, onDone }: {
   skill: LocalSkill; agents: AgentInfo[]; onClose: () => void; onDone: (keptInSkillHub: boolean) => void
 }) {
+  useI18n()
   const currentUserId = useStore((state) => state.currentUser?.id)
   const synced = syncedToAccount(skill, currentUserId)
   const [selected, setSelected] = useState<string[]>(agents.filter((a) => skill.agents[a.key] === 'on' && a.detected && agentAcceptsSkillWrites(a)).map((a) => a.key))
@@ -31,21 +33,21 @@ export default function UnmanageSkillDialog({ skill, agents, onClose, onDone }: 
       setError(reason instanceof Error ? reason.message : String(reason)); setPlan(null)
     } finally { setBusy(false) }
   }
-  return <FocusTrapDialog className="modal-layer above-sheet" label="取消 SkillHub 托管" onEscape={onClose} escapeDisabled={busy}>
+  return <FocusTrapDialog className="modal-layer above-sheet" label={t("Stop managing with SkillHub")} onEscape={onClose} escapeDisabled={busy}>
     <div className="modal-card skill-dialog compact">
-      <div className="modal-head"><h2>取消 SkillHub 托管「{skill.displayName}」</h2></div>
+      <div className="modal-head"><h2>{t("Stop managing “")}{skill.displayName}{t("” with SkillHub")}</h2></div>
       <p className="modal-copy">{synced
-        ? '把一份独立文件交给所选 Agent，由 Agent 自行管理。SkillHub 中的原件仍在账号中并继续在所有设备同步，不会产生新的账号条目；Agent 里的这份之后不再随 SkillHub 更新。'
-        : '将独立文件交回所选 Agent，这台电脑上的 SkillHub 不再管理它。这个 Skill 不在当前账号中，其他设备不受影响。'}</p>
+        ? t("Give the selected Agents independent copies to manage. The original stays in your account and syncs across devices without creating a new account entry. The copies will no longer receive SkillHub updates.")
+        : t("Give independent files back to the selected Agents. SkillHub will no longer manage them on this computer. This Skill is not in the current account; other devices are unaffected.")}</p>
       {!plan ? <div className="agent-picker">{agents.filter((agent) => agent.detected).map((agent) => <label key={agent.key} title={agentAcceptsSkillWrites(agent) ? undefined : UNCONFIRMED_SKILL_ROOT_HINT}>
         <input type="checkbox" checked={selected.includes(agent.key)} disabled={busy || !agentAcceptsSkillWrites(agent)} onChange={(event) => setSelected((keys) => event.target.checked ? [...keys, agent.key] : keys.filter((key) => key !== agent.key))} />
-        <span><b>{agent.name}</b><small>{agentAcceptsSkillWrites(agent) ? agent.dir : `Skill 目录未确认 · ${agent.dir}`}</small></span>
-      </label>)}</div> : <div className="selection-box"><b>文件将保留在</b><span>{plan.destinations.map((path) => <div key={path}>{path}</div>)}</span><b>可发现此 Skill 的 Agent</b><span>{plan.affectedAgents.join('、')}（共用目录的 Agent 会一起看到）</span></div>}
+        <span><b>{agent.name}</b><small>{agentAcceptsSkillWrites(agent) ? agent.dir : t("Skill directory unconfirmed · {dir}", { dir: agent.dir })}</small></span>
+      </label>)}</div> : <div className="selection-box"><b>{t("Files will remain in")}</b><span>{plan.destinations.map((path) => <div key={path}>{path}</div>)}</span><b>{t("Agents that can discover this Skill")}</b><span>{plan.affectedAgents.join(', ')} {t("(Agents sharing a directory will all see it)")}</span></div>}
       <p className="modal-copy">{synced
-        ? '未选中的 Agent 继续通过 SkillHub 使用原件。所选 Agent 中已有同名的独立文件时不会覆盖；密钥不会写入交出的文件，依赖 SkillHub 配置的功能需在 Agent 中重新配置。'
-        : '未选中的受管安装会移除。历史和原配置保留在本机回收站；密钥不会写入交回的文件，依赖 SkillHub 配置的功能需在 Agent 中重新配置。'}</p>
+        ? t("Unselected Agents will keep using the original through SkillHub. Existing independent files with the same name will not be overwritten. Keys are not included; reconfigure SkillHub-dependent features in each Agent.")
+        : t("Unselected managed installations will be removed. History and original settings remain in the local trash. Keys are not included; reconfigure SkillHub-dependent features in each Agent.")}</p>
       {error && <div className="banner banner-error" role="alert">{error}</div>}
-      <div className="modal-actions"><button className="btn btn-ghost" disabled={busy} onClick={onClose}>取消</button>{plan && <button className="btn btn-ghost" disabled={busy} onClick={() => setPlan(null)}>返回选择</button>}<button className="btn btn-primary" disabled={busy || selected.length === 0} onClick={() => void submit()}>{busy ? '处理中…' : plan ? (synced ? '交给所选 Agent' : '交回文件并取消托管') : '检查文件'}</button></div>
+      <div className="modal-actions"><button className="btn btn-ghost" disabled={busy} onClick={onClose}>{t("Cancel")}</button>{plan && <button className="btn btn-ghost" disabled={busy} onClick={() => setPlan(null)}>{t("Back to selection")}</button>}<button className="btn btn-primary" disabled={busy || selected.length === 0} onClick={() => void submit()}>{busy ? t("Processing…") : plan ? (synced ? t("Give to selected Agents") : t("Return files and stop managing")) : t("Review files")}</button></div>
     </div>
   </FocusTrapDialog>
 }

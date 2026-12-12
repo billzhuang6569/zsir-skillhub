@@ -4,7 +4,7 @@ import { ApiError, apiGetInstanceBaseUrls } from './api.ts'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 export type TeamSkillLink = { teamId: string; skillId: string; server: string }
-export const TEAM_SKILL_UNAVAILABLE = '无法打开：你不是该团队成员，或该 Skill 已不再共享'
+export const TEAM_SKILL_UNAVAILABLE = 'Cannot open: you are not a member of this team, or the Skill is no longer shared'
 
 /** Memory only; one authenticated space/account at a time, including in-flight requests. */
 export function createTeamSkillBaseUrlsCache(load = apiGetInstanceBaseUrls) {
@@ -51,6 +51,6 @@ export async function isTeamSkillServer(server: string, currentBase: string, dec
 }
 
 export function teamSkillAppLink(teamId: string, skillId: string, server: string): string {
-  if (!UUID.test(teamId) || !UUID.test(skillId)) throw new Error('无效的团队 Skill 标识')
+  if (!UUID.test(teamId) || !UUID.test(skillId)) throw new Error('Invalid team Skill ID')
   return `${DEEP_LINK_SCHEME}://team-skill/${teamId}/${skillId}?server=${encodeURIComponent(server)}`
 }

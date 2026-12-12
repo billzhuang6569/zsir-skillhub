@@ -2,15 +2,15 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
 
-const rust = readFileSync('src-tauri/src/portal_auth.rs', 'utf8')
+const rust = readFileSync('src-tauri/crates/skillhub-core/src/portal_auth.rs', 'utf8')
 const rustApp = readFileSync('src-tauri/src/lib.rs', 'utf8')
 const cargo = readFileSync('src-tauri/Cargo.toml', 'utf8')
 const tauriClient = readFileSync('src/lib/tauri.ts', 'utf8')
 const authDialog = readFileSync('src/components/AuthDialog.tsx', 'utf8')
 const accountSettings = readFileSync('src/components/AccountSettings.tsx', 'utf8')
 const authStorage = readFileSync('src/lib/auth.ts', 'utf8')
-const runtimeSession = readFileSync('src-tauri/src/runtime_env.rs', 'utf8')
-const cliGuard = readFileSync('src-tauri/src/cli_auth.rs', 'utf8')
+const runtimeSession = readFileSync('src-tauri/crates/skillhub-core/src/runtime_env.rs', 'utf8')
+const cliGuard = readFileSync('src-tauri/crates/skillhub-core/src/cli_auth.rs', 'utf8')
 
 function between(source: string, start: string, end: string): string {
   const startIndex = source.indexOf(start)
@@ -43,13 +43,14 @@ test('loopback callback is IPv4-only, random-port, exact-path, bounded, cancella
   assert.match(rust, /AUTH_TIMEOUT/)
   assert.match(rust, /cancel\.changed\(\)/)
   assert.match(rust, /active\.replace\(ActivePortalAuth/)
-  assert.match(rust, /open::that\(authorize_url\.as_str\(\)\)/)
+  assert.match(rust, /open::that\(url\.as_str\(\)\)/)
+  assert.match(rust, /publish\(&authorize_url, port\)\?/)
 })
 
 test('portal credentials go only from native token exchange to the SkillHub exchange endpoints', () => {
   const exchange = between(rust, 'async fn exchange_with_skillhub(', 'enum CallbackDecision')
   assert.match(exchange, /registry\s*\.portal_request\(mode\)/)
-  assert.match(readFileSync('src-tauri/src/server_request.rs', 'utf8'), /"api", "auth", "yitan", action/)
+  assert.match(readFileSync('src-tauri/crates/skillhub-core/src/server_request.rs', 'utf8'), /"api", "auth", "yitan", action/)
   assert.match(exchange, /access_token: &tokens\.access_token/)
   assert.match(exchange, /id_token: &tokens\.id_token/)
   assert.match(exchange, /nonce: nonce\.as_str\(\)/)
@@ -74,11 +75,11 @@ test('legacy users retain the product JWT and get one explicit portal binding pa
   assert.match(accountSettings, /!sameSpace\(state, session\.space\)/)
   assert.match(accountSettings, /state\.userId !== session\.user\.id/)
   assert.match(accountSettings, /setAuthSession\(session\.user, session\.space\)/)
-  assert.match(accountSettings, /账号、密码与找回/)
+  assert.match(accountSettings, /Account Portal/)
   assert.match(accountSettings, /openYitanAccountPortal\(\)/)
   assert.doesNotMatch(accountSettings, /apiChangePassword|type="password"/)
   assert.match(authDialog, /startYitanPortalAuth\('login'\)/)
-  assert.match(authDialog, /已有旧 SkillHub 账号？迁移账号/)
+  assert.match(authDialog, /Migrate legacy account →/)
   assert.doesNotMatch(authDialog, /apiRegister/)
 })
 
@@ -86,7 +87,7 @@ test('a logged-out legacy user gets a migration-only bearer before the required 
   const migration = between(
     authDialog,
     'const migrateLegacyAccount',
-    'const openAccountHelp',
+    'return <FocusTrapDialog',
   )
   const legacyLogin = migration.indexOf('const legacySession = await apiLogin(')
   const passwordClear = migration.indexOf("setPassword('')", legacyLogin)
@@ -132,7 +133,7 @@ test('macOS and Windows share the same native portal commands without adding a p
   assert.match(unconditionalCargo, /sha2\s*=\s*"0\.10"/)
   assert.match(unconditionalCargo, /zeroize\s*=\s*"1\.8"/)
   assert.match(rustApp, /mod portal_auth;/)
-  assert.match(readFileSync('src-tauri/src/server_request.rs', 'utf8'), /portal: crate::portal_auth::PortalAuthState::default\(\)/)
+  assert.match(readFileSync('src-tauri/crates/skillhub-core/src/server_request.rs', 'utf8'), /portal: crate::portal_auth::PortalAuthState::default\(\)/)
   assert.match(rustApp, /portal_auth::start_yitan_portal_auth/)
   assert.match(rustApp, /portal_auth::cancel_yitan_portal_auth/)
   assert.match(rustApp, /portal_auth::open_yitan_account_portal/)

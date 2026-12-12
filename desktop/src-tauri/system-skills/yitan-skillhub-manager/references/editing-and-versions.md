@@ -1,5 +1,7 @@
 # 编辑与版本
 
+Desktop 与 Standalone 都通过下列 CLI 安全编辑；Standalone 完成后按授权执行 sync 并读回，不等待 APP。作者要正式发布时另走 skill publish 的冻结包预检/执行；团队推进另走 team push。
+
 修改由 SkillHub 管理的 Skill 时，必须使用安全编辑会话；不得直接编辑 Agent 投影。
 
 已关联账号的 Skill 需要保持原账号登录，才能完成编辑、保存或恢复；登出或切换账号后先恢复正确会话，不要更改所有权字段绕过检查。未关联账号的本机 Skill 仍按本机流程操作。
@@ -38,6 +40,8 @@ skillhub skill prepare-edit --skill-id "<skill-id>" --json
 已加入当前账号库的托管源在本机编辑后可能自动同步到其他设备；`finish-edit` 的本机成功不等于已发布正式 Server 版本或团队已共享。需要确认传播时查询 `skillhub sync status --json` 并在 APP 核对，不能从本机版本号猜测云端结果。
 
 ## 历史、差异与恢复
+
+区分本机 Git 保存、账号修订历史、作者正式版本与逐团队推送：Git commit 只证明本机保存；账号修订回执证明 Server 留档；正式版本是作者发布身份；团队只有显式推送才改变共享指针。当前客户端仍使用下列 snapshot / finish-edit 合同，不把 Server 新能力或未来自动留档 CLI 当作已可用命令。
 
 ```sh
 skillhub skill history --skill-id "<local-skill-id>" --json
@@ -89,6 +93,6 @@ metadata:
 - `key` 必填，只能用大写字母、数字和下划线，并以大写字母开头（最长 100 个字符）；最多声明 100 项，不能重复。
 - `required` 默认 `true`；可选的变量写 `required: false`。
 - `description` 最多 200 个字符、单行；`obtain` 只能是 `https://` 链接，仅作展示，不会被自动打开。
-- 只写变量名和说明，**绝不写入值**；值由用户在 SkillHub APP 中填写。顶层 `env` 不会被识别；`metadata` 下的其它键保持原样，不要改动或删除。
+- 只写变量名和说明，**绝不写入值**；值由人在自己可控终端运行 `skillhub env set` 无回显输入，或在 APP 填写。Agent 不经手明文；来源选择与使用同意仍由人完成。顶层 `env` 不会被识别；`metadata` 下的其它键保持原样，不要改动或删除。
 - 声明无效时导入和发布都会明确报错，不会被静默忽略；按报错修正后再继续。
 - 作者在 APP 发布或创建新版本前会看到「已声明 / 检测到但未声明 / 已声明但未检测到」的确认清单，勾选后 SkillHub 只改写这一块。代码读取了新变量时，在同一次安全编辑会话里同步补上声明。

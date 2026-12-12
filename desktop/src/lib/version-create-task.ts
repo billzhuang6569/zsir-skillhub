@@ -67,14 +67,14 @@ export class VersionCreateTasks {
   }
   async start(input: VersionTaskInput): Promise<void> {
     const key = versionTaskKey(input)
-    if (!this.env.matches(input)) throw new Error('账号或空间已切换，请重新打开版本窗口')
-    if (versionTaskBlocks(this.get(key))) throw new Error('这个 Skill 已有版本任务，请先重试或补全记录')
+    if (!this.env.matches(input)) throw new Error('Account or space changed. Reopen the version window')
+    if (versionTaskBlocks(this.get(key))) throw new Error('This Skill already has a version task. Retry it or complete its record first')
     let task = this.update({ ...input, key, phase: 'freezing' }, {})
     try {
       const token = await this.env.freeze(input)
       if (!this.current(task)) {
         await this.env.release(token)
-        throw new Error('账号或空间已切换，请通过同步核对版本')
+        throw new Error('Account or space changed. Check the version through sync')
       }
       task = this.update(task, { token, result: input.repair, phase: input.serverId && !input.repair ? 'packaging' : 'recording' })
       void this.run(task)
@@ -99,7 +99,7 @@ export class VersionCreateTasks {
     if (task?.phase !== 'failed' || !task.serverId || task.result || !this.current(task)) return
     this.update(task, { phase: 'cancelled', token: undefined, request: undefined, error: undefined })
     if (task.token) void this.env.release(task.token).catch(() => {})
-    this.env.notify('已放弃本次本机任务，远端结果仍未知，未回滚。请到版本历史核对，并补全或修复本机记录')
+    this.env.notify('Local task abandoned. The remote result is unknown and was not rolled back. Check version history and complete or repair the local record.')
     void this.env.refresh(task).catch(() => {})
   }
   private async run(initial: VersionTask): Promise<void> {
@@ -130,13 +130,13 @@ export class VersionCreateTasks {
       await this.env.refresh(task)
       if (!this.current(task)) return
       this.update(task, { phase: 'succeeded', request: undefined, token: undefined })
-      this.env.notify(task.result ? '正式版本已记录，账号状态等待同步确认' : '版本已保存在本机')
+      this.env.notify(task.result ? 'Published version recorded; account status awaits sync confirmation' : 'Version saved locally')
       await this.env.release(initial.token).catch(() => {})
     } catch (error: unknown) {
       if (!this.current(task)) return
       const status = this.env.status(error)
       const rejected = !task.result && (task.phase === 'packaging' && !task.request || task.phase === 'publishing' && status !== null && status >= 400 && status < 500)
-      const message = task.result ? `云端版本已保留，内容已变化或记录未完成，请补全本机记录：${this.env.message(error)}` : this.env.message(error)
+      const message = task.result ? `Cloud version retained, but content changed or the record is incomplete. Complete the local record: ${this.env.message(error)}` : this.env.message(error)
       this.update(task, { phase: rejected ? 'rejected' : 'failed', error: message,
         ...(rejected ? { request: undefined, token: undefined } : {}) })
       this.env.notify(message, true)

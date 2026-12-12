@@ -31,15 +31,15 @@ export function focusCloudRow(state: CloudSelection, visible: readonly string[],
 
 type AccountSkill = { catalogOrigin?: string; isSystem?: boolean; localPath: string; isOwn: boolean; hasWorkingCopy?: boolean; cloudDownload?: unknown; libraryAccountId?: string | null; libraryEntryId?: string | null; serverOwnerId?: string; acquisitionSource?: string }
 export function cloudOperationReason(skill: AccountSkill, accountId: string | null, action: 'share' | 'delete', syncEnabled: boolean, online: boolean): string | null {
-  if (skill.isSystem) return '系统组件不可操作'
-  if (!accountId || skill.libraryAccountId !== accountId || !skill.libraryEntryId) return '尚未关联当前账号'
-  if (!syncEnabled) return '账号同步暂不可用'
-  if (!online) return '需要联网'
+  if (skill.isSystem) return 'System components cannot be modified'
+  if (!accountId || skill.libraryAccountId !== accountId || !skill.libraryEntryId) return 'Not linked to the current account'
+  if (!syncEnabled) return 'Account sync is unavailable'
+  if (!online) return 'Internet connection required'
   if (action === 'delete') return null
-  if (!skill.localPath || skill.cloudDownload) return '下载尚未完成'
-  if (skill.catalogOrigin || !skill.isOwn || (skill.serverOwnerId && skill.serverOwnerId !== accountId)) return '当前账号不拥有作者权限'
-  if (skill.hasWorkingCopy) return '存在未保存的内容修改，请先处理'
-  if ((skill.acquisitionSource === 'marketplace' || skill.acquisitionSource === 'team') && !skill.serverOwnerId) return '来源未经作者授权'
+  if (!skill.localPath || skill.cloudDownload) return 'Download is not complete'
+  if (skill.catalogOrigin || !skill.isOwn || (skill.serverOwnerId && skill.serverOwnerId !== accountId)) return 'The current account does not have author permissions'
+  if (skill.hasWorkingCopy) return 'Resolve unsaved changes first'
+  if ((skill.acquisitionSource === 'marketplace' || skill.acquisitionSource === 'team') && !skill.serverOwnerId) return 'The source is not authorized by the author'
   return null
 }
 
@@ -53,13 +53,13 @@ export async function runCloudBatch<T>(items: readonly T[], sessionMatches: () =
   report: (result: BatchResult) => void): Promise<void> {
   for (const item of items) {
     let result: BatchResult
-    if (!sessionMatches()) result = { ...describe(item), kind: 'stopped', message: '批次已停止，未发起此项操作' }
+    if (!sessionMatches()) result = { ...describe(item), kind: 'stopped', message: 'Batch stopped before this operation started' }
     else {
       try { result = await execute(item) }
       catch {
         result = sessionMatches()
-          ? { ...describe(item), kind: 'unconfirmed', message: '操作异常，结果尚未确认；请先读回核验' }
-          : { ...describe(item), kind: 'stopped', message: '批次已停止，原账号操作结果需重新核验' }
+          ? { ...describe(item), kind: 'unconfirmed', message: 'Operation failed; verify the result before retrying' }
+          : { ...describe(item), kind: 'stopped', message: 'Batch stopped; verify the result for the previous account' }
       }
     }
     report(result)

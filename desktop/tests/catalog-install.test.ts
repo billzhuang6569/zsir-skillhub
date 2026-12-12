@@ -67,7 +67,7 @@ test('public cache survives network failure with a timestamp and ignores storage
     assert.deepEqual(await cachedCatalog(path, async () => payload), payload)
     const failed = async (): Promise<never> => { throw new Error('offline') }
     assert.deepEqual(await cachedCatalog(path, failed), payload)
-    assert.match(catalogOfflineMessage(catalogOfflineAt()!), /无法连接官方商店，显示 \d{4}-\d{2}-\d{2} \d{2}:\d{2} 的缓存/)
+    assert.match(catalogOfflineMessage(catalogOfflineAt()!), /Cannot connect to the official Store\. Showing cached data from \d{4}-\d{2}-\d{2} \d{2}:\d{2}/)
     await assert.rejects(cachedCatalog('/marketplace/missing', failed), /offline/)
     await cachedCatalog('/marketplace/another-online-page', async () => payload)
     assert.equal(catalogOfflineAt(), null)
@@ -83,7 +83,7 @@ test('public cache survives network failure with a timestamp and ignores storage
 test('offline store surfaces disable downloads and display the timestamp banner', () => {
   const read = (name: string): string => readFileSync(new URL(`../src/${name}`, import.meta.url), 'utf8')
   assert.match(read('pages/MarketplacePage.tsx'), /catalogOfflineMessage\(offlineAt\)/)
-  for (const file of ['components/SkillCard.tsx', 'components/SkillDetailSheet.tsx', 'components/store/TopicArticle.tsx', 'components/store/StoreUI.tsx']) {
+  for (const file of ['components/SkillCard.tsx', 'components/SkillDetailSheet.tsx', 'components/store/TopicArticle.tsx', 'components/store/StoreBoard.tsx']) {
     assert.match(read(file), /disabled=\{[^}]*Boolean\(offlineAt\)/)
     assert.match(read(file), /CATALOG_INSTALL_OFFLINE/)
   }

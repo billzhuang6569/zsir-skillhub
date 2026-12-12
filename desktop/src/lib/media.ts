@@ -6,12 +6,17 @@ export type MediaContext = { spaceId: string; serverBase: string; previousOrigin
 let context: MediaContext | null = null
 const listeners = new Set<() => void>()
 const storageKey = (spaceId: string): string => `skillhub-media:${spaceId}`
+const sameContext = (a: MediaContext | null, b: MediaContext | null): boolean => a === b
+  || (a !== null && b !== null && a.spaceId === b.spaceId && a.serverBase === b.serverBase
+    && (a.previousOrigins ?? []).join('|') === (b.previousOrigins ?? []).join('|')
+    && a.allowedImageHosts.join('|') === b.allowedImageHosts.join('|'))
 export function setMediaContext(value: MediaContext | null): void {
-  context = value
+  const unchanged = sameContext(context, value)
+  if (!unchanged) context = value
   if (value) {
     try { localStorage.setItem(storageKey(value.spaceId), JSON.stringify(value)) } catch { /* Cache is optional. */ }
   }
-  listeners.forEach(listener => listener())
+  if (!unchanged) listeners.forEach(listener => listener())
 }
 
 /** Restore only this native space/base's last health policy so cached images work offline. */

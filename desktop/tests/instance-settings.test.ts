@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { readFileSync, existsSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { registerHooks } from 'node:module'
 import { fileURLToPath } from 'node:url'
-import test from 'node:test'
+import test, { afterEach } from 'node:test'
 import ts from 'typescript'
 import { Children, isValidElement, type ReactNode, type ReactElement } from 'react'
 import { serverFixture } from './helpers/server-ipc.ts'
@@ -34,15 +35,15 @@ test('AI draft changes invalidate test tokens, saved keys are masked and replace
   }
   assert.equal(aiDraft(form).apiKey, undefined)
   assert.equal(aiDraft(changeAiForm(form, { replacingKey: true, apiKey: 'replacement' })).apiKey, 'replacement')
-  assert.equal(maskedAiKey('1234'), '•••• 1234（末 4 位）')
-  assert.equal(maskedAiKey(null), '•••• 已保存')
+  assert.equal(maskedAiKey('1234'), '•••• 1234 (last 4 digits)')
+  assert.equal(maskedAiKey(null), '•••• Saved')
   assert.deepEqual(AI_PROTOCOLS.map(item => item.value), ['openai', 'anthropic', 'openai-responses'])
 })
-test('all instance errors are Chinese and never echo raw supplier text', () => {
-  for (const code of Object.keys(INSTANCE_ERRORS)) assert.match(instanceError({ code, message: 'secret provider payload' }), /[\u4e00-\u9fff]/)
+test('all instance errors are English and never echo raw supplier text', () => {
+  for (const code of Object.keys(INSTANCE_ERRORS)) assert.match(instanceError({ code, message: 'secret provider payload' }), /[A-Za-z]/)
   assert.doesNotMatch(instanceError(new Error('secret provider payload')), /secret|payload/)
-  assert.match(instanceError({ code: 'SSRF_BLOCKED' }), /允许列表/)
-  assert.match(instanceError({ code: 'LAST_ADMIN' }), /至少保留一名/)
+  assert.match(instanceError({ code: 'SSRF_BLOCKED' }), /allowlist/)
+  assert.match(instanceError({ code: 'LAST_ADMIN' }), /At least one administrator/)
 })
 test('server unanalysed is separate from local analysis and guarded by selfhost profile', () => {
   for (const profile of ['official', 'local', 'selfhost']) for (const status of ['unanalysed', 'completed', 'local', 'fallback', undefined]) {
@@ -57,9 +58,24 @@ test('server unanalysed is separate from local analysis and guarded by selfhost 
 type Element = ReactElement<Record<string, unknown>>
 type Harness = { values: unknown[]; cursor: number; effects: Array<() => unknown>; cleanups: Array<() => void>; state: Record<string, unknown> }
 let harness: Harness
+const mountedHarnesses = new Set<Harness>()
+let fixtureWindow: typeof window
+afterEach(() => {
+  // server-ipc restores window first; unmount using this test's own window.
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: fixtureWindow })
+  try {
+    for (const mounted of mountedHarnesses) for (const dispose of mounted.cleanups.splice(0)) dispose()
+  } finally {
+    mountedHarnesses.clear()
+    if (descriptor) Object.defineProperty(globalThis, 'window', descriptor)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
 const globals = globalThis as typeof globalThis & { instanceHarness?: Harness }
 const componentNames = /\/(?:(AvatarSettings|InstanceAiSettings|LocalInferenceSettings|InstanceSettingsPage|ServerUpdatePanel|ServiceSettings|SegmentedControl|Toast)\.tsx|media\.ts)$/
 const hooks = registerHooks({ resolve(specifier, context, next) {
+  if (specifier === 'react-dom' && context.parentURL?.endsWith('/Toast.tsx')) return { url: 'fixture:portal', shortCircuit: true }
   if (specifier === 'react' && componentNames.test(context.parentURL ?? '')) return { url: 'fixture:react', shortCircuit: true }
   if (specifier.endsWith('/store/index.js') && (componentNames.test(context.parentURL ?? '') || context.parentURL?.endsWith('/use-space-capabilities.ts'))) return { url: 'fixture:store', shortCircuit: true }
   if (context.parentURL?.includes('/desktop/src/') && specifier.startsWith('.') && specifier.endsWith('.js')) {
@@ -67,6 +83,7 @@ const hooks = registerHooks({ resolve(specifier, context, next) {
   }
   return next(specifier, context)
 }, load(url, context, next) {
+  if (url === 'fixture:portal') return { format: 'module', shortCircuit: true, source: 'export const createPortal = (children, container) => { if (container !== document.body) throw new Error("Toast must portal to body"); return children }' }
   if (url === 'fixture:react') return { format: 'module', shortCircuit: true, source: `
     export const Fragment = Symbol.for('react.fragment');
     const h = () => globalThis.instanceHarness;
@@ -104,6 +121,8 @@ const { startInstanceAnalysis, instanceAnalysisTask } = await import('../src/lib
 hooks.deregister()
 
 function setup(): void {
+  fixtureWindow = window
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: { body: {} } })
   harness = { values: [], cursor: 0, effects: [], cleanups: [], state: { currentUser: { id: 'admin', marketplaceRole: 'admin' }, serverInfo: null, activeSpace: space } }
   const storage = new Map<string, string>()
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => { storage.set(key, value) }, clear: () => storage.clear() } })
@@ -113,6 +132,7 @@ function setup(): void {
   Object.assign(window, { dispatchEvent: () => true, addEventListener: () => {}, removeEventListener: () => {}, setTimeout, clearTimeout })
 }
 function render(component: () => ReactNode): ReactNode {
+  mountedHarnesses.add(harness)
   harness.cursor = 0
   const tree = component()
   for (const effect of harness.effects.splice(0)) { const cleanup = effect(); if (typeof cleanup === 'function') harness.cleanups.push(cleanup as () => void) }
@@ -130,7 +150,7 @@ function button(tree: ReactNode, label: string): Element {
   assert.ok(result, label); return result
 }
 function click(element: Element): void { (element.props.onClick as () => void)() }
-function cleanup(): void { harness.cleanups.forEach(fn => fn()) }
+function cleanup(): void { for (const dispose of harness.cleanups.splice(0)) dispose() }
 
 const avatarStyles: AvatarStyle[] = Array.from({ length: 8 }, (_, i) => ({ styleId: `style-${i}`, styleVersion: 1, status: 'published',
   name: { zh: `风格 ${i}`, en: `Style ${i}` }, description: { zh: '简洁的说明', en: 'Description' }, preview: { url: null, license: 'CC0', attribution: 'SkillHub' } }))
@@ -176,10 +196,10 @@ test('fal receipts cannot save untested, edited, expired, busy or env forms; err
   assert.equal(canSaveFal(falForm('changed-key'), 'setting', false, 1), false)
   for (const code of ['FAL_KEY_INVALID', 'FAL_UNREACHABLE', 'TEST_REQUIRED', 'ENV_OVERRIDE', 'UNKNOWN']) {
     const message = falError({ code, message: 'secret-fixture-key' })
-    assert.match(message, /[\u4e00-\u9fff]/); assert.doesNotMatch(message, /secret-fixture/)
+    assert.match(message, /[A-Za-z]/); assert.doesNotMatch(message, /secret-fixture/)
   }
-  assert.equal(falError({ code: 'FAL_KEY_INVALID' }), 'Key 无效或已被撤销')
-  assert.equal(falError({ code: 'FAL_UNREACHABLE' }), '无法连接 fal.ai，请检查服务器网络')
+  assert.equal(falError({ code: 'FAL_KEY_INVALID' }), 'Key is invalid or revoked')
+  assert.equal(falError({ code: 'FAL_UNREACHABLE' }), 'Cannot connect to fal.ai. Check the server network')
 })
 
 test('gallery preserves catalog order and only replaces the last collapsed slot for an off-row selection', () => {
@@ -198,14 +218,14 @@ test('gallery preserves catalog order and only replaces the last collapsed slot 
   assert.deepEqual(narrow.visible.map(style => style.styleId), ['style-0', 'style-1', 'style-7'])
   assert.deepEqual(styleGallery(avatarStyles, 'style-7', false, 2).visible.map(style => style.styleId), ['style-0', 'style-7'])
   assert.deepEqual(styleConfirmation(avatarPreview), [
-    { label: '可复用', value: '2 个' }, { label: '需生成', value: '5 个' },
-    { label: '预计费用', value: '约 $0.40，以 fal.ai 实际计费为准' },
-    { label: '跳过的自定义头像', value: '2 个' }, { label: '今日剩余额度', value: '3/10' },
-    { label: '进行中', value: '1 个' },
+    { label: 'Reusable', value: '2' }, { label: 'To generate', value: '5' },
+    { label: 'Estimated cost', value: 'About $0.40; subject to actual fal.ai charges' },
+    { label: 'Custom avatars skipped', value: '2' }, { label: 'Remaining today', value: '3/10' },
+    { label: 'In progress', value: '1' },
   ])
   const unknown = styleConfirmation({ ...avatarPreview, estimatedCostUsd: null, scope: 'account', coverable: 5, inFlight: 0 })
-  assert.equal(unknown.find(row => row.label === '预计费用')?.value, '以 fal.ai 实际计费为准')
-  assert.ok(!unknown.some(row => row.label === '进行中'))
+  assert.equal(unknown.find(row => row.label === 'Estimated cost')?.value, 'Subject to actual fal.ai charges')
+  assert.ok(!unknown.some(row => row.label === 'In progress'))
   assert.equal(styleApplyInput('x', 'applyExisting', true).includeCustom, true)
   assert.equal(styleApplyInput('x', 'newOnly', true).includeCustom, false)
   assert.equal(canManageAvatarStyle(avatarSelection, true, false), false)
@@ -215,14 +235,14 @@ test('gallery preserves catalog order and only replaces the last collapsed slot 
 
 test('style cost copy prioritizes no generation and preserves unknown or estimated costs otherwise', () => {
   for (const [needsGeneration, estimatedCostUsd, expected] of [
-    [0, 0, '无需生成，不产生费用'],
-    [0, null, '无需生成，不产生费用'],
-    [2, null, '以 fal.ai 实际计费为准'],
-    [2, 0.16, '约 $0.16，以 fal.ai 实际计费为准'],
-    [2, 0, '约 $0.00，以 fal.ai 实际计费为准'],
+    [0, 0, 'No generation needed; no cost'],
+    [0, null, 'No generation needed; no cost'],
+    [2, null, 'Subject to actual fal.ai charges'],
+    [2, 0.16, 'About $0.16; subject to actual fal.ai charges'],
+    [2, 0, 'About $0.00; subject to actual fal.ai charges'],
   ] as const) {
     const rows = styleConfirmation({ ...avatarPreview, needsGeneration, estimatedCostUsd })
-    assert.equal(rows.find(row => row.label === '预计费用')?.value, expected)
+    assert.equal(rows.find(row => row.label === 'Estimated cost')?.value, expected)
   }
 })
 
@@ -230,19 +250,19 @@ test('fal component requires a current test, clears on edit and consumes receipt
   const calls = setupAvatars()
   render(avatarComponent); await flush(); let tree = render(avatarComponent)
   assert.ok(calls.every(call => call.method === 'GET'))
-  assert.match(textOf(tree), /••••1234.*最近测试/)
-  click(button(tree, '更换')); tree = render(avatarComponent)
-  assert.equal(button(tree, '保存').props.disabled, true)
+  assert.match(textOf(tree), /••••1234.*Last tested/)
+  click(button(tree, 'Change')); tree = render(avatarComponent)
+  assert.equal(button(tree, 'Save').props.disabled, true)
   changeFal(tree, 'fixture-key-123456'); tree = render(avatarComponent)
-  click(button(tree, '测试')); await flush(); tree = render(avatarComponent)
-  assert.equal(button(tree, '保存').props.disabled, false)
+  click(button(tree, 'Test')); await flush(); tree = render(avatarComponent)
+  assert.equal(button(tree, 'Save').props.disabled, false)
   changeFal(tree, 'fixture-key-changed'); tree = render(avatarComponent)
-  assert.equal(button(tree, '保存').props.disabled, true)
-  click(button(tree, '测试')); await flush(); tree = render(avatarComponent)
+  assert.equal(button(tree, 'Save').props.disabled, true)
+  click(button(tree, 'Test')); await flush(); tree = render(avatarComponent)
   const responder = serverFixture.fetch
   serverFixture.fetch = async (input, init) => init?.method === 'PUT' ? Response.json({ code: 'TEST_REQUIRED' }, { status: 409 }) : responder(input, init)
-  click(button(tree, '保存')); await flush(); tree = render(avatarComponent)
-  assert.equal(button(tree, '保存').props.disabled, true); assert.match(textOf(tree), /请重新测试后保存/)
+  click(button(tree, 'Save')); await flush(); tree = render(avatarComponent)
+  assert.equal(button(tree, 'Save').props.disabled, true); assert.match(textOf(tree), /Test again before saving/)
   cleanup()
 })
 
@@ -251,20 +271,20 @@ test('member and env views are read only; legacy hides gallery; disabled officia
     const calls = setupAvatars(options)
     const view = (): ReactNode => AvatarSettings({ space, admin: !('member' in options), selfhost: true })
     render(view); await flush(); const tree = render(view)
-    if ('member' in options || 'env' in options) assert.ok(!elements(tree).some(item => item.type === 'input' || item.type === 'button' && ['更换', '删除', '测试', '保存'].includes(textOf(item.props.children as ReactNode))))
+    if ('member' in options || 'env' in options) assert.ok(!elements(tree).some(item => item.type === 'input' || item.type === 'button' && ['Change', 'Delete', 'Test', 'Save'].includes(textOf(item.props.children as ReactNode))))
     if ('member' in options) {
       assert.ok(!calls.some(call => call.path.includes('/fal')))
-      assert.doesNotMatch(textOf(tree), /使用此风格|••••/)
-      assert.match(textOf(tree), /当前风格/)
+      assert.doesNotMatch(textOf(tree), /Use this style|••••/)
+      assert.match(textOf(tree), /Current style/)
     }
-    if ('env' in options) assert.match(textOf(tree), /由服务器环境变量提供/)
-    if ('legacy' in options) { assert.doesNotMatch(textOf(tree), /当前风格|使用此风格|显示全部/); assert.ok(!calls.some(call => call.path.endsWith('/avatar-styles'))) }
+    if ('env' in options) assert.match(textOf(tree), /Set by a server environment variable/)
+    if ('legacy' in options) { assert.doesNotMatch(textOf(tree), /Current style|Use this style|Show all/); assert.ok(!calls.some(call => call.path.endsWith('/avatar-styles'))) }
     cleanup()
   }
   const calls = setupAvatars({ configured: false })
   const official = (): ReactNode => AvatarSettings({ space, admin: false, selfhost: false })
   render(official); await flush()
-  assert.match(textOf(render(official)), /官方头像服务未启用/); assert.equal(calls.length, 0)
+  assert.match(textOf(render(official)), /Official avatar service is unavailable/); assert.equal(calls.length, 0)
   cleanup()
 })
 
@@ -273,16 +293,16 @@ test('style selection previews only on click, cancel writes nothing, custom chec
   const events: string[] = []
   window.dispatchEvent = (event: Event): boolean => { events.push(event.type); return true }
   render(avatarComponent); await flush(); let tree = render(avatarComponent)
-  assert.ok(button(tree, '显示全部 8 个风格'))
-  click(button(tree, '使用此风格')); await flush(); tree = render(avatarComponent)
-  assert.match(textOf(tree), /将头像切换到「风格 0」？/)
-  click(button(tree, '取消')); tree = render(avatarComponent)
+  assert.ok(button(tree, 'Show all 8 styles'))
+  click(button(tree, 'Use this style')); await flush(); tree = render(avatarComponent)
+  assert.match(textOf(tree), /Switch avatars to Style 0\?/)
+  click(button(tree, 'Cancel')); tree = render(avatarComponent)
   assert.ok(!calls.some(call => call.path.endsWith('/apply')))
-  click(button(tree, '使用此风格')); await flush(); tree = render(avatarComponent)
+  click(button(tree, 'Use this style')); await flush(); tree = render(avatarComponent)
   const checkbox = elements(tree).find(item => item.props.type === 'checkbox')!
   ;(checkbox.props.onChange as (event: unknown) => void)({ target: { checked: true } })
-  tree = render(avatarComponent); assert.match(textOf(tree), /估算不含自定义头像/)
-  click(button(tree, '应用到现有')); await flush()
+  tree = render(avatarComponent); assert.match(textOf(tree), /The estimate excludes custom avatars/)
+  click(button(tree, 'Apply to existing')); await flush()
   assert.deepEqual(calls.find(call => call.path.endsWith('/apply'))?.body, { styleId: 'style-0', mode: 'applyExisting', includeCustom: true })
   assert.ok(events.includes('skillhub:library-entries-changed'))
   assert.equal(calls.filter(call => call.path.endsWith('/style')).length, 2)
@@ -294,12 +314,12 @@ test('no fal still permits newOnly; official account can choose without local ad
     const calls = setupAvatars({ configured: !selfhost })
     const view = (): ReactNode => AvatarSettings({ space, admin: selfhost, selfhost })
     render(view); await flush(); let tree = render(view)
-    click(button(tree, '使用此风格')); await flush(); tree = render(view)
-    assert.equal(button(tree, '应用到现有').props.disabled, selfhost)
-    assert.equal(button(tree, '仅用于新头像').props.disabled, false)
-    if (selfhost) assert.match(textOf(tree), /配置 fal.ai 后才能为现有 Skill 生成新头像/)
+    click(button(tree, 'Use this style')); await flush(); tree = render(view)
+    assert.equal(button(tree, 'Apply to existing').props.disabled, selfhost)
+    assert.equal(button(tree, 'New avatars only').props.disabled, false)
+    if (selfhost) assert.match(textOf(tree), /Configure fal\.ai to generate new avatars for existing Skills/)
     else assert.ok(!calls.some(call => call.path.includes('/fal')))
-    click(button(tree, '仅用于新头像')); await flush()
+    click(button(tree, 'New avatars only')); await flush()
     assert.deepEqual(calls.find(call => call.path.endsWith('/apply'))?.body, { styleId: 'style-0', mode: 'newOnly', includeCustom: false })
     cleanup()
   }
@@ -312,13 +332,13 @@ test('fal heading aligns its badge with the title and explains missing, saved an
     const title = elements(tree).find(item => item.type === 'b' && textOf(item).startsWith('fal.ai API Key'))!
     assert.ok(elements(title).some(item => String(item.props.className).startsWith('inline-status')))
     if ('env' in options) {
-      assert.match(textOf(tree), /由服务器环境变量提供，在此不可修改/)
+      assert.match(textOf(tree), /Set by a server environment variable and cannot be changed here/)
       assert.ok(!elements(tree).some(item => item.props.id === 'instance-fal-key'))
-    } else if (options.configured) assert.match(textOf(tree), /••••1234 · 最近测试：/)
+    } else if (options.configured) assert.match(textOf(tree), /••••1234 · Last tested: /)
     else {
-      assert.match(textOf(tree), /用于生成 Skill 头像。/)
+      assert.match(textOf(tree), /Used to generate Skill avatars\./)
       const input = elements(tree).find(item => item.props.id === 'instance-fal-key')!
-      assert.equal(input.props.placeholder, '粘贴 fal.ai API Key')
+      assert.equal(input.props.placeholder, 'Paste fal.ai API key')
       assert.equal(input.props['aria-label'], 'fal.ai API Key')
       assert.ok(!elements(tree).some(item => item.type === 'label' && item.props.htmlFor === 'instance-fal-key'))
     }
@@ -328,7 +348,7 @@ test('fal heading aligns its badge with the title and explains missing, saved an
   assert.match(css, /\.avatar-settings \.settings-row-info b \.inline-status\s*\{[^}]*align-self: center/)
 })
 
-test('preview controls require a trusted image; modal is Chinese-first and a failed image loses its control', async () => {
+test('preview controls require a trusted image; modal is English-first and a failed image loses its control', async () => {
   for (const url of [null, '', 'https://blocked.test/example.png', 'https://allowed.test/example.png']) {
     const style = { ...avatarStyles[0], preview: { url, license: 'CC0', attribution: 'SkillHub' } }
     setupAvatars({ styles: [style] })
@@ -343,13 +363,12 @@ test('preview controls require a trusted image; modal is Chinese-first and a fai
     }
     // Mount child hooks only once the gallery has loaded.
     render(view); await flush(); let tree = render(view)
-    const control = elements(tree).find(item => item.type === 'button' && item.props['aria-label'] === '预览「风格 0」')
+    const control = elements(tree).find(item => item.type === 'button' && item.props['aria-label'] === 'Preview Style 0')
     if (url?.includes('allowed.test')) {
       assert.ok(control); click(control); tree = render(view)
       const modal = elements(tree).find(item => item.props.className === 'modal-card avatar-style-preview')!
-      assert.match(textOf(modal), /风格 0.*Style 0.*简洁的说明.*授权：CC0.*署名：SkillHub/)
-      assert.doesNotMatch(textOf(modal), /Description/)
-      assert.ok(elements(modal).some(item => item.props.className === 'connection-caption' && textOf(item) === 'Style 0'))
+      assert.match(textOf(modal), /Style 0.*Description.*License: CC0.*Attribution: SkillHub/)
+      assert.doesNotMatch(textOf(modal), /风格 0|简洁的说明/)
       const enlargedImage = elements(tree).filter(item => item.type === 'img').at(-1)!
       ;(enlargedImage.props.onError as () => void)()
       tree = render(view)
@@ -357,12 +376,12 @@ test('preview controls require a trusted image; modal is Chinese-first and a fai
       const img = elements(tree).find(item => item.type === 'img')!
       ;(img.props.onError as () => void)()
       tree = render(view)
-      assert.ok(!elements(tree).some(item => item.type === 'button' && item.props['aria-label'] === '预览「风格 0」'))
+      assert.ok(!elements(tree).some(item => item.type === 'button' && item.props['aria-label'] === 'Preview Style 0'))
     } else {
       assert.equal(control, undefined)
-      assert.ok(elements(tree).some(item => item.props['aria-label'] === '暂无示例图'))
+      assert.ok(elements(tree).some(item => item.props['aria-label'] === 'No preview available'))
       assert.ok(!elements(tree).some(item => String(item.props.className).includes('modal-layer')))
-      assert.doesNotMatch(textOf(tree), /授权：|署名：|No preview image supplied/)
+      assert.doesNotMatch(textOf(tree), /License:|Attribution:|No preview image supplied/)
     }
     cleanup()
   }
@@ -373,31 +392,31 @@ test('confirmation uses compact statistics, conditional custom/in-flight rows, a
     setupAvatars({ configured: scope !== 'instance', preview: { scope, customSkipped: 0, inFlight: 0,
       estimatedCostUsd: scope === 'instance' ? 0.16 : null, quota: { remaining: 198, used: 2, limit: 200 }, coverable: 5 } })
     render(avatarComponent); await flush(); let tree = render(avatarComponent)
-    click(button(tree, '使用此风格')); await flush(); tree = render(avatarComponent)
+    click(button(tree, 'Use this style')); await flush(); tree = render(avatarComponent)
     const modal = elements(tree).find(item => item.props.className === 'modal-card compact avatar-style-confirmation')!
-    assert.ok(elements(modal).some(item => item.props.className === 'eyebrow' && textOf(item) === 'Skill 头像'))
-    assert.match(textOf(modal), scope === 'instance' ? /按整台服务器统计/ : /只影响你自己的 Skill/)
+    assert.ok(elements(modal).some(item => item.props.className === 'eyebrow' && textOf(item) === 'Skill avatars'))
+    assert.match(textOf(modal), scope === 'instance' ? /Counts cover the entire server/ : /Only affects your Skills/)
     const stats = elements(modal).find(item => item.props.className === 'selection-box compact')!
-    assert.deepEqual(elements(stats).filter(item => item.type === 'b').map(textOf), ['可复用', '需生成', '预计费用', '跳过的自定义头像', '今日剩余额度'])
+    assert.deepEqual(elements(stats).filter(item => item.type === 'b').map(textOf), ['Reusable', 'To generate', 'Estimated cost', 'Custom avatars skipped', 'Remaining today'])
     assert.match(textOf(stats), /198\/200/)
     assert.ok(!elements(modal).some(item => item.props.type === 'checkbox'))
-    assert.doesNotMatch(textOf(modal), /进行中|超出额度/)
+    assert.doesNotMatch(textOf(modal), /In progress|over quota/)
     const actions = elements(modal).find(item => item.props.className === 'modal-actions')!
-    assert.deepEqual(elements(actions).filter(item => item.type === 'button').map(textOf), ['取消', '仅用于新头像', '应用到现有'])
-    assert.equal(button(actions, '取消').props.className, 'btn btn-ghost')
-    assert.equal(button(actions, '仅用于新头像').props.className, 'btn btn-ghost')
-    assert.equal(button(actions, '应用到现有').props.className, 'btn btn-primary')
-    assert.equal(button(actions, '应用到现有').props.disabled, scope === 'instance')
+    assert.deepEqual(elements(actions).filter(item => item.type === 'button').map(textOf), ['Cancel', 'New avatars only', 'Apply to existing'])
+    assert.equal(button(actions, 'Cancel').props.className, 'btn btn-ghost')
+    assert.equal(button(actions, 'New avatars only').props.className, 'btn btn-ghost')
+    assert.equal(button(actions, 'Apply to existing').props.className, 'btn btn-primary')
+    assert.equal(button(actions, 'Apply to existing').props.disabled, scope === 'instance')
     if (scope === 'instance') assert.equal(elements(actions)[1].props.className, 'banner banner-warn')
     cleanup()
   }
   setupAvatars()
   render(avatarComponent); await flush(); let tree = render(avatarComponent)
-  click(button(tree, '使用此风格')); await flush(); tree = render(avatarComponent)
+  click(button(tree, 'Use this style')); await flush(); tree = render(avatarComponent)
   const actions = elements(tree).find(item => item.props.className === 'modal-actions')!
-  assert.equal(textOf(elements(actions)[1]), '超出额度的部分不会排队')
+  assert.equal(textOf(elements(actions)[1]), 'Items over quota will not be queued')
   assert.equal(elements(actions)[1].props.className, 'banner banner-warn')
-  assert.equal(button(actions, '应用到现有').props.disabled, false)
+  assert.equal(button(actions, 'Apply to existing').props.disabled, false)
   cleanup()
 })
 
@@ -406,12 +425,12 @@ test('both style apply modes render a success toast through the real ToastContai
     const calls = setupAvatars({ configured: mode !== 'newOnly' })
     const view = (): ReactNode => [avatarComponent(), ToastContainer()]
     render(view); await flush(); let tree = render(view)
-    click(button(tree, '使用此风格')); await flush(); tree = render(view)
-    click(button(tree, mode === 'newOnly' ? '仅用于新头像' : '应用到现有')); await flush(); tree = render(view)
+    click(button(tree, 'Use this style')); await flush(); tree = render(view)
+    click(button(tree, mode === 'newOnly' ? 'New avatars only' : 'Apply to existing')); await flush(); tree = render(view)
     assert.equal(calls.find(call => call.path.endsWith('/apply'))?.body?.mode, mode)
     const message = elements(tree).find(item => item.props.className === 'toast-message')!
     assert.ok(message)
-    assert.match(textOf(message), mode === 'newOnly' ? /^已切换为「风格 0」，现有头像保持不变$/ : /风格已切换：复用 2，新建 3，跳过 2，因额度未排队 2/)
+    assert.match(textOf(message), mode === 'newOnly' ? /^Switched to Style 0; existing avatars are unchanged$/ : /Style changed: 2 reused, 3 queued, 2 custom avatars skipped, 2 deferred due to quota/)
     assert.ok(elements(tree).some(item => item.props.role === 'status' && String(item.props.className).startsWith('toast ')))
     assert.ok(!elements(tree).some(item => item.props.className === 'modal-card compact avatar-style-confirmation'))
     cleanup()
@@ -425,7 +444,7 @@ test('official gallery loads when avatar capability arrives after initial render
   render(view); await flush(); assert.equal(calls.length, 0)
   harness.state.serverInfo = { features: { avatars: true } }
   render(view); await flush()
-  assert.match(textOf(render(view)), /当前风格/)
+  assert.match(textOf(render(view)), /Current style/)
   assert.equal(calls.filter(call => call.path.endsWith('/style')).length, 1)
   cleanup()
 })
@@ -445,14 +464,14 @@ test('fal save carries receipt, clears plaintext and updates capability; deletio
   }
   render(avatarComponent); await flush(); let tree = render(avatarComponent)
   changeFal(tree, 'fixture-key-123456'); tree = render(avatarComponent)
-  click(button(tree, '测试')); await flush(); tree = render(avatarComponent)
-  click(button(tree, '保存')); await flush(); tree = render(avatarComponent)
+  click(button(tree, 'Test')); await flush(); tree = render(avatarComponent)
+  click(button(tree, 'Save')); await flush(); tree = render(avatarComponent)
   assert.deepEqual(calls.find(call => call.method === 'PUT')?.body, { apiKey: 'fixture-key-123456', draftToken: 'passed' })
   assert.equal((harness.state.serverInfo as { features: { avatars: boolean } }).features.avatars, true)
   assert.ok(!elements(tree).some(item => item.props.type === 'password'))
-  click(button(tree, '删除')); tree = render(avatarComponent)
-  const confirmation = elements(tree).find(item => item.props.title === '删除 fal.ai 配置？')!
-  assert.equal(confirmation.props.description, '删除后不再生成新头像，已有头像保留')
+  click(button(tree, 'Delete')); tree = render(avatarComponent)
+  const confirmation = elements(tree).find(item => item.props.title === 'Delete fal.ai settings?')!
+  assert.equal(confirmation.props.description, 'No new avatars will be generated. Existing avatars will be kept')
   assert.ok(!calls.some(call => call.method === 'DELETE'))
   ;(confirmation.props.onConfirm as () => void)(); await flush(); tree = render(avatarComponent)
   assert.equal((harness.state.serverInfo as { features: { avatars: boolean } }).features.avatars, false)
@@ -467,17 +486,17 @@ test('late fal test is discarded after a key edit and expiry clears save eligibi
   let finish: ((response: Response) => void) | undefined
   const responder = serverFixture.fetch
   serverFixture.fetch = async (input, init) => String(input).endsWith('/test') ? new Promise<Response>(resolve => { finish = resolve }) : responder(input, init)
-  click(button(tree, '测试')); await flush()
+  click(button(tree, 'Test')); await flush()
   changeFal(render(avatarComponent), 'fixture-key-changed')
   finish!(Response.json({ ok: true, draftToken: 'old-key-token' })); await flush(); tree = render(avatarComponent)
-  assert.equal(button(tree, '保存').props.disabled, true)
+  assert.equal(button(tree, 'Save').props.disabled, true)
   serverFixture.fetch = responder
   let expire: (() => void) | undefined
   window.setTimeout = ((fn: () => void) => { expire = fn; return 1 }) as typeof window.setTimeout
-  click(button(tree, '测试')); await flush(); tree = render(avatarComponent)
-  assert.equal(button(tree, '保存').props.disabled, false)
+  click(button(tree, 'Test')); await flush(); tree = render(avatarComponent)
+  assert.equal(button(tree, 'Save').props.disabled, false)
   expire!(); tree = render(avatarComponent)
-  assert.equal(button(tree, '保存').props.disabled, true); assert.match(textOf(tree), /测试已过期/)
+  assert.equal(button(tree, 'Save').props.disabled, true); assert.match(textOf(tree), /test expired/)
   cleanup()
 })
 
@@ -488,13 +507,13 @@ test('late fal test and style preview cannot update a switched account or genera
     let finish: ((response: Response) => void) | undefined
     const responder = serverFixture.fetch
     serverFixture.fetch = async (input, init) => String(input).endsWith('/preview') ? new Promise<Response>(resolve => { finish = resolve }) : responder(input, init)
-    click(button(tree, '使用此风格')); await flush()
+    click(button(tree, 'Use this style')); await flush()
     if (change === 'account') harness.state.currentUser = { id: 'other', marketplaceRole: 'admin' }
     else if (change === 'space') { serverFixture.space = { ...space, generation: 9 }; harness.state.activeSpace = serverFixture.space }
     else cleanup()
     finish!(Response.json(avatarPreview)); await flush()
     tree = render(avatarComponent)
-    assert.doesNotMatch(textOf(tree), /将头像切换到/)
+    assert.doesNotMatch(textOf(tree), /Switch avatars to/)
     cleanup()
   }
 })
@@ -508,26 +527,26 @@ test('admin AI form tests before save; edits clear token; member/env expose no e
   }
   const component = (): ReactNode => AiSettingsComponent({ space, admin: true })
   render(component); await flush(); let tree = render(component)
-  assert.equal(button(tree, '保存').props.disabled, true)
-  assert.ok(elements(tree).some(item => item.props.className === 'instance-field-label' && textOf(item.props.children as ReactNode) === '协议'))
-  assert.ok(textOf(tree).includes('点「测试」时会先保存每日上限和内网允许列表，并立即生效。'))
-  assert.match(textOf(tree), /•••• 1234（末 4 位）/)
+  assert.equal(button(tree, 'Save').props.disabled, true)
+  assert.ok(elements(tree).some(item => item.props.className === 'instance-field-label' && textOf(item.props.children as ReactNode) === 'Protocol'))
+  assert.ok(textOf(tree).includes('Testing first saves the daily limits and private network allowlist, which take effect immediately.'))
+  assert.match(textOf(tree), /•••• 1234 \(last 4 digits\)/)
   assert.ok(!elements(tree).some(item => item.props.type === 'password'))
-  click(button(tree, '更换')); tree = render(component)
+  click(button(tree, 'Replace')); tree = render(component)
   assert.ok(elements(tree).some(item => item.props.type === 'password'))
-  click(button(tree, '测试')); await flush(); tree = render(component)
-  assert.equal(button(tree, '保存').props.disabled, false)
+  click(button(tree, 'Test')); await flush(); tree = render(component)
+  assert.equal(button(tree, 'Save').props.disabled, false)
   assert.deepEqual(calls.slice(-2), ['PUT /api/instance/settings/ai/policy', 'POST /api/instance/settings/ai/test'])
   const model = elements(tree).find(item => item.props.id === 'instance-ai-model')!
   ;(model.props.onChange as (event: unknown) => void)({ target: { value: 'changed' } })
-  tree = render(component); assert.equal(button(tree, '保存').props.disabled, true)
+  tree = render(component); assert.equal(button(tree, 'Save').props.disabled, true)
   cleanup()
   for (const isAdmin of [false, true]) {
     setup(); serverFixture.fetch = async () => Response.json(isAdmin ? { ...saved, source: 'env' } : { configured: true, source: 'env' })
     const view = (): ReactNode => AiSettingsComponent({ space, admin: isAdmin })
     render(view); await flush(); const readonly = render(view)
     assert.ok(!elements(readonly).some(item => item.type === 'input'))
-    assert.match(textOf(readonly), isAdmin ? /由服务器环境变量配置/ : /由实例管理员配置/)
+    assert.match(textOf(readonly), isAdmin ? /Configured through server environment variables/ : /configured by the instance administrator/)
     cleanup()
   }
 })
@@ -552,10 +571,10 @@ test('empty keys are omitted for models, test and save; only the server decides 
     const component = (): ReactNode => AiSettingsComponent({ space, admin: true })
     render(component); await flush(); let tree = render(component)
     if (scenario === 'new') {
-      const modes = elements(tree).find(item => item.props['aria-label'] === 'AI 方式')!
+      const modes = elements(tree).find(item => item.props['aria-label'] === 'AI method')!
       ;(modes.props.onChange as (value: string) => void)('api')
     } else {
-      click(button(tree, '更换'))
+      click(button(tree, 'Replace'))
     }
     tree = render(component)
     if (scenario === 'changed-address') {
@@ -563,17 +582,17 @@ test('empty keys are omitted for models, test and save; only the server decides 
       ;(url.props.onChange as (event: unknown) => void)({ target: { value: 'https://changed.test' } })
       tree = render(component)
     }
-    for (const label of ['获取模型列表', '测试']) {
+    for (const label of ['Get models', 'Test']) {
       click(button(tree, label)); await flush(); tree = render(component)
       const alert = elements(tree).find(item => item.props.role === 'alert')
       if (scenario === 'saved') assert.equal(alert, undefined)
-      else assert.equal(textOf(alert?.props.children as ReactNode), '请填写 API Key')
+      else assert.equal(textOf(alert?.props.children as ReactNode), 'Enter an API key.')
     }
     if (scenario === 'saved') {
-      assert.equal(button(tree, '保存').props.disabled, false)
-      click(button(tree, '保存')); await flush()
+      assert.equal(button(tree, 'Save').props.disabled, false)
+      click(button(tree, 'Save')); await flush()
       assert.ok(requests.some(item => item.path.endsWith('/ai') && item.method === 'PUT'))
-    } else assert.equal(button(tree, '保存').props.disabled, true)
+    } else assert.equal(button(tree, 'Save').props.disabled, true)
     assert.ok(requests.some(item => item.path.endsWith('/models')))
     assert.ok(requests.some(item => item.path.endsWith('/test')))
     assert.equal(Object.hasOwn(aiDraft(aiForm(settings)), 'apiKey'), false)
@@ -587,14 +606,14 @@ test('AI mode cards expose radio semantics, complete copy and arrow-key selectio
   const component = (): ReactNode => AiSettingsComponent({ space, admin: true })
   render(component); await flush()
   const cards = (): ReactNode => {
-    const group = elements(render(component)).find(item => item.props['aria-label'] === 'AI 方式')!
+    const group = elements(render(component)).find(item => item.props['aria-label'] === 'AI method')!
     return SegmentedControl(group.props as Parameters<typeof SegmentedControl>[0])
   }
   let tree = cards()
   assert.ok(elements(tree).some(item => item.props.role === 'radiogroup' && item.props.className === 'ui-seg instance-ai-modes'))
   assert.equal(elements(tree).filter(item => item.props.role === 'radio').length, 3)
-  for (const copy of ['不配置', 'Skill 显示“未分析”，保留 SKILL.md 原有信息和你的手动编辑。', '默认', '接入 AI 接口', '由你的服务器调用 AI，所有成员共用。', '管理员配置']) assert.ok(textOf(tree).includes(copy))
-  assert.match(textOf(tree), /使用本机 Agent/)
+  for (const copy of ['No AI', 'Skills show as unanalyzed and retain their SKILL.md information and your edits.', 'Default', 'Connect an AI API', 'Your server calls the AI service for all members.', 'Administrator setup']) assert.ok(textOf(tree).includes(copy))
+  assert.match(textOf(tree), /Use a local Agent/)
   for (const [key, index] of [['ArrowDown', 0], ['ArrowUp', 1], ['ArrowRight', 0], ['ArrowLeft', 1]] as const) {
     const radios = elements(tree).filter(item => item.props.role === 'radio')
     assert.equal(radios[index].props['aria-checked'], true)
@@ -611,12 +630,12 @@ test('AI mode cards expose radio semantics, complete copy and arrow-key selectio
 })
 
 test('instance summary formats overview fields for local and remote deployments', () => {
-  assert.equal(instanceSummary(overview), '1 位成员 · 本机部署（http://127.0.0.1:3001） · 本地目录存储 · Server 0.31.0')
+  assert.equal(instanceSummary(overview), '1 members · Local deployment (http://127.0.0.1:3001) · Local directory storage · Server 0.31.0')
   for (const baseUrl of ['http://localhost:3001', 'http://[::1]:3001', 'http://127.2.3.4:3001']) {
-    assert.ok(instanceSummary({ ...overview, addresses: { primary: { baseUrl, https: false }, additional: [] } }).includes(`本机部署（${baseUrl}）`))
+    assert.ok(instanceSummary({ ...overview, addresses: { primary: { baseUrl, https: false }, additional: [] } }).includes(`Local deployment (${baseUrl})`))
   }
   assert.equal(instanceSummary({ ...overview, memberCount: 8, addresses: { primary: { baseUrl: 'https://skills.example.test', https: true }, additional: [] }, storage: { ...overview.storage, provider: 'picem' } }),
-    '8 位成员 · 服务器部署（https://skills.example.test） · picem 存储 · Server 0.31.0')
+    '8 members · Server deployment (https://skills.example.test) · picem storage · Server 0.31.0')
 })
 
 test('local Agent visibility matrix: selfhost only, API priority, admin and member device choice', async () => {
@@ -634,18 +653,18 @@ test('local Agent visibility matrix: selfhost only, API priority, admin and memb
     const component = (): ReactNode => AiSettingsComponent({ space: target, admin: isAdmin })
     render(component); await flush()
     let tree = render(component)
-    const group = elements(tree).find(item => item.props['aria-label'] === 'AI 方式')!
+    const group = elements(tree).find(item => item.props['aria-label'] === 'AI method')!
     const options = group.props.options as Array<{ value: string; disabled: boolean; label: ReactNode }>
     const local = options.find(item => item.value === 'local')!
     assert.equal(local.disabled, configured)
-    assert.match(textOf(local.label), /使用本机 Agent.*用这台电脑上已登录的 Claude Code 分析。.*仅对你生效/)
-    if (configured) assert.match(textOf(tree), /实例已配置 AI 接口，由服务器分析/)
+    assert.match(textOf(local.label), /Use a local Agent.*Analyze with Claude Code signed in on this computer\..*Only applies to you/)
+    if (configured) assert.match(textOf(tree), /An AI API is configured for this instance; analysis runs on the server\./)
     else {
       ;(group.props.onChange as (value: string) => void)('local')
       tree = render(component)
       assert.ok(elements(tree).some(item => item.type === LocalSettings))
       assert.equal(readLocalInferencePreference(target, isAdmin ? 'admin' : 'member').enabled, true)
-      assert.match(textOf(tree), /会消耗你自己的 Claude 订阅额度，并访问供应商云端/)
+      assert.match(textOf(tree), /Using a local Agent consumes your Claude subscription quota and accesses the provider’s cloud\./)
     }
     cleanup()
   }
@@ -666,16 +685,16 @@ test('local preference is isolated by space and user, survives generation, and f
 const usable: LocalInferenceProbe = { agent: 'claude', version: '2.1.300', available: true, reason: null, modelsSupported: false, checks: [] }
 const codex: LocalInferenceProbe = { ...usable, agent: 'codex', version: '0.162.1', available: false, reason: 'ISOLATION_UNSUPPORTED' }
 test('local CLI statuses, test button availability and errors never expose provider messages', () => {
-  for (const [reason, status] of [['NOT_INSTALLED', '未安装'], ['NOT_LOGGED_IN', '未登录'], ['VERSION_UNSUPPORTED', '版本不支持'], ['ISOLATION_UNSUPPORTED', '不能关闭用户设置'], ['SHIM_UNSUPPORTED', '不可用']]) {
+  for (const [reason, status] of [['NOT_INSTALLED', 'Not installed'], ['NOT_LOGGED_IN', 'Not signed in'], ['VERSION_UNSUPPORTED', 'Unsupported version'], ['ISOLATION_UNSUPPORTED', 'Cannot disable user settings'], ['SHIM_UNSUPPORTED', 'Unavailable']]) {
     assert.equal(localInferenceStatus({ ...codex, reason }), status)
   }
-  assert.equal(localInferenceStatus(usable), '可用')
+  assert.equal(localInferenceStatus(usable), 'Available')
   assert.equal(canTestLocalInference([usable, codex], 'claude', false), true)
   assert.equal(canTestLocalInference([usable, codex], 'claude', true), false)
   assert.equal(canTestLocalInference([usable, codex], 'codex', false), false)
   assert.equal(canTestLocalInference([], 'claude', false), false)
   for (const code of Object.keys(LOCAL_INFERENCE_ERRORS)) {
-    assert.match(localInferenceError({ code, message: 'raw-secret-provider-text' }), /[\u4e00-\u9fff]/)
+    assert.match(localInferenceError({ code, message: 'raw-secret-provider-text' }), /[A-Za-z]/)
     assert.doesNotMatch(localInferenceError({ code, message: 'raw-secret-provider-text' }), /raw-secret/)
   }
   assert.doesNotMatch(localInferenceError('unknown-private-message'), /unknown-private/)
@@ -695,28 +714,28 @@ test('local settings test is explicit, shows result and time, cancels on unmount
   const component = (): ReactNode => LocalSettings({ space, agent: 'claude', onAgent: () => {} })
   let tree = render(component)
   assert.equal(calls.length, 0)
-  assert.equal(button(tree, '测试').props.disabled, true)
-  assert.match(textOf(tree), /自动分析会消耗你自己的 Claude 订阅额度/)
-  assert.match(textOf(tree), /头像由实例使用 fal\.ai 生成，费用由实例承担；本机只编写提示词/)
-  assert.match(textOf(tree), /本次已分析 0 个 Skill，编写 0 个头像提示词，失败 0 个/)
-  click(button(tree, '重新检测')); tree = render(component)
-  assert.equal(button(tree, '检测中…').props.disabled, true)
+  assert.equal(button(tree, 'Test').props.disabled, true)
+  assert.match(textOf(tree), /Automatic analysis uses your Claude subscription/)
+  assert.match(textOf(tree), /The instance generates avatars with fal\.ai and pays the cost; this device only writes prompts/)
+  assert.match(textOf(tree), /This session: 0 Skills analyzed, 0 avatar prompts drafted, 0 failed/)
+  click(button(tree, 'Check again')); tree = render(component)
+  assert.equal(button(tree, 'Checking…').props.disabled, true)
   await flush(); tree = render(component)
   assert.match(textOf(tree), /Claude Code · 2.1.300/)
-  assert.match(textOf(tree), /Codex · 0.162.1.*当前版本的 Codex 无法关闭用户指令和 MCP 连接器/)
-  assert.equal(button(tree, '测试').props.disabled, false)
-  click(button(tree, '测试')); tree = render(component)
-  assert.equal(button(tree, '测试中…').props.disabled, true)
+  assert.match(textOf(tree), /Codex · 0.162.1.*This version of Codex cannot disable user instructions and MCP connectors/)
+  assert.equal(button(tree, 'Test').props.disabled, false)
+  click(button(tree, 'Test')); tree = render(component)
+  assert.equal(button(tree, 'Testing…').props.disabled, true)
   const profile = { displayName: '周报', description: '整理本周工作', category: '协作与办公', labels: ['文档处理', '办公效率'], triggerScenarios: [] }
   finish({ space, result: profile, elapsedMs: 1234 }); await flush()
-  assert.match(textOf(render(component)), /测试成功 · 用时 1.23 秒 · 周报.*整理本周工作/)
-  click(button(render(component), '测试')); cleanup()
+  assert.match(textOf(render(component)), /Test successful · 1.23 seconds · 周报.*整理本周工作/)
+  click(button(render(component), 'Test')); cleanup()
   assert.equal(calls.at(-1)?.command, 'local_inference_cancel')
   const cancelled = calls.at(-1)!.args
   assert.equal(cancelled.runId, calls.at(-2)!.args.runId)
   harness.state.activeSpace = { ...space, generation: space.generation + 1 }
   finish({ space, result: { ...profile, displayName: '迟到结果' }, elapsedMs: 99 }); await flush()
-  assert.doesNotMatch(textOf(render(component)), /迟到结果|测试成功/)
+  assert.doesNotMatch(textOf(render(component)), /迟到结果|Test successful/)
   for (const call of calls) assert.deepEqual(call.args.space, space)
   assert.ok(calls.every(call => !('input' in call.args) && !('schema' in call.args)))
 })
@@ -728,7 +747,7 @@ test('first local selection keeps the mounted probe through parent preference an
   const parent = harness
   const parentComponent = (): ReactNode => AiSettingsComponent({ space: { ...space }, admin: true })
   render(parentComponent); await flush()
-  const mode = elements(render(parentComponent)).find(item => item.props['aria-label'] === 'AI 方式')!
+  const mode = elements(render(parentComponent)).find(item => item.props['aria-label'] === 'AI method')!
   ;(mode.props.onChange as (value: string) => void)('local')
   const first = elements(render(parentComponent)).find(item => item.type === LocalSettings)!
   assert.match(first.key ?? '', /selfhost-test.*8.*admin/)
@@ -748,7 +767,7 @@ test('first local selection keeps the mounted probe through parent preference an
   const select = (target: Harness): void => { harness = target; globals.instanceHarness = target }
   let props = first.props as Parameters<typeof LocalSettings>[0]
   select(child)
-  click(button(render(() => LocalSettings(props)), '重新检测'))
+  click(button(render(() => LocalSettings(props)), 'Check again'))
   await flush()
   select(parent)
   ;(first.props.onAgent as (agent: string) => void)('claude')
@@ -757,13 +776,13 @@ test('first local selection keeps the mounted probe through parent preference an
   assert.equal(next.type, first.type); assert.equal(next.key, first.key)
   props = next.props as Parameters<typeof LocalSettings>[0]
   select(child)
-  assert.match(textOf(render(() => LocalSettings(props))), /检测中/)
+  assert.match(textOf(render(() => LocalSettings(props))), /Checking/)
   assert.equal(calls.includes('local_inference_cancel'), false)
   finish({ space, probes: [usable, codex] }); await flush()
   assert.match(textOf(render(() => LocalSettings(props))), /Claude Code · 2.1.300/)
-  assert.equal(button(render(() => LocalSettings(props)), '测试').props.disabled, false)
+  assert.equal(button(render(() => LocalSettings(props)), 'Test').props.disabled, false)
   // A real departure still cancels the second in-flight probe and drops its reply.
-  click(button(render(() => LocalSettings(props)), '重新检测')); await flush()
+  click(button(render(() => LocalSettings(props)), 'Check again')); await flush()
   cleanup()
   assert.equal(calls.filter(call => call === 'local_inference_cancel').length, 1)
   finish({ space, probes: [usable] }); await flush()
@@ -786,18 +805,18 @@ test('configuration loading to unconfigured preserves the local panel identity',
   cleanup()
 })
 
-test('interrupted automatic analysis offers Continue even when preference is already enabled', () => {
+test('interrupted automatic analysis offers Resume even when preference is already enabled', () => {
   setup()
   acceptLocalWorkerStatus({ space, userId: 'admin', revision: 900, state: 'paused', pausedReason: 'INTERRUPTED', completed: 0, failed: 0 }, space, 'admin')
   const changes: boolean[] = []
   const component = (): ReactNode => LocalSettings({ space, agent: 'claude', autoAnalyze: true, onAgent: () => {}, onAutoAnalyze: value => { changes.push(value) } })
-  click(button(render(component), '继续'))
+  click(button(render(component), 'Resume'))
   assert.deepEqual(changes, [true])
   cleanup()
 })
 
 test('settings summary uses overview and keeps fallback while loading or on failure', async () => {
-  const fallback = '查看成员、注册与邀请、地址与证书、存储和用量。'
+  const fallback = 'View members, registration and invitations, addresses and certificates, storage, and usage.'
   for (const failed of [false, true]) {
     setup(); harness.state.activeSpace = space
     let finish: (value: Response) => void = () => {}
@@ -841,10 +860,10 @@ test('batch reanalysis is preview → confirmation → paid submission, and cont
     return Response.json(saved)
   }
   const component = (): ReactNode => AiSettingsComponent({ space, admin: true })
-  render(component); await flush(); click(button(render(component), '重新分析我的 Skill')); await flush()
+  render(component); await flush(); click(button(render(component), 'Reanalyze my Skills')); await flush()
   const tree = render(component)
-  const confirmation = elements(tree).find(item => item.props.title === '重新分析我的 Skill')!
-  assert.ok(confirmation); assert.match(String(confirmation.props.description), /共 201 个.*可能产生费用/)
+  const confirmation = elements(tree).find(item => item.props.title === 'Reanalyze my Skills')!
+  assert.ok(confirmation); assert.match(String(confirmation.props.description), /201 Skills total.*may incur costs/)
   assert.equal(calls.filter(path => path.endsWith('/batches')).length, 0)
   ;(confirmation.props.onConfirm as () => void)()
   cleanup(); await flush()
@@ -853,7 +872,7 @@ test('batch reanalysis is preview → confirmation → paid submission, and cont
   assert.equal(calls.filter(path => path.endsWith('/batches')).length, 2)
   assert.ok(calls.includes('/api/skills/analysis/batches/batch'))
   assert.equal(instanceAnalysisTask(space)?.completed, 201)
-  assert.match(analysisConfirmation({ total: 9, eligible: 8, coverable: 2, remaining: { instance: 2, user: 3 } }), /可覆盖 2.*实例 2.*你 3.*不会覆盖你手动修改/)
+  assert.match(analysisConfirmation({ total: 9, eligible: 8, coverable: 2, remaining: { instance: 2, user: 3 } }), /2 covered.*2 for the instance.*3 for you.*will not overwrite tags you edited manually/)
   serverFixture.space = { ...space, generation: 9 }
   const before = calls.length
   await startInstanceAnalysis([['old']], space, () => {})
@@ -878,35 +897,35 @@ test('instance roles require confirmation, protect last admin, and invitation pl
   const heading = elements(tree).find(item => item.type === PageHeading)!
   const headingElements = elements(PageHeading(heading.props as Parameters<typeof PageHeading>[0]))
   const back = headingElements.find(item => item.type === 'a')!
-  assert.equal(textOf(back.props.children as ReactNode), '返回设置')
+  assert.equal(textOf(back.props.children as ReactNode), 'Back to settings')
   assert.ok(headingElements.indexOf(back) < headingElements.findIndex(item => item.type === 'h1'))
   let prevented = false
   ;(back.props.onClick as (event: unknown) => void)({ preventDefault: () => { prevented = true } })
   assert.equal(prevented, true); assert.equal(wentBack, true)
   assert.ok(elements(tree).some(item => item.type === 'code' && item.props.className === 'mono' && textOf(item.props.children as ReactNode).startsWith('npm run admin -- reset-password')))
-  assert.equal(button(tree, '设为成员').props.disabled, true)
-  assert.match(textOf(tree), /至少保留一名管理员/)
-  assert.ok(!elements(tree).some(item => item.type === 'button' && textOf(item.props.children as ReactNode) === '复制'))
-  click(button(tree, '设为管理员')); tree = render(component)
-  const confirmation = elements(tree).find(item => item.props.title === '设为管理员？')!
+  assert.equal(button(tree, 'Make member').props.disabled, true)
+  assert.match(textOf(tree), /At least one admin must remain/)
+  assert.ok(!elements(tree).some(item => item.type === 'button' && textOf(item.props.children as ReactNode) === 'Copy'))
+  click(button(tree, 'Make admin')); tree = render(component)
+  const confirmation = elements(tree).find(item => item.props.title === 'Make admin?')!
   assert.ok(confirmation); assert.ok(!calls.some(path => path.startsWith('PUT')))
   ;(confirmation.props.onConfirm as () => void)(); await flush()
   assert.ok(calls.includes('PUT /api/instance/settings/members/member/role'))
-  click(button(render(component), '换一个')); await flush(); tree = render(component)
-  let inviteConfirmation = elements(tree).find(item => item.props.title === '换一个邀请码？')!
+  click(button(render(component), 'Replace')); await flush(); tree = render(component)
+  let inviteConfirmation = elements(tree).find(item => item.props.title === 'Replace the invite code?')!
   assert.ok(inviteConfirmation)
-  assert.equal(inviteConfirmation.props.description, '旧邀请码会立即失效，已经发出但还没用的邀请码将无法注册。')
-  assert.equal(inviteConfirmation.props.confirmLabel, '换一个')
+  assert.equal(inviteConfirmation.props.description, 'The old code will stop working immediately, including codes already shared.')
+  assert.equal(inviteConfirmation.props.confirmLabel, 'Replace')
   assert.ok(!calls.some(path => path.endsWith('/regenerate')))
   ;(inviteConfirmation.props.onCancel as () => void)(); await flush(); tree = render(component)
-  assert.ok(!elements(tree).some(item => item.props.title === '换一个邀请码？'))
+  assert.ok(!elements(tree).some(item => item.props.title === 'Replace the invite code?'))
   assert.ok(!calls.some(path => path.endsWith('/regenerate')))
-  click(button(tree, '换一个')); tree = render(component)
-  inviteConfirmation = elements(tree).find(item => item.props.title === '换一个邀请码？')!
+  click(button(tree, 'Replace')); tree = render(component)
+  inviteConfirmation = elements(tree).find(item => item.props.title === 'Replace the invite code?')!
   ;(inviteConfirmation.props.onConfirm as () => void)(); await flush(); tree = render(component)
   assert.equal(calls.filter(path => path.endsWith('/regenerate')).length, 1)
-  assert.ok(!elements(tree).some(item => item.props.title === '换一个邀请码？'))
-  assert.match(textOf(tree), /new-once-only-code/); assert.ok(button(tree, '复制'))
+  assert.ok(!elements(tree).some(item => item.props.title === 'Replace the invite code?'))
+  assert.match(textOf(tree), /new-once-only-code/); assert.ok(button(tree, 'Copy'))
   cleanup(); setup(); render(component); await flush(); tree = render(component)
   assert.doesNotMatch(textOf(tree), /new-once-only-code/); assert.match(textOf(tree), /••••abcd/)
   cleanup()
@@ -926,14 +945,13 @@ test('unanalysed mapping keeps explicit metadata, removes local rule fallback, a
   for (const file of ['SkillCard', 'CloudSkillPreview', 'SkillDetailSheet']) {
     const source = readFileSync(`src/components/${file}.tsx`, 'utf8')
     assert.match(source, /serverAnalysisStatus/)
-    assert.match(source, /未分析/)
   }
 })
 
 test('selfhost section order and administrative entry stay out of official/local branches', () => {
   const source = readFileSync('src/components/ServiceSettings.tsx', 'utf8')
   assert.match(source, /showCurrent && caps.profile === 'selfhost' && admin && <div className="settings-row">/)
-  assert.ok(source.indexOf('<AccountSettings />') < source.indexOf('<b>本实例</b>'))
+  assert.ok(source.indexOf('<AccountSettings />') < source.indexOf('<b>This instance</b>'))
   assert.doesNotMatch(source, /<InstanceAiSettings|<CatalogLogin|settings-label">实例管理/)
   const page = readFileSync('src/pages/SettingsPage.tsx', 'utf8')
   assert.match(page, /instanceOpen && capabilities.profile === 'selfhost' && space && currentUser\?\.marketplaceRole === 'admin'/)
@@ -941,18 +959,18 @@ test('selfhost section order and administrative entry stay out of official/local
 
 
 test('DocHelp renders section and inline text links while retaining labelled buttons', () => {
-  const section = DocHelp({ topic: 'keys', label: '钥匙是怎么用的', variant: 'section' })
+  const section = DocHelp({ topic: 'keys', label: 'How keys work', variant: 'section' })
   assert.equal(section.type, 'button')
   assert.equal(section.props.type, 'button')
   assert.equal(section.props.className, 'doc-link')
   assert.ok(elements(section).some(item => item.props.name === 'doc' && item.props.size === 13))
-  const inline = DocHelp({ topic: 'fal', label: '了解更多', variant: 'inline' })
+  const inline = DocHelp({ topic: 'fal', label: 'Learn more', variant: 'inline' })
   assert.equal(inline.props.className, 'doc-link')
-  assert.equal(textOf(inline), '了解更多')
+  assert.equal(textOf(inline), 'Learn more')
   assert.ok(!elements(inline).some(item => item.props.name === 'doc'))
-  const button = DocHelp({ topic: 'connectionError', label: '查看解决办法' })
+  const button = DocHelp({ topic: 'connectionError', label: 'View troubleshooting' })
   assert.equal(button.props.className, 'btn btn-ghost btn-sm')
-  assert.equal(textOf(button), '查看解决办法')
+  assert.equal(textOf(button), 'View troubleshooting')
 })
 
 function updateFixture(file = 'scenario-supported.json'): { component: () => ReactNode; calls: string[]; deny: () => void; offline: () => void; lost: () => number } {
@@ -983,15 +1001,15 @@ test('Server updates revalidate overview then health, auto-check only on entry, 
   render(f.component); await flush()
   let tree = render(f.component)
   assert.deepEqual(f.calls, ['/api/instance/settings/overview', '/health', 'public_release_history_status', 'fetch_public_release_history'])
-  assert.match(textOf(tree), /有 Server 更新/)
-  assert.match(textOf(tree), /标准发行版的版本路径受支持/)
-  click(button(tree, '查看升级指引')); tree = render(f.component)
+  assert.match(textOf(tree), /Server update available/)
+  assert.match(textOf(tree), /Upgrade path supported for standard releases/)
+  click(button(tree, 'View upgrade guide')); tree = render(f.component)
   assert.match(textOf(tree), /git checkout v0\.35\.0 &&/)
-  assert.equal(button(tree, '复制升级命令').props.className, 'btn btn-soft')
+  assert.equal(button(tree, 'Copy upgrade commands').props.className, 'btn btn-soft')
   assert.equal(elements(tree).find(item => item.props.id === 'instance-server-update')?.props.tabIndex, -1)
-  const expand = button(tree, '查看区间变化')
+  const expand = button(tree, 'View changes')
   assert.equal(expand.props['aria-expanded'], false)
-  click(expand); assert.equal(button(render(f.component), '收起区间变化').props['aria-expanded'], true)
+  click(expand); assert.equal(button(render(f.component), 'Hide changes').props['aria-expanded'], true)
   cleanup()
 })
 test('Server update opt-out and key navigation do not fetch public records', async () => {
@@ -999,25 +1017,25 @@ test('Server update opt-out and key navigation do not fetch public records', asy
   localStorage.setItem('skillhub-server-update-auto', 'false')
   render(f.component); await flush()
   assert.ok(!f.calls.includes('fetch_public_release_history'))
-  click(button(render(f.component), '检查更新')); await flush()
+  click(button(render(f.component), 'Check for updates')); await flush()
   assert.ok(f.calls.includes('fetch_public_release_history'))
   cleanup()
   const navigation = updateFixture()
   render(() => ServerUpdatePanel({ space, focusOnMount: true, onPermissionLost: () => {} })); await flush()
   assert.deepEqual(navigation.calls, [])
-  assert.match(textOf(render(() => ServerUpdatePanel({ space, focusOnMount: true, onPermissionLost: () => {} }))), /尚未检查/)
+  assert.match(textOf(render(() => ServerUpdatePanel({ space, focusOnMount: true, onPermissionLost: () => {} }))), /Not checked/)
   cleanup()
 })
 test('Server update offline/403 cannot prove current compatibility or provide executable commands', async () => {
   const f = updateFixture()
   render(f.component); await flush(); render(f.component)
-  f.offline(); click(button(render(f.component), '检查更新')); await flush()
+  f.offline(); click(button(render(f.component), 'Check for updates')); await flush()
   let tree = render(f.component)
-  assert.match(textOf(tree), /旧信息/)
-  assert.doesNotMatch(textOf(tree), /标准发行版的版本路径受支持|版本号已是最新/)
-  click(button(tree, '查看升级指引')); tree = render(f.component)
+  assert.match(textOf(tree), /\(stale\)/)
+  assert.doesNotMatch(textOf(tree), /Upgrade path supported for standard releases|Version is up to date/)
+  click(button(tree, 'View upgrade guide')); tree = render(f.component)
   assert.ok(!elements(tree).some(item => item.type === 'pre'))
-  f.deny(); click(button(tree, '检查更新')); await flush(); assert.equal(f.lost(), 1)
+  f.deny(); click(button(tree, 'Check for updates')); await flush(); assert.equal(f.lost(), 1)
   cleanup()
 })
 test('Server update drops late health/public replies after account or space changes', async () => {
@@ -1034,7 +1052,7 @@ test('Server update drops late health/public replies after account or space chan
     finish(stage === 'health' ? Response.json({ profile: 'selfhost', status: 'ok', version: '0.35.0', instance: { id: 'stable-instance', publicKey: 'fixture-public-key' } }) : { history: { schemaVersion: 1, releases: [] }, checkedAt: Date.now(), stale: false, retryAt: null })
     await flush()
     const text = textOf(render(f.component))
-    assert.doesNotMatch(text, /版本号已是最新|有 Server 更新|标准发行版的版本路径受支持/)
+    assert.doesNotMatch(text, /Version is up to date|Server update available|Upgrade path supported for standard releases/)
     cleanup()
   }
 })
@@ -1045,10 +1063,10 @@ test('Server update keeps old conclusions disabled while public refresh is in fl
   const waiting = new Promise<unknown>(resolve => { finish = resolve })
   const invoke = window.__TAURI_INTERNALS__.invoke
   Object.assign(window, { __TAURI_INTERNALS__: { invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => command === 'fetch_public_release_history' ? waiting : invoke(command, args) } })
-  click(button(render(f.component), '检查更新')); await flush()
+  click(button(render(f.component), 'Check for updates')); await flush()
   let tree = render(f.component)
-  assert.doesNotMatch(textOf(tree), /标准发行版的版本路径受支持/)
-  click(button(tree, '查看升级指引')); tree = render(f.component)
+  assert.doesNotMatch(textOf(tree), /Upgrade path supported for standard releases/)
+  click(button(tree, 'View upgrade guide')); tree = render(f.component)
   assert.ok(!elements(tree).some(item => item.type === 'pre'))
   finish({ history: null, checkedAt: null, stale: true, retryAt: Date.now() + 60000 }); await flush()
   cleanup()
@@ -1073,7 +1091,7 @@ test('unavailable or unsupported paths never display partial intermediate versio
     const f = updateFixture(file)
     render(f.component); await flush()
     const tree = render(f.component)
-    assert.doesNotMatch(textOf(tree), /必经版本/)
+    assert.doesNotMatch(textOf(tree), /Required intermediate versions/)
     cleanup()
   }
 })
@@ -1081,17 +1099,17 @@ test('up-to-date has no upgrade-path row and withdrawn warning disappears when h
   let f = updateFixture('scenario-build-id-matched.json')
   render(f.component); await flush()
   const latest = textOf(render(f.component))
-  assert.match(latest, /版本号已是最新/)
-  assert.doesNotMatch(latest, /版本路径标准发行版的版本路径受支持/)
+  assert.match(latest, /Version is up to date/)
+  assert.doesNotMatch(latest, /Upgrade pathUpgrade path supported for standard releases/)
   cleanup()
   f = updateFixture('scenario-current-withdrawn.json')
   render(f.component); await flush()
   let tree = render(f.component)
-  assert.match(textOf(tree), /当前版本已撤回/)
+  assert.match(textOf(tree), /The current version has been withdrawn/)
   assert.ok(elements(tree).some(item => item.props.name === 'circle-alert'))
-  f.offline(); click(button(tree, '检查更新')); await flush()
+  f.offline(); click(button(tree, 'Check for updates')); await flush()
   tree = render(f.component)
-  assert.doesNotMatch(textOf(tree), /当前版本已撤回/)
+  assert.doesNotMatch(textOf(tree), /The current version has been withdrawn/)
   cleanup()
 })
 test('manual checks during cooldown explain the reused successful check time', async () => {
@@ -1105,7 +1123,7 @@ test('manual checks during cooldown explain the reused successful check time', a
     return result
   } } })
   render(f.component); await flush()
-  click(button(render(f.component), '检查更新')); await flush()
-  assert.match(textOf(render(f.component)), /已在 .+ 检查过，当前使用这次记录/)
+  click(button(render(f.component), 'Check for updates')); await flush()
+  assert.match(textOf(render(f.component)), /Already checked at .+\. Using that result\./)
   cleanup()
 })

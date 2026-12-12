@@ -1,6 +1,6 @@
 export type SkillTitlePreference = 'skill-name' | 'ai-title'
 
-export const UNANALYSED_SKILL_NAME = '尚未分析技能名'
+export const UNANALYSED_SKILL_NAME = 'Skill name not yet analyzed'
 
 export function truncateSkillName(name: string): string {
   const characters = Array.from(name)

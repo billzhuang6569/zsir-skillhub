@@ -1,9 +1,10 @@
+import { t } from './i18n.ts'
 import type { KeyConsentRequest, LastRunRecord, VaultKey } from './tauri.js'
 import { consentKeysText } from './keys.ts'
 import { agentDisplayName } from './agents.ts'
 
 /**
- * 通知中心 (#295 board 3): server notifications plus local, actionable items
+ * Notification center (#295 board 3): server notifications plus local, actionable items
  * (failed `skillhub run` records and pending key consent requests) in one
  * list. Everything here is pure so the popover only renders.
  */
@@ -21,23 +22,23 @@ export const NOTIFICATION_WINDOW_DAYS = 30
 const DAY_MS = 86_400_000
 
 export const NOTIFICATION_TITLES: Record<string, string> = {
-  team_created: '团队已创建',
-  join_request: '团队加入申请',
-  team_member_joined: '新成员加入团队',
-  admin_broadcast: 'SkillHub 来信',
-  join_approved: '加入团队已批准',
-  join_rejected: '加入团队未批准',
-  team_dissolved: '团队已解散',
-  team_member_removed: '已被移出团队',
-  team_member_left: '团队成员已退出',
-  skill_update: 'Skill 更新',
-  skill_unshared: '团队已停止共享 · 本机副本保留',
-  marketplace_approved: 'Skill 商店审核通过',
-  marketplace_rejected: 'Skill 商店审核未通过',
-  marketplace_withdrawn: 'Skill 已被商店下架',
-  comment_mention: '有人在讨论中 @ 你',
-  team_key_scope_added: '团队钥匙有新的使用者',
-  key_access_changed: '钥匙共享权限已变化',
+  get team_created() { return t("Team created") },
+  get join_request() { return t("Team join request") },
+  get team_member_joined() { return t("New team member") },
+  get admin_broadcast() { return t("Message from SkillHub") },
+  get join_approved() { return t("Team join request approved") },
+  get join_rejected() { return t("Team join request declined") },
+  get team_dissolved() { return t("Team dissolved") },
+  get team_member_removed() { return t("Removed from team") },
+  get team_member_left() { return t("Team member left") },
+  get skill_update() { return t("Skill updated") },
+  get skill_unshared() { return t("Team sharing stopped · Local copy kept") },
+  get marketplace_approved() { return t("Skill approved for the store") },
+  get marketplace_rejected() { return t("Skill not approved for the store") },
+  get marketplace_withdrawn() { return t("Skill removed from the store") },
+  get comment_mention() { return t("Someone mentioned you in a discussion") },
+  get team_key_scope_added() { return t("Team key has new users") },
+  get key_access_changed() { return t("Key sharing access changed") },
 }
 
 export function payloadText(payload: Record<string, unknown>, key: string): string | null {
@@ -55,15 +56,15 @@ export function notificationDescription(payload: Record<string, unknown>): strin
   const version = payloadText(payload, 'version')
   const reviewNote = payloadText(payload, 'reviewNote')
   const actorName = payloadText(payload, 'actorName')
-  if (actorName && skillName) return `${actorName} 在 ${skillName} @你`
+  if (actorName && skillName) return t("{actorName} mentioned you in {skillName}", { actorName: actorName, skillName: skillName })
   if (message) return message
-  if (memberName && teamName) return `${memberName} 通过邀请加入了「${teamName}」`
+  if (memberName && teamName) return t("{memberName} joined {teamName} by invitation", { memberName: memberName, teamName: teamName })
   if (applicantName && teamName) return `${applicantName} · ${teamName}`
   if (skillName) {
     const skillSummary = version ? `${skillName} · ${version}` : skillName
     return reviewNote ? `${skillSummary} · ${reviewNote}` : skillSummary
   }
-  return teamName ?? '账号与团队状态已更新'
+  return teamName ?? t("Account and team status updated")
 }
 
 /** Text, a monospace key name, or a person rendered as a UserChip. */
@@ -121,54 +122,54 @@ function dayDistance(at: number, now: number): number {
   return Math.round((today.getTime() - day.getTime()) / DAY_MS)
 }
 
-/** 「今天 10:42」/「昨天」/「10月12日」 (other years add 「YYYY年」). */
+/** Today 10:42 / Yesterday / Oct 12 (other years include the year). */
 export function notificationTimeLabel(at: number, now: number = Date.now()): string {
-  if (!Number.isFinite(at) || at <= 0) return '时间未知'
+  if (!Number.isFinite(at) || at <= 0) return t("Unknown time")
   const time = new Date(at)
   const days = dayDistance(at, now)
-  if (days <= 0) return `今天 ${twoDigits(time.getHours())}:${twoDigits(time.getMinutes())}`
-  if (days === 1) return '昨天'
-  const date = `${time.getMonth() + 1}月${time.getDate()}日`
-  return time.getFullYear() === new Date(now).getFullYear() ? date : `${time.getFullYear()}年${date}`
+  if (days <= 0) return t("Today {value}:{value2}", { value: twoDigits(time.getHours()), value2: twoDigits(time.getMinutes()) })
+  if (days === 1) return 'Yesterday'
+  const date = `${time.toLocaleString('en-US', { month: 'short' })} ${time.getDate()}`
+  return time.getFullYear() === new Date(now).getFullYear() ? date : `${date}, ${time.getFullYear()}`
 }
 
-/** 「10:42」 today, 「昨天 10:42」 / 「10月12日 10:42」 otherwise. */
+/** 10:42 today, Yesterday 10:42 or Oct 12 10:42 otherwise. */
 function runClock(at: number, now: number): string {
   const time = new Date(at)
   const clock = `${twoDigits(time.getHours())}:${twoDigits(time.getMinutes())}`
   const days = dayDistance(at, now)
   if (days <= 0) return clock
-  if (days === 1) return `昨天 ${clock}`
-  return `${time.getMonth() + 1}月${time.getDate()}日 ${clock}`
+  if (days === 1) return t("Yesterday {clock}", { clock: clock })
+  return `${time.toLocaleString('en-US', { month: 'short' })} ${time.getDate()} ${clock}`
 }
 
 const KEY_REASONS: ReadonlySet<LastRunRecord['reasonCode']> = new Set(['missing_key', 'needs_choice', 'needs_consent', 'needs_online', 'syncing'])
 
-/** Key failures open the Skill on 钥匙 (「去填写」); the rest open 概览. */
+/** Key failures open the Skill's keys; the rest open its overview. */
 export function runFailureAction(record: Pick<LastRunRecord, 'reasonCode'>): 'fill-keys' | 'view-skill' {
   return KEY_REASONS.has(record.reasonCode) ? 'fill-keys' : 'view-skill'
 }
 export function runFailureActionLabel(record: Pick<LastRunRecord, 'reasonCode'>): string {
-  if (record.reasonCode === 'needs_online') return '登录并重试'
-  if (record.reasonCode === 'syncing') return '查看钥匙状态'
-  return runFailureAction(record) === 'fill-keys' ? '去填写' : '查看详情'
+  if (record.reasonCode === 'needs_online') return t("Sign in and retry")
+  if (record.reasonCode === 'syncing') return t("View key status")
+  return runFailureAction(record) === 'fill-keys' ? t("Fill in keys") : t("View details")
 }
 
 export function runFailureEntry(record: LastRunRecord, skillName: string, now: number = Date.now(), vaultKeys: readonly VaultKey[] = []): NotificationEntry {
   // #306: a labelled variant identity (`FAL_KEY__V1`) reads 「FAL_KEY · 公司」.
   const keys = consentKeysText({ keys: record.keys }, vaultKeys)
-  const agent = record.agent ? agentDisplayName(record.agent) : 'Agent'
-  const stopped = `${agent} 在 ${runClock(record.at, now)} 调用时停止了。`
-  const fallback = record.message?.trim() || '运行没有完成。'
+  const agent = record.agent ? agentDisplayName(record.agent) : t("Agent")
+  const stopped = t("{agent} stopped during the run at {value2}.", { agent: agent, value2: runClock(record.at, now) })
+  const fallback = record.message?.trim() || t("The run did not complete.")
   let description: RichSegment[]
   switch (record.reasonCode) {
-    case 'missing_key': description = keys ? ['缺少钥匙 ', { code: keys }, `。${stopped}`] : [fallback]; break
-    case 'needs_choice': description = keys ? ['需要选择用哪把钥匙 ', { code: keys }, `。${stopped}`] : [fallback]; break
-    case 'needs_consent': description = keys ? ['等待你授权钥匙 ', { code: keys }, `。${stopped}`] : [fallback]; break
-    case 'needs_online': description = [`需要登录并联网确认钥匙权限。${stopped}`]; break
-    case 'syncing': description = [`钥匙状态尚未同步完成，请查看钥匙状态后重试。${stopped}`]; break
-    case 'exit_code': description = [record.exitCode === null ? fallback : `程序退出码 ${record.exitCode}。${stopped}`]; break
-    case 'spawn_failed': description = [`程序没有启动。${stopped}`]; break
+    case 'missing_key': description = keys ? [t("Missing key: "), { code: keys }, `. ${stopped}`] : [fallback]; break
+    case 'needs_choice': description = keys ? [t("Choose a key: "), { code: keys }, `. ${stopped}`] : [fallback]; break
+    case 'needs_consent': description = keys ? [t("Awaiting key authorization: "), { code: keys }, `. ${stopped}`] : [fallback]; break
+    case 'needs_online': description = [t("Sign in and connect to confirm key access. {stopped}", { stopped: stopped })]; break
+    case 'syncing': description = [t("Key status is still syncing. Check its status and retry. {stopped}", { stopped: stopped })]; break
+    case 'exit_code': description = [record.exitCode === null ? fallback : t("Process exited with code {exitCode}. {stopped}", { exitCode: record.exitCode, stopped: stopped })]; break
+    case 'spawn_failed': description = [t("The process did not start. {stopped}", { stopped: stopped })]; break
     default: description = [fallback]
   }
   return {
@@ -181,7 +182,7 @@ export function runFailureEntry(record: LastRunRecord, skillName: string, now: n
     at: record.at,
     icon: 'warn',
     tone: 'danger',
-    title: [`${skillName} 运行失败`],
+    title: [t("{skillName} run failed", { skillName: skillName })],
     description,
     runFailure: record,
   }
@@ -199,8 +200,8 @@ export function consentEntry(request: KeyConsentRequest, vaultKeys: readonly Vau
     at: request.requestedAt,
     icon: 'key-round',
     tone: 'warning',
-    title: [`${request.skillName} 想使用你的 `, { code: consentKeysText(request, vaultKeys) }],
-    description: ['这个 Skill 来自商店，第一次用到你的钥匙。'],
+    title: [t("{skillName} wants to use your ", { skillName: request.skillName }), { code: consentKeysText(request, vaultKeys) }],
+    description: [t("This store Skill is requesting your key for the first time.")],
     consent: request,
   }
 }
@@ -231,28 +232,28 @@ export function serverEntry(notification: ServerNotification, currentUserId: str
   const { payload, type } = notification
   const teamName = payloadText(payload, 'teamName')
   const skillName = payloadText(payload, 'skillName')
-  let title: RichSegment[] = [NOTIFICATION_TITLES[type] ?? '系统通知']
+  let title: RichSegment[] = [NOTIFICATION_TITLES[type] ?? t("System notification")]
   let description: RichSegment[] = [notificationDescription(payload)]
   if (type === 'key_access_changed') {
     const owner = payloadText(payload, 'reason') === 'OWNER_TEAM_SHARE_REMOVED'
     const reason = payloadText(payload, 'reason')
-    title = [owner ? '你创建的钥匙已停止向原团队共享' : reason === 'KEY_DELETED' ? '原钥匙已删除，请重新选择' : reason === 'TEAM_MEMBER_LEFT' || reason === 'TEAM_DISSOLVED' ? '原钥匙已失去团队共享，需要重新选择' : '原钥匙的共享已取消，请重新选择']
-    description = [{ code: payloadText(payload, 'envName') ?? '钥匙' }, payloadText(payload, 'note') ? ` · ${payloadText(payload, 'note')}` : '', owner ? '。钥匙仍归你所有；如团队仍需使用，请让留在团队的同事先创建并共享替代钥匙。' : '。仅失去最后有效路径时需要重新选择；当前可用性以最新检查为准。离线通知可能延后。']
+    title = [owner ? t("Your key is no longer shared with the original team") : reason === 'KEY_DELETED' ? t("The original key was deleted. Choose another") : reason === 'TEAM_MEMBER_LEFT' || reason === 'TEAM_DISSOLVED' ? t("The original key is no longer shared with the team. Choose another") : t("Sharing for the original key was revoked. Choose another")]
+    description = [{ code: payloadText(payload, 'envName') ?? t("Key") }, payloadText(payload, 'note') ? ` · ${payloadText(payload, 'note')}` : '', owner ? t(". You still own the key. If the team still needs it, ask a remaining member to create and share a replacement.") : t(". Choose another key only if the last valid access path is lost. Check current availability; offline notifications may be delayed.")]
   }
   if (type === 'join_request') {
-    const applicant = payloadText(payload, 'applicantName') ?? '有人'
+    const applicant = payloadText(payload, 'applicantName') ?? 'Someone'
     const applicantId = payloadText(payload, 'applicantId')
-    title = [{ user: { name: applicant, me: Boolean(currentUserId && applicantId === currentUserId) } }, teamName ? ` 申请加入「${teamName}」` : ' 申请加入团队']
-    description = [payloadText(payload, 'applicantEmail') ?? '通过后对方即可使用团队共享的 Skill。']
+    title = [{ user: { name: applicant, me: Boolean(currentUserId && applicantId === currentUserId) } }, teamName ? t(" requested to join {teamName}", { teamName: teamName }) : t(" requested to join the team")]
+    description = [payloadText(payload, 'applicantEmail') ?? t("Once approved, they can use Skills shared with the team.")]
   } else if (type === 'team_key_scope_added') {
-    description = [payloadText(payload, 'message') ?? (skillName && teamName ? `${skillName} 已共享到「${teamName}」，会用到团队钥匙。` : '团队钥匙的使用范围有变化。')]
+    description = [payloadText(payload, 'message') ?? (skillName && teamName ? t("{skillName} was shared with {teamName} and will use team keys.", { skillName: skillName, teamName: teamName }) : t("Team key usage has changed."))]
   } else if (type === 'comment_mention') {
-    const actor = payloadText(payload, 'actorName') ?? '有人'
+    const actor = payloadText(payload, 'actorName') ?? 'Someone'
     const actorId = payloadText(payload, 'actorId')
-    title = [{ user: { name: actor, me: Boolean(currentUserId && actorId === currentUserId) } }, ' 在讨论中 @ 你']
+    title = [{ user: { name: actor, me: Boolean(currentUserId && actorId === currentUserId) } }, t(" mentioned you in a discussion")]
     const excerpt = payloadText(payload, 'excerpt')
-    const where = skillName ?? teamName ?? '团队讨论'
-    description = [excerpt ? `${where} · 「${excerpt}」` : teamName && skillName ? `${skillName} · ${teamName}` : where]
+    const where = skillName ?? teamName ?? t("Team discussion")
+    description = [excerpt ? `${where} · “${excerpt}”` : teamName && skillName ? `${skillName} · ${teamName}` : where]
   }
   return {
     id: `server:${notification.id}`,
@@ -356,12 +357,12 @@ export function notificationBadgeText(count: number): string {
 }
 
 export function bellAriaLabel(count: number): string {
-  return count > 0 ? `通知，${count} 条未读` : '通知'
+  return count > 0 ? t("Notifications, {count} unread", { count: count }) : t("Notifications")
 }
 
 /** Plain-text rendering of rich segments (tests, aria labels). */
 export function richText(segments: readonly RichSegment[]): string {
   return segments.map((segment) => typeof segment === 'string'
     ? segment
-    : 'code' in segment ? segment.code : segment.user.me ? '你' : segment.user.name).join('')
+    : 'code' in segment ? segment.code : segment.user.me ? t("You") : segment.user.name).join('')
 }

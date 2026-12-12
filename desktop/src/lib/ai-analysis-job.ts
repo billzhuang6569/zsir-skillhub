@@ -53,9 +53,9 @@ export type AiAnalysisResult = {
 export type AiAnalysisNoticeKind = 'default' | 'warn' | 'error'
 
 export function importAnalysisMessage(analysis: AiAnalysisResult['analysis'] & { queued?: boolean }): string {
-  if (analysis.status === 'completed') return '资料已完善'
-  if (analysis.status === 'recovered') return '已恢复云端关联'
-  return analysis.queued ? '正在后台分析' : '现有资料已保留，可稍后重试分析'
+  if (analysis.status === 'completed') return 'Details updated'
+  if (analysis.status === 'recovered') return 'Cloud link restored'
+  return analysis.queued ? 'Analyzing in the background' : 'Existing details preserved. Try analysis again later.'
 }
 
 export type AiAnalysisEnvironment = {
@@ -146,7 +146,7 @@ export function withAnalyzedProfile(skill: LocalSkill, profile: SkillProfileSnap
     description: profile.description,
     category: profile.category,
     labels: profile.labels,
-    trigger: profile.fitScenarios.join('、'),
+    trigger: profile.fitScenarios.join(', '),
     fitScenarios: profile.fitScenarios,
   }
 }
@@ -159,7 +159,7 @@ function transportFailure(error: unknown): TransportFailure {
 
 function errorText(error: unknown): string {
   if (error instanceof Error && error.message) return error.message
-  return typeof error === 'string' && error ? error : '未知错误'
+  return typeof error === 'string' && error ? error : 'Unknown error'
 }
 
 export type AiAnalysisFailure = {
@@ -172,29 +172,29 @@ export type AiAnalysisFailure = {
 
 export function describeAiAnalysisFailure(skillName: string, error: unknown, online: boolean): AiAnalysisFailure {
   const failure = transportFailure(error)
-  const label = `「${skillName}」`
+  const label = `“${skillName}”: `
   if (failure.kind === 'http') {
     switch (failure.status) {
-      case 401: return { message: `${label}AI 分析失败：登录已失效，请重新登录后再试`, kind: 'error', readback: false, outcome: 'failed' }
-      case 403: return { message: `${label}AI 分析失败：只有作者本人可以分析这个 Skill`, kind: 'error', readback: false, outcome: 'failed' }
-      case 404: return { message: `${label}AI 分析失败：云端已找不到这个 Skill`, kind: 'error', readback: true, outcome: 'failed' }
-      case 409: return { message: `${label}资料已被修改，请重新分析`, kind: 'warn', readback: true, outcome: 'conflict' }
+      case 401: return { message: `${label}AI analysis failed. Your session expired; sign in and try again.`, kind: 'error', readback: false, outcome: 'failed' }
+      case 403: return { message: `${label}AI analysis failed. Only the author can analyze this Skill.`, kind: 'error', readback: false, outcome: 'failed' }
+      case 404: return { message: `${label}AI analysis failed. This Skill was not found in the cloud.`, kind: 'error', readback: true, outcome: 'failed' }
+      case 409: return { message: `${label}Details have changed. Run analysis again.`, kind: 'warn', readback: true, outcome: 'conflict' }
       case 429: {
         const seconds = typeof failure.retryAfterSeconds === 'number' && failure.retryAfterSeconds > 0 ? failure.retryAfterSeconds : null
-        return { message: `${label}AI 分析请求过于频繁，请${seconds ? ` ${seconds} 秒后` : '稍后'}再试`, kind: 'warn', readback: false, outcome: 'failed' }
+        return { message: `${label}Too many AI analysis requests. Try again ${seconds ? `in ${seconds} seconds` : 'later'}.`, kind: 'warn', readback: false, outcome: 'failed' }
       }
-      default: return { message: `${label}AI 分析失败：${errorText(error)}`, kind: 'error', readback: false, outcome: 'failed' }
+      default: return { message: `${label}AI analysis failed: ${errorText(error)}`, kind: 'error', readback: false, outcome: 'failed' }
     }
   }
   if (failure.kind === 'timeout') {
-    return { message: `${label}AI 分析超时，云端结果未确认，已安排同步核对`, kind: 'warn', readback: true, outcome: 'failed' }
+    return { message: `${label}AI analysis timed out. The cloud result is unconfirmed; a sync check is scheduled.`, kind: 'warn', readback: true, outcome: 'failed' }
   }
   if (failure.kind === 'network') {
     return online
-      ? { message: `${label}AI 分析连接中断，云端结果未确认，已安排同步核对`, kind: 'warn', readback: true, outcome: 'failed' }
-      : { message: `${label}AI 分析失败：当前离线，请联网后再试`, kind: 'error', readback: false, outcome: 'failed' }
+      ? { message: `${label}The AI analysis connection was interrupted. The cloud result is unconfirmed; a sync check is scheduled.`, kind: 'warn', readback: true, outcome: 'failed' }
+      : { message: `${label}AI analysis failed. You are offline; reconnect and try again.`, kind: 'error', readback: false, outcome: 'failed' }
   }
-  return { message: `${label}AI 分析失败：${errorText(error)}`, kind: 'error', readback: false, outcome: 'failed' }
+  return { message: `${label}AI analysis failed: ${errorText(error)}`, kind: 'error', readback: false, outcome: 'failed' }
 }
 
 function isUnauthorized(error: unknown): boolean {
@@ -214,7 +214,7 @@ export async function runSkillAiAnalysis(
   const space = env.readSpace()
   const skillName = input.skill.displayName || input.skill.name
   if (!accountUserId || !space) {
-    env.notify(`「${skillName}」AI 分析需要登录，请重新登录后再试`, 'error')
+    env.notify(`“${skillName}”: Sign in again to use AI analysis.`, 'error')
     return 'unavailable'
   }
   const job: AiAnalysisJob = {
@@ -238,7 +238,7 @@ export async function runSkillAiAnalysis(
     const result = await env.analyze(input.serverId, skillMd, expectedProfile, space)
     if (!sessionMatches()) return 'discarded'
     if (result.analysis.status !== 'completed') {
-      env.notify(`「${skillName}」AI 服务本次未返回有效资料，已保留现有内容，可以稍后重试`, 'warn')
+      env.notify(`“${skillName}”: AI did not return valid details. Existing content was preserved; try again later.`, 'warn')
       return 'fallback'
     }
     const analyzed: SkillProfileSnapshot = {
@@ -251,11 +251,11 @@ export async function runSkillAiAnalysis(
     const current = env.findSkill(input.serverId, accountUserId)
     if (!current) {
       // Removed from this list meanwhile: never resurrect it locally.
-      env.notify(`「${skillName}」已不在列表中，AI 分析结果只保存在云端`, 'warn')
+      env.notify(`“${skillName}” is no longer in the list. AI analysis results are saved only in the cloud.`, 'warn')
       return 'missing'
     }
     if (!sameSkillProfile(skillProfileSnapshot(current), startProfile)) {
-      env.notify(`「${skillName}」资料已被修改，请重新分析`, 'warn')
+      env.notify(`“${skillName}”: Details have changed. Run analysis again.`, 'warn')
       env.requestReadback()
       return 'conflict'
     }
@@ -264,7 +264,7 @@ export async function runSkillAiAnalysis(
         await env.writeLocalProfile(current, analyzed, space)
       } catch (error: unknown) {
         if (!sessionMatches()) return 'discarded'
-        env.notify(`「${skillName}」云端已更新，本机未同步：${errorText(error)}；正在重新读取`, 'warn')
+        env.notify(`“${skillName}”: Cloud updated, but local sync failed: ${errorText(error)}. Reloading.`, 'warn')
         env.requestReadback()
         return 'partial'
       }
@@ -273,7 +273,7 @@ export async function runSkillAiAnalysis(
     const latest = env.findSkill(input.serverId, accountUserId)
     if (!latest) return 'missing'
     env.replaceSkill(latest.id, withAnalyzedProfile(latest, analyzed))
-    env.notify(`「${analyzed.displayName || skillName}」AI 分析完成，资料已更新`, 'default')
+    env.notify(`“${analyzed.displayName || skillName}”: AI analysis complete. Details updated.`, 'default')
     return 'applied'
   } catch (error: unknown) {
     // A 401 for this very request may already have cleared the session; that

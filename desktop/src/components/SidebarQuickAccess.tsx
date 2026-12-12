@@ -1,3 +1,5 @@
+import MotionPresence, { MotionSurface, useMotionPresence } from './MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
@@ -39,6 +41,7 @@ function quickAccessEntries(items: readonly QuickAccessItem[], skills: readonly 
  * saves immediately.
  */
 export default function SidebarQuickAccess() {
+  useI18n()
   const { organizer, organizerAccount, skills, libraryEntries, libraryTransfers, userId, view, sheet } = useStore(useShallow((state) => ({
     organizer: state.organizer,
     organizerAccount: state.organizerAccount,
@@ -55,6 +58,8 @@ export default function SidebarQuickAccess() {
   const itemRefs = useRef(new Map<number, HTMLButtonElement>())
   const listRef = useRef<HTMLUListElement>(null)
   const [drag, setDrag] = useState<Drag | null>(null)
+  const [qaOpen, setQaOpen] = useState(true)
+  const [copiedId, setCopiedId] = useState<string | null>(null)
   const suppressClick = useRef(false)
   const [menu, setMenu] = useState<{ index: number; x: number; y: number } | null>(null)
   const pendingFocus = useRef<number | null>(null)
@@ -129,7 +134,7 @@ export default function SidebarQuickAccess() {
   const remove = (entry: Entry): void => {
     const problem = mutateOrganizer(state => removeQuickAccess(state, entry.item))
     if (problem) toast(problem, 'error')
-    else toast(`已将「${entry.label}」移出快捷访问`)
+    else toast(t("Removed “{label}” from Quick Access", { label: entry.label }))
   }
 
   const open = (entry: Entry): void => {
@@ -139,8 +144,12 @@ export default function SidebarQuickAccess() {
 
   const copyName = (skill: LocalSkill): void => {
     void navigator.clipboard.writeText(skill.name)
-      .then(() => toast('已复制'))
-      .catch((error: unknown) => toast(`复制失败：${error instanceof Error ? error.message : String(error)}`, 'error'))
+      .then(() => {
+        setCopiedId(skill.id)
+        toast('Copied')
+        window.setTimeout(() => setCopiedId((curr) => (curr === skill.id ? null : curr)), 1200)
+      })
+      .catch((error: unknown) => toast(t("Copy failed: {value}", { value: error instanceof Error ? error.message : String(error) }), 'error'))
   }
 
   const onKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, position: number): void => {
@@ -209,50 +218,62 @@ export default function SidebarQuickAccess() {
   const dragging = drag?.active ? drag : null
 
   return <section className={`sidebar-quick${dragging ? ' dragging' : ''}`} aria-labelledby="sidebar-quick-title">
-    <h2 id="sidebar-quick-title" className="sidebar-quick-title">快捷访问</h2>
-    <p id="sidebar-quick-help" className="sr-only">拖动或按 Alt 加上下方向键调整顺序；按 Shift+F10 打开更多操作。</p>
-    <ul className="sidebar-quick-list" ref={listRef}>
-      {entries.map((entry, position) => {
-        const active = entry.kind === 'skill' && entry.skill.id === activeSkillId
-        // The line marks the gap the item would land in; no line when the drop changes nothing.
-        const moves = dragging !== null && dropTarget(dragging.from, dragging.over) !== dragging.from
-        const dropBefore = moves && dragging?.over === position
-        const dropAfter = moves && dragging?.over === entries.length && position === entries.length - 1
-        return <li
-          key={`${entry.item.kind}:${entry.item.ref}`}
-          className={`sidebar-quick-item${active ? ' active' : ''}${dragging?.from === position ? ' is-dragged' : ''}${dropBefore ? ' drop-before' : ''}${dropAfter ? ' drop-after' : ''}`}
-          onContextMenu={(event) => { event.preventDefault(); setMenu({ index: entry.index, x: event.clientX, y: event.clientY }) }}
-        >
-          <button
-            ref={(element) => { if (element) itemRefs.current.set(entry.index, element); else itemRefs.current.delete(entry.index) }}
-            type="button"
-            className="sidebar-quick-open"
-            aria-current={active ? 'page' : undefined}
-            aria-describedby="sidebar-quick-help"
-            title={entry.kind === 'skill' ? `${entry.label}（${entry.skill.name}）` : `目录：${entry.label}`}
-            onClick={() => { if (suppressClick.current) { suppressClick.current = false; return } open(entry) }}
-            onKeyDown={(event) => onKeyDown(event, position)}
-            onPointerDown={(event) => onPointerDown(event, position)}
-            onPointerMove={onPointerMove}
-            onPointerUp={(event) => endDrag(event, true)}
-            onPointerCancel={(event) => endDrag(event, false)}
-          >
-            {entry.kind === 'tag'
-              ? <span className="sidebar-quick-icon" aria-hidden="true"><Icon name="tag" size={14} /></span>
-              : <SkillAvatarIcon className="sidebar-quick-avatar" avatarUrl={entry.skill.avatarUrl} status={entry.skill.avatarStatus} size={20} />}
-            <span className="sidebar-quick-label"><span className="sr-only">{entry.kind === 'tag' ? '目录 ' : 'Skill '}</span>{entry.label}</span>
-          </button>
-          {entry.kind === 'skill' && <button
-            type="button"
-            className="sidebar-quick-copy"
-            aria-label={`复制 Skill 名称 ${entry.skill.name}`}
-            title={`复制 Skill 名称：${entry.skill.name}`}
-            onClick={() => copyName(entry.skill)}
-          ><Icon name="copy" size={13} /></button>}
-        </li>
-      })}
-    </ul>
-    {menu && <QuickAccessMenu
+    <button
+      type="button"
+      id="sidebar-quick-title"
+      className="sidebar-quick-toggle"
+      aria-expanded={qaOpen}
+      onClick={() => setQaOpen((open) => !open)}
+    >
+      <span>{t("Quick Access")}</span>
+      <Icon name="chevron-down" size={12} className={`sidebar-quick-chev${qaOpen ? ' open' : ''}`} />
+    </button>
+    <p id="sidebar-quick-help" className="sr-only">{t("Drag or press Alt+Up/Down to reorder; press Shift+F10 for more actions.")}</p>
+    <div className={`sidebar-quick-collapse${qaOpen ? '' : ' closed'}`} aria-hidden={!qaOpen} ref={element => { if (element) element.inert = !qaOpen }}>
+      <div className="sidebar-quick-collapse-inner">
+        <ul className="sidebar-quick-list" ref={listRef}>
+          {entries.map((entry, position) => {
+            const active = entry.kind === 'skill' && entry.skill.id === activeSkillId
+            const moves = dragging !== null && dropTarget(dragging.from, dragging.over) !== dragging.from
+            const dropBefore = moves && dragging?.over === position
+            const dropAfter = moves && dragging?.over === entries.length && position === entries.length - 1
+            return <li
+              key={`${entry.item.kind}:${entry.item.ref}`}
+              className={`sidebar-quick-item${active ? ' active' : ''}${dragging?.from === position ? ' is-dragged' : ''}${dropBefore ? ' drop-before' : ''}${dropAfter ? ' drop-after' : ''}`}
+              onContextMenu={(event) => { event.preventDefault(); setMenu({ index: entry.index, x: event.clientX, y: event.clientY }) }}
+            >
+              <button
+                ref={(element) => { if (element) itemRefs.current.set(entry.index, element); else itemRefs.current.delete(entry.index) }}
+                type="button"
+                className="sidebar-quick-open"
+                aria-current={active ? 'page' : undefined}
+                aria-describedby="sidebar-quick-help"
+                title={entry.kind === 'skill' ? `${entry.label} (${entry.skill.name})` : t("Collection: {label}", { label: entry.label })}
+                onClick={() => { if (suppressClick.current) { suppressClick.current = false; return } open(entry) }}
+                onKeyDown={(event) => onKeyDown(event, position)}
+                onPointerDown={(event) => onPointerDown(event, position)}
+                onPointerMove={onPointerMove}
+                onPointerUp={(event) => endDrag(event, true)}
+                onPointerCancel={(event) => endDrag(event, false)}
+              >
+                {entry.kind === 'tag'
+                  ? <span className="sidebar-quick-icon" aria-hidden="true"><Icon name="hash" size={12} /></span>
+                  : <SkillAvatarIcon className="sidebar-quick-avatar" avatarUrl={entry.skill.avatarUrl} status={entry.skill.avatarStatus} size={18} />}
+                <span className="sidebar-quick-label"><span className="sr-only">{entry.kind === 'tag' ? t("Collection ") : t("Skill ")}</span>{entry.label}</span>
+              </button>
+              {entry.kind === 'skill' && <button
+                type="button"
+                className={`sidebar-quick-copy${copiedId === entry.skill.id ? ' copied' : ''}`}
+                aria-label={t("Copy skill slug {name}", { name: entry.skill.name })}
+                title={t("Copy {name}", { name: entry.skill.name })}
+                onClick={() => copyName(entry.skill)}
+              ><Icon name={copiedId === entry.skill.id ? 'check' : 'copy'} size={12} /></button>}
+            </li>
+          })}
+        </ul>
+      </div>
+    </div>
+    <MotionPresence>{menu && <QuickAccessMenu
       x={menu.x}
       y={menu.y}
       position={entries.findIndex(entry => entry.index === menu.index)}
@@ -260,7 +281,7 @@ export default function SidebarQuickAccess() {
       onClose={(restore) => { const index = menu.index; setMenu(null); if (restore) itemRefs.current.get(index)?.focus() }}
       onMove={(delta) => { const position = entries.findIndex(entry => entry.index === menu.index); setMenu(null); move(position, position + delta) }}
       onRemove={() => { const entry = entries.find(item => item.index === menu.index); setMenu(null); if (entry) remove(entry) }}
-    />}
+    />}</MotionPresence>
   </section>
 }
 
@@ -270,18 +291,22 @@ function QuickAccessMenu({ x, y, position, count, onClose, onMove, onRemove }: {
   onMove: (delta: -1 | 1) => void
   onRemove: () => void
 }) {
+  const present = useMotionPresence()
+  useI18n()
   const ref = useRef<HTMLDivElement>(null)
   const closeRef = useRef(onClose)
   closeRef.current = onClose
   useLayoutEffect(() => {
+    if (!present) return
     const element = ref.current
     if (!element) return
     const rect = element.getBoundingClientRect()
     element.style.left = `${Math.max(8, Math.min(x, window.innerWidth - rect.width - 8))}px`
     element.style.top = `${Math.max(8, Math.min(y, window.innerHeight - rect.height - 8))}px`
     element.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus()
-  }, [x, y])
+  }, [x, y, present])
   useEffect(() => {
+    if (!present) return
     const close = (): void => closeRef.current(false)
     const escape = (event: KeyboardEvent): void => { if (event.key === 'Escape') { event.stopImmediatePropagation(); closeRef.current(true) } }
     document.addEventListener('pointerdown', close)
@@ -292,13 +317,13 @@ function QuickAccessMenu({ x, y, position, count, onClose, onMove, onRemove }: {
       document.removeEventListener('keydown', escape)
       window.removeEventListener('blur', close)
     }
-  }, [])
-  return createPortal(<div
+  }, [present])
+  return createPortal(<MotionSurface><div
     ref={ref}
     className="skill-context-menu"
     data-skill-context-menu
     role="menu"
-    aria-label="快捷访问条目操作"
+    aria-label={t("Quick Access item actions")}
     style={{ left: x, top: y }}
     onPointerDown={(event) => event.stopPropagation()}
     onKeyDown={(event) => {
@@ -308,8 +333,8 @@ function QuickAccessMenu({ x, y, position, count, onClose, onMove, onRemove }: {
       if (next !== null) { event.preventDefault(); buttons[next]?.focus() }
     }}
   >
-    <button type="button" role="menuitem" disabled={position <= 0} onClick={() => onMove(-1)}><Icon name="chev" size={14} style={{ transform: 'rotate(180deg)' }} /><span>上移</span></button>
-    <button type="button" role="menuitem" disabled={position < 0 || position >= count - 1} onClick={() => onMove(1)}><Icon name="chev" size={14} /><span>下移</span></button>
-    <button type="button" role="menuitem" onClick={onRemove}><Icon name="x" size={14} /><span>移出快捷访问</span></button>
-  </div>, document.body)
+    <button type="button" role="menuitem" disabled={position <= 0} onClick={() => onMove(-1)}><Icon name="chevron-up" size={14} /><span>{t("Move Up")}</span></button>
+    <button type="button" role="menuitem" disabled={position < 0 || position >= count - 1} onClick={() => onMove(1)}><Icon name="chevron-down" size={14} /><span>{t("Move Down")}</span></button>
+    <button type="button" role="menuitem" onClick={onRemove}><Icon name="x" size={14} /><span>{t("Unpin")}</span></button>
+  </div></MotionSurface>, document.body)
 }

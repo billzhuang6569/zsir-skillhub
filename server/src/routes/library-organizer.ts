@@ -26,7 +26,19 @@ const TagDeleteSchema = z.object({ name: TagNameSchema }).strict()
 
 type Tx = Prisma.TransactionClient
 type TagSummary = { entryId: string; names: string[] }
+type TagRow = { entryId: string; nameKey: string; name: string; createdAt: Date }
 type QuickAccessState = { revision: number; items: QuickAccessItem[] }
+
+function compareBytes(left: string, right: string): number {
+  return Buffer.compare(Buffer.from(left, 'utf8'), Buffer.from(right, 'utf8'))
+}
+
+/** Equal timestamps have no insertion order; use byte order, independent of DB locale. */
+function compareTags(left: TagRow, right: TagRow): number {
+  return left.createdAt.getTime() - right.createdAt.getTime()
+    || compareBytes(left.nameKey, right.nameKey)
+    || compareBytes(left.entryId, right.entryId)
+}
 
 class OrganizerRequestError extends Error {
   constructor(readonly statusCode: number, message: string, readonly code?: string, readonly current?: QuickAccessState) {
@@ -35,18 +47,20 @@ class OrganizerRequestError extends Error {
 }
 
 /** Tags on the user's live (not deleted) library entries, in first-added order. */
-async function liveTags(tx: Tx, userId: string): Promise<Array<{ entryId: string; nameKey: string; name: string }>> {
-  return tx.librarySkillTag.findMany({
+async function liveTags(tx: Tx, userId: string): Promise<TagRow[]> {
+  return (await tx.librarySkillTag.findMany({
     where: { userId, entry: { deletedAt: null } },
-    select: { entryId: true, nameKey: true, name: true },
-    orderBy: [{ createdAt: 'asc' }, { nameKey: 'asc' }],
-  })
+    select: { entryId: true, nameKey: true, name: true, createdAt: true },
+  })).sort(compareTags)
 }
 
-function summarizeTags(rows: ReadonlyArray<{ entryId: string; name: string }>): TagSummary[] {
-  const byEntry = new Map<string, string[]>()
-  for (const row of rows) byEntry.set(row.entryId, [...(byEntry.get(row.entryId) ?? []), row.name])
-  return Array.from(byEntry, ([entryId, names]) => ({ entryId, names }))
+function summarizeTags(rows: readonly TagRow[]): TagSummary[] {
+  const byEntry = new Map<string, TagRow[]>()
+  for (const row of rows) byEntry.set(row.entryId, [...(byEntry.get(row.entryId) ?? []), row])
+  return Array.from(byEntry, ([entryId, tags]) => ({ entryId, tags: tags.sort(compareTags) }))
+    .sort((left, right) => left.tags[0]!.createdAt.getTime() - right.tags[0]!.createdAt.getTime()
+      || compareBytes(left.entryId, right.entryId))
+    .map(({ entryId, tags }) => ({ entryId, names: tags.map((tag) => tag.name) }))
 }
 
 async function quickAccessState(tx: Tx, userId: string): Promise<QuickAccessState> {
@@ -129,11 +143,10 @@ async function saveEntryTags(userId: string, entryId: string, resolve: (current:
     const entry = await tx.libraryEntry.findFirst({ where: { id: entryId, userId, deletedAt: null }, select: { id: true } })
     if (!entry) throw new OrganizerRequestError(404, 'Library entry not found')
     // Tags on soft-deleted entries are kept for restore but never count or decide casing.
-    const existing = await tx.librarySkillTag.findMany({
+    const existing = (await tx.librarySkillTag.findMany({
       where: { userId, OR: [{ entryId: entry.id }, { entry: { deletedAt: null } }] },
-      select: { entryId: true, nameKey: true, name: true },
-      orderBy: [{ createdAt: 'asc' }, { nameKey: 'asc' }],
-    })
+      select: { entryId: true, nameKey: true, name: true, createdAt: true },
+    })).sort(compareTags)
     const current = existing.filter((row) => row.entryId === entry.id)
     const names = dedupeTagNames(resolve(current.map((row) => row.name)))
     if (names.length > TAGS_PER_SKILL_MAX) {
@@ -159,7 +172,7 @@ async function saveEntryTags(userId: string, entryId: string, resolve: (current:
     // An emptied tag leaves quick access for good (EPIC #321), so re-adding it later does not resurrect the pin.
     const stillUsed = new Set(existing.filter((row) => row.entryId !== entry.id).map((row) => row.nameKey))
     for (const key of removed) if (!stillUsed.has(key)) await rewriteQuickAccessTags(tx, userId, key, null)
-    const saved = await tx.librarySkillTag.findMany({ where: { userId, entryId: entry.id }, select: { name: true }, orderBy: [{ createdAt: 'asc' }, { nameKey: 'asc' }] })
+    const saved = (await tx.librarySkillTag.findMany({ where: { userId, entryId: entry.id }, select: { entryId: true, nameKey: true, name: true, createdAt: true } })).sort(compareTags)
     return { entryId: entry.id, names: saved.map((row) => row.name) }
   })
 }
@@ -226,7 +239,7 @@ export const libraryOrganizerRoutes: FastifyPluginAsync = async (fastify) => {
         const sources = rows.filter((row) => row.nameKey === fromKey)
         if (sources.length === 0) throw new OrganizerRequestError(404, 'Tag not found')
         // Merging into an existing tag keeps that tag's casing; a pure case change takes the new spelling.
-        const target = fromKey === toKey ? body.data.to : rows.find((row) => row.nameKey === toKey)?.name ?? body.data.to
+        const target = fromKey === toKey ? body.data.to : (await liveTags(tx, userId)).find((row) => row.nameKey === toKey)?.name ?? body.data.to
         const alreadyTagged = new Set(rows.filter((row) => row.nameKey === toKey).map((row) => row.entryId))
         if (fromKey === toKey) {
           await tx.librarySkillTag.updateMany({ where: { userId, nameKey: fromKey }, data: { name: target } })

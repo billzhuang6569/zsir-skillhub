@@ -33,5 +33,5 @@ export function isMarketplaceUpgrade(storeVersion: string, localVersion: string)
 export function marketplaceAction(skill: LocalSkill): { label: string; joined: boolean; update: boolean } {
   const joined = Boolean(skill.marketplaceLocalId || skill.localPath)
   const update = joined && isMarketplaceUpgrade(skill.version, skill.marketplaceLocalVersion ?? skill.version)
-  return { joined, update, label: update ? '更新' : joined ? '已加入我的 Skills' : '加入我的 Skills' }
+  return { joined, update, label: update ? 'Update' : joined ? 'Added to My Skills' : 'Add to My Skills' }
 }

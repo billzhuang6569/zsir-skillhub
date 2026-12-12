@@ -6,20 +6,17 @@ fn main() {
     if std::env::var("SKILLHUB_CHANNEL").as_deref() == Ok("dev") {
         println!("cargo:rerun-if-changed=../skillhub.build.json");
     }
+    // Only the desktop validates Tauri identity/updater overlays. Shared
+    // compile-time channel generation is pure Rust in skillhub-core.
     let channel = std::process::Command::new("node")
         .arg("../scripts/build-channel.mjs")
         .output()
-        .expect("Node.js is required to compile SkillHub channel constants");
+        .expect("Node.js is required to validate desktop channel overlays");
     assert!(
         channel.status.success(),
         "{}",
         String::from_utf8_lossy(&channel.stderr)
     );
-    std::fs::write(
-        std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("channel.rs"),
-        channel.stdout,
-    )
-    .expect("write compiled channel constants");
     // The linker below supplies the same manifest for the app and test executables.
     // Suppress Tauri's binary-only manifest to avoid duplicate resource ID 1.
     tauri_build::try_build(

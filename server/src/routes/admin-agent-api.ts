@@ -9,7 +9,10 @@ import { createAdminAgentAccess, recordAgentAudit, type AdminAgentAccess } from 
 import { readAppReleaseManifest } from '../lib/app-release-manifest.js'
 import { readAdminAgentReleaseSummary } from '../lib/admin-agent-release-summary.js'
 import { SERVER_BUILD_ID, SERVER_MIGRATION_MARKER, SERVER_VERSION } from '../server-info.js'
+import { avatarRecoveryHealth } from '../lib/avatar-recovery.js'
+import { avatarWorkerHeartbeat } from '../lib/avatar-recovery-state.js'
 import { diagnosticCaptureStatus } from '../lib/admin-diagnostic-events.js'
+import { taxonomyJobSummary } from '../lib/scoped-taxonomy.js'
 import { decodeDiagnosticCursor, encodeDiagnosticCursor } from '../lib/admin-diagnostic-cursor.js'
 import { readGatewayEvents } from '../lib/admin-gateway-log.js'
 
@@ -176,11 +179,14 @@ export const adminAgentApiRoutes: FastifyPluginAsync<{ access?: AdminAgentAccess
         config.SKILL_AVATAR_MODEL_READS === 'variants' ? db.avatarGenerationJob.groupBy({ by: ['status'], _count: { _all: true } }) : db.skillAvatar.groupBy({ by: ['status'], _count: { _all: true } }),
         config.SKILL_AVATAR_MODEL_READS === 'variants' ? db.avatarGenerationJob.aggregate({ where: { status: 'queued' }, _min: { createdAt: true } }) : db.skillAvatar.aggregate({ where: { status: 'queued' }, _min: { createdAt: true } }),
       ])
-      avatars = { status: 'ok', counts: Object.fromEntries(groups.map((item) => [item.status, item._count._all])), oldestQueuedAt: oldest._min.createdAt?.toISOString() ?? null }
+      avatars = { status: 'ok', counts: Object.fromEntries(groups.map((item) => [item.status, item._count._all])),
+        oldestQueuedAt: oldest._min.createdAt?.toISOString() ?? null, recovery: await avatarRecoveryHealth() }
     } catch {
       avatars = { status: 'unknown', reasonCode: 'AVATAR_QUERY_FAILED' }
     }
-    return sendAudited(request, reply, 'agent.jobs', { avatars, workerHeartbeat: { status: 'unknown', reasonCode: 'NO_HEARTBEAT_EVIDENCE' } }, { source: config.SKILL_AVATAR_MODEL_READS === 'variants' ? 'avatar-generation-jobs-table' : 'skill-avatars-table', collectedAt: new Date().toISOString(), status: avatars.status === 'ok' ? 'partial' : 'unknown' })
+    const workerHeartbeat = await avatarWorkerHeartbeat()
+    return sendAudited(request, reply, 'agent.jobs', { avatars, taxonomy: await taxonomyJobSummary(), workerHeartbeat }, { source: config.SKILL_AVATAR_MODEL_READS === 'variants' ? 'avatar-generation-jobs-table' : 'skill-avatars-table', collectedAt: new Date().toISOString(),
+      status: avatars.status === 'ok' ? workerHeartbeat.status === 'ok' ? 'ok' : 'partial' : 'unknown' })
   })
 
   fastify.get('/storage', { preHandler: [agentAuth, opsRead] }, async (request: FastifyRequest, reply: FastifyReply) => {

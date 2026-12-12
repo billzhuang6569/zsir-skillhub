@@ -3795,7 +3795,7 @@ checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
 
 [[package]]
 name = "skillhub"
-version = "0.35.1"
+version = "0.36.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3812,6 +3812,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skillhub-core",
  "tauri",
  "tauri-build",
  "tauri-plugin-clipboard-manager",
@@ -3822,6 +3823,45 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
  "tokio",
+ "uuid",
+ "walkdir",
+ "windows-sys 0.61.2",
+ "winreg",
+ "zeroize",
+ "zip 2.4.2",
+]
+
+[[package]]
+name = "skillhub-cli"
+version = "0.36.0"
+dependencies = [
+ "serde_json",
+ "skillhub-core",
+]
+
+[[package]]
+name = "skillhub-core"
+version = "0.36.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "dirs 5.0.1",
+ "git2",
+ "http",
+ "icu_normalizer",
+ "junction",
+ "libc",
+ "open",
+ "regex",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
  "uuid",
  "walkdir",
  "windows-sys 0.61.2",

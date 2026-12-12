@@ -6,6 +6,7 @@ export const avatarJobMirrorFields = [
   'input', 'inputFingerprint', 'promptVersion', 'prompt', 'status', 'requestId', 'submittedAt',
   'imageUrl', 'imageData', 'imageSha256', 'assetId', 'url', 'errorCode', 'attempts',
   'nextAttemptAt', 'leaseToken', 'leaseUntil', 'queuedAt', 'updatedAt',
+  'lastProgressAt', 'recoveryCount', 'reconciliationCount', 'recoveryAfter', 'recoveryReason', 'dependencyEpoch',
 ] as const
 
 export function avatarPromptHash(prompt: string | null): string | null {
@@ -30,6 +31,9 @@ export async function mirrorSkillAvatar(tx: Prisma.TransactionClient, avatarId: 
     assetId: avatar.assetId, url: avatar.url, errorCode: avatar.errorCode, attempts: avatar.attempts,
     nextAttemptAt: avatar.nextAttemptAt, leaseToken: avatar.leaseToken, leaseUntil: avatar.leaseUntil,
     queuedAt: avatar.queuedAt, updatedAt: avatar.updatedAt, selectionRevision,
+    lastProgressAt: avatar.lastProgressAt, recoveryCount: avatar.recoveryCount,
+    reconciliationCount: avatar.reconciliationCount, recoveryAfter: avatar.recoveryAfter,
+    recoveryReason: avatar.recoveryReason, dependencyEpoch: avatar.dependencyEpoch,
   }
   let job = oldJob
   if (!job || newGeneration) {

@@ -48,6 +48,9 @@ export async function mirrorAvatarJob(tx: Tx, logicalSkillId: string): Promise<v
     imageUrl: job.imageUrl, imageData: job.imageData, imageSha256: job.imageSha256, assetId: job.assetId, url: job.url,
     errorCode: job.errorCode, attempts: job.attempts, nextAttemptAt: job.nextAttemptAt,
     leaseToken: job.leaseToken, leaseUntil: job.leaseUntil, queuedAt: job.queuedAt, updatedAt: job.updatedAt,
+    lastProgressAt: job.lastProgressAt, recoveryCount: job.recoveryCount,
+    reconciliationCount: job.reconciliationCount, recoveryAfter: job.recoveryAfter,
+    recoveryReason: job.recoveryReason, dependencyEpoch: job.dependencyEpoch,
     source: selection.source, customAssetId: selection.customAssetId, customUrl: selection.customUrl, customUpdatedAt: selection.customUpdatedAt,
   } })
 }
@@ -76,6 +79,7 @@ export async function createAvatarJob(tx: Tx, anchor: SkillAvatar, kind: AvatarA
     promptVersion: style.legacy?.promptVersion ?? `${style.styleId}:${style.styleVersion}`,
     falModel: style.fal.meta.model, falParameters: style.fal.meta.parameters,
     idempotencyKey: `avatar:${anchor.id}:${generationRevision}`, status: kind ? 'queued' : 'cancelled', queuedAt: kind ? now : null,
+    recoveryCount: anchor.recoveryCount, lastProgressAt: now,
   } })
   await tx.avatarSelection.upsert({ where: { ownerId_logicalSkillId: key }, create: {
     ...key, currentJobId: job.id, revision, source: kind ? 'generated' : 'custom',
@@ -161,6 +165,9 @@ export async function retryAvatarJob(ownerId: string, id: string, realJob = fals
 }
 
 export async function persistAvatarJob(task: AvatarTask, data: Prisma.AvatarGenerationJobUpdateManyMutationInput): Promise<boolean> {
+  if ((typeof data.status === 'string' && data.status !== task.status)
+    || data.requestId || data.imageData || data.imageUrl || data.assetId) data = { ...data, lastProgressAt: new Date() }
+  if (data.errorCode === null) data = { ...data, recoveryReason: null, recoveryAfter: null }
   const id = task.job?.id ?? task.id
   return db.$transaction(async tx => {
     await lockUserMutation(tx, task.ownerId)

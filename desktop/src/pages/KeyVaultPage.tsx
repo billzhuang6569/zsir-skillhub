@@ -1,4 +1,5 @@
-import { useEffect, useMemo } from 'react'
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
+import { memo, useEffect, useMemo } from 'react'
 import { useStore } from '../store/index.js'
 import { LoadError } from '../components/StateViews.js'
 import KeysPage from './KeysPage.js'
@@ -13,7 +14,8 @@ import { createKeyVaultLoader } from '../lib/key-vault-loader.js'
  * the vault into the store slice and re-reads it after any key change.
  * Values are never shown or read here.
  */
-export default function KeyVaultPage() {
+function KeyVaultPage() {
+  useI18n()
   const authStatus = useStore((state) => state.authStatus)
   const accountUserId = useStore((state) => state.currentUser?.id ?? null)
   const space = useStore((state) => state.activeSpace)
@@ -23,7 +25,7 @@ export default function KeyVaultPage() {
   const loader = useMemo(() => createKeyVaultLoader(async (): Promise<void> => {
     const next = await loadKeyVault(accountUserId, { listVaultKeys, getKeyVaultSettings })
     if (useStore.getState().activeSpace === space && acceptsVaultResponse(useStore.getState().currentUser?.id ?? null, next)) setKeyVault(next)
-  }), [accountUserId, space, setKeyVault])
+  }), [accountUserId, space, setKeyVault, currentLanguage()])
   const { reload } = loader
 
   useEffect(() => {
@@ -39,7 +41,7 @@ export default function KeyVaultPage() {
 
   // The account-level auto-allow switch lives in 设置 › 通用 (#289).
   const notice = keyVault.status === 'error'
-    ? <LoadError message={loadFailedMessage('钥匙库', keyVault.error)} onRetry={() => void reload()} />
+    ? <LoadError message={loadFailedMessage(t("Key vault"), keyVault.error)} onRetry={() => void reload()} />
     : null
   const loading = keyVault.status === 'idle' || keyVault.status === 'loading'
 
@@ -52,3 +54,5 @@ export default function KeyVaultPage() {
     notice={notice}
   />
 }
+
+export default memo(KeyVaultPage)

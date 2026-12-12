@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useStore } from '../store/index.js'
 import { Icon } from './Icon.js'
@@ -23,8 +24,9 @@ const ACTIVITY_ICONS: Record<string, 'user-plus' | 'log-out' | 'shared-skills' |
   key_revoked: 'key-round',
 }
 
-/** 团队动态 (#295 board 8): newest first, 「加载更多」 pages with `nextBefore`. */
+/** Team activity (#295 board 8): newest first, 「Load more」 pages with `nextBefore`. */
 export default function TeamActivityFeed({ teamId }: { teamId: string }) {
+  useI18n()
   const currentUserId = useStore((state) => state.currentUser?.id ?? null)
   const [items, setItems] = useState<TeamActivityItem[]>([])
   const [nextBefore, setNextBefore] = useState<string | null>(null)
@@ -72,9 +74,9 @@ export default function TeamActivityFeed({ teamId }: { teamId: string }) {
     }
   }
 
-  if (loading && items.length === 0) return <SkeletonBlock layout="rows" count={3} compact label="正在读取团队动态…" />
-  if (error && items.length === 0) return <LoadError message={loadFailedMessage('团队动态', error)} retrying={loading} onRetry={() => void load()} />
-  if (items.length === 0) return <div className="team-detail-empty"><Icon name="activity" size={20} /><div><b>还没有动态</b><span>成员加入、共享 Skill 和放钥匙都会记在这里。</span></div></div>
+  if (loading && items.length === 0) return <SkeletonBlock layout="rows" count={3} compact label={t("Loading team activity…")} />
+  if (error && items.length === 0) return <LoadError message={loadFailedMessage(t("Team activity"), error)} retrying={loading} onRetry={() => void load()} />
+  if (items.length === 0) return <div className="team-detail-empty"><Icon name="activity" size={20} /><div><b>{t("No activity yet")}</b><span>{t("Member joins, shared Skills, and keys will appear here.")}</span></div></div>
 
   return <div className="team-activity">
     <ol className="team-activity-list">
@@ -90,7 +92,7 @@ export default function TeamActivityFeed({ teamId }: { teamId: string }) {
         <time className="team-activity-time" dateTime={item.createdAt}>{notificationTimeLabel(Date.parse(item.createdAt))}</time>
       </li>)}
     </ol>
-    {error && <p className="team-activity-error" role="status">{loadFailedMessage('更多动态', error)}</p>}
-    {nextBefore && <button type="button" className="btn btn-ghost btn-sm team-activity-more" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? '加载中…' : '加载更多'}</button>}
+    {error && <p className="team-activity-error" role="status">{loadFailedMessage(t("More activity"), error)}</p>}
+    {nextBefore && <button type="button" className="btn btn-ghost btn-sm team-activity-more" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? t("Loading…") : t("Load more")}</button>}
   </div>
 }

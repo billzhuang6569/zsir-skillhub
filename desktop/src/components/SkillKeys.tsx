@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { useStore, type EnvDep, type LocalSkill } from '../store/index.js'
@@ -63,7 +64,7 @@ export function managedKeySkillId(skill: LocalSkill): string {
 }
 
 /** Default descriptions the APP writes itself are not a declared purpose. */
-const GENERATED_DESCRIPTIONS = new Set(['由用户手动添加', '由 SkillHub 静态分析检测'])
+const GENERATED_DESCRIPTIONS = new Set(['\u7531\u7528\u6237\u624b\u52a8\u6dfb\u52a0', '\u7531 SkillHub \u9759\u6001\u5206\u6790\u68c0\u6d4b'])
 
 export function keyPurposeText(description: string | undefined | null): string | null {
   const text = description?.trim()
@@ -79,7 +80,7 @@ export type SkillKeyPolicy = {
 
 /**
  * Reads the resolved policy for one installed Skill and re-reads it whenever
- * a value, source or declaration changes (here, in the guide or on the 钥匙
+ * a value, source or declaration changes (here, in the guide or on the Keys
  * page). The response carries names and states only.
  */
 export function useSkillKeyPolicy(skill: LocalSkill): SkillKeyPolicy {
@@ -127,7 +128,7 @@ export function useSkillKeyPolicy(skill: LocalSkill): SkillKeyPolicy {
   return { rows, loading, error, reload }
 }
 
-// ── 「变量名不一致」 (#288) ──
+// ── 「Variable name不一致」 (#288) ──
 
 // One native lookup per account + key; any key or value change drops them all.
 const aliasSuggestions = new Map<string, Promise<VaultKeyAliasSuggestion | null>>()
@@ -170,7 +171,7 @@ function useAliasSuggestion(key: string, enabled: boolean, accountUserId: string
   return suggestion
 }
 
-/** Keeps the store's vault slice (钥匙 page, team share choices) in step after an alias write. */
+/** Keeps the store's vault slice (Keys page, team share choices) in step after an alias write. */
 async function refreshKeyVault(accountUserId: string | null): Promise<void> {
   const next = await loadKeyVault(accountUserId, { listVaultKeys, getKeyVaultSettings })
   const state = useStore.getState()
@@ -183,8 +184,8 @@ async function vaultAliases(existingKey: string, accountUserId: string | null): 
 }
 
 /**
- * 「你已有一把 fal.ai 钥匙：FAL_KEY …」: 「用 FAL_KEY」 adds this name as an
- * alias of the vault key (no value is copied or shown); 「填写新的值」 opens
+ * 「你已有一把 fal.ai Keys：FAL_KEY …」: 「用 FAL_KEY」 adds this name as an
+ * alias of the vault key (no value is copied or shown); 「Enter value新的值」 opens
  * the usual fill form.
  */
 function KeyAliasSuggestion({ keyName, suggestion, panelId, onFillNew }: {
@@ -193,6 +194,7 @@ function KeyAliasSuggestion({ keyName, suggestion, panelId, onFillNew }: {
   panelId: string
   onFillNew: () => void
 }) {
+  useI18n()
   const accountUserId = useStore((state) => state.currentUser?.id ?? null)
   const [linking, setLinking] = useState(false)
   const inFlight = useRef(false)
@@ -235,16 +237,17 @@ function KeyAliasSuggestion({ keyName, suggestion, panelId, onFillNew }: {
 type BadgeView = { label: string; icon: IconName; tone: 'success' | 'warning' | 'muted' }
 
 const STATUS_BADGES: Record<KeyRowStatus, BadgeView> = {
-  ready: { label: KEY_COPY.ready, icon: 'check', tone: 'success' },
-  needs_value: { label: KEY_COPY.needsValue, icon: 'key-round', tone: 'warning' },
-  needs_choice: { label: KEY_COPY.choose, icon: 'list', tone: 'warning' },
-  needs_consent: { label: KEY_COPY.awaitingConsent, icon: 'lock', tone: 'warning' },
-  loading: { label: '读取中…', icon: 'clock', tone: 'muted' },
-  error: { label: '读取失败', icon: 'warn', tone: 'muted' },
-  pending: { label: '尚未确认', icon: 'clock', tone: 'warning' },
+  ready: { get label() { return KEY_COPY.ready }, icon: 'check', tone: 'success' },
+  needs_value: { get label() { return KEY_COPY.needsValue }, icon: 'key-round', tone: 'warning' },
+  needs_choice: { get label() { return KEY_COPY.choose }, icon: 'list', tone: 'warning' },
+  needs_consent: { get label() { return KEY_COPY.awaitingConsent }, icon: 'lock', tone: 'warning' },
+  get loading(): BadgeView { return { label: t("Loading…"), icon: 'clock', tone: 'muted' } },
+  get error(): BadgeView { return { label: t("Failed to load"), icon: 'warn', tone: 'muted' } },
+  get pending(): BadgeView { return { label: t("Unconfirmed"), icon: 'clock', tone: 'warning' } },
 }
 
 export function KeyStatusBadge({ status }: { status: KeyRowStatus }) {
+  useI18n()
   const badge = STATUS_BADGES[status]
   return <span className={`key-req-badge ${badge.tone}`}><Icon name={badge.icon} size={12} strokeWidth={1.9} />{badge.label}</span>
 }
@@ -263,12 +266,13 @@ type ListProps = {
 }
 
 export function KeyRequirementList({ skill, role, policy, replaceSkill, onConfirmPending, onCreatePersonalCopy, variant = 'sheet', onBusyChange }: ListProps) {
+  useI18n()
   const vault = useUnifiedKeys()
   const lastRun = useStore(s => s.lastRunFailures[skill.id])
   const refresh = (): void => { vault.reload(); policy.reload() }
-  return <ul className={`key-req-list ${variant}`} aria-label={`${skill.displayName} 需要的钥匙`}>
-    {lastRun && variant === 'sheet' && <li className="banner banner-info">上次运行诊断 · {new Date(lastRun.at).toLocaleString()}：{keyError(lastRun.message || '运行未完成')}。历史诊断不代表当前配置。</li>}
-    {skill.envDeps.map((dependency) => !dependency.pending ? vault.context?.enabled ? <SkillKeyConnection key={dependency.key} context={vault.context} compact={variant === 'guide'} onBusyChange={onBusyChange} skill={skill} dependency={dependency} row={policy.rows.find(r => r.key === dependency.key)?.resolution} loading={policy.loading} error={policy.error || vault.error} reload={refresh} /> : <li className="key-req-row" key={dependency.key}><code>{dependency.key}</code><span>{vault.loading ? '正在检查钥匙库…' : vault.error || '旧库迁移尚未完成。现有值仍可运行，请在钥匙页更新现有值或处理迁移。'}</span><button type="button" className="btn btn-soft" onClick={() => { useStore.getState().setKeysPageIntent({ tab: 'personal' }); useStore.getState().setView('keys') }}>打开钥匙页</button></li> : <KeyRequirementRow
+  return <ul className={`key-req-list ${variant}`} aria-label={t("{displayName} required keys", { displayName: skill.displayName })}>
+    {lastRun && variant === 'sheet' && <li className="banner banner-info">{t("Last run diagnostics ·")} {new Date(lastRun.at).toLocaleString()}: {keyError(lastRun.message || t("Run did not complete"))}{t(". Past diagnostics do not reflect the current configuration.")}</li>}
+    {skill.envDeps.map((dependency) => !dependency.pending ? vault.context?.enabled ? <SkillKeyConnection key={dependency.key} context={vault.context} compact={variant === 'guide'} onBusyChange={onBusyChange} skill={skill} dependency={dependency} row={policy.rows.find(r => r.key === dependency.key)?.resolution} loading={policy.loading} error={policy.error || vault.error} reload={refresh} /> : <li className="key-req-row" key={dependency.key}><code>{dependency.key}</code><span>{vault.loading ? t("Checking key vault…") : vault.error || t("Legacy vault migration is incomplete. Existing values can still be used. Update them or complete migration on the Keys page.")}</span><button type="button" className="btn btn-soft" onClick={() => { useStore.getState().setKeysPageIntent({ tab: 'personal' }); useStore.getState().setView('keys') }}>{t("Open Keys")}</button></li> : <KeyRequirementRow
       key={dependency.key}
       skill={skill}
       dependency={dependency}
@@ -282,6 +286,7 @@ export function KeyRequirementList({ skill, role, policy, replaceSkill, onConfir
 }
 
 function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onConfirmPending, onCreatePersonalCopy }: Omit<ListProps, 'variant'> & { dependency: EnvDep }) {
+  useI18n()
   const row = policy.rows.find((candidate) => candidate.key === dependency.key)
   const status = dependency.pending ? 'pending' : keyRowStatus(row, policy.loading && !row, Boolean(policy.error))
   const installed = Boolean(skill.localPath)
@@ -316,9 +321,9 @@ function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onCo
         {elements.runtimeTag && <span className="key-req-tag">{KEY_COPY.runtimeRequest}</span>}
       </div>
       {purpose && <p className="key-req-purpose">{purpose}</p>}
-      {dependency.pending && role !== 'author' && <p className="key-req-purpose">请请求作者补充需求；也可以另存为自己的 Skill 后补充。</p>}
+      {dependency.pending && role !== 'author' && <p className="key-req-purpose">{t("Ask the author to add the requirement, or save your own copy of the Skill and add it yourself.")}</p>}
       {elements.obtainUrl && <button type="button" className="key-req-obtain" onClick={() => void openUrl(elements.obtainUrl!).catch((reason: unknown) => toast(userMessage(reason), 'error'))}>
-        获取方式<Icon name="arrow-right" size={12} />
+        {t("How to get it")}<Icon name="arrow-right" size={12} />
       </button>}
     </div>
     <div className="key-req-action">
@@ -327,11 +332,11 @@ function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onCo
           {elements.using}<Icon name="chev" size={12} />
         </button>
         : <span className="key-req-using">{elements.using}</span>)}
-      {elements.primary === 'fill' && !suggesting && <button type="button" className="btn btn-primary btn-sm" aria-expanded={panel === 'fill'} aria-controls={panelId} onClick={() => setPanel(panel === 'fill' ? null : 'fill')}>填写</button>}
-      {elements.primary === 'choose' && <button type="button" className="btn btn-primary btn-sm" aria-expanded={panel === 'choose'} aria-controls={panelId} onClick={() => setPanel(panel === 'choose' ? null : 'choose')}>选择</button>}
-      {elements.primary === 'consent' && <button type="button" className="btn btn-primary btn-sm" onClick={() => openKeyConsent({ skillId: managedKeySkillId(skill), skillName: skill.displayName, keys: [dependency.key], requestedAt: Date.now() })}>授权</button>}
-      {elements.confirmPending && onConfirmPending && <button type="button" className="btn btn-ghost btn-sm" disabled={confirming} onClick={() => void confirm()}>{confirming ? '确认中…' : '确认为需求'}</button>}
-      {dependency.pending && role !== 'author' && onCreatePersonalCopy && <button type="button" className="btn btn-soft btn-sm" onClick={() => onCreatePersonalCopy(dependency.key, required)}>另存为我的 Skill 并补充</button>}
+      {elements.primary === 'fill' && !suggesting && <button type="button" className="btn btn-primary btn-sm" aria-expanded={panel === 'fill'} aria-controls={panelId} onClick={() => setPanel(panel === 'fill' ? null : 'fill')}>{t("Enter value")}</button>}
+      {elements.primary === 'choose' && <button type="button" className="btn btn-primary btn-sm" aria-expanded={panel === 'choose'} aria-controls={panelId} onClick={() => setPanel(panel === 'choose' ? null : 'choose')}>{t("Choose")}</button>}
+      {elements.primary === 'consent' && <button type="button" className="btn btn-primary btn-sm" onClick={() => openKeyConsent({ skillId: managedKeySkillId(skill), skillName: skill.displayName, keys: [dependency.key], requestedAt: Date.now() })}>{t("Allow")}</button>}
+      {elements.confirmPending && onConfirmPending && <button type="button" className="btn btn-ghost btn-sm" disabled={confirming} onClick={() => void confirm()}>{confirming ? t("Confirming…") : t("Confirm requirement")}</button>}
+      {dependency.pending && role !== 'author' && onCreatePersonalCopy && <button type="button" className="btn btn-soft btn-sm" onClick={() => onCreatePersonalCopy(dependency.key, required)}>{t("Save as my Skill and add requirement")}</button>}
     </div>
     {suggesting && suggestion && <KeyAliasSuggestion keyName={dependency.key} suggestion={suggestion} panelId={panelId} onFillNew={() => setPanel('fill')} />}
     {panel === 'fill' && !dependency.pending && <KeyFillForm id={panelId} skill={skill} keyName={dependency.key} replaceSkill={replaceSkill} onDone={() => { setPanel(null); policy.reload() }} onCancel={() => setPanel(null)} />}
@@ -340,7 +345,7 @@ function KeyRequirementRow({ skill, dependency, role, policy, replaceSkill, onCo
 }
 
 /**
- * The existing password input, now inline: 「保存到钥匙库」 writes the account
+ * The existing password input, now inline: 「保存到Keys库」 writes the account
  * vault (every Skill declaring the key can use it), 「仅此 Skill」 keeps it as
  * this Skill's own value. The value lives only in this input until saved and
  * is cleared right after; it is never echoed back.
@@ -353,12 +358,13 @@ export function KeyFillForm({ id, skill, keyName, replaceSkill, onDone, onCancel
   onDone: () => void
   onCancel: () => void
 }) {
+  useI18n()
   const accountUserId = useStore((state) => state.currentUser?.id ?? null)
   const vault = useStore((state) => state.keyVault)
   const [value, setValue] = useState('')
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  // #306 「存为带标签的新钥匙」: the label input shows once chosen.
+  // #306 「存为带Tags的新Keys」: the label input shows once chosen.
   const [labeling, setLabeling] = useState(false)
   const [label, setLabel] = useState('')
   const inFlight = useRef(false)
@@ -405,7 +411,7 @@ export function KeyFillForm({ id, skill, keyName, replaceSkill, onDone, onCancel
       setValue('')
       const local = await getLocalSkill(managedSkillId).catch(() => undefined)
       if (local && replaceSkill) replaceSkill(reconcileLocalSkillRefresh(skill, local))
-      toast(scope === 'skill' ? `${keyName} 已保存，仅此 Skill 使用` : `${keyName} 已保存到你的钥匙库`)
+      toast(scope === 'skill' ? t("{keyName} saved for this Skill only", { keyName: keyName }) : t("{keyName} saved to your key vault", { keyName: keyName }))
       onDone()
     } catch (reason: unknown) {
       setError(userMessage(reason))
@@ -424,7 +430,7 @@ export function KeyFillForm({ id, skill, keyName, replaceSkill, onDone, onCancel
           if (event.key === 'Enter') void save('vault')
           if (event.key === 'Escape') { event.stopPropagation(); onCancel() }
         }}
-        placeholder="粘贴钥匙后保存" />
+        placeholder={t("Paste a key and save")} />
     </label>
     <p className="key-req-hint">{labeling ? KEY_COPY.saveAsVariantHint : KEY_COPY.fillHint}</p>
     {labeling && <label className="secret-input-label">
@@ -439,20 +445,20 @@ export function KeyFillForm({ id, skill, keyName, replaceSkill, onDone, onCancel
     </label>}
     {error && <div className="banner banner-error" role="alert"><Icon name="warn" size={14} />{error}</div>}
     <div className="key-req-panel-actions">
-      <button type="button" className="btn btn-ghost btn-sm" disabled={saving} onClick={labeling ? () => setLabeling(false) : onCancel}>取消</button>
+      <button type="button" className="btn btn-ghost btn-sm" disabled={saving} onClick={labeling ? () => setLabeling(false) : onCancel}>{t("Cancel")}</button>
       {labeling
-        ? <button type="button" className="btn btn-primary btn-sm" disabled={!value || !label.trim() || saving} onClick={() => void saveAsVariant()}>{saving ? '保存中…' : KEY_COPY.saveAsVariant}</button>
+        ? <button type="button" className="btn btn-primary btn-sm" disabled={!value || !label.trim() || saving} onClick={() => void saveAsVariant()}>{saving ? t("Saving…") : KEY_COPY.saveAsVariant}</button>
         : <>
           <button type="button" className="btn btn-ghost btn-sm" disabled={!value || saving} onClick={() => void save('skill')}>{KEY_COPY.skillOnly}</button>
           {defaultEntry && <button type="button" className="btn btn-ghost btn-sm" disabled={!value || saving} onClick={() => { setLabeling(true); setError(null) }}>{KEY_COPY.saveAsVariant}</button>}
-          <button type="button" className="btn btn-primary btn-sm" disabled={!value || saving} onClick={() => void save('vault')}>{saving ? '保存中…' : KEY_COPY.fillVault}</button>
+          <button type="button" className="btn btn-primary btn-sm" disabled={!value || saving} onClick={() => void save('vault')}>{saving ? t("Saving…") : KEY_COPY.fillVault}</button>
         </>}
     </div>
   </div>
 }
 
 /**
- * 「更换」 on the 钥匙 page (#294): the same password input as
+ * 「更换」 on the Keys page (#294): the same password input as
  * {@link KeyFillForm}, writing the account vault directly. Every Skill that
  * uses the vault value picks up the new one; per-Skill values are untouched.
  */
@@ -466,6 +472,7 @@ export function VaultKeyReplaceForm({ id, keyName, variant = null, label = null,
   onDone: () => void
   onCancel: () => void
 }) {
+  useI18n()
   const accountUserId = useStore((state) => state.currentUser?.id ?? null)
   const [value, setValue] = useState('')
   const [saving, setSaving] = useState(false)
@@ -481,7 +488,7 @@ export function VaultKeyReplaceForm({ id, keyName, variant = null, label = null,
     try {
       await setVaultKey(keyName, value, accountUserId, variant)
       setValue('')
-      toast(`${variantDisplayName(keyName, label)} 已更换，用钥匙库的 Skill 下次运行就会用新的`)
+      toast(t("{value} updated. Skills using the vault will use the new value on their next run", { value: variantDisplayName(keyName, label) }))
       onDone()
     } catch (reason: unknown) {
       setError(userMessage(reason))
@@ -501,18 +508,18 @@ export function VaultKeyReplaceForm({ id, keyName, variant = null, label = null,
           if (event.key === 'Enter') void save()
           if (event.key === 'Escape') { event.stopPropagation(); onCancel() }
         }}
-        placeholder="粘贴新的钥匙后保存" />
+        placeholder={t("Paste a new key and save")} />
     </label>
     <p className="key-req-hint">{KEY_COPY.replaceHint}</p>
     {error && <div className="banner banner-error" role="alert"><Icon name="warn" size={14} />{error}</div>}
     <div className="key-req-panel-actions">
-      <button type="button" className="btn btn-ghost btn-sm" disabled={saving} onClick={onCancel}>取消</button>
-      <button type="button" className="btn btn-primary btn-sm" disabled={!value || saving} onClick={() => void save()}>{saving ? '保存中…' : KEY_COPY.fillVault}</button>
+      <button type="button" className="btn btn-ghost btn-sm" disabled={saving} onClick={onCancel}>{t("Cancel")}</button>
+      <button type="button" className="btn btn-primary btn-sm" disabled={!value || saving} onClick={() => void save()}>{saving ? t("Saving…") : KEY_COPY.fillVault}</button>
     </div>
   </div>
 }
 
-/** 「选择」: one radio per usable key; the pick is written as this Skill's policy. */
+/** 「Choose」: one radio per usable key; the pick is written as this Skill's policy. */
 export function KeyChoiceList({ id, skill, row, onDone, onCancel }: {
   id: string
   skill: LocalSkill
@@ -520,6 +527,7 @@ export function KeyChoiceList({ id, skill, row, onDone, onCancel }: {
   onDone: () => void
   onCancel: () => void
 }) {
+  useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -546,7 +554,7 @@ export function KeyChoiceList({ id, skill, row, onDone, onCancel }: {
   }
 
   return <div className="key-req-panel" id={id}>
-    <div className="key-req-choices" role="radiogroup" aria-label={`${row.key} 用哪把钥匙`}>
+    <div className="key-req-choices" role="radiogroup" aria-label={t("{key} key selection", { key: row.key })}>
       {choices.map((choice) => {
         const value = choice.id
         const label = choice.label
@@ -554,29 +562,30 @@ export function KeyChoiceList({ id, skill, row, onDone, onCancel }: {
           <input type="radio" name={`${id}-choice`} value={value} checked={value === current} disabled={busy || (choice.source.kind === 'team' && !currentUser)}
             onChange={() => {
               if (value === current) return
-              // #306: 你的钥匙 · 公司 is written as { kind: 'personalVariant', variant }.
-              void run(() => setSkillEnvSource(managedSkillId, row.key, choice.source, currentUser?.id ?? null), `${row.key} 已改用${label}`)
+              // #306: 你的Keys · 公司 is written as { kind: 'personalVariant', variant }.
+              void run(() => setSkillEnvSource(managedSkillId, row.key, choice.source, currentUser?.id ?? null), t("{key} now uses {label}", { key: row.key, label: label }))
             }} />
           <span>{label}</span>
         </label>
       })}
     </div>
     {row.personalSource === 'override' && <button type="button" className="key-req-link" disabled={busy}
-      onClick={() => void run(() => deleteSkillEnv(managedSkillId, row.key, currentUser?.id ?? null), `${row.key} 不再单独使用此 Skill 的值`)}>
-      改用钥匙库里的 {row.key}
+      onClick={() => void run(() => deleteSkillEnv(managedSkillId, row.key, currentUser?.id ?? null), t("{key} no longer uses a value specific to this Skill", { key: row.key }))}>
+      {t("Use the vault value for")} {row.key}
     </button>}
     {error && <div className="banner banner-error" role="alert"><Icon name="warn" size={14} />{error}</div>}
     <div className="key-req-panel-actions">
-      <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={onCancel}>{busy ? '保存中…' : '收起'}</button>
+      <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={onCancel}>{busy ? t("Saving…") : t("Close")}</button>
     </div>
   </div>
 }
 
 /**
- * 「什么是钥匙？」 (#289 board 2): three short columns above 「需要的钥匙」.
+ * 「什么是Keys?」 (#289 board 2): three short columns above 「需要的Keys」.
  * 「不再显示」 is remembered on this computer.
  */
 export function KeysExplainer() {
+  useI18n()
   const [dismissed, setDismissed] = useState(() => readKeysExplainerDismissed())
   if (dismissed) return null
   const columns: Array<{ icon: IconName; title: string; body: string }> = [
@@ -600,13 +609,14 @@ export function KeysExplainer() {
 
 /** One 「重新检测」 result: name, confidence pill, and its evidence in a tooltip (#284). */
 export function DetectedKeyRow({ suggestion, declared }: { suggestion: EnvSuggestion; declared: boolean }) {
+  useI18n()
   const evidence = envEvidenceText(suggestion)
   return <li className="key-detect-row">
     <code>{suggestion.key}</code>
     <span className={`key-confidence key-confidence-${suggestion.confidence}`}>{envConfidenceLabel(suggestion.confidence)}</span>
-    {declared && <span className="key-detect-declared">已在清单</span>}
+    {declared && <span className="key-detect-declared">{t("Already listed")}</span>}
     {evidence && <Tooltip content={evidence} placement="top" align="end">
-      <span className="key-detect-evidence" tabIndex={0} role="img" aria-label={`${suggestion.key} 的检测依据`}><Icon name="info" size={13} /></span>
+      <span className="key-detect-evidence" tabIndex={0} role="img" aria-label={t("{key} detection evidence", { key: suggestion.key })}><Icon name="info" size={13} /></span>
     </Tooltip>}
   </li>
 }

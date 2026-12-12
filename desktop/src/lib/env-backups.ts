@@ -1,16 +1,17 @@
+import { t } from './i18n.ts'
 // 设置 · 钥匙相关的两行（#289 board 10）：「以后不再询问」开关与「钥匙备份文件」。
 // 纯函数与文案，便于 node:test 覆盖；界面在 SettingsPage。
 import type { EnvBackupSummary } from './tauri.js'
 
 export const SETTINGS_KEY_COPY = {
-  autoAllowTitle: '自动允许使用本人拥有的钥匙',
-  autoAllowDescription: '开启后，Skill 使用本人拥有的钥匙时不再询问。共享钥匙仍需单独允许；只注入 Skill 实际声明的变量。',
-  autoAllowSignedOut: '登录后可以设置。',
-  backupDescription: '导入 Skill 时自动生成的钥匙文件，以及所有备份。可删除。',
-  backupEmpty: '没有备份文件',
-  backupDelete: '删除',
-  backupDeleted: (removed: number): string => `已删除 ${removed} 份钥匙备份文件`,
-  backupConfirmDescription: '钥匙库里的钥匙不受影响，此操作不可恢复。',
+  get autoAllowTitle() { return t("Automatically allow my keys") },
+  get autoAllowDescription() { return t("Allow Skills to use keys you own without asking. Shared keys still require permission; only declared variables are injected.") },
+  get autoAllowSignedOut() { return t("Sign in to change this setting.") },
+  get backupDescription() { return t("Key files generated when importing Skills and their backups. You can delete them.") },
+  get backupEmpty() { return t("No backup files") },
+  get backupDelete() { return t("Delete") },
+  backupDeleted: (removed: number): string => t("Deleted {removed} key backup files", { removed: removed }),
+  get backupConfirmDescription() { return t("Keys in your vault are unaffected. This cannot be undone.") },
 } as const
 
 /** 「1.2 KB」: binary units, one decimal under 10. */
@@ -29,17 +30,17 @@ export function formatBytes(bytes: number): string {
 
 /** 「钥匙备份文件 · 3 份 · 12 KB」, or the bare title while nothing is known. */
 export function envBackupTitle(summary: Pick<EnvBackupSummary, 'count' | 'bytes'> | null): string {
-  if (!summary || summary.count === 0) return '钥匙备份文件'
-  return `钥匙备份文件 · ${summary.count} 份 · ${formatBytes(summary.bytes)}`
+  if (!summary || summary.count === 0) return t("Key backup files")
+  return t("Key backup files · {count} · {value2}", { count: summary.count, value2: formatBytes(summary.bytes) })
 }
 
 export function envBackupConfirmTitle(count: number): string {
-  return `删除 ${count} 份钥匙备份文件？`
+  return t("Delete {count} key backup files?", { count: count })
 }
 
 /** 「在访达中显示」 on macOS, 「在文件管理器中显示」 on Windows, 「打开文件夹」 elsewhere. */
 export function revealFolderLabel(userAgent: string = typeof navigator === 'undefined' ? '' : navigator.userAgent): string {
-  if (/Windows/i.test(userAgent)) return '在文件管理器中显示'
-  if (/Mac/i.test(userAgent)) return '在访达中显示'
-  return '打开文件夹'
+  if (/Windows/i.test(userAgent)) return t("Show in File Explorer")
+  if (/Mac/i.test(userAgent)) return t("Show in Finder")
+  return t("Open folder")
 }

@@ -34,9 +34,9 @@ async function loadIconModule(): Promise<IconModule> {
 
 function declaredIconNames(): string[] {
   const union = /export type IconName =([\s\S]*?)\n\n/.exec(iconSource)?.[1] ?? ''
-  const names = [...union.matchAll(/'([a-z-]+)'/g)].map((match) => match[1])
+  const names = [...union.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1])
   const legacyUnion = /type LegacyIconName =([^\n]+)/.exec(iconSource)?.[1] ?? ''
-  return [...names, ...[...legacyUnion.matchAll(/'([a-z-]+)'/g)].map((match) => match[1])]
+  return [...names, ...[...legacyUnion.matchAll(/'([a-z0-9-]+)'/g)].map((match) => match[1])]
 }
 
 test('every IconName maps to exactly one Lucide component or legacy path', async () => {

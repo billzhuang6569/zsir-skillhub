@@ -19,7 +19,7 @@ export async function requireCardAuthorship(client: Pick<Prisma.TransactionClien
   if (grant?.reason === 'catalog') throw new CatalogAuthorshipError()
 }
 
-export type CardGrantReason = 'upload' | 'marketplace' | 'catalog' | 'team' | 'authored'
+export type CardGrantReason = 'upload' | 'marketplace' | 'catalog' | 'team' | 'authored' | 'proposal'
 
 export type PreparedCard = {
   sha256: string

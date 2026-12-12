@@ -62,7 +62,7 @@ for (const mismatch of ['checksum', 'version']) {
       localSkills: async () => [],
       download: async () => ({ base64: 'cGtn', sha256: mismatch === 'checksum' ? 'b'.repeat(64) : 'a'.repeat(64), version: mismatch === 'version' ? '2.0.0' : '1.0.0' }),
       importPackage: async () => { assert.fail('must not import') },
-    }), /商店版本已更新/)
+    }), /The Store version has changed/)
   })
 }
 

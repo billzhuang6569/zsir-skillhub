@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useLayoutEffect, useId, useRef, useState } from 'react'
 import { useStore, type View } from '../store/index.js'
 import { nextTourTarget, tourCardPosition } from '../lib/onboarding.js'
@@ -5,13 +6,14 @@ import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
 import FocusTrapDialog from './FocusTrapDialog.js'
 
 const STOPS: Array<{ id: string; view: View; title: string; text: string }> = [
-  { id: 'skills', view: 'skills', title: '我的 Skills', text: '在这里整理、导入和查看自己的 Skill。' },
-  { id: 'install', view: 'skills', title: '安装到 Agent', text: '点击 Skill 上的工具按钮安装；也可以在详情中选择工具。' },
-  { id: 'marketplace', view: 'marketplace', title: 'Skill 商店', text: '主动浏览官方商店，找到合适的 Skill 后安装。' },
-  { id: 'keys', view: 'keys', title: '团队与钥匙', text: '个人钥匙填一次即可共用；空间支持团队时，可创建团队并共享 Skill。' },
+  { id: 'skills', view: 'skills', get title() { return t("My Skills") }, get text() { return t("Organize, import, and view your Skills here.") } },
+  { id: 'install', view: 'skills', get title() { return t("Install to an Agent") }, get text() { return t("Use the tool button on a Skill to install it, or choose a tool in its details.") } },
+  { id: 'marketplace', view: 'marketplace', get title() { return t("Skill Store") }, get text() { return t("Browse the official store and install Skills that suit you.") } },
+  { id: 'keys', view: 'keys', get title() { return t("Teams and Keys") }, get text() { return t("Enter a personal key once to share it across Skills. Where teams are supported, create a team and share Skills.") } },
 ]
 
 export default function FeatureTour({ onDone }: { onDone: () => void }) {
+  useI18n()
   const [index, setIndex] = useState(0)
   const [rects, setRects] = useState<DOMRect[]>([])
   const [position, setPosition] = useState<ReturnType<typeof tourCardPosition>>(null)
@@ -113,9 +115,9 @@ export default function FeatureTour({ onDone }: { onDone: () => void }) {
       if (event.nativeEvent.isComposing || !['ArrowLeft', 'ArrowRight'].includes(event.key)) return
       event.preventDefault(); move(event.key === 'ArrowRight' ? 1 : -1)
     }}>
-      <div className="modal-head"><div><span className="eyebrow">功能导览 · {index + 1} / {STOPS.length}</span><h2>{stop.id === 'keys' && !caps.teams ? '钥匙' : stop.title}</h2></div></div>
+      <div className="modal-head"><div><span className="eyebrow">{t("Feature tour ·")} {index + 1} / {STOPS.length}</span><h2>{stop.id === 'keys' && !caps.teams ? t("Keys") : stop.title}</h2></div></div>
       <p className="modal-copy">{stop.text}</p>
-      <div className="modal-actions"><button className="btn btn-ghost" onClick={onDone}>跳过导览</button><button className="btn btn-ghost" disabled={index === 0} onClick={() => move(-1)}>上一步</button><button className="btn btn-primary" onClick={() => move(1)}>{index === STOPS.length - 1 ? '完成导览' : '下一站'}</button></div>
+      <div className="modal-actions"><button className="btn btn-ghost" onClick={onDone}>{t("Skip tour")}</button><button className="btn btn-ghost" disabled={index === 0} onClick={() => move(-1)}>{t("Back")}</button><button className="btn btn-primary" onClick={() => move(1)}>{index === STOPS.length - 1 ? t("Finish tour") : t("Next")}</button></div>
     </div>
   </FocusTrapDialog>
 }

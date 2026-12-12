@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import type { MouseEvent } from 'react'
 import { Icon } from './Icon.js'
 import { describeSourceUrl, type SourceUrlKind } from '../lib/source-url.js'
@@ -12,6 +13,7 @@ const BRAND_PATHS: Partial<Record<SourceUrlKind, string>> = {
 }
 
 export function SourceSiteIcon({ kind, size = 12 }: { kind: SourceUrlKind; size?: number }) {
+  useI18n()
   const brand = BRAND_PATHS[kind]
   if (brand) {
     return <svg className="source-url-icon" width={size} height={size} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d={brand} /></svg>
@@ -25,6 +27,7 @@ export function SourceSiteIcon({ kind, size = 12 }: { kind: SourceUrlKind; size?
  * Renders nothing for a missing, blank or non-http(s) value.
  */
 export function SourceUrlLink({ url, onOpen, leadingDot = false }: { url: string | null | undefined; onOpen: (href: string) => void; leadingDot?: boolean }) {
+  useI18n()
   const source = describeSourceUrl(url)
   if (!source) return null
   const text = source.detail ? `${source.label} ${source.detail}` : source.label
@@ -36,8 +39,8 @@ export function SourceUrlLink({ url, onOpen, leadingDot = false }: { url: string
   return <>
     <span className="sh-origin-source-url">
       {leadingDot && <span className="sh-origin-dot" aria-hidden="true">·</span>}
-      <span className="sh-origin-source-url-label">来源</span>
-      <a className="source-url-link" data-source-kind={source.kind} href={source.href} title={source.href} aria-label={`来源：${text}，在浏览器中打开 ${source.href}`} target="_blank" rel="noopener noreferrer" onClick={open}>
+      <span className="sh-origin-source-url-label">{t("Source")}</span>
+      <a className="source-url-link" data-source-kind={source.kind} href={source.href} title={source.href} aria-label={t("Source: {text}, open {href} in browser", { text: text, href: source.href })} target="_blank" rel="noopener noreferrer" onClick={open}>
         <SourceSiteIcon kind={source.kind} />
         <span className="source-url-name">{source.label}</span>
         {source.detail && <span className="source-url-detail">{source.detail}</span>}

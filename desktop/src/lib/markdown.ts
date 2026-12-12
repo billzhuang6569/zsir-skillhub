@@ -12,9 +12,9 @@ const renderer = new MarkdownIt({ html: false, linkify: true, breaks: false })
 // labelled placeholder instead.
 renderer.renderer.rules.image = (tokens, index) => {
   const token = tokens[index]
-  const alt = renderer.utils.escapeHtml(token?.content || '图片')
+  const alt = renderer.utils.escapeHtml(token?.content || 'Image')
   const source = renderer.utils.escapeHtml(token?.attrGet('src') ?? '')
-  return `<span class="markdown-image-placeholder" title="${source}">图片：${alt}</span>`
+  return `<span class="markdown-image-placeholder" title="${source}">Image: ${alt}</span>`
 }
 
 export function renderSkillMarkdown(source: string): string {
@@ -31,7 +31,7 @@ topicRenderer.renderer.rules.image = (tokens, index, _options, env: { media?: Me
   const src = allowedTopicImageUrl(token?.attrGet('src') ?? '', env.media)
   const alt = topicRenderer.utils.escapeHtml(token?.content ?? '')
   if (src) return `<img src="${topicRenderer.utils.escapeHtml(src)}" alt="${alt}" loading="lazy" referrerpolicy="no-referrer">`
-  return `<span class="markdown-image-placeholder" title="${topicRenderer.utils.escapeHtml(token?.attrGet('src') ?? '')}">图片：${alt || '图片'}</span>`
+  return `<span class="markdown-image-placeholder" title="${topicRenderer.utils.escapeHtml(token?.attrGet('src') ?? '')}">Image: ${alt || 'Image'}</span>`
 }
 const keepsLink = (href: string | null | undefined): boolean => /^https?:\/\//iu.test((href ?? '').trim())
 topicRenderer.renderer.rules.link_open = (tokens, index, options, _env, self) => {

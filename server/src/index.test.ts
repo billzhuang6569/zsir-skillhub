@@ -39,7 +39,7 @@ it('the real Server entrypoint listens after registering worker lifecycle hooks'
       catch { await setTimeout(50) }
     }
     expect(response?.status).toBe(200)
-    expect(await response?.json()).toMatchObject({ status: 'ok' })
+    expect(await response?.json()).toMatchObject({ status: 'ok', capabilities: expect.arrayContaining(['skills.auto-revision.v1']) })
   } finally {
     if (child.exitCode === null && child.signalCode === null) {
       const exited = once(child, 'exit')

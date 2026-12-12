@@ -6,8 +6,8 @@ import { localInferenceError } from '../src/lib/local-inference.ts'
 
 test('local policy and SOCKS errors show actionable copy without echoing diagnostics', () => {
   for (const [code, text] of [
-    ['LOCAL_AGENT_MANAGED_MCP', '组织策略下发了托管 MCP'],
-    ['LOCAL_AGENT_SOCKS_PROXY', 'Claude Code 不支持 SOCKS 代理'],
+    ['LOCAL_AGENT_MANAGED_MCP', 'organization manages MCP'],
+    ['LOCAL_AGENT_SOCKS_PROXY', 'Claude Code does not support SOCKS proxies'],
   ]) {
     assert.ok(localInferenceError(code).includes(text))
     assert.equal(localInferenceError({ code, message: 'private diagnostic' }), localInferenceError(code))
@@ -19,8 +19,8 @@ const space = { spaceId: 'selfhost-fixture', generation: 2 }
 const status: LocalInferenceWorkerStatus = { revision: 1, space, userId: 'user', state: 'idle', completed: 3, analyzed: 3, drafted: 2, failed: 1 }
 
 test('worker counts distinguish Skill analyses and avatar drafts including the initial state', () => {
-  assert.equal(localWorkerCounts(null), '本次已分析 0 个 Skill，编写 0 个头像提示词，失败 0 个')
-  assert.equal(localWorkerCounts(status), '本次已分析 3 个 Skill，编写 2 个头像提示词，失败 1 个')
+  assert.equal(localWorkerCounts(null), 'This session: 0 Skills analyzed, 0 avatar prompts drafted, 0 failed')
+  assert.equal(localWorkerCounts(status), 'This session: 3 Skills analyzed, 2 avatar prompts drafted, 1 failed')
   assert.equal(localWorkerCounts({ ...status, completed: 99 }), localWorkerCounts(status))
 })
 
@@ -54,21 +54,21 @@ test('old preferences default to autoAnalyze; pause/resume persist without chang
   assert.ok(events.every(event => event === LOCAL_INFERENCE_PREFERENCE_EVENT))
 })
 
-test('worker state text uses fixed Chinese reasons and never echoes server error text', () => {
-  for (const [state, expected] of [['off', '自动分析已关闭'], ['idle', '空闲 · 没有待分析的 Skill'], ['running', '运行中'], ['paused', '已暂停'], ['unavailable', '不可用'], ['error', '暂时失败']] as const) {
+test('worker state text uses fixed English reasons and never echoes server error text', () => {
+  for (const [state, expected] of [['off', 'Auto-analysis is off'], ['idle', 'Idle · No Skills or avatar prompts awaiting analysis'], ['running', 'Running'], ['paused', 'Paused'], ['unavailable', 'Unavailable'], ['error', 'Temporarily failed']] as const) {
     const text = localWorkerText({ ...status, state, pausedReason: 'raw-secret', lastError: 'raw-secret' }, true)
     assert.ok(text.startsWith(expected))
     assert.ok(!text.includes('raw-secret'))
   }
-  assert.match(localWorkerText({ ...status, state: 'unavailable', pausedReason: 'INSTANCE_AI_CONFIGURED' }, true), /10 分钟/)
-  assert.match(localWorkerText(status, false), /已暂停/)
+  assert.match(localWorkerText({ ...status, state: 'unavailable', pausedReason: 'INSTANCE_AI_CONFIGURED' }, true), /10 minutes/)
+  assert.match(localWorkerText(status, false), /Paused/)
 })
 
 test('probe required includes its fixed error and the circuit breaker explains how to resume', () => {
   assert.equal(localWorkerText({ ...status, state: 'paused', pausedReason: 'PROBE_REQUIRED', lastError: 'EXIT' }, true),
-    '已暂停 · 请重新检测 Claude Code（CLI 异常退出，请检查终端登录状态）')
+    'Paused · Check Claude Code again (The CLI exited unexpectedly. Check your terminal sign-in)')
   assert.equal(localWorkerText({ ...status, state: 'paused', pausedReason: 'INTERRUPTED' }, true),
-    '已暂停 · 自动分析多次被中断，已暂停；点击继续重试')
+    'Paused · Auto-analysis was interrupted repeatedly and paused. Click Continue to retry.')
   assert.doesNotMatch(localWorkerText({ ...status, state: 'paused', pausedReason: 'PROBE_REQUIRED', lastError: 'secret-text' }, true), /secret-text/)
 })
 

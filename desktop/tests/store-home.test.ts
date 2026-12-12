@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
-  RANKING_LIMIT, carouselEdges, editorialLabelsBesideBadges, formatStoreCount, loadRanking, loadStoreStats,
-  needsApiKey, normalizeStoreBadges, runInstallClick, searchSuggestions, statTiles, storeInstallState, storeTabs, topicTone,
+  RANKING_LIMIT, editorialLabelsBesideBadges, formatAgo, formatStoreCount, heroTiles, loadRanking, loadStoreStats,
+  needsApiKey, normalizeStoreBadges, runInstallClick, shortHash, storeInstallState, storeTabs, topicCover,
 } from '../src/lib/store-home.ts'
 import { mergeMarketplaceSkill } from '../src/lib/skills.ts'
 import type { ApiMarketplaceItem, ApiMarketplaceStats } from '../src/lib/api.ts'
@@ -15,6 +16,8 @@ const read = (path: string): string => readFileSync(resolve(desktopRoot, path), 
 const page = read('src/pages/MarketplacePage.tsx')
 const storeUi = read('src/components/store/StoreUI.tsx')
 const storeCss = read('src/components/store/StoreUI.css')
+const boardUi = read('src/components/store/StoreBoard.tsx')
+const boardCss = read('src/components/store/StoreBoard.css')
 const designTokens = read('src/styles/design-tokens.css')
 const api = read('src/lib/api.ts')
 
@@ -31,12 +34,13 @@ const stats: ApiMarketplaceStats = {
   dailyInstalls: [10, 20, 30], weeklyNewSkills: [10, 20, 40],
 }
 
-test('tabs are 首页 / 全部技能 / 我的, with 审核队列 only for store admins', () => {
-  assert.deepEqual(storeTabs({ signedIn: false, admin: false }).map((tab) => tab.label), ['首页', '全部技能'])
-  assert.deepEqual(storeTabs({ signedIn: true, admin: false }).map((tab) => tab.label), ['首页', '全部技能', '我的'])
-  assert.deepEqual(storeTabs({ signedIn: true, admin: true }).map((tab) => [tab.id, tab.label]), [['home', '首页'], ['catalog', '全部技能'], ['mine', '我的'], ['review', '审核队列']])
-  // 「我的」 renders exactly the former 我的提交 panel.
-  assert.match(page, /mode === 'mine' && privilegedStateIsCurrent && currentUser && <section className="marketplace-account-panel"/)
+test('tabs are Discover / All Skills / Submissions, with Review only for store admins', () => {
+  assert.deepEqual(storeTabs({ signedIn: false, admin: false }).map((tab) => tab.label), ['Discover', 'All Skills'])
+  assert.deepEqual(storeTabs({ signedIn: true, admin: false }).map((tab) => tab.label), ['Discover', 'All Skills', 'Submissions'])
+  assert.deepEqual(storeTabs({ signedIn: true, admin: true }).map((tab) => [tab.id, tab.label, tab.icon]), [['home', 'Discover', 'compass'], ['catalog', 'All Skills', 'layout-grid'], ['mine', 'Submissions', 'upload'], ['review', 'Review', 'shield-check']])
+  // Submissions renders the author's published skills; Review stays admin-only.
+  assert.match(page, /mode === 'mine' && privilegedStateIsCurrent && currentUser && <section className="sb-page marketplace-account-panel"/)
+  assert.match(page, /mode === 'review' && privilegedStateIsCurrent && isMarketplaceAdmin && <section className="sb-page marketplace-account-panel"/)
 })
 
 test('badges render in the fixed server order, ignore unknown values and back-fill old boolean flags once', () => {
@@ -57,30 +61,45 @@ test('badges render in the fixed server order, ignore unknown values and back-fi
 test('精选 is never repeated among editorial short labels', () => {
   assert.deepEqual(editorialLabelsBesideBadges(['精选', '效率工具', '热门', '效率工具 '], ['featured', 'hot']), ['效率工具'])
   assert.deepEqual(editorialLabelsBesideBadges(['精选', '写作'], []), ['写作'])
-  assert.match(page, /<EditorialLabels labels=\{editorialLabelsBesideBadges\(/)
   assert.doesNotMatch(page + read('src/components/SkillCard.tsx') + read('src/components/SkillDetailSheet.tsx'), /<EditorialLabels featured=/)
 })
 
 test('StoreBadges show icon and word for each badge and wrap instead of folding into +N', () => {
-  assert.match(storeUi, /badges\.map\(\(badge\) => <StoreTag key=\{badge\} tone=\{STORE_BADGE_VIEW\[badge\]\.tone\} icon=\{STORE_BADGE_VIEW\[badge\]\.icon\}>\{STORE_BADGE_VIEW\[badge\]\.label\}/)
+  assert.match(storeUi, /badges\.map\(\(badge\) => <StoreTag key=\{badge\} tone=\{STORE_BADGE_VIEW\[badge\]\.tone\} icon=\{STORE_BADGE_VIEW\[badge\]\.icon\}>\{BADGE_LABEL_EN\[badge\]\}/)
   assert.match(storeCss, /\.tsh-badges \{[^}]*flex-wrap: wrap;/)
   assert.match(read('src/components/SkillCard.tsx'), /return <StoreBadges badges=\{badges\} \/>/)
 })
 
-test('stat tiles use real counts with the web math; missing stats hide the panel instead of showing zeros', async () => {
-  const tiles = statTiles(stats)
-  assert.deepEqual(tiles.map((tile) => [tile.label, tile.value]), [['Skill 总数', '19.1 万'], ['本周新增', '40'], ['今日安装', '2,318'], ['活跃作者', '87']])
-  assert.deepEqual(tiles[0]?.trend, [191183, 191203, 191243])
-  assert.equal(tiles[1]?.delta, '+100%')
-  assert.equal(tiles[3]?.trend, undefined)
-  assert.equal(formatStoreCount(273000), '27.3 万')
+test('hero tiles use real Store figures; missing stats hide the grid instead of showing zeros', async () => {
+  const tiles = heroTiles(stats, 5)
+  assert.deepEqual(tiles.map((tile) => [tile.label, tile.value, tile.icon]), [['Skills', '191.2K', 'package'], ['Installs today', '2,318', 'download'], ['New this week', '+40', 'trending-up'], ['Agents', '5', 'cpu']])
+  assert.equal(tiles[2]?.good, true)
+  // The Server has no 7-day install delta: the third tile is this week's new Skills; no Agents tile without platform agents.
+  assert.equal(heroTiles(stats, 0).some((tile) => tile.label === 'Agents'), false)
+  assert.equal(heroTiles({ ...stats, newThisWeek: 0 }, 5)[2]?.good, false)
+  assert.deepEqual(heroTiles(null, 5), [])
+  assert.equal(formatStoreCount(273000), '273K')
   assert.equal(await loadStoreStats(async () => { throw new Error('404 Not Found') }), null)
   assert.equal(await loadStoreStats(async () => ({ totalSkills: 3 })), null)
   assert.deepEqual(await loadStoreStats(async () => stats), { ...stats, generatedAt: undefined })
-  assert.match(page, /\{storeStats && <aside className="tsh-panel" data-store-section="stats" aria-label="商店动态">/)
+  assert.match(page, /const tiles = heroTiles\(storeStats, marketplaceAgentKeys\.length\)/)
+  assert.match(page, /\{tiles\.length > 0 && <div className="stat-grid" data-store-section="stats" aria-label="Store metrics">/)
 })
 
-test('飙升榜 falls back to the popular ranking when trending is unavailable, and fails only if both fail', async () => {
+test('topic covers alternate dark and pearl; relative times and hashes are compact', () => {
+  assert.deepEqual([0, 1, 2, 3, 4].map(topicCover), ['dark-cover', 'pearl-cover', 'pearl-cover', 'dark-cover', 'dark-cover'])
+  const now = Date.parse('2026-11-10T12:00:00Z')
+  assert.equal(formatAgo('2026-11-10T11:59:40Z', now), 'just now')
+  assert.equal(formatAgo('2026-11-10T11:55:00Z', now), '5m ago')
+  assert.equal(formatAgo('2026-11-10T10:00:00Z', now), '2h ago')
+  assert.equal(formatAgo('2026-11-07T12:00:00Z', now), '3d ago')
+  assert.equal(formatAgo(null, now), '')
+  assert.equal(formatAgo('nope', now), '')
+  assert.equal(shortHash('8f4a2c1b7d3e9a0c5b6d4e2f1a8c7b3d9e0f6a5b4c3d2e1f0a9b8c7d6e591e0'), '8f4a2c…91e0')
+  assert.equal(shortHash(undefined), '')
+})
+
+test('Rising falls back to the popular ranking when trending is unavailable, and fails only if both fail', async () => {
   const calls: string[] = []
   const toSkill = (value: ApiMarketplaceItem): string => value.id
   const trending = await loadRanking({
@@ -89,7 +108,7 @@ test('飙升榜 falls back to the popular ranking when trending is unavailable, 
     toSkill,
   }, 'week', true)
   assert.equal(trending.mode, 'trending')
-  assert.deepEqual(trending.items, [{ skill: 'a', growth: '+200%', metric: { value: '1.2 万', title: '近期下载+安装 12000 次' } }, { skill: 'b', growth: null, metric: undefined }])
+  assert.deepEqual(trending.items, [{ skill: 'a', growth: '+200%', metric: { value: '12K', title: '12000 recent downloads and installs' } }, { skill: 'b', growth: null, metric: undefined }])
   assert.deepEqual(calls, [`trending:week:${RANKING_LIMIT}`])
 
   const fallback = await loadRanking({
@@ -97,7 +116,7 @@ test('飙升榜 falls back to the popular ranking when trending is unavailable, 
     popular: async (limit) => { assert.equal(limit, RANKING_LIMIT); return [item({ id: 'p', installCount: 2318 })] },
     toSkill,
   }, 'day', true)
-  assert.deepEqual(fallback, { mode: 'popular', items: [{ skill: 'p', growth: null, metric: { value: '2,318', title: '安装 2318 次' } }] })
+  assert.deepEqual(fallback, { mode: 'popular', items: [{ skill: 'p', growth: null, metric: { value: '2,318', title: '2318 installs' } }] })
 
   let trendingCalled = false
   await loadRanking({ trending: async () => { trendingCalled = true; return { range: 'day', items: [] } }, popular: async () => [], toSkill }, 'day', false)
@@ -118,45 +137,30 @@ test('ranking zero counts retain the full accessible meaning for both ranges', a
       },
       popular: async () => [], toSkill: (value) => value.id,
     }, range, true)
-    assert.deepEqual(ranking.items[0], { skill: 'skill-1', growth: null, metric: { value: '0', title: '近期下载+安装 0 次' } })
+    assert.deepEqual(ranking.items[0], { skill: 'skill-1', growth: null, metric: { value: '0', title: '0 recent downloads and installs' } })
   }
-  assert.match(storeUi, /<Metric icon="download" title=\{item.metric.title\}><span aria-hidden="true">\{item.metric.value\}<\/span><\/Metric>/)
+  assert.match(boardUi, /item\.metric && <span className="chip mono" title=\{item\.metric\.title\}>\{item\.metric\.value\}<\/span>/)
 })
 
-test('row columns stay fixed across install states and truncate uploaders with a hover title', () => {
-  assert.match(storeCss, /grid-template-columns: 64px 64px 120px 112px/)
-  assert.match(storeCss, /\.tsh-row-meta \.tsh-install \{ width: 112px; box-sizing: border-box;/)
-  assert.match(storeCss, /\.tsh-row-source \{[^}]*overflow: hidden; text-overflow: ellipsis; white-space: nowrap;/)
-  assert.match(storeUi, /className="tsh-row-source" title=\{uploader\(skill\)\} onClick=\{busy \? undefined : onOpen\}/)
-  assert.match(storeCss, /\.tsh-row \{[^}]*flex-wrap: wrap;/)
-  assert.match(storeCss, /\.tsh-row-main \{ flex: 1 1 180px;/)
-  assert.match(storeCss, /\.tsh-row \.tsh-row-source \{ pointer-events: auto;/)
-  assert.match(storeCss, /@media \(max-width: 480px\)[\s\S]*padding-left: 0; grid-template-columns: 56px 56px minmax\(0, 1fr\) 112px/)
+test('row columns stay aligned across install states and truncate with a hover title', () => {
+  assert.match(boardCss, /\.sb-row \{[^}]*display: flex;/s)
+  // Install counts and the action sit in fixed-width columns, so every row lines up whether or not the Skill is installed.
+  assert.match(boardCss, /\.sb-row-installs \{[^}]*justify-content: flex-end;[^}]*width: 64px;[^}]*flex: none;/s)
+  assert.match(boardCss, /\.sb-row > \.sb-action \{ width: 88px; justify-content: center; flex: none; \}/)
+  assert.match(boardCss, /\.sb-row-sub \{[^}]*overflow: hidden; text-overflow: ellipsis; white-space: nowrap;/)
+  assert.match(boardUi, /<div className="sb-row-sub" title=\{uploader\(skill\)\}>/)
+  assert.match(boardCss, /\.sb-row-main \{ flex: 1; min-width: 0; \}/)
 })
 
-test('「大家在搜」 uses the first five distinct editorial labels of popular + latest, never a badge word', () => {
-  assert.deepEqual(searchSuggestions([
-    { editorialLabels: ['精选', '周报'], badges: ['featured'] },
-    { editorialLabels: ['周报', '写作', '热门'], badges: ['hot'] },
-    { editorialLabels: ['调研', '翻译', '剪辑', '设计'] },
-  ]), ['周报', '写作', '调研', '翻译', '剪辑'])
-  assert.deepEqual(searchSuggestions([{ editorialLabels: [] }]), [])
-  assert.match(page, /searchSuggestions\(\[\.\.\.home\.popular, \.\.\.home\.latest\]\)/)
-  assert.match(storeUi, /if \(event\.key !== '\/'/)
-  assert.match(page, /onSubmit=\{\(value\) => openCatalog\(\{ query: value \}\)\}/)
-})
-
-test('首页 sections appear in the design-system order without a download-client banner', () => {
-  const order = ['search', 'stats', 'topics', 'featured', 'ranking', 'categories', 'latest']
+test('Discover sections follow the board order (hero, topics, Featured + Rising) without a download-client banner', () => {
+  const order = ['hero', 'stats', 'topics', 'featured', 'ranking']
     .map((section) => page.indexOf(`data-store-section="${section}"`))
   assert.ok(order.every((index) => index > 0), String(order))
   assert.deepEqual([...order].sort((left, right) => left - right), order)
   assert.doesNotMatch(page, /下载客户端/)
   assert.match(page, /apiGetMarketplace\(\{ featured: true, sort: 'popular', page: 1, pageSize: FEATURED_HOME_SIZE \}\)/)
-  assert.match(page, /const FEATURED_HOME_SIZE = 6/)
-  assert.match(page, /homeResult\.value\.latest\.slice\(0, LATEST_HOME_SIZE\)/)
+  assert.match(page, /const FEATURED_HOME_SIZE = 4/)
   assert.match(page, /openCatalog\(\{ category: category\.name \}\)/)
-  assert.match(page, /openCatalog\(\{ sort: 'latest' \}\)/)
 })
 
 test('the store 安装 button joins through the existing flow and never opens the detail sheet', () => {
@@ -164,42 +168,39 @@ test('the store 安装 button joins through the existing flow and never opens th
   const event = { preventDefault: () => events.push('prevent'), stopPropagation: () => events.push('stop') }
   runInstallClick(event, () => events.push('install'))
   assert.deepEqual(events, ['prevent', 'stop', 'install'])
-  assert.deepEqual(storeInstallState({ joined: false, update: false }), { label: '安装', disabled: false, kind: 'install' })
-  assert.deepEqual(storeInstallState({ joined: true, update: true }), { label: '更新', disabled: false, kind: 'update' })
-  assert.deepEqual(storeInstallState({ joined: true, update: false }), { label: '已加入', disabled: true, kind: 'joined' })
+  assert.deepEqual(storeInstallState({ joined: false, update: false }), { label: 'Install', disabled: false, kind: 'install' })
+  assert.deepEqual(storeInstallState({ joined: true, update: true }), { label: 'Update', disabled: false, kind: 'update' })
+  assert.deepEqual(storeInstallState({ joined: true, update: false }), { label: 'Added', disabled: true, kind: 'joined' })
   assert.equal(storeInstallState({ joined: false, update: false }, true).disabled, true)
-  assert.match(storeUi, /onClick=\{\(event\) => runInstallClick\(event, onInstall\)\}/)
-  assert.match(storeUi, /storeInstallState\(marketplaceAction\(skill\), busy\)/)
-  // Both store items carry the button; the page wires it to joinMySkills (update confirmation, intents, guards).
-  assert.equal(storeUi.match(/<StoreInstallButton skill=\{skill\}/g)?.length, 2)
+  assert.match(boardUi, /onClick=\{\(event\) => runInstallClick\(event, onInstall\)\}/)
+  assert.match(boardUi, /storeInstallState\(marketplaceAction\(skill\), busy\)/)
+  // Both store items carry the chip; the page wires it to joinMySkills (update confirmation, intents, guards).
+  // Discover card, compact All Skills card and the list row all carry the chip.
+  assert.equal(boardUi.match(/<InstallChip skill=\{skill\}/g)?.length, 3)
   assert.match(page, /const installStoreSkill = \(skill: LocalSkill\): void => \{ void joinMySkills\(skill\) \}/)
   // The open target is a sibling overlay; card content above it lets clicks through, the button stays clickable.
-  assert.match(storeCss, /\.tsh-card > :not\(\.tsh-open\), \.tsh-row > :not\(\.tsh-open\) \{[^}]*pointer-events: none;/)
-  assert.match(storeCss, /\.tsh-card \.tsh-install, \.tsh-row \.tsh-install \{ pointer-events: auto; \}/)
+  assert.match(boardCss, /\.store-card > :not\(\.sb-open\), \.sb-row > :not\(\.sb-open\) \{[^}]*pointer-events: none;/)
+  assert.match(boardCss, /\.store-card \.sb-action, \.sb-row \.sb-action[^{]*\{ pointer-events: auto; \}/)
   assert.equal(needsApiKey([{ required: false }, { required: true }]), true)
   assert.equal(needsApiKey([{ required: false }]), false)
 })
 
-test('store cards follow the design-system SkillCard and respect reduced motion', () => {
-  assert.match(storeCss, /\.tsh-card \{[^}]*border: 1px solid var\(--color-line\);[^}]*border-radius: var\(--radius-lg\);/)
-  assert.match(storeCss, /\.tsh-card:not\(\.tsh-skel-card\):hover \{ box-shadow: var\(--shadow-card\); transform: translateY\(-2px\); \}/)
-  assert.match(storeCss, /transition: box-shadow var\(--motion-base\) var\(--ease-standard\), transform var\(--motion-base\) var\(--ease-standard\);/)
-  assert.match(storeCss, /@media \(prefers-reduced-motion: reduce\) \{[^@]*transform: none;/)
-  assert.equal(topicTone(0), 'night')
-  assert.deepEqual([1, 2, 3, 4].map(topicTone), ['mint', 'blush', 'lilac', 'mint'])
-  assert.deepEqual(carouselEdges(0, 300, 300), { overflow: false, atStart: true, atEnd: true })
-  assert.deepEqual(carouselEdges(0, 900, 300), { overflow: true, atStart: true, atEnd: false })
-  assert.deepEqual(carouselEdges(600, 900, 300), { overflow: true, atStart: false, atEnd: true })
+test('store cards follow the board card and respect reduced motion', () => {
+  assert.match(boardCss, /\.store-card \{[^}]*border: 1px solid var\(--color-line-whisper\);[^}]*border-radius: 15px;/s)
+  assert.match(boardCss, /\.store-card:hover \{ border-color: var\(--color-line-strong\); \}/)
+  assert.match(boardCss, /@media \(prefers-reduced-motion: reduce\) \{[^@]*@media \(hover: hover\) and \(pointer: fine\) \{[^@]*transform: none;/)
+  assert.match(boardCss, /\.topic-card\.dark-cover \{ background: linear-gradient/)
+  assert.match(boardCss, /\.topic-card\.pearl-cover \{ background: var\(--aura-gradient\);/)
 })
 
 test('the store renders from the global design tokens; store-tokens.css and --tsh-* are gone (#263)', () => {
   assert.equal(existsSync(resolve(desktopRoot, 'src/styles/store-tokens.css')), false)
   assert.doesNotMatch(storeCss, /--tsh-|\.tsh-tokens/)
   assert.doesNotMatch(storeUi, /store-tokens|tsh-tokens/)
-  assert.match(designTokens, /--color-brand: #1859e6;/)
-  assert.match(designTokens, /--radius-lg: 18px;/)
+  assert.match(designTokens, /--color-iris: #5558C6;/)
+  assert.match(designTokens, /--radius-lg: 16px;/)
   assert.doesNotMatch(designTokens, /--tsh-/)
-  assert.match(page, /className="page-body marketplace-page-body marketplace-page"/)
+  assert.match(page, /className="list-scroll marketplace-page"/)
 })
 
 test('desktop API exposes the store stats, trending and categories contract', () => {

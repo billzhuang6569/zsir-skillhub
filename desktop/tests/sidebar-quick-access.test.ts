@@ -1,6 +1,6 @@
 /** Sidebar 快捷访问 (#325): placement, empty state, actions and keyboard reordering. */
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -14,23 +14,23 @@ const css = read('src/components/Sidebar.css')
 test('quick access sits between the main navigation and the footer and hides while empty', () => {
   assert.match(sidebar, /<\/nav>\s*<SidebarQuickAccess \/>\s*<div className="sidebar-footer">/)
   assert.match(quick, /if \(entries\.length === 0\) return null/)
-  assert.match(css, /\.sidebar-quick \{[^}]*border-top: 1px solid var\(--color-line\);/)
+  assert.match(css, /\.sidebar-quick \{[^}]*border-top: 1px solid var\(--color-line-whisper\);/)
   assert.match(css, /\.sidebar-quick-list \{[^}]*min-height: 0;[^}]*overflow-y: auto;/)
-  assert.match(css, /\.sidebar-nav \{ flex: none; \}/)
+  assert.match(css, /\.sidebar-nav \{[^}]*flex: none;/s)
   assert.match(css, /\.sidebar-quick-label \{[^}]*text-overflow: ellipsis;/)
 })
 
 test('tags open their group, Skills reveal their detail and copy the folder name', () => {
   assert.match(quick, /if \(entry\.kind === 'tag'\) openTagGroup\(entry\.label\)\n\s*else revealSkill\(entry\.skill\.id\)/)
-  assert.match(quick, /navigator\.clipboard\.writeText\(skill\.name\)\n\s*\.then\(\(\) => toast\('已复制'\)\)/)
-  assert.match(quick, /aria-label=\{`复制 Skill 名称 \$\{entry\.skill\.name\}`\}/)
+  assert.match(quick, /navigator\.clipboard\.writeText\(skill\.name\)/)
+  assert.match(quick, /aria-label=\{`Copy skill slug \$\{entry\.skill\.name\}`\}/)
 })
 
 test('reordering works by drag, Alt+Arrow and the item menu; removal is in the menu', () => {
   assert.match(quick, /event\.altKey && \(event\.key === 'ArrowUp' \|\| event\.key === 'ArrowDown'\)/)
   assert.match(quick, /moveQuickAccess\(state, from\.index, target\.index\)/)
   assert.match(quick, /onPointerUp=\{\(event\) => endDrag\(event, true\)\}/)
-  assert.match(quick, /<span>上移<\/span>[\s\S]*<span>下移<\/span>[\s\S]*<span>移出快捷访问<\/span>/)
+  assert.match(quick, /<span>Move Up<\/span>[\s\S]*<span>Move Down<\/span>[\s\S]*<span>Unpin<\/span>/)
 })
 
 test('quick access drag uses insertion gaps and cleans up abandoned drags (#325 review)', () => {

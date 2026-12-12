@@ -1,5 +1,9 @@
-import { memo, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { activeAgentEntries, agentDisplayName } from '../lib/agents.js'
+import MotionPresence, { MotionSurface } from './MotionPresence.js'
+import MotionList from './MotionList.js'
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
+import { createPortal } from 'react-dom'
+import { orderedAgentEntries, agentDisplayName } from '../lib/agents.js'
 import { nextRovingIndex } from '../lib/ui-helpers.js'
 import { sourceModificationLabel } from '../lib/skill-library.js'
 import { useStore, type LocalSkill, type SkillDetailTab } from '../store/index.js'
@@ -7,13 +11,14 @@ import { useShallow } from 'zustand/react/shallow'
 import { selectSkillLibraryListState } from '../lib/store-selectors.js'
 import AgentBrandIcon from './AgentBrandIcon.js'
 import { Icon } from './Icon.js'
-import { SkillAvatarIcon } from './SkillAvatarIcon.js'
-import { skillListText, UNANALYSED_SKILL_NAME } from '../lib/skill-title.js'
+import { useMediaUrl } from '../lib/media.js'
+import { skillListText } from '../lib/skill-title.js'
 import { skillVersionDisplay } from '../lib/versioning.js'
-import { isRowIssueIcon, isTeamSharedSkill, issueForSkill, issueTooltipParts, skillIssueTagClass, teamSkillHasUpdate, type EnvKeySummary, type SkillRowIssue } from '../lib/skill-library.js'
-import { Tooltip } from './Tooltip.js'
-import { UserChip } from './UserChip.js'
-import { openSkillDir, currentMediaSpace } from '../lib/tauri.js'
+import { skillUpdateVersions } from '../lib/skill-update-visual.js'
+import VersionChip from './VersionChip.js'
+import { envKeyIssue, isRowIssueIcon, isTeamSharedSkill, issueForSkill, skillIssueTagClass, teamSkillHasUpdate, type EnvKeySummary } from '../lib/skill-library.js'
+import IssuePopover from './IssuePopover.js'
+import { openSkillDir, currentMediaSpace, type LastRunRecord } from '../lib/tauri.js'
 import { apiGetTeamSkillLink, sameSpace } from '../lib/api.js'
 import { acquireTeamSkill } from '../lib/team-skill-acquisition.js'
 import { teamSkillAppLink } from '../lib/team-skill-link.js'
@@ -22,14 +27,21 @@ import { requestLibrarySync } from '../lib/library-sync.js'
 import UnshareSkillDialog from './UnshareSkillDialog.js'
 import TeamSkillUpdateButton from './TeamSkillUpdateButton.js'
 import { userMessage } from '../lib/user-message.js'
-import SkillListName from './SkillListName.js'
 import { toast } from './Toast.js'
+import { enableSkill, disableSkill, getLocalSkill } from '../lib/tauri.js'
+import { projectionErrorCode } from '../lib/projection-errors.js'
+import ProjectionRebuildModal from './ProjectionRebuildModal.js'
+import AgentEnablementModal from './AgentEnablementModal.js'
+import AgentDeploymentDialog from './AgentDeploymentDialog.js'
+import AgentSwitchPanel from './AgentSwitchPanel.js'
+import BatchQuickAgents from './BatchQuickAgents.js'
 import { libraryTransferFraction } from '../lib/library-sync.js'
 import { cloudSelectionId, emptyCloudSelection, focusCloudRow, retainCloudSelection, selectCloudRow } from '../lib/cloud-selection.js'
 import { isInQuickAccess, skillOrganizerKey, tagsForSkill } from '../lib/skill-organizer.js'
 import { toggleSkillQuickAccess } from './SkillTagPopover.js'
-import SkillTagPopover, { SkillTagChips } from './SkillTagPopover.js'
-import './store/StoreUI.css'
+import SkillTagPopover from './SkillTagPopover.js'
+import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
+import { taxonomyLabel } from '../lib/taxonomy.js'
 import './SkillLibraryList.css'
 
 type Props = {
@@ -38,14 +50,190 @@ type Props = {
   envPolicyErrorBySkill?: Record<string, true>
   context?: 'personal' | 'team'
   selectionResetKey?: string
+  motionResetKey?: string
+  batchBarTarget?: HTMLDivElement | null
+  onSelectionChange?: (count: number) => void
   onBatch?: (skills: LocalSkill[], action: 'share' | 'delete') => void
 }
 
-/** Custom tag chips shown on row line 2 before folding into 「+N」 (#323). */
-const ROW_TAG_LIMIT = 2
+function monogramFor(skill: LocalSkill): string {
+  const clean = (skill.name || skill.displayName || 'SK').replace(/[^a-zA-Z0-9]/g, '')
+  return (clean.slice(0, 2) || 'SK').toUpperCase()
+}
 
-/** Row SkillAvatar: 52px, radius-md, hairline ring (the store `.tsh-avatar` ring). */
-const AVATAR_CLASS = 'skill-library-avatar tsh-avatar tsh-avatar-md'
+function SkillRowAvatar({ skill, shared, downloading }: { skill: LocalSkill; shared: boolean; downloading: boolean }) {
+  useI18n()
+  const mediaUrl = useMediaUrl(skill.avatarUrl)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => { setFailed(false) }, [mediaUrl])
+  return (
+    <span className={`skill-av${shared ? ' shared' : ''}`} title={shared ? t("Shared with team") : undefined}>
+      {downloading
+        ? <Icon name="cloud" size={15} />
+        : mediaUrl && !failed
+          ? <img src={mediaUrl} alt="" onError={() => setFailed(true)} />
+          : monogramFor(skill)}
+      {skillUpdateVersions(skill) && <span className="avatar-update-dot" aria-hidden="true" />}
+    </span>
+  )
+}
+
+const NO_TAGS: readonly string[] = []
+
+type RowHandlers = {
+  onClick: (event: ReactMouseEvent<HTMLDivElement>, skill: LocalSkill, deleteState: string) => void
+  onContextMenu: (skill: LocalSkill, x: number, y: number) => void
+  onKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>, index: number) => void
+  registerRef: (skillId: string, element: HTMLDivElement | null) => void
+}
+
+type RowProps = {
+  skill: LocalSkill
+  index: number
+  context: 'personal' | 'team'
+  titlePreference: Parameters<typeof skillListText>[1]
+  selected: boolean
+  tabbable: boolean
+  deleteState: string
+  teamShared: boolean
+  envSummary: EnvKeySummary | undefined
+  policyError: boolean
+  signedIn: boolean
+  lastRun: LastRunRecord | null | undefined
+  tags: readonly string[]
+  pinned: boolean
+  organizerReady: boolean
+  copied: boolean
+  agentBusy: boolean
+  supportedAgentKeys: ReadonlySet<string>
+  handlers: RowHandlers
+}
+
+/**
+ * One list row. Memoized so a selection change, a copied-slug flash or an
+ * unrelated store update re-renders only the rows whose own props changed,
+ * instead of every row of a 200+ item library.
+ */
+const SkillLibraryRow = memo(function SkillLibraryRow({
+  skill, index, context, titlePreference: skillTitlePreference, selected: isSelectedRow, tabbable, deleteState, teamShared,
+  envSummary, policyError, signedIn, lastRun, tags, pinned, organizerReady, copied, agentBusy, supportedAgentKeys, handlers,
+}: RowProps) {
+  useI18n()
+  const title = skillListText(skill, skillTitlePreference)
+  const versionDisplay = skillVersionDisplay(skill)
+  const update = skillUpdateVersions(skill)
+  const transfer = skill.cloudDownload
+  const fraction = libraryTransferFraction(transfer)
+  const missingKeyCount = envSummary ? envSummary.needsValue + envSummary.needsChoice : 0
+  const keyIssue = envKeyIssue(envSummary)
+  const issue = issueForSkill(skill, envSummary, policyError, signedIn, versionDisplay.problem, context === 'personal' ? lastRun : null)
+  const issueIcon = isRowIssueIcon(issue)
+  const sourceLabel = sourceModificationLabel(skill)
+  const sharerName = skill.sharedBy?.displayName?.trim() || skill.authorName?.trim() || ''
+  const agentEntries = orderedAgentEntries(skill.agents)
+    .filter(([agentKey]) => supportedAgentKeys.has(agentKey))
+    .slice(0, 5)
+  const pct = fraction !== null ? Math.round(fraction * 100) : null
+  const setOptionRef = useCallback((element: HTMLDivElement | null) => handlers.registerRef(skill.id, element), [handlers, skill.id])
+  return (
+    <div
+      ref={setOptionRef}
+      role="option"
+      data-skill-id={skill.id}
+      aria-selected={isSelectedRow}
+      className={`skill-library-row${isSelectedRow ? ' selected' : ''}${skill.isOrphan ? ' orphan' : ''}${deleteState}`}
+      aria-busy={deleteState !== '' || undefined}
+      aria-label={t("Inspect {primary}{value2}", { primary: title.primary, value2: teamShared ? t(", shared with team") : '' })}
+      tabIndex={tabbable ? 0 : -1}
+      onClick={(event) => handlers.onClick(event, skill, deleteState)}
+      onContextMenu={(event) => { event.preventDefault(); handlers.onContextMenu(skill, event.clientX, event.clientY) }}
+      onKeyDown={(event) => handlers.onKeyDown(event, index)}
+    >
+      <SkillRowAvatar skill={skill} shared={teamShared} downloading={Boolean(transfer)} />
+
+      <span className="skill-main">
+        <span className="skill-top">
+          <span className={`skill-top-name${skillTitlePreference === 'skill-name' ? ' mono' : ''}`}>{title.primary}</span>
+          <VersionChip current={update?.current ?? (context === 'team' ? (skill.latestVersion || skill.version) : versionDisplay.label)} next={update?.next} />
+          {context === 'team' && <span className="chip team-skill-category">{skill.teamClassification !== undefined ? (skill.teamClassification?.category ? taxonomyLabel(skill.teamClassification.category, currentLanguage()) : t('Unclassified')) : skill.category}</span>}
+          {context === 'team' && (skill.teamClassification?.status === 'pending' || skill.teamClassification?.status === 'processing') && <span className="taxonomy-status-dot" title={t('Reclassifying')} aria-label={t('Reclassifying')} />}
+          {skill.hasWorkingCopy && <span className="mod-dot" title={t("Unpublished local edits")} />}
+          {skill.isSystem && <span className="chip chip-iris">{t("System")}</span>}
+          {skill.versionStatus === 'pending' && <span className="chip">{t("Pending")}</span>}
+          {sourceLabel && <span className="chip chip-warn" title={t("Modified after sync")}>{t("Edited")}</span>}
+          {skill.teamUnshared && <span className="chip chip-warn">{t("Unshared")}</span>}
+          <MotionPresence>{missingKeyCount > 0 && keyIssue && (
+            <IssuePopover skill={skill} issue={keyIssue} className="chip chip-warn">
+              <Icon name="key-round" size={11} />
+              <span>{missingKeyCount}</span>
+            </IssuePopover>
+          )}</MotionPresence>
+          <MotionPresence>{issue && issue.kind !== 'keys' && issueIcon && !(issue.kind === 'version' && !skill.version) && <IssuePopover skill={skill} issue={issue} className={skillIssueTagClass(issue)} />}</MotionPresence>
+          {pct !== null && <span className="chip chip-iris">{pct}%</span>}
+        </span>
+        {context === 'team' && skill.description && <span className="tp-skill-desc">{skill.description}</span>}
+        <span className="skill-sub">
+          {title.secondary && (
+            <span className={`skill-sub-primary${skillTitlePreference === 'ai-title' ? ' mono' : ''}`}>{title.secondary}</span>
+          )}
+          {context === 'team' && sharerName && <span className="skill-sub-sharer">· {sharerName}</span>}
+        </span>
+      </span>
+
+      {!transfer && (
+        <span className="row-quick-acts" aria-hidden="true">
+          <span
+            role="button"
+            tabIndex={-1}
+            className={`row-quick-btn${copied ? ' copied' : ''}`}
+            data-row-action="copy-slug"
+            title={copied ? t("Copied") : t("Copy slug: {name}", { name: skill.name })}
+          >
+            <Icon name={copied ? 'check' : 'copy'} size={11} />
+          </span>
+          {skill.localPath && (
+            <span role="button" tabIndex={-1} className="row-quick-btn" data-row-action="open-folder" title={t("Open folder")}>
+              <Icon name="folder" size={11} />
+            </span>
+          )}
+          {context === 'personal' && organizerReady && (
+            <span role="button" tabIndex={-1} className="row-quick-btn" data-row-action="pin" title={pinned ? t("Unpin") : t("Pin to Quick Access")}>
+              <Icon name="star" size={11} />
+            </span>
+          )}
+        </span>
+      )}
+
+      <span className="skill-row-right">
+        <TeamSkillUpdateButton skill={skill} />
+        {transfer ? (
+          <span className="skill-prog-wrap">
+            <span className="prog-track"><span className="prog-fill" style={{ width: `${pct ?? 35}%` }} /></span>
+          </span>
+        ) : context === 'team' && !skill.localPath ? (
+          <span role="button" tabIndex={-1} className="btn btn-obsidian btn-sm" data-row-action="get">
+            <Icon name="download" size={12} />{t("Install")}
+          </span>
+        ) : context === 'team' && !update ? <span className="btn btn-installed btn-sm"><Icon name="check" size={12} />{t("Installed")}</span> : agentEntries.length > 0 ? (
+          <span className="agent-stack" aria-label={t("Installed agents")}>
+            {agentEntries.map(([agentKey, status]) => (
+              <span
+                key={agentKey}
+                data-row-agent={agentKey}
+                aria-disabled={agentBusy || skill.isSystem}
+                className={`agent-stack-item${status === 'broken' ? ' broken' : ''}`}
+                title={`${agentDisplayName(agentKey)}: ${status === 'on' ? t("Active") : status === 'broken' ? t("Needs repair") : t("Off")}`}
+              >
+                <AgentBrandIcon agent={{ key: agentKey, name: agentDisplayName(agentKey) }} size={17} />
+              </span>
+            ))}
+          </span>
+        ) : null}
+      </span>
+    </div>
+
+  )
+})
 
 function SkillLibraryList({
   skills,
@@ -53,8 +241,12 @@ function SkillLibraryList({
   envPolicyErrorBySkill = {},
   context = 'personal',
   selectionResetKey,
+  motionResetKey = selectionResetKey,
+  batchBarTarget,
+  onSelectionChange,
   onBatch,
 }: Props) {
+  useI18n()
   const { sheet, openSkillSheet, currentUser, teams, agentCapabilities, skillTitlePreference } = useStore(useShallow(selectSkillLibraryListState))
   const lastRunFailures = useStore((state) => state.lastRunFailures)
   const organizer = useStore((state) => state.organizer)
@@ -62,14 +254,19 @@ function SkillLibraryList({
   const accountDeletes = useStore((state) => state.accountDeletes)
   const skillInQuickAccess = (skill: LocalSkill): boolean => isInQuickAccess(organizer, { kind: 'skill', ref: skillOrganizerKey(skill, currentUser?.id ?? null) })
   const [tagPopover, setTagPopover] = useState<{ skills: LocalSkill[]; x: number; y: number; skillId: string } | null>(null)
-  const supportedAgentKeys = new Set(agentCapabilities.map((agent) => agent.key))
+  const [deploymentBatch, setDeploymentBatch] = useState<{ skills: LocalSkill[]; enabled: boolean } | null>(null)
+  const [switchSkills, setSwitchSkills] = useState<LocalSkill[] | null>(null)
+  const supportedAgentKeys = useMemo(() => new Set(agentCapabilities.map((agent) => agent.key)), [agentCapabilities, currentLanguage()])
   const capabilities = useSpaceCapabilities()
-  const teamIds = new Set(teams.map((team) => team.id))
-  const optionRefs = useRef(new Map<string, HTMLButtonElement>())
+  const teamIds = useMemo(() => new Set(teams.map((team) => team.id)), [teams, currentLanguage()])
+  const optionRefs = useRef(new Map<string, HTMLDivElement>())
   const selectedSkillId = sheet?.kind === 'skill' ? sheet.skillId : null
   const [selection, setSelection] = useState(emptyCloudSelection)
+  useLayoutEffect(() => { onSelectionChange?.(selection.ids.length) }, [onSelectionChange, selection.ids.length])
+  useLayoutEffect(() => () => onSelectionChange?.(0), [onSelectionChange])
   const visibleIds = skills.map(cloudSelectionId)
   const visibleSignature = JSON.stringify(visibleIds)
+  const selectedSkills = useMemo(() => skills.filter(skill => selection.ids.includes(cloudSelectionId(skill))), [skills, selection.ids])
   const isMac = /Mac|iPhone|iPad/.test(navigator.platform)
   const menuRef = useRef<HTMLDivElement>(null)
   const [contextMenu, setContextMenu] = useState<{ skillId: string; x: number; y: number } | null>(null)
@@ -78,6 +275,40 @@ function SkillLibraryList({
   const activeTeam = teams.find(team => team.id === activeTeamId)
   const [unshareSkill, setUnshareSkill] = useState<LocalSkill | null>(null)
   const [teamBusy, setTeamBusy] = useState(false)
+  const [copiedSlugId, setCopiedSlugId] = useState<string | null>(null)
+  const [busyAgent, setBusyAgent] = useState<string | null>(null)
+  const [rebuildSkill, setRebuildSkill] = useState<LocalSkill | null>(null)
+  const [confirmAgent, setConfirmAgent] = useState<{ skill: LocalSkill; agent: string } | null>(null)
+  const refreshSkill = async (skill: LocalSkill): Promise<void> => {
+    const refreshed = await getLocalSkill(skill.marketplaceLocalId ?? skill.id)
+    if (refreshed) useStore.getState().replaceSkill(skill.id, refreshed)
+  }
+  const toggleAgent = async (skill: LocalSkill, agent: string): Promise<void> => {
+    if (busyAgent || skill.isSystem || !skill.localPath) return
+    setBusyAgent(`${skill.id}:${agent}`)
+    try {
+      await (skill.agents[agent] === 'on' ? disableSkill(skill.marketplaceLocalId ?? skill.id, agent) : enableSkill(skill.marketplaceLocalId ?? skill.id, agent))
+      await refreshSkill(skill)
+    } catch (error: unknown) {
+      const code = projectionErrorCode(error)
+      if (code === 'PROJECTION_BROKEN' || code === 'PROJECTION_THREE_WAY_CONFLICT') setRebuildSkill(skill)
+      else if (code === 'UNMANAGED_CONFLICT') setConfirmAgent({ skill, agent })
+      else if (code === 'NEEDS_CONSENT') openSkillSheet(skill.id, 'environment', 'env')
+      else toast(userMessage(error), 'error')
+    } finally { setBusyAgent(null) }
+  }
+  const copyTimerRef = useRef<number | null>(null)
+  useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current) }, [])
+
+  const copyRowSlug = (skill: LocalSkill): void => {
+    void navigator.clipboard.writeText(skill.name).then(() => {
+      setCopiedSlugId(skill.id)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopiedSlugId(null), 1200)
+      toast(t("Copied · {name}", { name: skill.name }))
+    }).catch((error: unknown) => toast(userMessage(error), 'error'))
+  }
+
   const [online, setOnline] = useState(navigator.onLine)
   const teamMenu = contextSkill ? teamSkillMenuState(contextSkill, currentUser?.id ?? null, online, teamBusy) : null
   useEffect(() => {
@@ -86,6 +317,7 @@ function SkillLibraryList({
     return () => { window.removeEventListener('online', update); window.removeEventListener('offline', update) }
   }, [])
   useEffect(() => { setContextMenu(null); setUnshareSkill(null) }, [activeTeamId, currentUser?.id])
+
   const teamAction = async (skill: LocalSkill, action: 'acquire' | 'share'): Promise<void> => {
     const state = useStore.getState()
     const space = state.activeSpace
@@ -99,7 +331,7 @@ function SkillLibraryList({
         if (!current()) return
         useStore.getState().replaceSkill(skill.id, local, true)
         requestLibrarySync()
-        toast('已加入我的 Skills')
+        toast(t("Added to My Skills · {name}", { name: skill.name }))
       } else {
         let link: string
         if (state.serverInfo?.capabilities?.includes('teams.skill-links.v1')) {
@@ -111,7 +343,7 @@ function SkillLibraryList({
         }
         if (!current()) return
         await navigator.clipboard.writeText(link)
-        toast('分享链接已复制，只有团队成员可以打开')
+        toast(t("Team share link copied"))
       }
     } catch (error: unknown) { if (current()) toast(userMessage(error), 'error') }
     finally { setTeamBusy(false) }
@@ -123,7 +355,7 @@ function SkillLibraryList({
   useEffect(() => { setSelection(state => retainCloudSelection(state, visibleIds)) }, [visibleSignature])
   useEffect(() => {
     const clear = (event: globalThis.MouseEvent): void => {
-      if (context !== 'personal' || (event.target instanceof Element && event.target.closest('.skill-library-row, [data-skill-context-menu], [role="dialog"], .detail-sheet'))) return
+      if (context !== 'personal' || (event.target instanceof Element && event.target.closest('.skill-library-row, .batch-bar, [data-overlay-root], [data-skill-context-menu], [role="dialog"], .detail-sheet'))) return
       setSelection(emptyCloudSelection)
     }
     const escape = (event: globalThis.KeyboardEvent): void => {
@@ -133,6 +365,7 @@ function SkillLibraryList({
     document.addEventListener('click', clear); document.addEventListener('keydown', escape)
     return () => { document.removeEventListener('click', clear); document.removeEventListener('keydown', escape) }
   }, [context, contextMenu])
+
   useLayoutEffect(() => {
     const menu = menuRef.current
     if (!menu || !contextMenu) return
@@ -163,11 +396,14 @@ function SkillLibraryList({
     openSkillSheet(skillId, tab ?? currentTab)
   }
 
+  const rowInert = (skill: LocalSkill | undefined): boolean => Boolean(skill && (accountDeletes.pending[cloudSelectionId(skill)] || accountDeletes.leaving[cloudSelectionId(skill)]))
+
   const showContextMenu = (skill: LocalSkill, x: number, y: number): void => {
     if (rowInert(skill)) return
     if (context === 'personal') setSelection(state => selectCloudRow(state, visibleIds, cloudSelectionId(skill), { context: true }))
     setContextMenu({ skillId: skill.id, x, y })
   }
+
   const openTagPopover = (): void => {
     if (!contextMenu || !contextSkill) return
     const selected = skills.filter(skill => selection.ids.includes(cloudSelectionId(skill)))
@@ -175,18 +411,22 @@ function SkillLibraryList({
     setTagPopover({ skills: selected.length > 0 ? selected : [contextSkill], x: rect?.left ?? contextMenu.x, y: rect?.top ?? contextMenu.y, skillId: contextSkill.id })
     setContextMenu(null)
   }
+
   const beginBatch = (action: 'share' | 'delete'): void => {
     onBatch?.(skills.filter(skill => selection.ids.includes(cloudSelectionId(skill))), action)
     setContextMenu(null)
   }
 
-  const rowInert = (skill: LocalSkill | undefined): boolean => Boolean(skill && (accountDeletes.pending[cloudSelectionId(skill)] || accountDeletes.leaving[cloudSelectionId(skill)]))
-  const onKeyDown = (
-    event: ReactKeyboardEvent<HTMLButtonElement>,
-    index: number,
-  ): void => {
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>, index: number): void => {
+    if (event.target !== event.currentTarget) return
     const skill = skills[index]
-    // A row being deleted from the account takes no keyboard actions either (#360).
+    if (skill && (event.key === 'Enter' || context === 'team' && event.key === ' ')) {
+      event.preventDefault()
+      if (rowInert(skill)) return
+      if (context === 'personal') setSelection(state => selectCloudRow(state, visibleIds, cloudSelectionId(skill), { range: event.shiftKey, additive: isMac ? event.metaKey : event.ctrlKey }))
+      openSkill(skill.id)
+      return
+    }
     if (rowInert(skill) && (event.key === ' ' || event.key === 'Enter' || event.key === 'ContextMenu' || (event.key === 'F10' && event.shiftKey))) { event.preventDefault(); return }
     if (skill && context === 'personal' && event.key === ' ') {
       event.preventDefault()
@@ -201,7 +441,6 @@ function SkillLibraryList({
     }
     let nextIndex = nextRovingIndex(index, skills.length, event.key, 'vertical')
     if (nextIndex === null) return
-    // Skip inert rows in the direction of travel; stay put if only inert rows remain.
     const step = nextIndex > index || (nextIndex === 0 && index !== 0 && event.key !== 'Home') ? 1 : -1
     for (let hops = 0; hops < skills.length && rowInert(skills[nextIndex]); hops += 1) nextIndex = (nextIndex + step + skills.length) % skills.length
     const nextSkill = skills[nextIndex]
@@ -215,209 +454,181 @@ function SkillLibraryList({
     optionRefs.current.get(nextSkill.id)?.focus()
   }
 
-  return <>{context === 'personal' && selection.ids.length > 0 && <p className="sr-only" role="status">已选 {selection.ids.length} 个</p>}<div className="skill-library-list" role="listbox" aria-multiselectable={context === 'personal'} aria-label={context === 'team' ? '团队 Skill 目录' : '我的 Skill 目录'}>
-    {skills.map((skill, index) => {
-      const title = skillListText(skill, skillTitlePreference)
-      const versionDisplay = skillVersionDisplay(skill)
-      const transfer = skill.cloudDownload
-      const fraction = libraryTransferFraction(transfer)
-      const selected = context === 'personal' ? selection.ids.includes(cloudSelectionId(skill)) : skill.id === selectedSkillId
-      const focused = context === 'personal' ? selection.focus === cloudSelectionId(skill) : skill.id === selectedSkillId
-      const teamShared = context === 'personal' && isTeamSharedSkill(skill, currentUser?.id ?? null, teamIds)
-      const issue = issueForSkill(
-        skill,
-        envKeysBySkill[skill.id],
-        Boolean(envPolicyErrorBySkill[skill.id]),
-        Boolean(currentUser),
-        versionDisplay.problem,
-        context === 'personal' ? lastRunFailures[skill.id] : null,
-      )
-      const issueIcon = isRowIssueIcon(issue)
-      const sourceLabel = sourceModificationLabel(skill)
-      // 「<UserChip> 共享」: the member who shared it, falling back to the author (#295).
-      const sharerName = skill.sharedBy?.displayName?.trim() || skill.authorName?.trim() || ''
-      const sharerId = skill.sharedBy?.id ?? (skill.authorName ? skill.serverOwnerId : undefined)
-      const teamSharer = context === 'team' && sharerName
-        ? { name: sharerName, me: Boolean(currentUser && sharerId === currentUser.id), avatarUrl: skill.sharedBy?.avatarUrl ?? skill.authorAvatarUrl ?? null }
-        : null
-      const agentEntries = activeAgentEntries(skill.agents)
-        .filter(([agentKey]) => supportedAgentKeys.has(agentKey))
-        .slice(0, 5)
-      // Background 「从账号删除」 (#360): processing rows are inert, removed rows animate out.
-      const deleteState = accountDeletes.leaving[cloudSelectionId(skill)] ? ' leaving' : accountDeletes.pending[cloudSelectionId(skill)] ? ' deleting' : ''
-      return <button
-        ref={(element) => { if (element) optionRefs.current.set(skill.id, element); else optionRefs.current.delete(skill.id) }}
-        key={context === 'team' ? skill.serverId ?? skill.id : cloudSelectionId(skill)}
-        type="button"
-        role="option"
-        aria-selected={selected}
-        className={`skill-library-row${selected ? ' selected' : ''}${skill.isOrphan ? ' orphan' : ''}${deleteState}`}
-        aria-busy={deleteState !== '' || undefined}
-        aria-label={`查看 ${title.primary}${teamShared ? '，已共享到团队' : ''}${issueIcon && issue ? `，${issue.label}` : ''}`}
-        tabIndex={focused || (!(context === 'personal' ? selection.focus : selectedSkillId) && index === 0) ? 0 : -1}
-        onClick={(event) => {
+  const onRowClick = (event: ReactMouseEvent<HTMLDivElement>, skill: LocalSkill, deleteState: string): void => {
           if (deleteState) return
+          const agentAction = (event.target as Element).closest?.('[data-row-agent]')?.getAttribute('data-row-agent')
+          if (agentAction) { void toggleAgent(skill, agentAction); return }
           if (isMac && event.ctrlKey) { const rect = event.currentTarget.getBoundingClientRect(); showContextMenu(skill, event.clientX || rect.left, event.clientY || rect.bottom); return }
           if (context === 'personal') setSelection(state => selectCloudRow(state, visibleIds, cloudSelectionId(skill), { range: event.shiftKey, additive: isMac ? event.metaKey : event.ctrlKey }))
-          // Tooltip actions: 「去填写」 opens 钥匙, 「查看详情」 opens 概览.
-          const action = (event.target as Element).closest?.('[data-issue-action]')?.getAttribute('data-issue-action')
-          // Team rows (#295 board 9): the 28px 「获取」 icon starts the install flow in the detail.
-          if (context === 'team' && (event.target as Element).closest?.('[data-row-action="get"]')) openSkillSheet(skill.id, 'profile', 'install')
-          else if (action === 'env') openSkillSheet(skill.id, 'environment', 'env')
-          else if (action === 'overview') openSkillSheet(skill.id, 'profile')
-          // A key badge opens the Skill on its 「需要的钥匙」 section.
-          else if (issue?.target === 'env' && (event.target as Element).closest?.('[data-issue-target="env"]')) openSkillSheet(skill.id, 'environment', 'env')
-          // 上次运行失败 without a key cause opens 概览.
-          else if (issue?.target === 'overview' && (event.target as Element).closest?.('[data-issue-target="overview"]')) openSkillSheet(skill.id, 'profile')
+          const rowQuickAction = (event.target as Element).closest?.('[data-row-action]')?.getAttribute('data-row-action')
+          if (rowQuickAction === 'copy-slug') { copyRowSlug(skill); return }
+          if (rowQuickAction === 'open-folder' && skill.localPath && !skill.cloudDownload) {
+            void openSkillDir(skill.marketplaceLocalId ?? skill.id).catch((error: unknown) => toast(userMessage(error), 'error'))
+            return
+          }
+          if (rowQuickAction === 'pin') {
+            toggleSkillQuickAccess(skill)
+            return
+          }
+          if (context === 'team' && rowQuickAction === 'get') openSkillSheet(skill.id, 'profile', 'install')
           else openSkill(skill.id)
-        }}
-        onContextMenu={(event) => {
-          event.preventDefault()
-          showContextMenu(skill, event.clientX, event.clientY)
-        }}
-        onKeyDown={(event) => onKeyDown(event, index)}
-      >
-        <span className={`skill-library-avatar-wrap${teamShared ? ' team-shared' : ''}${transfer ? ' downloading' : ''}${transfer && fraction === null && !transfer.error ? ' indeterminate' : ''}`}
-          title={teamShared ? '已共享到团队' : undefined}
-          role={transfer ? 'progressbar' : undefined} aria-label={transfer ? `${title.primary} 下载${transfer.error ? '等待重试' : '进度'}` : undefined}
-          aria-valuemin={transfer ? 0 : undefined} aria-valuemax={transfer ? 100 : undefined}
-          aria-valuenow={transfer && fraction !== null ? Math.round(fraction * 100) : undefined}
-          aria-valuetext={transfer ? transfer.error ?? (transfer.phase === 'landing' ? '正在校验并保存' : '正在下载') : undefined}>
-          <SkillAvatarIcon
-          className={AVATAR_CLASS}
-          avatarUrl={skill.avatarUrl}
-          status={skill.avatarStatus}
-          size={44}
-        />{transfer && <span className="skill-avatar-color-reveal" style={{ clipPath: `inset(0 ${(1 - (fraction ?? 0)) * 100}% 0 0)` }}>
-          <SkillAvatarIcon className={AVATAR_CLASS} avatarUrl={skill.avatarUrl} size={44} />
-        </span>}{transfer && <span className="skill-avatar-download-track"><span style={{ width: `${(fraction ?? 0) * 100}%` }} /></span>}</span>
-        {/* Copy is display: contents; the name owns the first line with version, status and source-modification badges.
-            The controls occupy only the subtitle and description lines. */}
-        <span className="skill-library-copy">
-          <span className="skill-library-name-row">
-            <SkillListName name={title.primary} className={skillTitlePreference === 'skill-name' ? 'skill-primary-name' : undefined} />
-            {skill.isSystem && <span className="skill-library-system">系统</span>}
-            <span className="skill-library-version-text mono">{context === 'team' ? `团队版本 ${skill.latestVersion ?? skill.version}` : versionDisplay.label}</span>
-            {skill.versionStatus === 'pending' && <span className="skill-library-version">待确认</span>}
-            {skill.hasWorkingCopy && <span className="skill-library-version">已修改</span>}
-            {sourceLabel && <span className="skill-library-version">{sourceLabel}</span>}
-            {skill.teamUnshared && <span className="skill-library-update">团队已停止共享 · 本机副本保留</span>}
-            {skill.teamUpdateStatus === 'account_mismatch' && <span className="skill-library-update">获取账号不匹配，不能更新</span>}
-            {issue && issueIcon && <SkillIssueIcon issue={issue} />}
-          </span>
-          {/* Line 2: 友好名 + private tag chips (#323; the AI category moved out, it still drives the
-              top filter) — team: 友好名 · 共享人 — with the Agent icons after it; line 3: the description. */}
-          {context !== 'team'
-            ? <span className="skill-library-text">
-              <span className={`skill-library-subtitle${!title.secondary ? ' placeholder' : skillTitlePreference === 'ai-title' ? ' mono' : ''}`} title={title.secondary || undefined}>{title.secondary || UNANALYSED_SKILL_NAME}</span>
-              <SkillTagChips names={tagsForSkill(organizer, skillOrganizerKey(skill, currentUser?.id ?? null))} limit={ROW_TAG_LIMIT} />
-            </span>
-            : <span className="skill-library-text skill-library-team-line">
-              <span className={`skill-library-subtitle${!title.secondary ? ' placeholder' : ''}`} title={title.secondary || undefined}>{title.secondary || UNANALYSED_SKILL_NAME}</span>
-              {teamSharer && <span className="skill-library-sharer"><span aria-hidden="true">·</span><UserChip name={teamSharer.name} me={teamSharer.me} avatarUrl={teamSharer.avatarUrl} />共享</span>}
-            </span>}
-          {skill.description && <span className="skill-library-desc" title={skill.description}>{skill.description}</span>}
-          <span className="skill-library-side">
-            <TeamSkillUpdateButton skill={skill} />
-            {transfer ? <span className="skill-library-no-agent" title={transfer.error ?? undefined}>{transfer.error ? '等待重试' : null}</span> : context === 'team' && !skill.localPath
-              ? <span role="button" tabIndex={-1} className="btn btn-primary skill-library-get" aria-label="获取" title="获取" data-row-action="get"><Icon name="download" size={14} /></span>
-              : skill.isSystem
-              ? <span className="skill-library-system-state"><Icon name="check" size={13} />自动维护</span>
-              : agentEntries.length > 0
-              ? <span className="skill-library-agents" aria-label="Agent 安装状态">
-                {agentEntries.map(([agentKey, status]) => <span
-                  key={agentKey}
-                  className={`skill-library-agent ${status ?? 'off'}`}
-                  title={`${agentDisplayName(agentKey)}：${status === 'on' ? '已安装' : status === 'broken' ? '安装有问题' : '未安装'}`}
-                >
-                  <AgentBrandIcon agent={{ key: agentKey, name: agentDisplayName(agentKey) }} size={22} />
-                  <span className="skill-library-agent-state" aria-hidden="true" />
-                </span>)}
-              </span>
-              : <span className="skill-library-no-agent">未安装</span>}
-          </span>
-        </span>
-        <Icon name="left" size={14} />
-      </button>
-    })}
-    {contextMenu && contextSkill && <div
-      className="skill-context-menu"
-      ref={menuRef}
-      data-skill-context-menu
-      role="menu"
-      aria-label={`${contextSkill.name} 快捷操作`}
-      style={{ left: contextMenu.x, top: contextMenu.y }}
-      onPointerDown={(event) => event.stopPropagation()}
-      onKeyDown={(event) => {
-        if (event.key === 'Tab') { event.preventDefault(); setContextMenu(null); optionRefs.current.get(contextMenu.skillId)?.focus(); return }
-        const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
-        const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
-        const next = nextRovingIndex(index, buttons.length, event.key, 'vertical')
-        if (next !== null) { event.preventDefault(); buttons[next]?.focus() }
-      }}
-    >
-      {context === 'team' && teamMenu ? <>
-        <button type="button" role="menuitem" disabled={!teamMenu.openFolder} title={!teamMenu.openFolder ? '尚未加入我的 Skills' : undefined} onClick={() => {
-          setContextMenu(null)
-          void openSkillDir(contextSkill.marketplaceLocalId ?? contextSkill.id).catch((error: unknown) => toast(userMessage(error), 'error'))
-        }}><Icon name="folder" size={14} /><span>打开文件夹</span></button>
-        <button type="button" role="menuitem" disabled={!organizerReady || !teamMenu.quickAccess} title={!teamMenu.joined ? '请先加入我的 Skills' : undefined} onClick={() => { setContextMenu(null); toggleSkillQuickAccess(contextSkill) }}><Icon name="star" size={14} /><span>{skillInQuickAccess(contextSkill) ? '移出快捷访问' : '加入快捷访问'}</span></button>
-        <button type="button" role="menuitem" disabled={!teamMenu.acquire} title={!online ? '当前离线' : undefined} onClick={() => void teamAction(contextSkill, 'acquire')}><Icon name="download" size={14} /><span>{teamMenu.joined ? '已在我的 Skills' : '加入我的 Skills'}</span></button>
-        <button type="button" role="menuitem" onClick={() => {
-          setContextMenu(null)
-          void navigator.clipboard.writeText(contextSkill.name).then(() => toast('Skill 名称已复制')).catch((error: unknown) => toast(userMessage(error), 'error'))
-        }}><Icon name="doc" size={14} /><span>复制 Skill 名</span></button>
-        <button type="button" role="menuitem" disabled={!online || teamBusy} onClick={() => void teamAction(contextSkill, 'share')}><Icon name="shared-skills" size={14} /><span>分享</span></button>
-        {teamMenu.unshareVisible && <><hr role="separator" /><button type="button" role="menuitem" className="team-unshare" disabled={!teamMenu.unshareEnabled} title={!online ? '当前离线，请联网后取消共享' : undefined} onClick={() => { setUnshareSkill(contextSkill); setContextMenu(null) }}><Icon name="trash" size={14} /><span>取消共享</span></button></>}
-      </> : <>
-      {selection.ids.length <= 1 && <button type="button" role="menuitem" disabled={!contextSkill.localPath || Boolean(contextSkill.cloudDownload)} onClick={() => {
-        setContextMenu(null)
-        void openSkillDir(contextSkill.marketplaceLocalId ?? contextSkill.id)
-          .catch((error: unknown) => toast(userMessage(error), 'error'))
-      }}><Icon name="folder" size={14} /><span>打开文件夹</span></button>}
-      {selection.ids.length <= 1 && <button type="button" role="menuitem" disabled={!organizerReady} onClick={() => { setContextMenu(null); toggleSkillQuickAccess(contextSkill) }}><Icon name="star" size={14} /><span>{skillInQuickAccess(contextSkill) ? '移出快捷访问' : '加入快捷访问'}</span></button>}
-      <button type="button" role="menuitem" disabled={!organizerReady} onClick={openTagPopover}><Icon name="tag" size={14} /><span>{selection.ids.length >= 2 ? `为 ${selection.ids.length} 个 Skill 加入目录…` : '加入目录…'}</span></button>
-      {capabilities.teams && <button type="button" role="menuitem" disabled={!currentUser || teams.length === 0 || (selection.ids.length <= 1 && (contextSkill.isSystem || Boolean(contextSkill.cloudDownload)))} onClick={() => beginBatch('share')}><Icon name="shared-skills" size={14} /><span>{selection.ids.length >= 2 ? `将 ${selection.ids.length} 个 Skill 共享到团队` : '共享到团队'}</span></button>}
-      <button type="button" role="menuitem" disabled={!currentUser || (selection.ids.length <= 1 && contextSkill.isSystem)} onClick={() => beginBatch('delete')}><Icon name="trash" size={14} /><span>{selection.ids.length >= 2 ? `将 ${selection.ids.length} 个 Skill 从账号删除` : '从账号删除'}</span></button>
-      </>}
-    </div>}
-    {unshareSkill && activeTeam && <UnshareSkillDialog skill={unshareSkill} team={activeTeam} onClose={() => setUnshareSkill(null)} />}
-    {tagPopover && <SkillTagPopover
-      skills={tagPopover.skills}
-      anchor={{ x: tagPopover.x, y: tagPopover.y }}
-      returnFocus={optionRefs.current.get(tagPopover.skillId) ?? null}
-      onClose={() => setTagPopover(null)}
-    />}
-  </div></>
+  }
+  const handlersRef = useRef<RowHandlers | null>(null)
+  handlersRef.current = {
+    onClick: onRowClick,
+    onContextMenu: showContextMenu,
+    onKeyDown,
+    registerRef: (skillId, element) => { if (element) optionRefs.current.set(skillId, element); else optionRefs.current.delete(skillId) },
+  }
+  // Stable facade: rows keep one props identity while the latest closures run through the ref.
+  const rowHandlers = useMemo<RowHandlers>(() => ({
+    onClick: (...args) => handlersRef.current?.onClick(...args),
+    onContextMenu: (...args) => handlersRef.current?.onContextMenu(...args),
+    onKeyDown: (...args) => handlersRef.current?.onKeyDown(...args),
+    registerRef: (...args) => handlersRef.current?.registerRef(...args),
+  }), [])
+  const selectedIdSet = useMemo(() => new Set(selection.ids), [selection.ids, currentLanguage()])
+  const tagsBySkill = useMemo(() => new Map(context === 'team' ? [] : skills.map(skill => [skill.id, tagsForSkill(organizer, skillOrganizerKey(skill, currentUser?.id ?? null)).slice(0, 2)] as const)), [context, skills, organizer, currentUser?.id])
+  const pinnedIds = useMemo(() => new Set(skills.filter(skillInQuickAccess).map(skill => skill.id)), [skills, organizer, currentUser?.id, currentLanguage()])
+
+  return <>
+    <MotionPresence>{confirmAgent && <AgentEnablementModal skillId={confirmAgent.skill.marketplaceLocalId ?? confirmAgent.skill.id} agent={confirmAgent.agent} onClose={() => setConfirmAgent(null)} onEnabled={() => refreshSkill(confirmAgent.skill)} />}</MotionPresence>
+    <MotionPresence>{rebuildSkill && <ProjectionRebuildModal skillId={rebuildSkill.marketplaceLocalId ?? rebuildSkill.id} onClose={() => setRebuildSkill(null)} onRebuilt={() => refreshSkill(rebuildSkill)} />}</MotionPresence>
+    {context === 'personal' && selection.ids.length > 0 && <p className="sr-only" role="status">{selection.ids.length} {t("selected")}</p>}
+    <MotionPresence>{context === 'personal' && selection.ids.length >= 2 && batchBarTarget && createPortal(<MotionSurface><div className="batch-bar" role="toolbar" aria-label={t("Selected skills")}>
+      <div className="batch-count"><span className="batch-dot" /><b>{selection.ids.length} <span className="batch-count-word">{t("selected")}</span></b></div>
+      <BatchQuickAgents skills={selectedSkills} />
+      <div className="batch-bar-acts">
+        <button type="button" className="batch-btn" aria-label={t("Enable")} onClick={() => setDeploymentBatch({ skills: selectedSkills.filter(skill => !skill.isSystem), enabled: true })}><Icon name="power" size={12} /><span className="batch-btn-label">{t("Enable")}</span></button>
+        <button type="button" className="batch-btn" aria-label={t("Disable")} onClick={() => setDeploymentBatch({ skills: selectedSkills.filter(skill => !skill.isSystem), enabled: false })}><Icon name="power-off" size={12} /><span className="batch-btn-label">{t("Disable")}</span></button>
+        {organizerReady && <button type="button" className="batch-btn" aria-label={t("Tag")} onClick={(event) => { const rect = event.currentTarget.getBoundingClientRect(); setTagPopover({ skills: selectedSkills, x: rect.left, y: rect.bottom + 6, skillId: selectedSkills[0]?.id ?? '' }) }}><Icon name="tag" size={12} /><span className="batch-btn-label">{t("Tag")}</span></button>}
+        {capabilities.teams && onBatch && <button type="button" className="batch-btn" aria-label={t("Share")} onClick={() => beginBatch('share')}><Icon name="share-2" size={12} /><span className="batch-btn-label">{t("Share")}</span></button>}
+        {onBatch && <button type="button" className="batch-btn" aria-label={t("Delete")} onClick={() => beginBatch('delete')}><Icon name="trash-2" size={12} /><span className="batch-btn-label">{t("Delete")}</span></button>}
+        <button type="button" className="batch-btn" aria-label={t("Clear selection")} onClick={() => setSelection(emptyCloudSelection)}><Icon name="x" size={12} /></button>
+      </div>
+    </div></MotionSurface>, batchBarTarget)}</MotionPresence>
+    <MotionList className="skill-library-list" role="listbox" aria-multiselectable={context === 'personal'} aria-label={context === 'team' ? t("Team skills") : t("My skills")} resetKey={motionResetKey}>
+      {skills.map((skill, index) => {
+        const id = cloudSelectionId(skill)
+        const selectedRow = skill.id === selectedSkillId || (context === 'personal' && selectedIdSet.has(id))
+        const focused = context === 'personal' ? selection.focus === id : skill.id === selectedSkillId
+        return <SkillLibraryRow
+          key={context === 'team' ? skill.serverId ?? skill.id : id}
+          skill={skill}
+          index={index}
+          context={context}
+          titlePreference={skillTitlePreference}
+          selected={selectedRow}
+          tabbable={focused || (!(context === 'personal' ? selection.focus : selectedSkillId) && index === 0)}
+          deleteState={accountDeletes.leaving[id] ? ' leaving' : accountDeletes.pending[id] ? ' deleting' : ''}
+          teamShared={context === 'personal' && isTeamSharedSkill(skill, currentUser?.id ?? null, teamIds)}
+          envSummary={envKeysBySkill[skill.id]}
+          policyError={Boolean(envPolicyErrorBySkill[skill.id])}
+          signedIn={Boolean(currentUser)}
+          lastRun={lastRunFailures[skill.id]}
+          tags={context !== 'team' ? (tagsBySkill.get(skill.id) ?? NO_TAGS) : NO_TAGS}
+          pinned={pinnedIds.has(skill.id)}
+          organizerReady={organizerReady}
+          copied={copiedSlugId === skill.id}
+          agentBusy={busyAgent !== null}
+          supportedAgentKeys={supportedAgentKeys}
+          handlers={rowHandlers}
+        />
+      })}
+
+      <MotionPresence>{contextMenu && contextSkill && createPortal(
+        <MotionSurface><div
+          className="skill-context-menu"
+          ref={menuRef}
+          data-skill-context-menu
+          role="menu"
+          aria-label={t("{name} actions", { name: contextSkill.name })}
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onPointerDown={(event) => event.stopPropagation()}
+          onKeyDown={(event) => {
+            if (event.key === 'Tab') { event.preventDefault(); setContextMenu(null); optionRefs.current.get(contextMenu.skillId)?.focus(); return }
+            const buttons = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>('button:not(:disabled)'))
+            const index = buttons.indexOf(document.activeElement as HTMLButtonElement)
+            const next = nextRovingIndex(index, buttons.length, event.key, 'vertical')
+            if (next !== null) { event.preventDefault(); buttons[next]?.focus() }
+          }}
+        >
+          {context === 'team' && teamMenu ? <>
+            <button type="button" role="menuitem" disabled={!teamMenu.openFolder} onClick={() => {
+              setContextMenu(null)
+              void openSkillDir(contextSkill.marketplaceLocalId ?? contextSkill.id).catch((error: unknown) => toast(userMessage(error), 'error'))
+            }}><Icon name="folder" size={13} /><span>{t("Open Folder")}</span></button>
+            <button type="button" role="menuitem" disabled={!organizerReady || !teamMenu.quickAccess} onClick={() => { setContextMenu(null); toggleSkillQuickAccess(contextSkill) }}>
+              <Icon name="star" size={13} /><span>{skillInQuickAccess(contextSkill) ? t("Unpin") : t("Quick Access")}</span>
+            </button>
+            <button type="button" role="menuitem" disabled={!teamMenu.acquire} onClick={() => void teamAction(contextSkill, 'acquire')}>
+              <Icon name="download" size={13} /><span>{teamMenu.joined ? t("In My Skills") : t("Add to My Skills")}</span>
+            </button>
+            <button type="button" role="menuitem" onClick={() => { setContextMenu(null); copyRowSlug(contextSkill) }}>
+              <Icon name="copy" size={13} /><span>{t("Copy Slug")}</span>
+            </button>
+            <button type="button" role="menuitem" disabled={!online || teamBusy} onClick={() => void teamAction(contextSkill, 'share')}>
+              <Icon name="share-2" size={13} /><span>{t("Copy Share Link")}</span>
+            </button>
+            {teamMenu.unshareVisible && <><hr role="separator" /><button type="button" role="menuitem" className="danger team-unshare" disabled={!teamMenu.unshareEnabled} onClick={() => { setUnshareSkill(contextSkill); setContextMenu(null) }}><Icon name="trash-2" size={13} /><span>{t("Unshare")}</span></button></>}
+          </> : <>
+            {selection.ids.length <= 1 && (
+              <button type="button" role="menuitem" disabled={!contextSkill.localPath || Boolean(contextSkill.cloudDownload)} onClick={() => {
+                setContextMenu(null)
+                void openSkillDir(contextSkill.marketplaceLocalId ?? contextSkill.id).catch((error: unknown) => toast(userMessage(error), 'error'))
+              }}><Icon name="folder" size={13} /><span>{t("Open Folder")}</span></button>
+            )}
+            {selection.ids.length <= 1 && (
+              <button type="button" role="menuitem" onClick={() => { setContextMenu(null); copyRowSlug(contextSkill) }}>
+                <Icon name="copy" size={13} /><span>{t("Copy Slug")}</span>
+              </button>
+            )}
+            {selection.ids.length <= 1 && organizerReady && (
+              <button type="button" role="menuitem" onClick={() => { setContextMenu(null); toggleSkillQuickAccess(contextSkill) }}>
+                <Icon name="star" size={13} /><span>{skillInQuickAccess(contextSkill) ? t("Unpin") : t("Quick Access")}</span>
+              </button>
+            )}
+            {organizerReady && (
+              <button type="button" role="menuitem" onClick={openTagPopover}>
+                <Icon name="tag" size={13} /><span>{t("Collections…")}</span>
+              </button>
+            )}
+            <hr role="separator" />
+            <button type="button" role="menuitem" onClick={() => { setSwitchSkills(selectedSkills.length ? selectedSkills : [contextSkill]); setContextMenu(null) }}><Icon name="cpu" size={13} /><span>{t("Switch in Agents…")}</span></button>
+            {capabilities.teams && onBatch && (
+              <button type="button" role="menuitem" onClick={() => beginBatch('share')}>
+                <Icon name="share-2" size={13} /><span>{selection.ids.length > 1 ? t("Share {length} to Team…", { length: selection.ids.length }) : t("Share to Team…")}</span>
+              </button>
+            )}
+            {onBatch && (
+              <button type="button" role="menuitem" className="danger" onClick={() => beginBatch('delete')}>
+                <Icon name="trash-2" size={13} /><span>{selection.ids.length > 1 ? t("Delete {length}…", { length: selection.ids.length }) : t("Delete / Unmanage…")}</span>
+              </button>
+            )}
+          </>}
+        </div></MotionSurface>,
+        document.body,
+      )}</MotionPresence>
+
+      <MotionPresence>{deploymentBatch && <AgentDeploymentDialog {...deploymentBatch} onClose={() => setDeploymentBatch(null)} />}</MotionPresence>
+      <MotionPresence>{switchSkills && <AgentSwitchPanel skills={switchSkills} onClose={() => setSwitchSkills(null)} />}</MotionPresence>
+      <MotionPresence>{tagPopover && (
+        <SkillTagPopover
+          skills={tagPopover.skills}
+          anchor={{ x: tagPopover.x, y: tagPopover.y }}
+          onClose={() => { setTagPopover(null); optionRefs.current.get(tagPopover.skillId)?.focus() }}
+        />
+      )}</MotionPresence>
+
+      <MotionPresence>{unshareSkill && activeTeam && (
+        <UnshareSkillDialog
+          skill={unshareSkill}
+          team={activeTeam}
+          onClose={() => setUnshareSkill(null)}
+        />
+      )}</MotionPresence>
+    </MotionList>
+  </>
 }
 
 export default memo(SkillLibraryList)
-
-/**
- * Row warning as a 14px icon next to the name (#289 board 1). The row is itself a
- * `<button role="option">`, so the trigger and the tooltip actions are focusable
- * spans (no nested buttons); the row's click handler reads their data attributes.
- * The label stays in `aria-label` and the row's own label for screen readers.
- */
-function SkillIssueIcon({ issue }: { issue: SkillRowIssue }) {
-  const tooltip = issueTooltipParts(issue)
-  const keyAction = issue.target === 'env'
-  const content = <>
-    <span className="ui-tip-title"><Icon name={issue.icon} size={13} />{tooltip.title}</span>
-    {tooltip.body && <span className="ui-tip-body">{tooltip.body}</span>}
-    {(issue.title || keyAction) && <span className="ui-tip-actions">
-      {keyAction && <span role="button" tabIndex={-1} className="btn btn-primary btn-sm" data-issue-action="env">去填写</span>}
-      <span role="button" tabIndex={-1} className="btn btn-ghost btn-sm" data-issue-action="overview">查看详情</span>
-    </span>}
-  </>
-  return <Tooltip content={content} align="start" className="skill-issue-tip">
-    <span
-      role="button"
-      tabIndex={-1}
-      className={skillIssueTagClass(issue)}
-      aria-label={issue.label}
-      data-issue-target={issue.target}
-    ><Icon name={issue.icon} size={14} strokeWidth={2} /></span>
-  </Tooltip>
-}
-import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'

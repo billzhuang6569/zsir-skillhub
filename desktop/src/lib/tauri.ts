@@ -1,4 +1,11 @@
 import { invoke } from '@tauri-apps/api/core'
+export type StorageSizes = { sources: number; projections: number; trash: number; backups: number; other: number }
+export type StorageAccount = { id: string; label: string; status: 'in_use' | 'cleanable' | 'protected' | 'guest'; bytes: number; sizes: StorageSizes; reasons: string[]; digest: string | null; verifiedAt: number | null }
+export type StorageQuarantine = { id: string; userId: string; spaceId: string; createdAt: number; retainUntil: number; bytes: number; status: string }
+export type StorageOverview = { generation: number; total: number; verifiedCleanable: number; quarantined: number; sizes: StorageSizes; accounts: StorageAccount[]; quarantines: StorageQuarantine[] }
+export async function localStorageOverview(): Promise<StorageOverview> { return invoke('local_storage_overview') }
+export async function clearStorageCache(accountId: string, digest: string): Promise<string> { return invoke('local_storage_clear', { accountId, digest }) }
+export async function operateStorageQuarantine(id: string, permanentlyFree: boolean): Promise<void> { return invoke('local_storage_quarantine', { id, permanentlyFree }) }
 export async function getSkillPackageDiff(skillId: string, packageBase64: string, expectedSha256: string): Promise<[number, SkillDiffLine[]]> {
   return invoke('get_skill_package_diff', { skillId, packageBase64, expectedSha256 })
 }
@@ -73,6 +80,9 @@ export async function syncUnifiedKeys(space: SpaceHandle, accountUserId: string)
 }
 export async function createUnifiedKey(space: SpaceHandle, accountUserId: string, input: { operationId: string; envName: string; note: string; value: string }): Promise<UnifiedKey> {
   return invoke('create_unified_key', { space, accountUserId, ...input })
+}
+export async function createUnifiedKeyFromExisting(space: SpaceHandle, accountUserId: string, input: { operationId: string; sourceKeyId: string; envName: string; note: string }): Promise<UnifiedKey> {
+  return invoke('create_unified_key_from_existing', { space, accountUserId, ...input })
 }
 export async function updateUnifiedKey(space: SpaceHandle, accountUserId: string, keyId: string, input: { expectedRevision: number; envName?: string; note?: string; value?: string }): Promise<UnifiedKey> {
   return invoke('update_unified_key', { space, accountUserId, keyId, ...input })
@@ -166,9 +176,9 @@ export async function serverRequest(request: ServerRequest): Promise<ServerRespo
   // Tauri's macOS postMessage fallback serializes a raw response as number[].
   const bytes = new Uint8Array(response)
   // Native binary IPC: u32 LE metadata length, JSON metadata, then body bytes.
-  if (bytes.byteLength < 4) throw new Error('SkillHub 二进制响应格式无效')
+  if (bytes.byteLength < 4) throw new Error('Invalid SkillHub binary response')
   const length = new DataView(bytes.buffer).getUint32(0, true)
-  if (length > bytes.byteLength - 4) throw new Error('SkillHub 二进制响应格式无效')
+  if (length > bytes.byteLength - 4) throw new Error('Invalid SkillHub binary response')
   const metadata: ServerResponse = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + length)))
   return { ...metadata, body: { kind: 'bytes', value: bytes.subarray(4 + length) } }
 }
@@ -357,11 +367,32 @@ export async function deleteManagedSkill(skillId: string): Promise<string> {
 }
 
 export async function enableSkill(skillId: string, agent: string): Promise<void> {
-  return invoke('enable_skill', { skillId, agent })
+  const { batchDeployments } = await import('./deployments.js')
+  const result = await batchDeployments([skillId], [agent], true)
+  const row = result.rows.find(item => item.skillId === skillId && item.agentKey === agent)
+  if (row?.state === 'unmanaged_conflict') throw { code: 'UNMANAGED_CONFLICT', message: 'An existing Agent skill needs confirmation before replacement.' }
+  if (row?.state === 'projection_broken') throw { code: 'PROJECTION_BROKEN', message: 'Back up and rebuild this projection.' }
+}
+export async function forceRebuildSkillProjection(skillId: string): Promise<string> {
+  return invoke('force_rebuild_skill_projection', { skillId })
+}
+export type GuestImportCandidates = { skills: Array<{ id: string; name: string }>; keyCount: number; handled: boolean }
+export async function inspectGuestImportCandidates(): Promise<GuestImportCandidates> {
+  return invoke('inspect_guest_import_candidates', { space: await currentSpace() })
+}
+export async function reopenGuestImport(): Promise<GuestImportCandidates> {
+  return invoke('reopen_guest_import', { space: await currentSpace() })
+}
+export async function keepGuestWorkspace(): Promise<void> {
+  return invoke('keep_guest_workspace', { space: await currentSpace() })
+}
+export async function importGuestWorkspace(request: { skillIds: string[]; importAgentEnablement: boolean; mergeGuestKeys: boolean }): Promise<void> {
+  return invoke('import_guest_workspace_to_current_account', { space: await currentSpace(), request })
 }
 
 export async function disableSkill(skillId: string, agent: string): Promise<void> {
-  return invoke('disable_skill', { skillId, agent })
+  const { batchDeployments } = await import('./deployments.js')
+  await batchDeployments([skillId], [agent], false)
 }
 
 export async function preflightImportSkill(
@@ -903,6 +934,22 @@ export type SkillEnvSourcePolicyRow = {
 
 export type AuthState = SpaceHandle & { userId: string | null; pending: boolean; error?: string }
 export async function authState(): Promise<AuthState> { return invoke<AuthState>('auth_state') }
+export type RememberedAccount = { id: string; spaceId: string; userId: string; displayName: string; email: string; lastSeenAt: number; profile: string; serverBase: string | null }
+export async function listRememberedAccounts(selectedSpaceId?: string): Promise<RememberedAccount[]> {
+  return invoke('list_remembered_accounts', { space: await currentSpace(), selectedSpaceId })
+}
+export async function rememberedAccountSpaces(): Promise<RememberedAccount[]> {
+  return invoke('remembered_account_spaces', { space: await currentSpace() })
+}
+export async function switchRememberedAccount(accountId: string, requestId: string): Promise<SpaceHandle> {
+  return invoke('switch_remembered_account', { space: await currentSpace(), accountId, requestId })
+}
+export async function cancelRememberedAccountSwitch(requestId: string): Promise<void> {
+  return invoke('cancel_remembered_account_switch', { requestId })
+}
+export async function forgetRememberedAccount(accountId: string): Promise<void> {
+  return invoke('forget_remembered_account', { space: await currentSpace(), accountId })
+}
 export async function clearNativeAuthSession(space: SpaceHandle): Promise<SpaceHandle | null> {
   return invoke<SpaceHandle | null>('clear_auth_session', { space: { spaceId: space.spaceId, generation: space.generation } })
 }
@@ -1249,13 +1296,13 @@ export async function organizerLoad(accountKey: string): Promise<unknown> {
   const space = await currentSpace()
   const result = await invoke<unknown>('organizer_load', { accountKey, space })
   const current = await currentSpace()
-  if (current.spaceId !== space.spaceId || current.generation !== space.generation) throw new Error('空间已切换')
+  if (current.spaceId !== space.spaceId || current.generation !== space.generation) throw new Error('Space has changed')
   organizerSpace = space
   return result
 }
 
 export async function organizerSave(accountKey: string, state: OrganizerState, space: SpaceHandle | null = organizerSpace): Promise<void> {
-  if (!space) throw new Error('目录尚未加载')
+  if (!space) throw new Error('Catalog has not loaded')
   await invoke('organizer_save', { accountKey, state, space })
 }
 
@@ -1279,4 +1326,34 @@ export async function restoreKeyBackup(space: SpaceHandle, accountUserId: string
 }
 export async function deleteKeyRecovery(space: SpaceHandle, accountUserId: string, recoveryPath: string, confirm: boolean): Promise<void> {
   return invoke<void>('delete_key_recovery', { space, accountUserId, recoveryPath, confirm })
+}
+
+export type DonationOrderDto = {
+  id: string
+  amountYuan: number
+  status: string
+  payUrl: string | null
+  qrUrl: string | null
+}
+
+export async function donationCreateOrder(
+  sessionId: string,
+  amountYuan: number,
+  clientOperationId: string,
+): Promise<DonationOrderDto> {
+  return invoke<DonationOrderDto>('donation_create_order', {
+    sessionId,
+    amountYuan,
+    clientOperationId,
+  })
+}
+
+export async function donationGetOrder(
+  sessionId: string,
+  orderId: string,
+): Promise<DonationOrderDto> {
+  return invoke<DonationOrderDto>('donation_get_order', {
+    sessionId,
+    orderId,
+  })
 }

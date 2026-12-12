@@ -250,6 +250,10 @@ restore() {
   printf '恢复完成\n'
 }
 
+if [[ $COMMAND == upgrade || $COMMAND == restore ]]; then
+  source ./build-preflight.sh
+  check_build_inputs ../.. || fail '构建输入预检失败；尚未备份、停止服务或恢复数据。'
+fi
 if [[ $COMMAND == restore ]]; then empty_target; fi
 password
 dc version >/dev/null || fail '需要 Docker Compose v2。'

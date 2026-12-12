@@ -75,7 +75,7 @@ test('next cache keeps unreachable teams, empties revoked ones and advances time
 test('updated label shows time today and date otherwise', () => {
   const now = new Date(2026, 9, 31, 18, 0).getTime()
   assert.equal(cacheUpdatedLabel(new Date(2026, 9, 31, 9, 5).getTime(), now), '09:05')
-  assert.equal(cacheUpdatedLabel(new Date(2026, 9, 30, 21, 40).getTime(), now), '10月30日 21:40')
+  assert.equal(cacheUpdatedLabel(new Date(2026, 9, 30, 21, 40).getTime(), now), '10/30 21:40')
 })
 
 test('cache keeps display fields only', () => {

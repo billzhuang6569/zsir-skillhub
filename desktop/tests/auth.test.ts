@@ -43,22 +43,22 @@ test('legacy import network failure keeps the key for retry', async () => {
 test('login validation normalizes email and blocks invalid credentials locally', () => {
   assert.equal(normalizeEmail('  USER@Example.COM '), 'user@example.com')
   assert.deepEqual(validateLoginFields({ email: 'broken', password: 'short' }), {
-    email: '请输入有效的邮箱地址',
-    password: '密码至少需要 6 个字符',
+    email: 'Enter a valid email address',
+    password: 'Password must be at least 6 characters',
   })
-  assert.deepEqual(validateLoginFields({ email: 'user@example.com', password: '12345' }), { password: '密码至少需要 6 个字符' })
+  assert.deepEqual(validateLoginFields({ email: 'user@example.com', password: '12345' }), { password: 'Password must be at least 6 characters' })
   assert.deepEqual(validateLoginFields({ email: 'user@example.com', password: '123456' }), {})
 })
 
 test('registration requires a real display name and server-compatible password lengths', () => {
   assert.deepEqual(validateRegisterFields({ email: 'user@example.com', password: '123456', displayName: '  ' }), {
-    displayName: '请输入显示名称',
+    displayName: 'Enter a display name',
   })
   assert.equal(validateRegisterFields({
     email: 'user@example.com',
     password: 'a'.repeat(129),
     displayName: 'Bill',
-  }).password, '密码不能超过 128 个字符')
+  }).password, 'Password must be at most 128 characters')
   assert.deepEqual(validateRegisterFields({
     email: 'user@example.com',
     password: '123456',
@@ -67,14 +67,14 @@ test('registration requires a real display name and server-compatible password l
 })
 
 test('authentication failures are translated without claiming email verification', () => {
-  assert.equal(authErrorMessage(new Error('Invalid email or password')), '邮箱或密码不正确')
+  assert.equal(authErrorMessage(new Error('Invalid email or password')), 'Incorrect email or password')
   assert.equal(
     authErrorMessage(new Error('Legacy login is limited to approved account migration')),
-    '当前旧账号暂未开放迁移，请稍后再试',
+    'Migration is not yet available for this account. Try again later.',
   )
   assert.equal(
     authErrorMessage(new Error('Local registration is disabled')),
-    '新账号请在一探账号门户注册',
+    'Create a new account in the Yitan account portal',
   )
 })
 
@@ -92,17 +92,21 @@ test('login and account settings no longer expose device registration or an Agen
   const packageJson = readFileSync('package.json', 'utf8')
   const portalView = authDialog.slice(
     authDialog.indexOf("view === 'portal'"),
-    authDialog.indexOf('<form className="auth-dialog-form auth-dialog-legacy"'),
+    authDialog.indexOf('<form className="auth-oidc-form auth-oidc-legacy"'),
   )
 
   assert.doesNotMatch(authDialog, /registerCredentialDevice|本机授权/)
   assert.doesNotMatch(authDialog, /内测邀请码|受邀账号|inviteCode/)
-  assert.match(authDialog, /忘记密码？/)
-  assert.match(authDialog, /src-tauri\/icons\/128x128\.png/)
+  // v2.3 openAuthDialog: eyebrow + title + one banner + Continue in Browser + legacy link only.
+  assert.match(authDialog, /Yitan OIDC/)
+  assert.match(authDialog, /Sign in to SkillHub/)
+  assert.match(authDialog, /Opens system browser \(PKCE S256\) and returns automatically\./)
+  assert.match(authDialog, /Continue in Browser/)
+  assert.doesNotMatch(authDialog, /Forgot password|Use your YiTan account|not saved in the WebView/)
   assert.match(authDialog, /startYitanPortalAuth\('login'\)/)
-  assert.match(authDialog, /openYitanAccountPortal\(\)/)
+  assert.doesNotMatch(authDialog, /openYitanAccountPortal/)
   assert.doesNotMatch(portalView, /apiLogin|apiRegister|type="password"/)
-  assert.match(authDialog, /已有旧 SkillHub 账号？迁移账号/)
+  assert.match(authDialog, /Migrate legacy account →/)
   assert.match(authDialog, /const legacySession = await apiLogin/)
   assert.doesNotMatch(authDialog, /apiRegister/)
   assert.doesNotMatch(authDialog, /当前版本暂不支持邮件找回/)

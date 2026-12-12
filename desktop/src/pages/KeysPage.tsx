@@ -1,3 +1,6 @@
+import MotionPresence from '../components/MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
+import { useShallow } from 'zustand/react/shallow'
 import { useEffect, useState, type ReactNode } from 'react'
 import { useStore, type LocalSkill } from '../store/index.js'
 import { PageHeading } from '../components/PageHeading.js'
@@ -5,7 +8,7 @@ import { SegmentedControl } from '../components/SegmentedControl.js'
 import { EmptyState, LoadError, SkeletonBlock } from '../components/StateViews.js'
 import { KeyDeleteDialog, KeyDialog, KeyShareDialog, KeyValueDialog, ServerUpgradeAction, UnifiedKeyTag, openKeySkill } from '../components/UnifiedKeys.js'
 import { BlankDragSpacer } from '../components/WindowDragRegion.js'
-import { KeysGraph } from '../components/KeysGraph.js'
+import { KeysVault } from '../components/KeysVault.js'
 import { VaultKeyReplaceForm } from '../components/SkillKeys.js'
 import InfoRows from '../components/InfoRows.js'
 import { Icon } from '../components/Icon.js'
@@ -23,16 +26,18 @@ import '../components/UnifiedKeys.css'
 type KeysPageProps = { keys: readonly VaultKey[]; autoAllow: boolean; reload: () => Promise<void>; notice?: ReactNode; busy?: boolean; loading?: boolean }
 
 export default function KeysPage(props: KeysPageProps) {
+  useI18n()
   const vault = useUnifiedKeys()
   if (vault.context?.enabled) return <UnifiedKeysPage key={`${vault.context.space.spaceId}:${vault.context.accountUserId}`} context={vault.context} refresh={vault.reload} contextError={vault.error} />
-  return <><PageHeading title="钥匙" /><div className="page-body">{vault.error && <LoadError message={vault.error} onRetry={vault.reload} />}{vault.context ? <LegacyKeys {...props} reason={vault.context.migrationError} /> : !vault.error && <SkeletonBlock layout="cards" count={3} label={LOADING_COPY.keys} />}</div></>
+  return <><PageHeading title={t("Keys")} /><div className="page-body">{vault.error && <LoadError message={vault.error} onRetry={vault.reload} />}{vault.context ? <LegacyKeys {...props} reason={vault.context.migrationError} /> : !vault.error && <SkeletonBlock layout="cards" count={3} label={LOADING_COPY.keys} />}</div></>
 
 }
 
 function LegacyKeys({ keys, notice, reload, reason }: KeysPageProps & { reason: string | null }) {
+  useI18n()
   const [updating, setUpdating] = useState<VaultKey | null>(null)
   const [updatingBusy, setUpdatingBusy] = useState(false)
-  return <><div className="banner banner-info">旧数据尚未完成迁移。保留现有值与使用关系；完成迁移前不再创建别名、默认值或变体。</div><div className="unified-key-page">{notice}{reason && <div className="banner banner-warn">{keyError(reason)} 请处理后重试；现有运行仍使用旧读取路径。</div>}<button type="button" className="btn btn-soft" onClick={() => void reload()}>重新读取</button>{!keys.length && <EmptyState copy={{ title: '暂无旧钥匙', hint: '运行或同步时会安全重试迁移；现有恢复资料会保留。' }} />}{keys.map(key => <article className="unified-key-tag" key={key.keyId ?? `${key.key}:${key.variant ?? ''}`}><code>{key.key}</code><span>{key.label || '原本机钥匙'}</span><button type="button" className="btn btn-soft" onClick={() => setUpdating(key)}>更新现有值</button></article>)}</div>{updating && <KeyDialog title="更新现有钥匙值" description="只更新这把现有钥匙，不新增旧模型资产。" busy={updatingBusy} onClose={() => setUpdating(null)} actions={null}><VaultKeyReplaceForm id="legacy-key-update" onBusyChange={setUpdatingBusy} keyName={updating.key} variant={updating.variant ?? null} label={updating.label ?? null} onCancel={() => setUpdating(null)} onDone={() => { setUpdating(null); void reload() }} /></KeyDialog>}</>
+  return <><div className="banner banner-info">{t("Legacy keys have not finished migrating. Existing values and links are preserved.")}</div><div className="unified-key-page">{notice}{reason && <div className="banner banner-warn">{keyError(reason)} {t("Please resolve and retry.")}</div>}<button type="button" className="btn btn-soft" onClick={() => void reload()}>{t("Reload")}</button>{!keys.length && <EmptyState copy={{ title: t("No legacy keys"), hint: t("Migration will safely retry on run or sync.") }} />}{keys.map(key => <article className="unified-key-tag" key={key.keyId ?? `${key.key}:${key.variant ?? ''}`}><code>{key.key}</code><span>{key.label || t("Local key")}</span><button type="button" className="btn btn-soft" onClick={() => setUpdating(key)}>{t("Update Value")}</button></article>)}</div><MotionPresence>{updating && <KeyDialog title={t("Update Key Value")} description={t("Updates this existing key value only.")} busy={updatingBusy} onClose={() => setUpdating(null)} actions={null}><VaultKeyReplaceForm id="legacy-key-update" onBusyChange={setUpdatingBusy} keyName={updating.key} variant={updating.variant ?? null} label={updating.label ?? null} onCancel={() => setUpdating(null)} onDone={() => { setUpdating(null); void reload() }} /></KeyDialog>}</MotionPresence></>
 }
 
 export async function loadKeyGraphTarget(skill: LocalSkill, account: string): Promise<KeyGraphTarget | null> {
@@ -55,7 +60,8 @@ export async function loadKeyGraphTarget(skill: LocalSkill, account: string): Pr
 }
 
 export function UnifiedKeysPage({ context, refresh, contextError }: { context: UnifiedKeyContext; refresh: () => void; contextError: string | null }) {
-  const state = useStore()
+  useI18n()
+  const state = useStore(useShallow(s => ({ keysPageIntent: s.keysPageIntent, setKeysPageIntent: s.setKeysPageIntent, serverInfo: s.serverInfo, currentUser: s.currentUser, skills: s.skills, teamSkills: s.teamSkills, teams: s.teams })))
   const [view, setView] = useState<'all' | 'team'>(() => state.keysPageIntent?.tab === 'team' ? 'team' : 'all')
   const [search, setSearch] = useState('')
   const [source, setSource] = useState('all')
@@ -110,8 +116,8 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
   useEffect(() => {
     if (context.local || !state.currentUser) return
     let active = true
-    void Promise.allSettled(state.teams.map(async (team): Promise<[string, LocalSkill[]]> => { const skills = await apiGetTeamSkills(team.id, context.space); return [team.id, skills.map(remote => mergeApiSkill(remote, undefined, team.id, context.accountUserId))] })).then(results => { if (active) { setTeamSkills(Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))); setTeamSkillsError(results.some(r => r.status === 'rejected') ? '部分团队 Skill 暂不可读取，可用于标签可能不完整。请重试。' : null) } })
-    void Promise.allSettled(state.teams.map(async (team): Promise<[string, TeamKey[]]> => [team.id, (await listTeamKeys(team.id, context.accountUserId)).credentials])).then(results => { if (active) { setLegacyTeams(Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))); setLegacyError(results.some(r => r.status === 'rejected') ? '部分旧团队凭据暂不可读取，不能据此判断已经没有旧数据。' : null) } })
+    void Promise.allSettled(state.teams.map(async (team): Promise<[string, LocalSkill[]]> => { const skills = await apiGetTeamSkills(team.id, context.space); return [team.id, skills.map(remote => mergeApiSkill(remote, undefined, team.id, context.accountUserId))] })).then(results => { if (active) { setTeamSkills(Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))); setTeamSkillsError(results.some(r => r.status === 'rejected') ? t("Some team Skills could not be loaded, so available labels may be incomplete. Please retry.") : null) } })
+    void Promise.allSettled(state.teams.map(async (team): Promise<[string, TeamKey[]]> => [team.id, (await listTeamKeys(team.id, context.accountUserId)).credentials])).then(results => { if (active) { setLegacyTeams(Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))); setLegacyError(results.some(r => r.status === 'rejected') ? t("Some legacy team credentials could not be loaded. Their absence cannot be confirmed.") : null) } })
     return () => { active = false }
   }, [context.space.spaceId, context.space.generation, context.local, context.accountUserId, teamInventory, Boolean(state.currentUser), teamRetry])
   useEffect(() => {
@@ -129,28 +135,132 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
     else if (!all.some(k => k.keyId === focusKeyId)) { setUnavailableKey(focusKeyId); setFocusKeyId(null) }
   }, [focusKeyId, view, search, source, all])
   const tag = (key: UnifiedKey, teamId?: string): ReactNode => <UnifiedKeyTag onRefresh={refresh} key={key.keyId} domId={teamId ? `key-${teamId}-${key.keyId}` : undefined} item={key} context={context} refs={keySkillRefs(key, state.skills, state.teams, teamSkills, resolutions)} onUpdate={() => setDialog({ kind: 'update', keyId: key.keyId, item: key })} onShare={() => setDialog({ kind: 'share', keyId: key.keyId, item: key })} onDelete={() => setDialog({ kind: 'delete', keyId: key.keyId, item: key })} />
-  return <><PageHeading title="钥匙" subtitle="所有变量、值和 Skill 的连线关系；把值拖到 Skill 上即可改用" actions={<><BlankDragSpacer />
-    <SegmentedControl aria-label="钥匙视图" value={view} onChange={setView} options={[{ value: 'all', label: '全部钥匙', icon: 'key-round', count: all.length }, { value: 'team', label: '按团队', icon: 'team', count: state.teams.length }]} />
-    <button type="button" className={`ico-btn header-refresh${syncing ? ' refreshing' : ''}`} title="刷新钥匙" aria-label="刷新钥匙" aria-busy={syncing} disabled={syncing} onClick={() => { if (context.local) reloadRelations(); else void sync() }}><Icon name="refresh" size={15} /></button>
-    <button type="button" id="unified-add-key" className="btn btn-primary" disabled={!canAdd} onClick={addVariable}><Icon name="plus" size={14} />添加钥匙</button>
-  </>}>
-    <div className="toolbar skills-filter-row"><label className="search-bar"><Icon name="search" size={14} /><input aria-label={view === 'all' ? '搜索 Skill' : '搜索钥匙'} placeholder={view === 'all' ? '搜索 Skill' : '搜索变量名、备注或标签'} value={search} onChange={event => setSearch(event.target.value)} /></label>
-      <div className="category-scroll" aria-label={view === 'all' ? '钥匙来源' : '团队筛选'}>{(view === 'all' ? [{ id: 'all', name: '全部' }, { id: 'owner', name: '我创建的' }, { id: 'shared', name: '共享给我' }, { id: 'team', name: '团队共享' }, { id: 'local', name: '仅本机' }] : [{ id: 'all', name: '全部团队' }, ...state.teams]).map(filter => <button type="button" className={`filter-btn${(view === 'all' ? source : selectedTeam) === filter.id ? ' active' : ''}`} key={filter.id} aria-pressed={(view === 'all' ? source : selectedTeam) === filter.id} onClick={() => view === 'all' ? setSource(filter.id) : setSelectedTeam(filter.id)}>{filter.name}</button>)}</div>
+  const mineCount = all.filter((k) => k.isOwner).length
+  const teamCount = all.filter((k) => !k.isOwner).length
+
+  return (
+    <div className="keys-page-shell">
+      {view === 'all' ? (
+        <KeysVault
+          context={context}
+          targets={targets}
+          search={search}
+          source={source}
+          disabled={!canAdd || syncing}
+          onRefresh={reloadRelations}
+          onRetry={() => setRelationRetry(value => value + 1)}
+          onAdd={addVariable}
+          newVariables={newVariables}
+          onRemoveNew={id => setNewVariables(current => current.filter(item => item !== id))}
+          onAction={(kind, item) => setDialog({ kind, keyId: item.keyId, item })}
+          headerSlot={
+            <>
+              <PageHeading
+                title={t("Keys")}
+                actions={<>
+                  <BlankDragSpacer />
+                  <div className="head-actions">
+                    <SegmentedControl
+                      aria-label={t("Key scope")}
+                      value={source}
+                      onChange={(next) => { setView('all'); setSource(next) }}
+                      options={[
+                        { value: 'all', label: t("All"), icon: 'key-round', count: all.length },
+                        { value: 'owner', label: t("Mine"), icon: 'user', count: mineCount },
+                        { value: 'team', label: t("From Teams"), icon: 'users', count: teamCount },
+                      ]}
+                    />
+                    <button type="button" id="unified-add-key" className="btn btn-obsidian btn-sm" disabled={!canAdd} onClick={addVariable}>
+                      <Icon name="plus" size={13} />{t("Add Key")}
+                    </button>
+                  </div>
+                </>}
+              />
+              <label className="keys-search-bar">
+                <Icon name="search" size={14} />
+                <input
+                  aria-label={t("Search keys, teams, or linked skills")}
+                  placeholder={t("Search keys, teams, or linked skills… (Right-click row for quick actions)")}
+                  value={search}
+                  onChange={event => setSearch(event.target.value)}
+                />
+                {search && (
+                  <button type="button" className="cmd-clear-btn" aria-label={t("Clear search")} onClick={() => setSearch('')}>
+                    <Icon name="x" size={10} />
+                  </button>
+                )}
+              </label>
+              {contextError && <LoadError message={contextError} onRetry={refresh} />}
+              {context.migrationError && <div className="banner banner-warn">{keyError(context.migrationError)}</div>}
+              {!context.local && state.serverInfo && !capable && <ServerUpgradeAction instanceId={instance} />}
+              {error && <LoadError message={error} onRetry={() => void sync()} retrying={syncing} />}
+              {unavailableKey && (
+                <section className="banner banner-warn" aria-label={t("Key unavailable")}>
+                  <span>{t("Key is no longer accessible. Choose another value in the skill's Keys tab.")}</span>
+                  <div className="unified-actions">
+                    {!relationsLoading && affectedKeySkills(unavailableKey, [...state.skills, ...Object.values(state.teamSkills).flat()], resolutions).map(ref => (
+                      <button type="button" className="btn btn-white btn-sm" key={ref.id} onClick={() => openKeySkill(ref)}>{ref.name} {t("· Keys")}</button>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </>
+          }
+        />
+      ) : (
+        <div className="v2-page">
+          <PageHeading
+            title={t("Keys")}
+            actions={<>
+              <BlankDragSpacer />
+              <div className="head-actions">
+                <SegmentedControl
+                  aria-label={t("Keys view")}
+                  value={view}
+                  onChange={setView}
+                  options={[
+                    { value: 'all', label: t("All Keys"), icon: 'key-round', count: all.length },
+                    { value: 'team', label: t("By Team"), icon: 'users', count: state.teams.length },
+                  ]}
+                />
+                <button type="button" id="unified-add-key" className="btn btn-obsidian btn-sm" disabled={!canAdd} onClick={addVariable}>
+                  <Icon name="plus" size={13} />{t("Add Key")}
+                </button>
+              </div>
+            </>}
+          />
+          <div className="list-scroll">
+            <div className="store-stack">
+              {(relationFailure || targets.some(target => Boolean(target.error))) && (
+                <div className="banner banner-warn" role="status">
+                  {t("Some skill key relations could not be loaded; usage counts may be incomplete.")}
+                  <button type="button" className="btn btn-white btn-sm" disabled={relationsLoading} onClick={() => setRelationRetry(value => value + 1)}>{RETRY_LABEL}</button>
+                </div>
+              )}
+              {teamSkillsError && <LoadError message={teamSkillsError} onRetry={() => setTeamRetry(value => value + 1)} />}
+              {legacyError && <LoadError message={legacyError} onRetry={() => setTeamRetry(value => value + 1)} />}
+              {state.teams.filter(t => selectedTeam === 'all' || t.id === selectedTeam).map(team => (
+                <section key={team.id} className="unified-team-group">
+                  <div className="unified-actions">
+                    <h2>{team.name}</h2>
+                    <span className="chip">{keysForTeam(all, team.id).length} {t("keys")}</span>
+                    <button type="button" className="btn btn-white btn-sm" disabled={!canAdd || !capable} onClick={() => setDialog({ kind: 'team-add', teamId: team.id })}>{t("Add & Share to Team")}</button>
+                  </div>
+                  <div className="unified-key-grid">
+                    {keysForTeam(all, team.id).filter(matches).map(key => tag(key, team.id))}
+                    {!keysForTeam(all, team.id).filter(matches).length && <EmptyState compact copy={{ title: t("No shared keys in this team"), hint: t("Keys added here are owned by you and shared with this team.") }} />}
+                  </div>
+                </section>
+              ))}
+              {!state.teams.length && <EmptyState copy={{ title: t("Not in any team yet"), hint: t("Manage your personal keys under All Keys.") }} />}
+            </div>
+          </div>
+        </div>
+      )}
+      <MotionPresence>{dialog?.kind === 'team-add' && <KeyValueDialog context={context} teamId={dialog.teamId} onClose={() => setDialog(null)} onDone={() => { setDialog(null); refresh() }} onRefresh={refresh} />}</MotionPresence>
+      <MotionPresence>{current && dialog?.kind === 'update' && <KeyValueDialog context={context} unavailable={unavailable} current={current} affected={currentRefs.filter(r => r.selected)} onClose={() => setDialog(null)} onDone={() => { setDialog(null); refresh() }} onRefresh={refresh} />}</MotionPresence>
+      <MotionPresence>{current && dialog?.kind === 'share' && <KeyShareDialog context={context} unavailable={unavailable} item={current} onClose={() => setDialog(null)} onDone={refresh} />}</MotionPresence>
+      <MotionPresence>{current && dialog?.kind === 'delete' && <KeyDeleteDialog context={context} unavailable={unavailable} item={current} refs={currentRefs} onClose={() => setDialog(null)} onDone={() => { setDeletedKey(current.keyId); setDialog(null); refresh() }} />}</MotionPresence>
     </div>
-  </PageHeading><div className="page-body unified-key-page">
-    {view === 'team' && (relationFailure || targets.some(target => target.error)) && <div className="banner banner-info" role="status">部分 Skill 的钥匙关系暂不可读取，使用关系可能不完整。<button type="button" className="link-button" disabled={relationsLoading} onClick={() => setRelationRetry(value => value + 1)}>{RETRY_LABEL}</button></div>}
-    {contextError && <LoadError message={contextError} onRetry={refresh} />}
-    {context.migrationError && <div className="banner banner-warn">{keyError(context.migrationError)}。现有恢复资料仍保留；请重试同步，或检查钥匙备份。</div>}
-    {!context.local && state.serverInfo && !capable && <ServerUpgradeAction instanceId={instance} />}{!context.local && !state.serverInfo && <div className="banner banner-info">当前尚未确认服务器能力，已有本机钥匙仍保留。请登录或联网后重试同步。</div>}{error && <LoadError message={error} onRetry={() => void sync()} retrying={syncing} />}{view === 'team' && teamSkillsError && <LoadError message={teamSkillsError} onRetry={() => setTeamRetry(v => v + 1)} />}
-    {unavailableKey && <section className="banner banner-warn" aria-label="原钥匙需要处理"><div>原钥匙当前不可访问；不会自动更换为同名钥匙。{relationsLoading ? '正在查找受影响的选择…' : '请打开相关 Skill，在原变量位置重新选择。'}</div><div className="unified-actions">{!relationsLoading && affectedKeySkills(unavailableKey, [...state.skills, ...Object.values(state.teamSkills).flat()], resolutions).map(ref => <button type="button" className="btn btn-soft" key={ref.id} onClick={() => openKeySkill(ref)}>{ref.name} · 钥匙</button>)}{!relationsLoading && !affectedKeySkills(unavailableKey, [...state.skills, ...Object.values(state.teamSkills).flat()], resolutions).length && <span>当前没有可定位的本机选择；请在我的 Skills 或团队共享中打开 Skill 的钥匙页。</span>}</div></section>}
-    {view === 'all' ? <KeysGraph context={context} targets={targets} search={search} source={source} disabled={!canAdd || syncing} onRefresh={reloadRelations} onRetry={() => setRelationRetry(value => value + 1)} onAdd={addVariable} newVariables={newVariables} onRemoveNew={id => setNewVariables(current => current.filter(item => item !== id))} onAction={(kind, item) => setDialog({ kind, keyId: item.keyId, item })} /> : state.teams.filter(t => selectedTeam === 'all' || t.id === selectedTeam).map(team => <section key={team.id} className="unified-team-group"><div className="unified-actions"><h2>{team.name}</h2><span className="chip">{keysForTeam(all, team.id).length} 把钥匙</span><button type="button" className="btn btn-soft" disabled={!canAdd || !capable} onClick={() => setDialog({ kind: 'team-add', teamId: team.id })}>添加并共享给此团队</button></div><div className="unified-key-grid">{keysForTeam(all, team.id).filter(matches).map(key => tag(key, team.id))}{!keysForTeam(all, team.id).filter(matches).length && <EmptyState compact copy={{ title: '这个团队暂无共享钥匙', hint: canAdd ? '从这里添加的钥匙由你拥有，并共享给此团队。' : '当前不能添加账号钥匙，请登录或联系管理员升级服务器。' }} />}</div></section>)}
-    {view === 'team' && !state.teams.length && <EmptyState copy={{ title: '尚未加入团队', hint: '本人钥匙仍可在「全部钥匙」中管理。' }} />}
-    {legacyError && <LoadError message={legacyError} onRetry={() => setTeamRetry(v => v + 1)} />}
-    {state.teams.filter(team => (view === 'all' || selectedTeam === 'all' || selectedTeam === team.id) && legacyTeams[team.id]?.length).map(team => <section className="unified-team-group" key={`legacy-${team.id}`}><h2>{team.name} · 尚未切换的旧团队凭据</h2><div className="banner banner-info">以下仅供查看，仍按原团队范围核权；不创建旧模型资产。更新或共享需要服务器支持安全接口，请联系原提供者处理或升级。</div><div className="unified-key-grid">{legacyTeams[team.id].filter(k => `${k.key} ${k.holder.displayName}`.toLocaleLowerCase().includes(search.toLocaleLowerCase())).map(k => <article className="unified-key-tag" key={`${team.id}:${k.key}`}><code>{k.key}</code><span className="chip chip-warn">旧团队凭据 · 只读</span><InfoRows rows={[{ label: '原提供者', value: k.holder.displayName || '未命名提供者' }, { label: '变量名', value: [k.key, ...k.aliases].join('、') }]} /><button type="button" className="btn btn-soft" onClick={() => state.openTeamSheet(team.id)}>查看原团队</button></article>)}</div></section>)}
-  </div>
-    {dialog?.kind === 'team-add' && <KeyValueDialog context={context} teamId={dialog.teamId} onClose={() => setDialog(null)} onDone={() => { setDialog(null); refresh() }} onRefresh={refresh} />}
-    {current && dialog?.kind === 'update' && <KeyValueDialog context={context} unavailable={unavailable} current={current} affected={currentRefs.filter(r => r.selected)} onClose={() => setDialog(null)} onDone={() => { setDialog(null); refresh() }} onRefresh={refresh} />}
-    {current && dialog?.kind === 'share' && <KeyShareDialog context={context} unavailable={unavailable} item={current} onClose={() => setDialog(null)} onDone={refresh} />}
-    {current && dialog?.kind === 'delete' && <KeyDeleteDialog context={context} unavailable={unavailable} item={current} refs={currentRefs} onClose={() => setDialog(null)} onDone={() => { setDeletedKey(current.keyId); setDialog(null); refresh() }} />}
-  </>
+  )
 }

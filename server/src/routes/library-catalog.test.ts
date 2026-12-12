@@ -1,6 +1,8 @@
 import Fastify, { type FastifyInstance, type FastifyRequest, type LightMyRequestResponse } from 'fastify'
 import sensible from '@fastify/sensible'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+// Queue registration/DB isolation is exercised by scoped-taxonomy.pg.test.ts.
+vi.mock('../lib/scoped-taxonomy.js', () => ({ ensurePersonalClassification: vi.fn().mockResolvedValue(null) }))
 
 const mock = vi.hoisted(() => ({
   profile: 'selfhost', findEntry: vi.fn(), firstEntry: vi.fn(), createEntry: vi.fn(), updateEntry: vi.fn(), readEntry: vi.fn(),

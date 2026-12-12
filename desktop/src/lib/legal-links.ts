@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 // #186：两份条款的固定公开地址（页面由 #184 /privacy/、#185 /terms/ 制作）。
 // 官网页尾使用同一组地址；不附加 JWT、账号 ID、追踪参数，游客也能打开。
 import { OFFICIAL_ENDPOINTS } from './official-endpoints.ts'
@@ -9,8 +10,8 @@ export type LegalLink = { readonly label: string; readonly url: string }
 
 /** 设置「关于」第一行右侧按钮的顺序与文案。 */
 export const LEGAL_LINKS: readonly LegalLink[] = [
-  { label: '隐私与数据安全', url: LEGAL_PRIVACY_URL },
-  { label: '使用条款', url: LEGAL_TERMS_URL },
+  { get label() { return t("Privacy & Data Security") }, url: LEGAL_PRIVACY_URL },
+  { get label() { return t("Terms of Use") }, url: LEGAL_TERMS_URL },
 ]
 
 /**
@@ -27,7 +28,7 @@ export async function openLegalLink(
     await opener(link.url)
     return true
   } catch (error: unknown) {
-    onError(`无法打开「${link.label}」：${describeError(error)}`)
+    onError(t("Could not open {label}: {value2}", { label: link.label, value2: describeError(error) }))
     return false
   }
 }

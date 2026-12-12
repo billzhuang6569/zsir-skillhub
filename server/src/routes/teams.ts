@@ -9,6 +9,7 @@ import {
   writeCredentialLifecycleAudit,
 } from '../lib/credential-lifecycle.js'
 import { lockTeamMutation } from '../lib/mutation-lock.js'
+import { closeChangeProposals } from '../lib/change-proposals.js'
 import { deliverKeyNotices, revokeUnifiedTeamAccess } from '../lib/unified-keys.js'
 import { authMiddleware } from '../middleware/auth.js'
 import { authorizeMediaUrl, publicImageUrl } from '../lib/media.js'
@@ -30,7 +31,7 @@ export const CreateTeamBody = z.object({
   avatarUrl: TeamAvatarUrlSchema.optional(),
 })
 
-const UpdateTeamBody = z.object({
+export const UpdateTeamBody = z.object({
   name: z.string().trim().min(1).max(40).optional(),
   description: z.string().trim().max(200).optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional(),
@@ -101,6 +102,7 @@ async function revokeAuthoredTeamAssets(
   // from every key's scope.
   await notifyRemovedTeamShares(transaction, teamId, actorId, authorId)
   await transaction.skillTeamShare.deleteMany({ where: { teamId, skill: { authorId } } })
+  await closeChangeProposals(transaction, { teamId, OR: [{ proposerId: authorId }, { skill: { authorId } }] })
 }
 
 function toTeamSummary(team: TeamSummarySource, role: 'owner' | 'member') {
@@ -290,6 +292,7 @@ export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
       await revokeUnifiedTeamAccess(transaction, req.params.id, String(req.id))
       await notifyRemovedTeamShares(transaction, req.params.id, req.user.id)
       await transaction.skillTeamShare.deleteMany({ where: { teamId: req.params.id } })
+      await closeChangeProposals(transaction, { teamId: req.params.id })
       await transaction.team.update({
         where: { id: req.params.id },
         data: { dissolvedAt: now },

@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import type { KeyConsentRequest, KeyVaultSettings, TeamKey, TeamKeyList, TeamKeyUsageRow, VaultKey, VaultKeyVariantRef, VaultMigrationReport } from './tauri.js'
 
 /**
@@ -174,9 +175,9 @@ export const VARIANT_LABEL_MAX = 24
 export function validateVariantLabel(raw: string, existingLabels: readonly (string | null | undefined)[], current: string | null = null): string | null {
   const label = raw.trim()
   if (!label) return KEYS_PAGE_COPY.variantLabelEmpty
-  if ([...label].length > VARIANT_LABEL_MAX) return `标签最多 ${VARIANT_LABEL_MAX} 个字`
+  if ([...label].length > VARIANT_LABEL_MAX) return t("Labels can be at most {VARIANT_LABEL_MAX} characters", { VARIANT_LABEL_MAX: VARIANT_LABEL_MAX })
   if (label === current) return null
-  if (existingLabels.some((existing) => existing?.trim() === label)) return `标签「${label}」已存在`
+  if (existingLabels.some((existing) => existing?.trim() === label)) return t("Label \"{label}\" already exists", { label: label })
   return null
 }
 
@@ -204,11 +205,11 @@ export function overrideSkillEntries(key: Pick<VaultKey, 'overrideSkills' | 'use
 }
 
 export function overrideListLabel(count: number): string {
-  return `${count} 个 Skill 使用不同的值`
+  return t("{count} Skills use a different value", { count: count })
 }
 
 export function convertedToast(name: string, label: string, skillName: string): string {
-  return `已转成 ${variantDisplayName(name, label)}，${skillName} 现在使用它`
+  return t("Converted to {value}; {skillName} now uses it", { value: variantDisplayName(name, label), skillName: skillName })
 }
 
 // ── Variant identities in consent requests (#306) ──
@@ -246,7 +247,7 @@ export function consentKeyIdentities(request: Pick<KeyConsentRequest, 'keys' | '
 }
 
 export function consentKeysText(request: Pick<KeyConsentRequest, 'keys' | 'displayKeys'>, vault: readonly VaultKey[] = []): string {
-  return consentKeyIdentities(request, vault).map((identity) => identity.display).join('、')
+  return consentKeyIdentities(request, vault).map((identity) => identity.display).join(', ')
 }
 
 /** A response is applied only if the account did not change meanwhile. */
@@ -281,29 +282,29 @@ export function removeAlias(aliases: readonly string[], name: string): string[] 
 
 /** 「以 FAL_API_KEY 注入」 when a Skill declares another name than the key it is served from. */
 export function injectedAsNote(declaredKey: string | null | undefined, key: string): string | null {
-  return declaredKey && declaredKey !== key ? `以 ${declaredKey} 注入` : null
+  return declaredKey && declaredKey !== key ? t("Injected as {declaredKey}", { declaredKey: declaredKey }) : null
 }
 
 /** A Skill name in a usage list, with the alias it is injected as. */
 export function skillUsageLabel(skill: { name: string; declaredKey?: string | null }, key: string): string {
   const note = injectedAsNote(skill.declaredKey, key)
-  return note ? `${skill.name}（${note}）` : skill.name
+  return note ? `${skill.name} (${note})` : skill.name
 }
 
 /** 「有 N 个 Skill 使用不同的 KEY」, or null when every Skill uses the vault value. */
 export function overrideNotice(key: VaultKey): string | null {
   const count = key.overrideSkills.length
-  return count > 0 ? `有 ${count} 个 Skill 使用不同的 ${key.key}` : null
+  return count > 0 ? t("{count} Skills use a different {key}", { count: count, key: key.key }) : null
 }
 
 export function formatLastUsed(lastUsedAt: number | null, now: number = Date.now()): string {
-  if (!lastUsedAt) return '尚未使用'
+  if (!lastUsedAt) return t("Never used")
   const minutes = Math.max(0, Math.floor((now - lastUsedAt) / 60_000))
-  if (minutes < 1) return '刚刚使用'
-  if (minutes < 60) return `${minutes} 分钟前使用`
+  if (minutes < 1) return t("Used just now")
+  if (minutes < 60) return t("Used {minutes} min ago", { minutes: minutes })
   const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `${hours} 小时前使用`
-  return `${Math.floor(hours / 24)} 天前使用`
+  if (hours < 24) return t("Used {hours} hr ago", { hours: hours })
+  return t("Used {value} days ago", { value: Math.floor(hours / 24) })
 }
 
 export type KeyRowView = {
@@ -331,7 +332,7 @@ export function keyRowView(key: VaultKey, now: number = Date.now()): KeyRowView 
 export type ConsentChoice = 'allow' | 'once' | 'deny'
 
 export function consentDialogTitle(request: KeyConsentRequest, vault: readonly VaultKey[] = []): string {
-  return `${request.skillName} 想使用你的 ${consentKeysText(request, vault)}`
+  return t("{skillName} wants to use your {value2}", { skillName: request.skillName, value2: consentKeysText(request, vault) })
 }
 
 export type ConsentWriter = {
@@ -453,9 +454,9 @@ export function canReplaceFromVault(personal: VaultKey[], key: string): boolean 
 }
 
 export function usageRowText(row: TeamKeyUsageRow, now: number = Date.now()): string {
-  const actor = row.actor?.displayName ?? '已注销账号'
-  const skill = row.skill?.name ?? '已删除的 Skill'
-  return `${actor} 通过「${skill}」使用 ${row.count} 次 · ${formatLastUsed(isoToMs(row.lastAt), now).replace('使用', '')}`.trim()
+  const actor = row.actor?.displayName ?? t("Deleted account")
+  const skill = row.skill?.name ?? t("Deleted Skill")
+  return t("{actor} used {skill} {count} times · {value4}", { actor: actor, skill: skill, count: row.count, value4: formatLastUsed(isoToMs(row.lastAt), now) }).trim()
 }
 
 // ── 「钥匙」页（#262 → #294：卡片、逐个 Skill 启用、共享弹窗） ─────────────
@@ -465,69 +466,69 @@ export type KeyScope = 'personal' | 'team'
 export type KeyTab = { scope: KeyScope; label: string; icon: 'user-round' | 'users-round' }
 
 export const KEY_TABS: readonly KeyTab[] = [
-  { scope: 'personal', label: '个人', icon: 'user-round' },
-  { scope: 'team', label: '团队', icon: 'users-round' },
+  { scope: 'personal', get label() { return t("Personal") }, icon: 'user-round' },
+  { scope: 'team', get label() { return t("Team") }, icon: 'users-round' },
 ]
 
 // Same sentence as EMPTY_COPY.keysNone in state-copy.ts (kept literal so this module stays import-free for tests).
-export const KEYS_EMPTY_COPY = '还没有钥匙。可以直接添加一把，不需要先有 Skill。同名钥匙保持各自独立。'
+export const KEYS_EMPTY_COPY = 'No keys yet. Add an encrypted key directly and wire it to any skill.'
 
 export const KEYS_PAGE_COPY = {
-  title: '钥匙',
-  personalSubtitle: '账号钥匙由 Server 加密保存并同步到本机加密缓存，默认只有本人可用。旧值在确认前显示「仅在本机 · 待确认上传」；仅本机空间只在这台电脑加密保存',
-  teamSubtitle: '钥匙由创建者拥有并共享给团队；创建者退团后，对该团队的共享失效。各把独立更新，不自动更换选择',
-  tabsLabel: '钥匙归属',
-  noPurpose: '未填写用途',
-  skillsTitle: '可以用这把钥匙的 Skill',
-  teamSkillsTitle: '团队里可以用这把钥匙的 Skill',
-  skillsHint: '点击卡片启用或停用',
-  noSkills: '还没有 Skill 声明这把钥匙',
-  enabled: '已启用',
-  disabled: '未启用',
-  overrideSub: '使用不同的值',
-  share: '共享',
-  moreLabel: '更多操作：更换、关联变量名、撤销',
-  replace: '更换',
-  linkNames: '关联变量名',
-  revoke: '撤销',
+  get title() { return t("Keys") },
+  get personalSubtitle() { return t("Account keys are encrypted on the server and synced to an encrypted local cache. Only you can use them by default. Older values remain local until you confirm upload. Local-space keys stay encrypted on this computer.") },
+  get teamSubtitle() { return t("Team keys are owned and shared by their creators. Sharing ends when a creator leaves the team. Keys update independently; selections do not change automatically.") },
+  get tabsLabel() { return t("Key scope") },
+  get noPurpose() { return t("No purpose provided") },
+  get skillsTitle() { return t("Skills that can use this key") },
+  get teamSkillsTitle() { return t("Team Skills that can use this key") },
+  get skillsHint() { return t("Select a card to enable or disable") },
+  get noSkills() { return t("No Skills declare this key yet") },
+  get enabled() { return t("Enabled") },
+  get disabled() { return t("Disabled") },
+  get overrideSub() { return t("Uses a different value") },
+  get share() { return t("Share") },
+  get moreLabel() { return t("More actions: replace, link variable names, revoke") },
+  get replace() { return t("Replace") },
+  get linkNames() { return t("Link variable names") },
+  get revoke() { return t("Revoke") },
   // #306 带标签的钥匙
-  defaultTag: '默认',
-  setDefault: '设为默认',
-  addVariant: '添加另一把（带标签）',
-  renameLabel: '重命名标签',
-  convertToVariant: '转成一把带标签的钥匙',
-  variantLabelField: '标签',
-  variantLabelPlaceholder: '例如 公司、个人、测试',
-  variantLabelEmpty: '请输入标签',
-  variantValueField: '钥匙的值',
-  variantAddTitle: '添加另一把',
-  variantAddHint: '同一个变量名的另一个值，用标签区分。Skill 默认仍用「默认」那一把，可以在 Skill 详情里改用这一把。',
-  variantRenameTitle: '重命名标签',
-  variantConvertTitle: '转成一把带标签的钥匙',
-  variantConvertHint: '这个 Skill 自己保存的值会变成一把带标签的钥匙，它会继续使用这个值；其他 Skill 也可以改用它。',
-  variantFallbackLabel: '另一把',
-  unlabelled: '不带标签的那一把',
-  aliasesOnDefault: '变量名属于整个名字，在不带标签的那张卡片上修改',
-  shareWhich: '共享哪一把',
+  get defaultTag() { return t("Default") },
+  get setDefault() { return t("Set as default") },
+  get addVariant() { return t("Add another key with a label") },
+  get renameLabel() { return t("Rename label") },
+  get convertToVariant() { return t("Convert to a labeled key") },
+  get variantLabelField() { return t("Label") },
+  get variantLabelPlaceholder() { return t("e.g. Work, Personal, Test") },
+  get variantLabelEmpty() { return t("Enter a label") },
+  get variantValueField() { return t("Key value") },
+  get variantAddTitle() { return t("Add another key") },
+  get variantAddHint() { return t("Use a label to distinguish another value for the same variable. Skills use the default key unless changed in Skill details.") },
+  get variantRenameTitle() { return t("Rename label") },
+  get variantConvertTitle() { return t("Convert to a labeled key") },
+  get variantConvertHint() { return t("Convert this Skill’s saved value into a labeled key. It will keep using the value, and other Skills can use it too.") },
+  get variantFallbackLabel() { return t("Another key") },
+  get unlabelled() { return t("Unlabeled key") },
+  get aliasesOnDefault() { return t("Variable names apply to all values. Edit them on the unlabeled card.") },
+  get shareWhich() { return t("Choose a key to share") },
 
-  teamSignedOut: '登录后可以查看团队钥匙',
-  teamNoTeams: '还没有团队。创建或加入团队后，可以把钥匙放进团队，团队成员装上 Skill 就能直接用。',
-  teamEmpty: '团队还没有钥匙。把你的钥匙放进团队后，团队成员不用再各自填写。',
-  teamAnyMember: '团队里任何成员都可以放钥匙',
-  putMine: '放进我的钥匙',
-  putMineEmpty: '「个人」里的钥匙都已在这个团队中',
-  usageTitle: '最近 30 天谁用过',
-  usageHint: '只有放钥匙的人和团队负责人能看到',
-  usageNone: '最近 30 天没有人用过',
-  teamReadOnlyHint: '只有放钥匙的人和团队负责人可以启用或停用',
+  get teamSignedOut() { return t("Sign in to view team keys") },
+  get teamNoTeams() { return t("Create or join a team to share keys with members who install the Skill.") },
+  get teamEmpty() { return t("No team keys yet. Share yours so members do not have to enter their own.") },
+  get teamAnyMember() { return t("Any team member can share a key") },
+  get putMine() { return t("Share my key") },
+  get putMineEmpty() { return t("All your personal keys are already in this team") },
+  get usageTitle() { return t("Usage in the last 30 days") },
+  get usageHint() { return t("Only the key holder and team owner can see this") },
+  get usageNone() { return t("No usage in the last 30 days") },
+  get teamReadOnlyHint() { return t("Only the key holder and team owner can enable or disable this") },
   // #320 团队钥匙「换新值」与「撤销」的说明
-  teamReplace: '换新值',
-  teamReplaceHint: '更新你已共享给该团队的同名钥匙，首次共享才新建；存在多把时请先选择，网络重试不会重复创建。',
-  teamReplaceSource: '新值取自你「个人」里的同名钥匙，请先确认那里已经是新值。',
-  teamReplaceNeedsMine: '你的「个人」里还没有这把钥匙。先在「个人」里填写新值，再回来替换。',
-  teamReplaceFromMine: '用我的个人钥匙替换',
-  teamReplaceHolder: '替换后，你会成为放这把钥匙的人。',
-  teamRevokeHint: '撤销后，团队成员不再拿到这把钥匙；没有自己同名钥匙的成员再运行用到它的 Skill 会提示缺少钥匙，需要自己填写或改选其他来源。你自己的个人钥匙不受影响。',
+  get teamReplace() { return t("Replace value") },
+  get teamReplaceHint() { return t("Update your shared key with the same name. A key is created only on first share; select a value if there are several. Retries will not create duplicates.") },
+  get teamReplaceSource() { return t("The new value comes from your personal key with the same name. Update it there first.") },
+  get teamReplaceNeedsMine() { return t("You do not have this personal key yet. Add its new value first, then return to replace it.") },
+  get teamReplaceFromMine() { return t("Replace with my personal key") },
+  get teamReplaceHolder() { return t("You will become the key holder after replacing it.") },
+  get teamRevokeHint() { return t("Team members will lose access to this key. Members without a personal key of the same name must enter one or choose another source when running a Skill that needs it. Your personal key is unaffected.") },
 } as const
 
 const MINUTE = 60_000
@@ -536,21 +537,21 @@ const DAY = 24 * HOUR
 
 /** 「最近使用」的相对时间；无效或缺失时间显示「从未使用」。接受 ISO 字符串或毫秒。 */
 export function formatKeyLastUsed(lastUsedAt: string | number | null | undefined, now: number = Date.now()): string {
-  if (lastUsedAt === null || lastUsedAt === undefined || lastUsedAt === '' || lastUsedAt === 0) return '从未使用'
+  if (lastUsedAt === null || lastUsedAt === undefined || lastUsedAt === '' || lastUsedAt === 0) return t("Never used")
   const time = typeof lastUsedAt === 'number' ? lastUsedAt : new Date(lastUsedAt).getTime()
-  if (Number.isNaN(time)) return '从未使用'
+  if (Number.isNaN(time)) return t("Never used")
   const elapsed = Math.max(0, now - time)
-  if (elapsed < MINUTE) return '刚刚'
-  if (elapsed < HOUR) return `${Math.floor(elapsed / MINUTE)} 分钟前`
-  if (elapsed < DAY) return `${Math.floor(elapsed / HOUR)} 小时前`
-  if (elapsed < 30 * DAY) return `${Math.floor(elapsed / DAY)} 天前`
-  return new Date(time).toLocaleDateString('zh-CN')
+  if (elapsed < MINUTE) return t("Just now")
+  if (elapsed < HOUR) return t("{value} min ago", { value: Math.floor(elapsed / MINUTE) })
+  if (elapsed < DAY) return t("{value} hr ago", { value: Math.floor(elapsed / HOUR) })
+  if (elapsed < 30 * DAY) return t("{value} days ago", { value: Math.floor(elapsed / DAY) })
+  return new Date(time).toLocaleDateString('en-US')
 }
 
 /** `N 个 Skill 会用到，M 个启用`，有逐个 Skill 的不同值时追加 `· K 个 Skill 使用不同的值`。 */
 export function keyUsageSummary(total: number, enabled: number, overrides = 0): string {
-  const base = `${total} 个 Skill 会用到，${enabled} 个启用`
-  return overrides > 0 ? `${base} · ${overrides} 个 Skill 使用不同的值` : base
+  const base = t("{total} Skills use this key, {enabled} enabled", { total: total, enabled: enabled })
+  return overrides > 0 ? t("{base} · {overrides} Skills use a different value", { base: base, overrides: overrides }) : base
 }
 
 /** Two-letter avatar initials: `zsir-imagegen` → `ZI`, `生图` → `生图`. */
@@ -671,7 +672,7 @@ export function teamKeyCardView(key: TeamKey, now: number = Date.now()): TeamKey
     aliases: aliasesOf(key),
     holder: key.holder.displayName,
     holderId: key.holder.id,
-    revision: `第 ${key.revision} 版`,
+    revision: t("Version {revision}", { revision: key.revision }),
     lastUsed: formatKeyLastUsed(key.lastUsedAt, now),
     summary: keyUsageSummary(chips.length, chips.filter((chip) => chip.enabled).length),
     chips,
@@ -683,16 +684,16 @@ export type UsageRowView = { actor: string; skill: string; count: string; when: 
 
 export function usageRowView(row: TeamKeyUsageRow, now: number = Date.now()): UsageRowView {
   return {
-    actor: row.actor?.displayName ?? '已注销账号',
-    skill: `通过「${row.skill?.name ?? '已删除的 Skill'}」`,
-    count: `${row.count} 次`,
+    actor: row.actor?.displayName ?? t("Deleted account"),
+    skill: t("via {value}", { value: row.skill?.name ?? 'Deleted Skill' }),
+    count: t("{count} times", { count: row.count }),
     when: formatKeyLastUsed(row.lastAt, now),
   }
 }
 
 /** 「N 位成员 · 团队里任何成员都可以放钥匙」. */
 export function teamMembersLine(memberCount: number): string {
-  return `${memberCount} 位成员 · ${KEYS_PAGE_COPY.teamAnyMember}`
+  return t("{memberCount} members · {teamAnyMember}", { memberCount: memberCount, teamAnyMember: KEYS_PAGE_COPY.teamAnyMember })
 }
 
 // ── 关联变量名 ──
@@ -701,26 +702,26 @@ export const ALIAS_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,99}$/
 
 /** Client-side check before `set_vault_key_aliases`; the native side has the final say (clashes). */
 export function validateAliasName(name: string, mainKey: string, aliases: readonly string[]): string | null {
-  if (!name) return '请输入变量名'
-  if (!ALIAS_NAME_PATTERN.test(name)) return '变量名以大写字母开头，只能包含大写字母、数字和下划线'
-  if (name === mainKey) return `${name} 就是这把钥匙的主名`
-  if (aliases.includes(name)) return `${name} 已经关联过了`
+  if (!name) return t("Enter a variable name")
+  if (!ALIAS_NAME_PATTERN.test(name)) return t("Start with an uppercase letter; use only uppercase letters, numbers, and underscores")
+  if (name === mainKey) return t("{name} is the primary name of this key", { name: name })
+  if (aliases.includes(name)) return t("{name} is already linked", { name: name })
   return null
 }
 
 // ── 共享弹窗 ──
 
 /** Mirrors `TEAM_KEYS_UNAVAILABLE` in `team_keys.rs`: the Server answered a team-key route with a route-miss 404. */
-export const TEAM_KEYS_UNAVAILABLE = '当前 SkillHub 服务器还没有团队钥匙功能，请等服务器更新后再试'
+export const TEAM_KEYS_UNAVAILABLE = 'Team keys are not available on this SkillHub server yet. Try again after the server is updated.'
 
 export function isTeamKeysUnavailable(message: string | null | undefined): boolean {
-  return message === TEAM_KEYS_UNAVAILABLE
+  return message === TEAM_KEYS_UNAVAILABLE || message === '\u5f53\u524d SkillHub \u670d\u52a1\u5668\u8fd8\u6ca1\u6709\u56e2\u961f\u94a5\u5319\u529f\u80fd\uff0c\u8bf7\u7b49\u670d\u52a1\u5668\u66f4\u65b0\u540e\u518d\u8bd5'
 }
 
 /** Per-team failures as 「团队：原因」, except 「服务器还没有团队钥匙」 shows once, as-is. */
 export function shareFailureLines(failed: readonly { team: string; error: string }[]): string[] {
   const unavailable = failed.some((failure) => isTeamKeysUnavailable(failure.error))
-  const others = failed.filter((failure) => !isTeamKeysUnavailable(failure.error)).map((failure) => `${failure.team}：${failure.error}`)
+  const others = failed.filter((failure) => !isTeamKeysUnavailable(failure.error)).map((failure) => `${failure.team}: ${failure.error}`)
   return unavailable ? [TEAM_KEYS_UNAVAILABLE, ...others] : others
 }
 
@@ -732,15 +733,15 @@ export function keyNames(key: { key: string; aliases?: readonly string[] | null 
 /** 「FAL_KEY」 / 「FAL_KEY 或 FAL_API_KEY」 / 「A、B 或 C」. */
 export function joinKeyNames(names: readonly string[]): string {
   if (names.length <= 1) return names[0] ?? ''
-  return `${names.slice(0, -1).join('、')} 或 ${names[names.length - 1]}`
+  return t("{value} or {value2}", { value: names.slice(0, -1).join(', '), value2: names[names.length - 1] })
 }
 
 /** The middle line of the share dialog, split so the key name can render as <code>. */
 export function shareDialogUsage(names: readonly string[]): { before: string; key: string; after: string } {
   return {
-    before: '团队成员运行用到 ',
+    before: 'When team members run a Skill that uses ',
     key: names[0] ?? '',
-    after: `${names.length > 1 ? '（或别名）' : ' '}的 Skill 时会自动带上它；界面里看不到原文，但 Skill 运行时能读到。`,
+    after: t("{value}, the key is provided automatically. Its value is hidden in the interface but readable by the Skill.", { value: names.length > 1 ? ' (or an alias)' : '' }),
   }
 }
 
@@ -751,16 +752,16 @@ export function shareDialogBody(names: readonly string[]): string[] {
 }
 
 export const SHARE_DIALOG_COPY = {
-  stored: '钥匙会加密保存到一探 SkillHub。',
-  trust: '请只共享给信任的人。',
-  teamsLegend: '选择团队',
-  footer: '共享后可以在「钥匙 · 团队」里逐个停用 Skill，并查看谁用过。成员退出团队后立即失去使用权。',
-  mine: '已共享 · 你是持有人',
-  stopSharing: '停止共享',
-  cancel: '取消',
-  noTeams: '你还没有加入团队。创建或加入团队后再来共享。',
-  chooserTitle: '共享哪一把钥匙？',
-  chooserHint: '这个 Skill 用到了好几把钥匙，选一把共享给团队。',
+  get stored() { return t("Keys are stored encrypted in SkillHub.") },
+  get trust() { return t("Share only with people you trust.") },
+  get teamsLegend() { return t("Select teams") },
+  get footer() { return t("After sharing, you can disable individual Skills and view usage under Keys · Team. Members lose access as soon as they leave the team.") },
+  get mine() { return t("Shared · You are the holder") },
+  get stopSharing() { return t("Stop sharing") },
+  get cancel() { return t("Cancel") },
+  get noTeams() { return t("Create or join a team to share keys.") },
+  get chooserTitle() { return t("Which key do you want to share?") },
+  get chooserHint() { return t("This Skill uses multiple keys. Choose one to share.") },
 } as const
 
 /** 「共享哪一把」 radios (#306): 默认 first, then the other values by label. */
@@ -771,13 +772,13 @@ export function shareVariantOptions(key: Pick<VaultKey, 'variants'>): { id: stri
     id: choice.id,
     isDefault: choice.isDefault,
     text: choice.isDefault
-      ? choice.label ? `${KEYS_PAGE_COPY.defaultTag}（${choice.label}）` : KEYS_PAGE_COPY.defaultTag
+      ? choice.label ? `${KEYS_PAGE_COPY.defaultTag} (${choice.label})` : KEYS_PAGE_COPY.defaultTag
       : choice.label ?? KEYS_PAGE_COPY.unlabelled,
   }))
 }
 
 export function shareButtonLabel(count: number): string {
-  return `共享到 ${count} 个团队`
+  return t("Share with {count} teams", { count: count })
 }
 
 type TeamSkillLike = { envDependencies?: readonly { key: string }[] | null }
@@ -789,7 +790,7 @@ export function teamSkillCountForKey(skills: readonly TeamSkillLike[], names: re
 }
 
 export function shareTeamLine(memberCount: number, skillCount: number | null): string {
-  return skillCount === null ? `${memberCount} 人` : `${memberCount} 人 · 团队里有 ${skillCount} 个 Skill 会用到`
+  return skillCount === null ? t("{memberCount} members", { memberCount: memberCount }) : t("{memberCount} members · {skillCount} team Skills use this key", { memberCount: memberCount, skillCount: skillCount })
 }
 
 export type ShareTeamState =
@@ -816,7 +817,7 @@ export function shareCandidates(vault: readonly VaultKey[], declaredKeys: readon
 /** Sequential share results → one toast line. */
 export function shareResultMessage(key: string, succeeded: readonly string[], failed: readonly { team: string; error: string }[]): string {
   const parts: string[] = []
-  if (succeeded.length > 0) parts.push(`${key} 已共享到 ${succeeded.join('、')}`)
-  for (const failure of failed) parts.push(`${failure.team}：${failure.error}`)
-  return parts.join('；')
+  if (succeeded.length > 0) parts.push(t("{key} shared with {value2}", { key: key, value2: succeeded.join(', ') }))
+  for (const failure of failed) parts.push(`${failure.team}: ${failure.error}`)
+  return parts.join('; ')
 }

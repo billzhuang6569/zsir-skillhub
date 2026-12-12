@@ -71,22 +71,22 @@ test('Hidden card Agent preference tolerates missing or corrupted storage', () =
   assert.deepEqual(parseHiddenCardAgents('["gemini", 3, "", "gemini", "trae"]'), ['gemini', 'trae'])
 })
 
-test('Settings shows 检测未完成 only for native incomplete detection and keeps 未检测 otherwise', () => {
-  assert.equal(agentStateLabel({ detected: false, detectionSource: 'none' }), '未检测')
-  assert.equal(agentStateLabel({ detected: false, detectionSource: 'none', detectionState: 'notFound' }), '未检测')
-  assert.equal(agentStateLabel({ detected: false, detectionSource: 'none', detectionState: 'incomplete', detectionIssues: ['x'] }), '检测未完成')
-  assert.equal(agentStateLabel({ detected: true, detectionSource: 'application', detectionState: 'detected' }), '已检测 APP')
-  assert.equal(agentStateLabel({ detected: true, detectionSource: 'cli' }), '已检测 CLI')
+test('Settings shows Incomplete only for native incomplete detection and keeps Not detected otherwise', () => {
+  assert.equal(agentStateLabel({ detected: false, detectionSource: 'none' }), 'Not detected')
+  assert.equal(agentStateLabel({ detected: false, detectionSource: 'none', detectionState: 'notFound' }), 'Not detected')
+  assert.equal(agentStateLabel({ detected: false, detectionSource: 'none', detectionState: 'incomplete', detectionIssues: ['x'] }), 'Partial detection')
+  assert.equal(agentStateLabel({ detected: true, detectionSource: 'application', detectionState: 'detected' }), 'App detected')
+  assert.equal(agentStateLabel({ detected: true, detectionSource: 'cli' }), 'CLI detected')
 })
 
 test('Detection issues are exposed as a local tooltip and absent when there are none', () => {
   assert.equal(agentStateTitle({ detected: false, detectionSource: 'none' }), undefined)
   assert.equal(agentStateTitle({ detected: false, detectionSource: 'none', detectionIssues: [] }), undefined)
   assert.equal(
-    agentStateTitle({ detected: false, detectionSource: 'none', detectionState: 'incomplete', detectionIssues: ['无法读取注册表 HKCU\\Environment'] }),
-    '部分检测来源读取失败，无法确认是否已安装：\n无法读取注册表 HKCU\\Environment',
+    agentStateTitle({ detected: false, detectionSource: 'none', detectionState: 'incomplete', detectionIssues: ['Unable to read HKCU\\Environment'] }),
+    'Some detection sources failed to read:\nUnable to read HKCU\\Environment',
   )
-  assert.match(agentStateTitle({ detected: true, detectionSource: 'cli', detectionIssues: ['a', 'b'] }) ?? '', /^已检测到，但部分来源读取失败：\na\nb$/)
+  assert.match(agentStateTitle({ detected: true, detectionSource: 'cli', detectionIssues: ['a', 'b'] }) ?? '', /^Detected, though some sources failed to read:\na\nb$/)
 })
 
 test('Card shortcuts skip Agents whose Skill root is unconfirmed unless they already hold the Skill', () => {

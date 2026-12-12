@@ -19,6 +19,7 @@ function compile(name: string): string {
     .replace(/^import '\.\/[A-Za-z]+\.css'\n/gm, '')
     .replace(/from '\.\/([A-Za-z]+)\.js'/g, "from './$1.mjs'")
     .replace("from '../lib/media.js'", `from '${pathToFileURL(resolve(desktopRoot, 'src/lib/media.ts')).href}'`)
+    .replace("from '../lib/popover-position.js'", `from '${pathToFileURL(resolve(desktopRoot, 'src/lib/popover-position.ts')).href}'`)
   const { outputText } = ts.transpileModule(source, {
     compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
     fileName: sourcePath,
@@ -33,6 +34,8 @@ type Component = (props: Record<string, unknown>) => ReactNode
 
 async function load(name: string): Promise<Record<string, Component>> {
   compile('Icon')
+  compile('MotionPresence')
+  if (name === 'Tooltip') compile('AnchoredPopover')
   return await import(compile(name)) as Record<string, Component>
 }
 
@@ -41,15 +44,11 @@ const render = (component: Component | undefined, props: Record<string, unknown>
   return renderToStaticMarkup(createElement(component as never, props, ...children))
 }
 
-test('Tooltip renders role="tooltip" and wires aria-describedby onto its trigger', async () => {
+test('Tooltip leaves closed content unmounted and does not reference a missing description', async () => {
   const { Tooltip } = await load('Tooltip')
   const markup = render(Tooltip, { content: '上次运行失败\n缺少钥匙 A' }, createElement('button', { type: 'button' }, '?'))
-  const tooltipId = /<span id="([^"]+)" role="tooltip"/.exec(markup)?.[1]
-  assert.ok(tooltipId, markup)
-  assert.match(markup, new RegExp(`<button type="button" aria-describedby="${tooltipId}">`))
-  assert.match(markup, /class="ui-tip-text">上次运行失败\n缺少钥匙 A</)
-  // Hidden until hover / focus; disabled drops the bubble and the description.
-  assert.match(markup, /class="ui-tip ui-tip-interactive" aria-hidden="true"/)
+  assert.match(markup, /<button type="button">\?<\/button>/)
+  assert.doesNotMatch(markup, /role="tooltip"|aria-describedby/)
   const disabled = render(Tooltip, { content: 'x', disabled: true }, createElement('button', { type: 'button' }, '?'))
   assert.doesNotMatch(disabled, /role="tooltip"|aria-describedby/)
 })
@@ -85,6 +84,6 @@ test('UserChip renders the name on a chip; me renders 你 on the brand tint', as
   assert.match(render(UserChip, { name: 'Bill' }), /^<span class="user-chip" title="Bill"><span class="user-chip-name">Bill<\/span><\/span>$/)
   const me = render(UserChip, { name: 'Bill', me: true })
   assert.match(me, /class="user-chip user-chip-me"/)
-  assert.match(me, /<span class="user-chip-name">你<\/span>/)
+  assert.match(me, /<span class="user-chip-name">You<\/span>/)
   assert.doesNotMatch(me, /Bill/)
 })

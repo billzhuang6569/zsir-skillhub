@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -132,13 +132,13 @@ test('loopback warning is limited to selfhost and never disables invitations', (
     assert.equal(isLoopbackInviteServer('official', base), false)
   }
   assert.equal(isLoopbackInviteServer('selfhost', 'https://example.test'), false)
-  assert.match(inviteDialog, /这个实例部署在你的电脑上，其他人无法访问。要邀请成员，请把实例部署到服务器。/)
-  assert.match(inviteDialog, /查看部署文档 ↗/)
+  assert.match(inviteDialog, /This instance runs on your computer and cannot be accessed by others\. Deploy it to a server to invite members\./)
+  assert.match(inviteDialog, /View deployment docs ↗/)
   assert.match(inviteDialog, /invite.landingPageUrl \?\? teamInviteWebLink/)
 })
 
 test('copyable invitation text keeps automatic and manual join paths together', () => {
-  assert.match(inviteHelpers, /邀请你加入一探 SkillHub 团队/)
+  assert.match(inviteHelpers, /You're invited to join the SkillHub team/)
   assert.match(inviteHelpers, /teamInviteWebLink\(input\.token\)/)
   assert.match(inviteHelpers, /input\.teamId/)
   assert.equal(token.length < 100, true)
@@ -147,12 +147,12 @@ test('copyable invitation text keeps automatic and manual join paths together', 
 test('My Team offers a dedicated invitation dialog with team code before link creation', () => {
   // #295 board 8: 「邀请成员」 lives in the team detail header.
   const teamDetail = readFileSync(resolve(desktopRoot, 'src/components/TeamDetailSheet.tsx'), 'utf8')
-  assert.match(teamDetail, />邀请成员<\/button>/)
+  assert.match(teamDetail, /Invite\s*<\/button>/)
   assert.match(teamDetail, /<TeamInviteCreatorDialog/)
-  assert.match(teamsPage, />加入团队<\/button>/)
+  assert.match(teamsPage, /aria-label="Join Team"/)
   assert.match(inviteDialog, /closeOnBackdrop/)
-  assert.match(inviteDialog, /<span>团队码<\/span>/)
-  assert.match(inviteDialog, />创建邀请链接</)
+  assert.match(inviteDialog, /<span>Team code<\/span>/)
+  assert.match(inviteDialog, />Create invite link</)
   const createStart = inviteDialog.indexOf('const createInvite = async')
   assert.ok(createStart >= 0)
   assert.match(inviteDialog.slice(createStart), /apiCreateTeamInvite\(teamId\)/)

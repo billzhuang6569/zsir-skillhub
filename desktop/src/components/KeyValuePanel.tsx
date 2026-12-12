@@ -1,19 +1,24 @@
+import MotionPresence, { MotionSurface } from './MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
 import { Children, isValidElement, useEffect, useMemo, useRef, useState, type FormEvent, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject, type PointerEvent } from 'react'
 import { useStore, type LocalSkill } from '../store/index.js'
-import { createUnifiedKey, updateUnifiedKey, selectSkillKey, syncUnifiedKeys, setUnifiedKeyTags, declareSkillEnv, readSkillEnvDeclaration, detectEnvVarSuggestions, type UnifiedKey, type UnifiedKeyContext, type KeyResolution, type EnvDeclaration, type EnvDeclarationSnapshot, type EnvSuggestion } from '../lib/tauri.js'
-import { canEditKey, maskedValueLabel, graphConnectionKeyId, graphConnectionSignature, graphConnections, graphHasMissing, graphSkillId, eligibleKeyTarget, declarableKeyTarget, editableKeyTarget, keySkillLayout, type KeyGraphConnection, type KeyGraphTarget } from '../lib/key-graph.js'
+import { createUnifiedKey, createUnifiedKeyFromExisting, updateUnifiedKey, selectSkillKey, syncUnifiedKeys, setUnifiedKeyTags, declareSkillEnv, readSkillEnvDeclaration, detectEnvVarSuggestions, type UnifiedKey, type UnifiedKeyContext, type KeyResolution, type EnvDeclaration, type EnvDeclarationSnapshot, type EnvSuggestion } from '../lib/tauri.js'
+import { canEditKey, copyableExistingKeyChoices, maskedValueLabel, graphConnectionKeyId, graphConnectionSignature, graphConnections, graphHasMissing, graphSkillId, eligibleKeyTarget, declarableKeyTarget, editableKeyTarget, keySkillLayout, type KeyGraphConnection, type KeyGraphTarget } from '../lib/key-graph.js'
 import { keyError, keyErrorNeedsSync } from '../lib/unified-keys.js'
 import { notifyEnvReadinessChanged } from '../lib/env-readiness.js'
 import { KeyProvider, KeySelectionDialog } from './UnifiedKeys.js'
+import FocusTrapDialog from './FocusTrapDialog.js'
 import { Icon } from './Icon.js'
 import { SkillAvatarIcon } from './SkillAvatarIcon.js'
 import './KeyValuePanel.css'
+import { createPortal } from 'react-dom'
 
 function isComposing(event: ReactKeyboardEvent<HTMLInputElement>): boolean {
   return Boolean(event.nativeEvent?.isComposing || event.nativeEvent?.keyCode === 229 || event.keyCode === 229)
 }
 
 export function KeyPurpose({ envName, purpose, disabled, title, note, onEditingChange, onSave }: { envName: string; purpose: string; disabled: boolean; title?: string; note?: string; onEditingChange?: (editing: boolean) => void; onSave: (description: string) => Promise<boolean> }) {
+  useI18n()
   const [editing, setEditing] = useState(false)
   const [value, setValue] = useState(purpose)
   const [busy, setBusy] = useState(false)
@@ -25,27 +30,27 @@ export function KeyPurpose({ envName, purpose, disabled, title, note, onEditingC
   const startEditing = (): void => { if (!disabled) { cancelled.current = false; setError(null); setValue(purpose); setEditing(true) } }
   const save = async (): Promise<void> => {
     if (cancelled.current || flight.current) return
-    if (disabled) { setError('当前无法保存用途，请等待声明读取完成后重试'); return }
+    if (disabled) { setError(t("Unable to save the purpose. Wait for declarations to load and try again.")); return }
     if (value === purpose && !error) { setEditing(false); return }
     flight.current = true; setBusy(true); setError(null)
-    try { if (await onSave(value)) setEditing(false); else setError('用途保存尚未完成，请核对提示后重试') }
+    try { if (await onSave(value)) setEditing(false); else setError(t("Purpose was not saved. Check the message and try again.")) }
     catch (e: unknown) { setError(keyError(e)) }
     finally { flight.current = false; setBusy(false) }
   }
-  return <>{editing ? <><input className="key-purpose-input" autoFocus maxLength={500} aria-label={`${envName} 的用途`} value={value} disabled={disabled && !busy} readOnly={busy} onChange={event => setValue(event.target.value)} onBlur={() => { void save() }} onKeyDown={event => {
+  return <>{editing ? <><input className="key-purpose-input" autoFocus maxLength={500} aria-label={t("{envName} purpose", { envName: envName })} value={value} disabled={disabled && !busy} readOnly={busy} onChange={event => setValue(event.target.value)} onBlur={() => { void save() }} onKeyDown={event => {
     if (event.key === 'Enter' && isComposing(event)) return
     if (event.key === 'Enter') { event.preventDefault(); void save() }
     if (event.key === 'Escape') { event.stopPropagation(); cancelled.current = true; setValue(purpose); setEditing(false) }
-  }} />{error && <span className="banner banner-error" role="alert">{error}</span>}</> : <button type="button" className="key-purpose" title={title} aria-label={`${envName} 的用途：${purpose || '未填写'}`} aria-disabled={disabled} onClick={event => { if (event.detail === 0) startEditing() }} onDoubleClick={startEditing}><span>用于 {purpose || '…'}</span>{!disabled && <Icon name="pencil" size={12} />}</button>}{note && <span className="key-purpose-note" role="status">{note}</span>}</>
+  }} />{error && <span className="banner banner-error" role="alert">{error}</span>}</> : <button type="button" className="key-purpose" title={title} aria-label={t("{envName} purpose: {value2}", { envName: envName, value2: purpose || 'Not set' })} aria-disabled={disabled} onClick={event => { if (event.detail === 0) startEditing() }} onDoubleClick={startEditing}><span>{t("Used for")} {purpose || '…'}</span>{!disabled && <Icon name="pencil" size={12} />}</button>}{note && <span className="key-purpose-note" role="status">{note}</span>}</>
 }
 
 // Disconnecting a line removes that variable from the Skill's real SKILL.md declaration; undo puts the entry and value back.
 export async function removeKeyDeclaration(context: UnifiedKeyContext, skillId: string, envName: string): Promise<{ updated: LocalSkill; entry: EnvDeclaration } | null> {
-  const requireCurrent = (): void => { if (!keyContextCurrent(context)) throw new Error('账号或空间已切换，请返回原空间重试') }
+  const requireCurrent = (): void => { if (!keyContextCurrent(context)) throw new Error(t("Account or space changed. Return to the original space and try again.")) }
   requireCurrent()
   const snapshot = await readSkillEnvDeclaration(skillId)
   requireCurrent()
-  if (snapshot.state === 'invalid') throw new Error('该 Skill 的钥匙声明格式有误，请先修正后再取消连接')
+  if (snapshot.state === 'invalid') throw new Error(t("This Skill has an invalid key declaration. Fix it before disconnecting."))
   const entry = snapshot.entries.find(item => item.key === envName)
   if (!entry) return null
   const updated = await declareSkillEnv(skillId, snapshot.entries.filter(item => item.key !== envName), snapshot.contentSha256)
@@ -53,7 +58,7 @@ export async function removeKeyDeclaration(context: UnifiedKeyContext, skillId: 
   return { updated, entry }
 }
 export async function restoreKeyDeclaration(context: UnifiedKeyContext, skillId: string, entry: EnvDeclaration, keyId?: string): Promise<LocalSkill | null> {
-  if (!keyContextCurrent(context)) throw new Error('账号或空间已切换，无法撤销')
+  if (!keyContextCurrent(context)) throw new Error(t("Account or space changed. Unable to undo."))
   const snapshot = await readSkillEnvDeclaration(skillId)
   let updated: LocalSkill | null = null
   if (!snapshot.entries.some(item => item.key === entry.key)) updated = await declareSkillEnv(skillId, [...snapshot.entries, entry], snapshot.contentSha256)
@@ -70,15 +75,16 @@ export function keyContextCurrent(context: UnifiedKeyContext): boolean {
     && current?.accountUserId === context.accountUserId && current.space.spaceId === context.space.spaceId && current.space.generation === context.space.generation
 }
 
-// Browser validation bubbles follow the OS language; keep the card's copy Chinese.
+// Browser validation bubbles follow the OS language; use consistent English copy.
 function chineseValidity(formatMessage = ''): { onInvalid: (event: FormEvent<HTMLInputElement>) => void; onInput: (event: FormEvent<HTMLInputElement>) => void } {
   return {
-    onInvalid: event => { const input = event.currentTarget; input.setCustomValidity(input.validity.valueMissing ? '请填写这一项' : formatMessage || '请按要求填写') },
+    onInvalid: event => { const input = event.currentTarget; input.setCustomValidity(input.validity.valueMissing ? t("Please fill out this field") : formatMessage || t("Please use the required format")) },
     onInput: event => event.currentTarget.setCustomValidity(''),
   }
 }
-const KEY_NAME_MESSAGE = '变量名以大写字母开头，只能包含大写字母、数字和下划线，例如 FAL_API_KEY'
+function KEY_NAME_MESSAGE() { return t("Start with an uppercase letter; use only uppercase letters, numbers, and underscores, e.g. FAL_API_KEY") }
 export function KeyNewVariableCard({ context, skill, canManage = true, disabled, onCancel, onDone }: { context: UnifiedKeyContext; skill?: LocalSkill; canManage?: boolean; disabled: boolean; onCancel: () => void; onDone: (key: UnifiedKey, updated?: LocalSkill) => void }) {
+  useI18n()
   const skillId = skill ? graphSkillId(skill) : undefined
   const [snapshot, setSnapshot] = useState<EnvDeclarationSnapshot | null>(null)
   const [suggestions, setSuggestions] = useState<EnvSuggestion[]>([])
@@ -116,9 +122,9 @@ export function KeyNewVariableCard({ context, skill, canManage = true, disabled,
   }, [skillId])
   const chooseName = (next: string): void => {
     setName(next); setCopyHint(false)
-    if (!purposeTyped.current) { const description = skill?.envDeps.find(dep => dep.key === next)?.description; setPurpose(description && !['由用户手动添加', '由 SkillHub 静态分析检测'].includes(description) ? description : '') }
+    if (!purposeTyped.current) { const description = skill?.envDeps.find(dep => dep.key === next)?.description; setPurpose(description && !['\u7531\u7528\u6237\u624b\u52a8\u6dfb\u52a0', '\u7531 SkillHub \u9759\u6001\u5206\u6790\u68c0\u6d4b'].includes(description) ? description : '') }
   }
-  const requireCurrent = (): void => { if (!keyContextCurrent(context)) throw new Error('账号或空间已切换；已保存的内容仍保留在原账号，请切回后查看') }
+  const requireCurrent = (): void => { if (!keyContextCurrent(context)) throw new Error(t("Account or space changed. Saved changes remain in the original account; switch back to view them.")) }
   const finish = (): void => {
     if (!keyContextCurrent(context) || !created.current) return
     closed.current = true
@@ -177,7 +183,7 @@ export function KeyNewVariableCard({ context, skill, canManage = true, disabled,
     finally { flight.current = false; setBusy(false) }
   }
   const undeclared = suggestions.filter(item => !snapshot?.entries.some(entry => entry.key === item.key))
-  return <><form ref={card} noValidate className="key-variable-card key-new-variable-card" aria-label="添加新钥匙" aria-busy={busy} onSubmit={event => { event.preventDefault(); if (!imeEnter.current) void save(false, true) }} onFocusCapture={() => { pointerLeave.current = false; skipBlur.current = false }} onBlur={event => {
+  return <><form ref={card} noValidate className="key-variable-card key-new-variable-card" aria-label={t("Add a new key")} aria-busy={busy} onSubmit={event => { event.preventDefault(); if (!imeEnter.current) void save(false, true) }} onFocusCapture={() => { pointerLeave.current = false; skipBlur.current = false }} onBlur={event => {
     if (skipBlur.current || pointerLeave.current) { skipBlur.current = false; pointerLeave.current = false; return }
     if (document.hasFocus() && event.relatedTarget instanceof Node && document.contains(event.relatedTarget) && !event.currentTarget.contains(event.relatedTarget)) leave.current()
   }} onKeyDown={event => {
@@ -187,12 +193,12 @@ export function KeyNewVariableCard({ context, skill, canManage = true, disabled,
     if (empty) remove()
     else { skipBlur.current = true; const active = document.activeElement as HTMLElement | null; if (active && card.current?.contains(active)) active.blur() }
   }}>
-    <div className="key-variable-header"><span className="key-variable-icon"><Icon name="key-round" size={14} /></span><div className="key-new-fields"><div className="key-new-name"><input ref={nameInput} autoFocus className="key-name-input" aria-label="变量名" aria-invalid={validate && !nameValid || undefined} placeholder="变量名，例如 FAL_API_KEY" required pattern="[A-Z][A-Z0-9_]{0,99}" {...chineseValidity(KEY_NAME_MESSAGE)} readOnly={busy || frozen} value={name} onKeyDown={saveOnEnter} onChange={event => chooseName(event.target.value)} /></div><label className="key-new-purpose"><span>用于</span><input className="key-purpose-input" aria-label="用途" placeholder="请填写用途" maxLength={500} readOnly={busy || frozen} value={purpose} onKeyDown={saveOnEnter} onChange={event => { purposeTyped.current = true; setPurpose(event.target.value) }} /></label></div></div>
-    {undeclared.length > 0 && <div className="key-detected-names key-new-suggestions">{undeclared.map(item => <button type="button" className="chip" key={item.key} title={item.evidence.join('；')} disabled={disabled || busy || frozen} onClick={() => chooseName(item.key)}>{item.key}</button>)}</div>}
-    <div className="key-value-row"><div className="key-value-controls"><div className={`key-value-pill editing${validate && !valueValid ? ' invalid' : ''}`}><input type="password" aria-label="新钥匙值" aria-invalid={validate && !valueValid || undefined} placeholder="粘贴值，回车保存" autoComplete="new-password" required={!created.current} {...chineseValidity()} readOnly={busy || Boolean(created.current)} value={value} onChange={event => setValue(event.target.value)} onKeyDown={saveOnEnter} /></div><div className="key-row-actions" /><span className="key-row-handle missing" aria-hidden="true"><span className="key-row-dot" /></span></div></div>
-    {copyRequired && <div className="banner banner-info">原 Skill 的声明由作者维护。副本由你独立维护，不会自动跟随原版更新，也不继承原来的选择与使用同意；这次会创建新钥匙并选给副本。{copyHint && <span className="key-purpose-note" role="status">请点击「创建个人副本并保存」完成保存。</span>}<button type="button" className="btn btn-primary" disabled={disabled || busy || !snapshot} onClick={() => { void save(true) }}>创建个人副本并保存</button></div>}
-    {error && <div className="key-new-error" role="alert" title={error}><span>{error}</span>{skillId && !snapshot && <button type="button" className="link-button" disabled={busy} onClick={() => { void retryRead() }}>重新读取</button>}</div>}
-  </form>{consent && created.current && skillId && <KeySelectionDialog context={context.keys.some(key => key.keyId === created.current!.keyId) ? context : { ...context, keys: [...context.keys, created.current] }} skillId={written.current ? graphSkillId(written.current) : skillId} row={consent} initialKeyId={created.current.keyId} onClose={finish} onDone={finish} />}</>
+    <div className="key-variable-header"><span className="key-variable-icon"><Icon name="key-round" size={14} /></span><div className="key-new-fields"><div className="key-new-name"><input ref={nameInput} autoFocus className="key-name-input" aria-label={t("Variable name")} aria-invalid={validate && !nameValid || undefined} placeholder={t("Variable name, e.g. FAL_API_KEY")} required pattern="[A-Z][A-Z0-9_]{0,99}" {...chineseValidity(KEY_NAME_MESSAGE())} readOnly={busy || frozen} value={name} onKeyDown={saveOnEnter} onChange={event => chooseName(event.target.value)} /></div><label className="key-new-purpose"><span>{t("Used for")}</span><input className="key-purpose-input" aria-label={t("Purpose")} placeholder={t("Enter a purpose")} maxLength={500} readOnly={busy || frozen} value={purpose} onKeyDown={saveOnEnter} onChange={event => { purposeTyped.current = true; setPurpose(event.target.value) }} /></label></div></div>
+    {undeclared.length > 0 && <div className="key-detected-names key-new-suggestions">{undeclared.map(item => <button type="button" className="chip" key={item.key} title={item.evidence.join('; ')} disabled={disabled || busy || frozen} onClick={() => chooseName(item.key)}>{item.key}</button>)}</div>}
+    <div className="key-value-row"><div className="key-value-controls"><div className={`key-value-pill editing${validate && !valueValid ? ' invalid' : ''}`}><input type="password" aria-label={t("New key value")} aria-invalid={validate && !valueValid || undefined} placeholder={t("Paste a value and press Enter to save")} autoComplete="new-password" required={!created.current} {...chineseValidity()} readOnly={busy || Boolean(created.current)} value={value} onChange={event => setValue(event.target.value)} onKeyDown={saveOnEnter} /></div><div className="key-row-actions" /><span className="key-row-handle missing" aria-hidden="true"><span className="key-row-dot" /></span></div></div>
+    {copyRequired && <div className="banner banner-info">{t("The original Skill’s declarations are maintained by its author. Your copy is maintained separately, does not update with the original, and does not inherit key selections or permissions. This creates a new key and selects it for the copy.")}{copyHint && <span className="key-purpose-note" role="status">{t("Click “Create personal copy and save” to finish.")}</span>}<button type="button" className="btn btn-primary" disabled={disabled || busy || !snapshot} onClick={() => { void save(true) }}>{t("Create personal copy and save")}</button></div>}
+    {error && <div className="key-new-error" role="alert" title={error}><span>{error}</span>{skillId && !snapshot && <button type="button" className="link-button" disabled={busy} onClick={() => { void retryRead() }}>{t("Reload")}</button>}</div>}
+  </form><MotionPresence>{consent && created.current && skillId && <KeySelectionDialog context={context.keys.some(key => key.keyId === created.current!.keyId) ? context : { ...context, keys: [...context.keys, created.current] }} skillId={written.current ? graphSkillId(written.current) : skillId} row={consent} initialKeyId={created.current.keyId} onClose={finish} onDone={finish} />}</MotionPresence></>
 }
 
 export type HintPoint = { x: number; y: number }
@@ -203,6 +209,7 @@ export function useGraphConnections(targets: KeyGraphTarget[], keys: UnifiedKey[
 }
 export type ValueProps = { context: UnifiedKeyContext; item?: UnifiedKey; envName: string; active: boolean; missing: boolean; awaitingConsent: boolean; disabled: boolean; chooseDisabled: boolean; draft: boolean; skillId?: string; picked?: boolean; handleLabel?: string; domId?: string; onCreated?: (key: UnifiedKey) => Promise<void>; onEditingChange?: (editing: boolean) => void; onAllow?: () => void; onConsent: (row: KeyResolution, keyId: string) => void; onDone: () => void; onRefresh: () => void; onCancel: () => void; onAction: (action: 'share' | 'delete', key: UnifiedKey) => void; onSelect: (keyboard?: boolean) => void; onDrag: (event: PointerEvent<HTMLButtonElement>) => void; onHint: (point: HintPoint | null) => void }
 export function KeyValueRow(props: ValueProps) {
+  useI18n()
   const { item, context, disabled } = props
   const [editing, setEditing] = useState(!item)
   const [value, setValue] = useState('')
@@ -214,12 +221,48 @@ export function KeyValueRow(props: ValueProps) {
   const [tagIndex, setTagIndex] = useState<number | null>(null), [tagText, setTagText] = useState('')
   const [tagBusy, setTagBusy] = useState(false), [localTags, setLocalTags] = useState<string[] | null>(null)
   const tagFlight = useRef(false)
+  const [reuseOpen, setReuseOpen] = useState(false)
+  const [reuseQuery, setReuseQuery] = useState('')
+  const [reuseConfirm, setReuseConfirm] = useState<{ source: UnifiedKey; operationId: string } | null>(null)
+  const [reuseBusy, setReuseBusy] = useState(false)
+  const reuseFlight = useRef(false)
+  const reuseCreated = useRef<{ operationId: string; key: UnifiedKey } | null>(null)
   const tags = localTags ?? item?.tags ?? []
   useEffect(() => { setLocalTags(null) }, [item?.tags])
   const flight = useRef(false)
   const composing = useRef(false), ended = useRef(false), pointerLeave = useRef(false)
   const rowRef = useRef<HTMLDivElement>(null)
   const owner = canEditKey(item)
+  const copyableAll = useMemo(() => (!item && props.missing && props.skillId ? copyableExistingKeyChoices(context.keys) : []), [item, props.missing, props.skillId, context.keys])
+  const copyableFiltered = useMemo(() => (reuseOpen ? copyableExistingKeyChoices(context.keys, reuseQuery) : []), [reuseOpen, context.keys, reuseQuery])
+  const confirmReuse = async (): Promise<void> => {
+    if (reuseFlight.current || disabled || !props.skillId || !reuseConfirm) return
+    reuseFlight.current = true; setReuseBusy(true); setError(null)
+    try {
+      if (!keyContextCurrent(context)) throw new Error(t("Account or space switched. Return to the original space and retry."))
+      const createdKey = reuseCreated.current?.operationId === reuseConfirm.operationId
+        ? reuseCreated.current.key
+        : await createUnifiedKeyFromExisting(context.space, context.accountUserId, {
+            operationId: reuseConfirm.operationId,
+            sourceKeyId: reuseConfirm.source.keyId,
+            envName: props.envName,
+            note: '',
+          })
+      reuseCreated.current = { operationId: reuseConfirm.operationId, key: createdKey }
+      if (!keyContextCurrent(context)) throw new Error(t("Account or space switched. Return to the original space and retry."))
+      if (props.onCreated) await props.onCreated(createdKey)
+      const rows = await selectSkillKey(context.space, context.accountUserId, props.skillId, props.envName, createdKey.keyId)
+      const row = rows.find(entry => entry.envName === props.envName)
+      if (row?.state === 'needs_consent') props.onConsent(row, createdKey.keyId)
+      ended.current = true
+      setReuseConfirm(null); setReuseOpen(false); setReuseQuery('')
+      notifyEnvReadinessChanged(); props.onDone()
+    } catch (e: unknown) {
+      setError(keyError(e))
+      if (keyErrorNeedsSync(e)) { try { await syncUnifiedKeys(context.space, context.accountUserId) } catch { /* Keep error for retry. */ } }
+      props.onRefresh()
+    } finally { reuseFlight.current = false; setReuseBusy(false) }
+  }
   const startTag = (index: number): void => { if (!owner || disabled || busy || tagFlight.current) return; setError(null); setTagText(tags[index] ?? ''); setTagIndex(index) }
   const cancelTag = (): void => { if (!tagFlight.current) { setTagIndex(null); setTagText('') } }
   const saveTag = async (): Promise<void> => {
@@ -228,7 +271,7 @@ export function KeyValueRow(props: ValueProps) {
     if (tagIndex < values.length) { if (text) values[tagIndex] = text; else values.splice(tagIndex, 1) }
     else if (text) values.push(text)
     else { cancelTag(); return }
-    if (values.length > 3 || values.some(tag => [...tag].length > 6) || new Set(values).size !== values.length) { setError('最多三个不重复的标签，每个不超过六个字'); return }
+    if (values.length > 3 || values.some(tag => [...tag].length > 6) || new Set(values).size !== values.length) { setError(t("Use up to three unique tags, each no longer than six characters")); return }
     tagFlight.current = true; setTagBusy(true); setError(null)
     try { await setUnifiedKeyTags(context.space, context.accountUserId, item.keyId, values); setLocalTags(values); setTagIndex(null); setTagText(''); props.onRefresh() }
     catch (e: unknown) { setError(keyError(e)) }
@@ -273,64 +316,99 @@ export function KeyValueRow(props: ValueProps) {
     } finally { flight.current = false; setBusy(false) }
   }
   leaveRef.current = (): void => {
+    if (reuseOpen || reuseConfirm) return
     if (existing) { cancel(); return }
     if (flight.current || composing.current || ended.current) return
     if (value) void save()
     else if (props.draft && !props.missing) { ended.current = true; props.onCancel() }
   }
   const startEditing = (): void => { if (owner && !disabled && !busy && !editing && !tagFlight.current) { setRevision(item!.revision); setError(null); setEditing(true) } }
-  const tagInput = <input className="key-tag-input" aria-label="标签" autoFocus value={tagText} readOnly={tagBusy} onClick={event => event.stopPropagation()} onChange={event => setTagText(event.target.value)} onBlur={cancelTag} onKeyDown={event => { if (event.key === 'Enter' && isComposing(event)) return; if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); void saveTag() } if (event.key === 'Escape') { event.stopPropagation(); cancelTag() } }} />
+  const tagInput = <input className="key-tag-input" aria-label={t("Tags")} autoFocus value={tagText} readOnly={tagBusy} onClick={event => event.stopPropagation()} onChange={event => setTagText(event.target.value)} onBlur={cancelTag} onKeyDown={event => { if (event.key === 'Enter' && isComposing(event)) return; if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); void saveTag() } if (event.key === 'Escape') { event.stopPropagation(); cancelTag() } }} />
   const shared = Boolean(item && !item.isOwner && item.sources.some(source => source.kind === 'team'))
-  return <div ref={rowRef} id={props.domId} tabIndex={props.domId ? -1 : undefined} data-new-key-row={!item ? props.envName : undefined} className={`key-value-row${props.picked ? ' picked' : ''}${props.active ? ' active' : ''}${!item && props.missing ? ' new-value' : ''}`} role="group" aria-label={`${props.envName}，${props.awaitingConsent ? '待允许' : props.active ? '正在使用' : '未使用'}`} onFocusCapture={() => { pointerLeave.current = false }} onBlur={event => {
+  return <div ref={rowRef} id={props.domId} tabIndex={props.domId ? -1 : undefined} data-new-key-row={!item ? props.envName : undefined} className={`key-value-row${props.picked ? ' picked' : ''}${props.active ? ' active' : ''}${!item && props.missing ? ' new-value' : ''}`} role="group" aria-label={`${props.envName}, ${props.awaitingConsent ? t("Permission needed") : props.active ? t("In use") : t("Not in use")}`} onFocusCapture={() => { pointerLeave.current = false }} onBlur={event => {
     if (!existing && pointerLeave.current) { pointerLeave.current = false; return }
     if (document.hasFocus() && editing && !event.currentTarget.contains(event.relatedTarget) && (existing || event.relatedTarget instanceof Node && document.contains(event.relatedTarget))) leaveRef.current()
   }}>
     <div className="key-value-controls">
       <div className={`key-value-pill${shared ? ' team-shared' : ''}${owner ? ' editable' : ''}${editing ? ' editing' : ''}`} onClick={owner ? startEditing : undefined}>
         {/* Read-only keeps focus during an update. */}
-        {editing ? <input type="password" aria-label={`${props.envName} 的新值`} autoFocus={Boolean(item || props.draft)} autoComplete="new-password" value={value} disabled={disabled || busy && !item} readOnly={busy} onChange={event => { if (!busy) setValue(event.target.value) }} onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }} onKeyDown={event => {
+        {editing ? <input type="password" aria-label={t("{envName} new value", { envName: props.envName })} autoFocus={Boolean(item || props.draft)} autoComplete="new-password" value={value} disabled={disabled || busy && !item} readOnly={busy} onChange={event => { if (!busy) setValue(event.target.value) }} onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }} onKeyDown={event => {
           if (event.key === 'Enter' && isComposing(event)) return
           if (event.key === 'Enter') { event.preventDefault(); void save() }
           if (event.key === 'Escape' && !busy) { event.stopPropagation(); cancel() }
-        }} placeholder={item ? '输入新值替换旧值，放弃输入维持原值' : '粘贴值，回车保存'} /> : <>
-          {owner ? <button type="button" className="key-value-mask" disabled={disabled || busy} aria-label={`编辑 ${props.envName} 的这个值`} onClick={startEditing}>{maskedValueLabel(item!)}</button> : <span className="key-value-mask" role="img" aria-label={`${props.envName} 的遮挡值`}>{maskedValueLabel(item!)}</span>}
+        }} placeholder={item ? t("Enter a new value to replace the old one, or discard your input to keep it") : t("Paste a value and press Enter to save")} /> : <>
+          {owner ? <button type="button" className="key-value-mask" disabled={disabled || busy} aria-label={t("Edit {envName} value", { envName: props.envName })} onClick={startEditing}>{maskedValueLabel(item!)}</button> : <span className="key-value-mask" role="img" aria-label={t("{envName} masked value", { envName: props.envName })}>{maskedValueLabel(item!)}</span>}
           <div className="key-value-meta">
-            {owner ? <>{item && item.syncState !== 'synced' && <span className="chip">仅本机</span>}{item?.uploadError && <span className="chip chip-warn" title={keyError(item.uploadError)}>上传失败</span>}
-              {tagIndex === null && <button type="button" className="key-add-tag" disabled={disabled || busy || tagBusy || tags.length >= 3} onClick={event => { event.stopPropagation(); startTag(tags.length) }}>+ 标签</button>}
-              {tags.map((tag, index) => tagIndex === index ? <span key={index}>{tagInput}</span> : <button type="button" className="chip chip-ok key-custom-tag" key={index} disabled={disabled || busy || tagBusy} aria-label={`编辑标签 ${tag}`} onClick={event => { event.stopPropagation(); startTag(index) }}>{tag}</button>)}
+            {owner ? <>{item && item.syncState !== 'synced' && <span className="chip">{t("Local only")}</span>}{item?.uploadError && <span className="chip chip-warn" title={keyError(item.uploadError)}>{t("Upload failed")}</span>}
+              {tagIndex === null && <button type="button" className="key-add-tag" disabled={disabled || busy || tagBusy || tags.length >= 3} onClick={event => { event.stopPropagation(); startTag(tags.length) }}>{t("+ Tag")}</button>}
+              {tags.map((tag, index) => tagIndex === index ? <span key={index}>{tagInput}</span> : <button type="button" className="chip chip-ok key-custom-tag" key={index} disabled={disabled || busy || tagBusy} aria-label={t("Edit tag {tag}", { tag: tag })} onClick={event => { event.stopPropagation(); startTag(index) }}>{tag}</button>)}
               {tagIndex === tags.length && tagInput}
             </> : item && <KeyProvider item={item} />}
           </div>
         </>}
-        {props.awaitingConsent && <button type="button" className="chip chip-accent key-consent" disabled={busy || props.chooseDisabled} aria-label="允许使用这个值" onClick={event => { event.stopPropagation(); if (props.onAllow) props.onAllow(); else props.onSelect(true) }}>待允许</button>}
+        {props.awaitingConsent && <button type="button" className="chip chip-accent key-consent" disabled={busy || props.chooseDisabled} aria-label={t("Allow use of this value")} onClick={event => { event.stopPropagation(); if (props.onAllow) props.onAllow(); else props.onSelect(true) }}>{t("Permission needed")}</button>}
       </div>
       <div className="key-row-actions">
         {owner && item && <>
-          {!context.local && item.syncState === 'synced' && <button type="button" className="ico-btn" disabled={disabled || busy} title="共享这个值" aria-label={`共享 ${props.envName} 的这个值`} onClick={() => props.onAction('share', item)}><Icon name="share" size={14} /></button>}
-          <button type="button" className="ico-btn key-row-delete" disabled={disabled || busy} title="删除这个值" aria-label={`删除 ${props.envName} 的这个值`} onClick={() => props.onAction('delete', item)}><Icon name="circle-minus" size={14} /></button>
+          {!context.local && item.syncState === 'synced' && <button type="button" className="ico-btn" disabled={disabled || busy} title={t("Share this value")} aria-label={t("Share {envName} value", { envName: props.envName })} onClick={() => props.onAction('share', item)}><Icon name="share" size={14} /></button>}
+          <button type="button" className="ico-btn key-row-delete" disabled={disabled || busy} title={t("Delete this value")} aria-label={t("Delete {envName} value", { envName: props.envName })} onClick={() => props.onAction('delete', item)}><Icon name="circle-minus" size={14} /></button>
         </>}
       </div>
-      <button type="button" className={`key-row-handle${props.picked ? ' picked' : ''}${props.active ? ' active' : ''}${!item && props.missing ? ' missing' : ''}`} data-key-id={item?.keyId} data-env-name={props.envName} data-line-env={props.active || !item && props.missing ? props.envName : undefined} data-missing-env={!item && props.missing ? props.envName : undefined} data-line-state={props.awaitingConsent ? 'consent' : item ? 'flow' : 'warning'} disabled={!item || busy || props.chooseDisabled} aria-pressed={props.picked} aria-label={props.handleLabel ?? (item && !props.active ? '切换到这个值' : `${props.envName}，${props.awaitingConsent ? '待允许' : props.active ? '正在使用这个值' : '新值触点'}`)} onClick={event => props.onSelect(event.detail === 0)} onPointerDown={props.onDrag}
+      <button type="button" className={`key-row-handle${props.picked ? ' picked' : ''}${props.active ? ' active' : ''}${!item && props.missing ? ' missing' : ''}`} data-key-id={item?.keyId} data-env-name={props.envName} data-line-env={props.active || !item && props.missing ? props.envName : undefined} data-missing-env={!item && props.missing ? props.envName : undefined} data-line-state={props.awaitingConsent ? 'consent' : item ? 'flow' : 'warning'} disabled={!item || busy || props.chooseDisabled} aria-pressed={props.picked} aria-label={props.handleLabel ?? (item && !props.active ? t("Switch to this value") : `${props.envName}, ${props.awaitingConsent ? t("Permission needed") : props.active ? t("Using this value") : t("New value connection")}`)} onClick={event => props.onSelect(event.detail === 0)} onPointerDown={props.onDrag}
         onMouseMove={event => props.onHint(event.buttons === 0 ? { x: event.clientX, y: event.clientY } : null)} onMouseLeave={() => props.onHint(null)} onBlur={() => props.onHint(null)} onFocus={event => {
           if (!event.currentTarget.matches(':focus-visible')) return
           const box = event.currentTarget.getBoundingClientRect()
           props.onHint({ x: box.left + box.width / 2 + 8, y: box.top + box.height / 2 })
         }}><span className="key-row-dot" aria-hidden="true" /></button>
     </div>
-    {error && <div className={item ? 'banner banner-error' : 'key-value-error'} role="alert" title={error}>{error}</div>}
-    {editing && item && item.revision !== revision && <button type="button" className="btn btn-soft" disabled={disabled || busy} onClick={() => setRevision(item.revision)}>已核对新修订，保留输入继续保存</button>}
+    {!item && props.missing && props.skillId && <div className="key-reuse-bar">
+      <button type="button" className="key-reuse-trigger" disabled={disabled || busy || reuseBusy} aria-expanded={reuseOpen} onClick={() => { setReuseOpen(open => !open); setReuseQuery(''); setError(null) }}><Icon name="copy" size={12} />{t("Use existing key value")}</button>
+      {reuseOpen && <div className="key-reuse-picker" role="region" aria-label={t("Copy existing key value for {envName}", { envName: props.envName })}>
+        <label className="key-choose-search"><Icon name="search" size={13} /><input autoFocus aria-label={t("Search existing keys")} placeholder={t("Search env name, tag, or note…")} value={reuseQuery} onChange={event => setReuseQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setReuseOpen(false); setReuseQuery('') } }} /></label>
+        {copyableFiltered.length > 0 ? <div className="key-reuse-list" role="listbox" aria-label={t("Reusable personal keys")}>
+          {copyableFiltered.map(candidate => <button type="button" role="option" aria-selected={false} key={candidate.keyId} data-source-key-id={candidate.keyId} className="key-reuse-option" disabled={reuseBusy} onClick={() => { setReuseOpen(false); setReuseQuery(''); setError(null); setReuseConfirm({ source: candidate, operationId: crypto.randomUUID() }) }}>
+            <span className="key-reuse-option-head"><code>{candidate.envName}</code><span className="key-reuse-mask mono">{maskedValueLabel(candidate)}</span></span>
+            {(candidate.tags?.length || candidate.note) ? <span className="key-reuse-option-meta">
+              {candidate.tags?.map(tag => <span key={tag} className="chip">{tag}</span>)}
+              {candidate.note && <span className="key-reuse-note">{candidate.note}</span>}
+            </span> : null}
+          </button>)}
+        </div> : <p className="key-choose-empty">{copyableAll.length ? t("No matching personal keys") : t("No reusable personal keys yet (team-shared keys cannot be copied)")}</p>}
+      </div>}
+    </div>}
+    <MotionPresence>{reuseConfirm && <FocusTrapDialog className="modal-layer above-sheet" label={t("Use existing key value")} onEscape={() => { if (!reuseBusy) setReuseConfirm(null) }} escapeDisabled={reuseBusy}>
+      <div className="modal-card key-reuse-confirm-modal">
+        <div className="modal-head">
+          <div><span className="eyebrow">{t("Independent copy")}</span><h2>{t("Use existing key value")}</h2></div>
+          <button type="button" className="ico-btn" disabled={reuseBusy} aria-label={t("Close")} onClick={() => setReuseConfirm(null)}><Icon name="x" size={16} /></button>
+        </div>
+        <p className="modal-copy">{t("Use the current value of")} <code>{reuseConfirm.source.envName}</code> (<span className="mono">{maskedValueLabel(reuseConfirm.source)}</span>{t(") to create")} <code>{props.envName}</code>{t(". Both keys update independently — editing or deleting one will not affect the other.")}</p>
+        {(reuseConfirm.source.tags?.length || reuseConfirm.source.note) ? <div className="key-reuse-confirm-source">
+          {reuseConfirm.source.tags?.map(tag => <span key={tag} className="chip">{tag}</span>)}
+          {reuseConfirm.source.note && <span className="key-reuse-note">{reuseConfirm.source.note}</span>}
+        </div> : null}
+        {error && <div className="banner banner-error" role="alert">{error}</div>}
+        <div className="modal-actions">
+          <button type="button" className="btn btn-ghost" disabled={reuseBusy} onClick={() => setReuseConfirm(null)}>{t("Cancel")}</button>
+          <button type="button" className="btn btn-primary" disabled={reuseBusy} onClick={() => { void confirmReuse() }}>{reuseBusy ? t("Copying…") : t("Copy & Bind")}</button>
+        </div>
+      </div>
+    </FocusTrapDialog>}</MotionPresence>
+    {error && !reuseConfirm && <div className={item ? 'banner banner-error' : 'key-value-error'} role="alert" title={error}>{error}</div>}
+    {editing && item && item.revision !== revision && <button type="button" className="btn btn-soft" disabled={disabled || busy} onClick={() => setRevision(item.revision)}>{t("Use the latest revision and keep my input")}</button>}
   </div>
 }
 
 
 type CardEvents = Pick<HTMLAttributes<HTMLDivElement>, 'onPointerEnter' | 'onPointerLeave' | 'onFocusCapture' | 'onBlurCapture'>
 export function KeyVariableCard({ envName, missing, disabled, count, purpose, ariaLabel, dimmed, events, onAdd, children }: { envName: string; missing: boolean; disabled: boolean; count?: number; purpose?: ReactNode; ariaLabel?: string; dimmed?: boolean; events?: CardEvents; onAdd: () => void; children: ReactNode }) {
+  useI18n()
   return <div data-variable={envName} className={`key-variable-card${missing ? ' missing' : ''}${dimmed ? ' dimmed' : ''}`} role="group" aria-label={ariaLabel ?? envName} {...events}>
     <div className="key-variable-header">
       <span className="key-variable-icon"><Icon name="key-round" size={14} /></span>
       <div className={purpose ? 'key-variable-title has-purpose' : 'key-variable-title'}><code>{envName}</code>{purpose && <div className="key-purpose-field">{purpose}</div>}</div>
-      {count !== undefined && <span className="key-variable-count">{count} 个值</span>}
-      <button type="button" className="ico-btn var-add" title={`给 ${envName} 添加一个值`} aria-label={`给 ${envName} 添加一个值`} disabled={disabled} onClick={onAdd}><Icon name="plus" size={14} /></button>
+      {count !== undefined && <span className="key-variable-count">{count} {t("values")}</span>}
+      <button type="button" className="ico-btn var-add" title={t("Add a value for {envName}", { envName: envName })} aria-label={t("Add a value for {envName}", { envName: envName })} disabled={disabled} onClick={onAdd}><Icon name="plus" size={14} /></button>
     </div>{children}
   </div>
 }
@@ -343,13 +421,13 @@ export function useKeyHandleHint(area: RefObject<HTMLDivElement>) {
     return () => window.removeEventListener('resize', hideHint)
   }, [])
   const showHint = (point: HintPoint | null, key: UnifiedKey): void => {
-    const box = area.current?.getBoundingClientRect()
-    setHint(point && box ? { keyId: key.keyId, envName: key.envName, x: point.x - box.left + 14, y: point.y - box.top - 14 } : null)
+    setHint(point && area.current ? { keyId: key.keyId, envName: key.envName, x: Math.max(8, Math.min(point.x + 14, window.innerWidth - 300)), y: point.y > window.innerHeight - 60 ? point.y - 40 : point.y + 14 } : null)
   }
   return { hint, showHint, hideHint }
 }
 export function KeyHandleHint({ point, children }: { point: HintPoint; children: ReactNode }) {
-  return <div className="key-handle-hint" role="tooltip" aria-hidden="true" style={{ left: point.x, top: point.y }}>{children}</div>
+  useI18n()
+  return createPortal(<MotionSurface><div className="key-handle-hint" role="tooltip" aria-hidden="true" style={{ position: 'fixed', left: point.x, top: point.y, zIndex: 'var(--z-popover)' }}>{children}</div></MotionSurface>, document.body)
 }
 export type KeyDrag = HintPoint & { keyId: string; envName: string }
 type MeasuredLine = KeyGraphConnection & { x: number; y: number; endX: number; endY: number }
@@ -380,6 +458,7 @@ export function useLineSelection(connections: KeyGraphConnection[], onDelete: (l
   return { selectedLine: selected, selectLine: setSelected }
 }
 export function KeyLines({ area, column, skillColumn, connections, signature, drag, picked, focusedEnv, selectedLine, onSelectLine }: { area: RefObject<HTMLDivElement>; column: RefObject<HTMLDivElement>; skillColumn: RefObject<HTMLDivElement>; connections: KeyGraphConnection[]; signature: string; drag: KeyDrag | null; picked?: string | null; focusedEnv?: string | null; selectedLine?: string | null; onSelectLine?: (id: string) => void }) {
+  useI18n()
   const [lines, setLines] = useState<MeasuredLine[]>([])
   const [revealed, setRevealed] = useState(true)
   const lastFocus = useRef(focusedEnv)
@@ -449,7 +528,7 @@ export function KeyLines({ area, column, skillColumn, connections, signature, dr
       const d = curve(line.x, line.y, line.endX, line.endY), hidden = !revealed || Boolean(focusedEnv && line.envName !== focusedEnv)
       return <g key={line.id}>
         <path d={d} className={`key-edge-${line.state}${picked && line.keyId !== picked ? ' dimmed' : ''}${hidden ? ' hidden' : ''}${selectedLine === line.id ? ' selected' : ''}`} />
-        {onSelectLine && !hidden && !drag && <path d={d} className="key-edge-hit" data-line-id={line.id} onPointerDown={event => { event.stopPropagation(); onSelectLine(line.id) }}><title>点击选中，按 Delete 取消连接</title></path>}
+        {onSelectLine && !hidden && !drag && <path d={d} className="key-edge-hit" data-line-id={line.id} onPointerDown={event => { event.stopPropagation(); onSelectLine(line.id) }}><title>{t("Click to select, then press Delete to disconnect")}</title></path>}
       </g>
     })}
     {drag && rootBox && from && bounds && <path className="key-edge-consent" d={curve(from.left + from.width / 2 - rootBox.left, Math.min(bounds.bottom, Math.max(bounds.top, from.top + from.height / 2)) - rootBox.top, drag.x - rootBox.left, Math.min(bounds.bottom, Math.max(bounds.top, drag.y)) - rootBox.top)} />}
@@ -457,21 +536,23 @@ export function KeyLines({ area, column, skillColumn, connections, signature, dr
 }
 
 export function KeySkillCard({ target, missing = graphHasMissing(target.envNames, target.rows), hint, blocked = false, onOpen, onPick, onRetry }: { target: KeyGraphTarget; missing?: boolean; hint?: string; blocked?: boolean; onOpen?: () => void; onPick?: () => void; onRetry?: () => void }) {
+  useI18n()
   const undeclared = !target.envNames.length && !target.error
   const className = `key-skill-card${missing ? ' missing' : ''}${onPick ? ' eligible' : ''}${blocked ? ' blocked' : ''}${undeclared ? ' undeclared' : ''}`
-  const label = `${target.skill.name}，${target.error ? '钥匙关系读取失败' : undeclared ? '未声明钥匙' : missing ? '有变量未配置' : target.rows.some(row => row.state === 'needs_consent') ? '待允许' : '已配置'}`
-  const subtitle = hint ?? (undeclared ? [target.skill.displayName, '未声明钥匙'].filter(Boolean).join(' · ') : target.skill.displayName)
+  const label = `${target.skill.name}, ${target.error ? t("Failed to load key connections") : undeclared ? t("No keys declared") : missing ? t("Some variables are not configured") : target.rows.some(row => row.state === 'needs_consent') ? t("Permission needed") : t("Configured")}`
+  const subtitle = hint ?? (undeclared ? [target.skill.displayName, t("No keys declared")].filter(Boolean).join(' · ') : target.skill.displayName)
   return <div data-key-skill-id={graphSkillId(target.skill)} className={className} role="group" aria-label={label} aria-busy={target.loading}>
-    {onOpen && <button type="button" className="key-skill-pick" aria-label={onPick ? `${label}，${hint ?? '点击改用选中的值'}` : hint ? `${label}，${hint}` : label} aria-disabled={!onPick} tabIndex={onPick ? 0 : -1} onClick={onPick} />}
+    {onOpen && <button type="button" className="key-skill-pick" aria-label={onPick ? `${label}, ${hint ?? t("Click to use the selected value")}` : hint ? `${label}, ${hint}` : label} aria-disabled={!onPick} tabIndex={onPick ? 0 : -1} onClick={onPick} />}
     <span className="key-skill-handle" aria-hidden="true" /><SkillAvatarIcon avatarUrl={target.skill.avatarUrl} size={32} /><div>
       {onOpen ? <button type="button" className="key-skill-name" onClick={onOpen}><code>{target.skill.name}</code></button> : <code>{target.skill.name}</code>}
       <span className={hint && onPick ? 'key-skill-hint' : undefined}>{subtitle}</span>
-      {target.error && <><span className="key-skill-error" title={target.error}>钥匙关系读取失败</span><button type="button" className="link-button" onClick={onRetry}>重试</button></>}
+      {target.error && <><span className="key-skill-error" title={target.error}>{t("Failed to load key connections")}</span><button type="button" className="link-button" onClick={onRetry}>{t("Retry")}</button></>}
     </div>
   </div>
 }
 
 export function KeySkillColumn({ column, spread = false, signature, focusedEnv, showAll = false, events, children }: { column: RefObject<HTMLDivElement>; spread?: boolean; signature: string; focusedEnv?: string | null; showAll?: boolean; events?: Pick<HTMLAttributes<HTMLDivElement>, 'onPointerEnter' | 'onPointerLeave'>; children: ReactNode }) {
+  useI18n()
   const [layout, setLayout] = useState<{ height: number; positions: Record<string, number> }>({ height: 0, positions: {} })
   // While a value is being placed every Skill stays, so undeclared ones can take it too.
   const items = Children.toArray(children).map((child, index) => {

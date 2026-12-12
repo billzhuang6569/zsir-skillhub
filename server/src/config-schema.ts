@@ -171,6 +171,11 @@ export const configSchema = z.object({
   YITAN_OIDC_JWKS_URL: z.string().url().default(YITAN_PRODUCTION_JWKS_URL),
   YITAN_OIDC_AUDIENCE: z.string().trim().min(1).max(255).default(YITAN_PRODUCTION_AUDIENCE),
   YITAN_OIDC_ALLOWED_AZP: commaSeparatedValues.refine((entries) => entries.length > 0, 'At least one OIDC client is required').default(YITAN_PRODUCTION_CLIENTS.join(',')),
+  YITAN_OIDC_DEVICE_ALLOWED_AZP: commaSeparatedValues.refine(
+    entries => Array.isArray(entries) && entries.every(client => /^[a-z0-9][a-z0-9._-]{0,254}$/.test(client)
+      && client !== 'skillhub-desktop' && client !== 'skillhub-web'),
+    'Device clients must be dedicated CLI public clients, never desktop or web'
+  ).default(''),
   YITAN_OIDC_CLOCK_TOLERANCE_SECONDS: z.coerce.number().int().min(0).max(60).default(5),
   YITAN_OIDC_MAX_TOKEN_AGE_SECONDS: z.coerce.number().int().min(300).max(900).default(600),
   YITAN_OIDC_LINK_MAX_AUTH_AGE_SECONDS: z.coerce.number().int().min(60).max(900).default(600),
@@ -241,6 +246,7 @@ export const configSchema = z.object({
   S3_FORCE_PATH_STYLE: envBoolean.default(false),
   LIBRARY_CARD_UPLOADS_PER_HOUR: z.coerce.number().int().min(1).max(10_000).default(240),
   LIBRARY_CARD_DOWNLOADS_PER_MINUTE: z.coerce.number().int().min(1).max(10_000).default(120),
+  LIBRARY_MAX_REVISIONS_PER_ENTRY: z.coerce.number().int().min(1).max(100_000).default(2000),
   MARKETPLACE_DOWNLOADS_PER_MINUTE: z.coerce.number().int().min(1).max(1_000).default(60),
   PORT: z.coerce.number().default(3001),
   HOST: z.string().ip({ version: 'v4' }).default('127.0.0.1'),

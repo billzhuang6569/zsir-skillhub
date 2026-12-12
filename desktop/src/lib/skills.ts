@@ -74,15 +74,15 @@ const SERVER_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}
  * same name coexist without changing the name projected to each Agent.
  */
 export function remoteManagedSkillId(name: string, serverId: string, spaceId = 'official'): string {
-  if (!PORTABLE_SKILL_ID.test(name)) throw new Error('服务端 Skill 名称不符合本机安全规则')
-  if (!SERVER_UUID.test(serverId)) throw new Error('服务端 Skill 标识无效')
-  if (!/^[a-zA-Z0-9-]{1,80}$/.test(spaceId)) throw new Error('空间标识无效')
+  if (!PORTABLE_SKILL_ID.test(name)) throw new Error('Server Skill name does not meet local safety requirements')
+  if (!SERVER_UUID.test(serverId)) throw new Error('Invalid server Skill ID')
+  if (!/^[a-zA-Z0-9-]{1,80}$/.test(spaceId)) throw new Error('Invalid space ID')
   const selfhostHash = /^selfhost-([0-9a-f]{64})$/.exec(spaceId)?.[1]
   const spaceSuffix = spaceId === 'official' ? '' : selfhostHash ? `-s${selfhostHash.slice(0, 12)}` : `-${spaceId}`
   const suffix = serverId.replace(/-/g, '').slice(0, 12).toLowerCase() + spaceSuffix
   const maxNameLength = 128 - suffix.length - 2
   const base = name.slice(0, maxNameLength).replace(/[._-]+$/u, '')
-  if (!base) throw new Error('服务端 Skill 名称无法生成本机标识')
+  if (!base) throw new Error('Cannot generate a local ID from the server Skill name')
   return `${base}--${suffix}`
 }
 
@@ -109,13 +109,14 @@ export function hydrateDownloadedSkill(remote: LocalSkill, imported: LocalSkill)
     avatarStatus: remote.avatarStatus,
     avatarAccountUserId: remote.avatarAccountUserId,
     category: remote.category,
+    teamClassification: remote.teamClassification,
     labels: remote.labels,
     latestVersion: remote.latestVersion,
     installCount: remote.installCount,
     isOwn: imported.catalogOrigin ? false : remote.isOwn,
     acquisitionSource,
     acquisitionPackageSha256: imported.acquisitionPackageSha256,
-    sources: acquisitionSource === 'marketplace' ? ['Skill 商店'] : imported.sources,
+    sources: acquisitionSource === 'marketplace' ? ['Skill Store'] : imported.sources,
     teamSharedFrom: remote.teamSharedFrom,
     teamVersionId: remote.teamVersionId,
     teamUnshared: remote.teamUnshared,
@@ -182,6 +183,7 @@ export function mergeApiSkill(
     avatarStatus: apiSkill.avatarStatus ?? 'none',
     avatarAccountUserId: accountUserId,
     category: apiSkill.category,
+    teamClassification: teamId ? apiSkill.teamClassification : undefined,
     labels: Array.isArray(apiSkill.labels) ? apiSkill.labels : [],
     version: local?.version ?? apiSkill.currentVersion,
     versionStatus: local?.versionStatus,
@@ -206,7 +208,7 @@ export function mergeApiSkill(
         : apiSkill.currentVersion === (local.acquisitionVersion ?? local.version),
     }) : undefined,
     installCount: apiSkill.installCount,
-    sources: local?.sources ?? (teamId ? ['团队共享'] : ['服务端资产库']),
+    sources: local?.sources ?? (teamId ? ['Team shared'] : ['Server library']),
     agents: local?.agents ?? emptyAgentStates(),
     installed: local?.installed ?? false,
     // Ownership is authorization from the endpoint currently reconciling this
@@ -225,7 +227,7 @@ export function mergeApiSkill(
       return result
     }, {}) ?? local?.sharedTo ?? {},
     versions: local?.versions ?? [],
-    trigger: unanalysed ? apiSkill.triggerScenarios?.join('、') : apiSkill.triggerScenarios?.join('、') || local?.trigger,
+    trigger: unanalysed ? apiSkill.triggerScenarios?.join(', ') : apiSkill.triggerScenarios?.join(', ') || local?.trigger,
     fitScenarios: apiSkill.triggerScenarios ?? (unanalysed ? [] : local?.fitScenarios) ?? [],
     unfitScenarios: unanalysed ? [] : local?.unfitScenarios ?? [],
     compatibleAgents: apiSkill.compatibleAgents ?? local?.compatibleAgents ?? [],
@@ -321,7 +323,7 @@ export function mergeMarketplaceSkill(
     marketplaceOriginal: item.original === true,
     marketplaceFirstPublishedAt: item.firstPublishedAt ?? undefined,
     marketplaceEditorialLabels: item.editorialLabels ?? [],
-    sources: ['Skill 商店'],
+    sources: ['Skill Store'],
     acquisitionSource: 'marketplace',
     serverAccessValidatedForUserId: undefined,
     // Public catalog identity must not grant author controls. The protected

@@ -69,8 +69,8 @@ export async function runSkillsLoad<L, U, O>(
   if (localResult.status === 'rejected') errors.push(sinks.messageOf(localResult.reason))
   if (unmanagedResult.status === 'rejected') errors.push(sinks.messageOf(unmanagedResult.reason))
   const report = (): void => {
-    if (outcome.localFailed && outcome.unmanagedFailed) sinks.publishError(`无法读取本机 Skill：${errors.join('；')}`)
-    else if (errors.length > 0) sinks.publishError(`部分数据暂不可用：${errors.join('；')}`)
+    if (outcome.localFailed && outcome.unmanagedFailed) sinks.publishError(`Could not read local Skills: ${errors.join('; ')}`)
+    else if (errors.length > 0) sinks.publishError(`Some data is temporarily unavailable: ${errors.join('; ')}`)
     else sinks.publishError(null)
   }
   if (errors.length > 0 || !owned) report()

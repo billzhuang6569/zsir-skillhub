@@ -1,26 +1,36 @@
+import { t } from './i18n.ts'
 import type { LocalSkill, SkillVersion } from '../store/index.js'
 import type { ApiSkillVersion } from './api.js'
 import { compareSkillVersions } from './marketplace-state.ts'
+import { userMessage } from './user-message.ts'
 
 export function parseVersionNote(note?: string): { title: string; changes?: { feature: string[]; improve: string[]; fix: string[] } } {
   const clean = (note ?? '').replace(/(?:^|\r?\n)SkillHub-Version:[^\r\n]*\s*$/, '').trim()
   const lines = clean.split(/\r?\n/)
   const changes = { feature: [] as string[], improve: [] as string[], fix: [] as string[] }
-  const keys = { '新功能': 'feature', '优化': 'improve', '修复': 'fix' } as const
+  const keys = { '\u65b0\u529f\u80fd': 'feature', '\u4f18\u5316': 'improve', '\u4fee\u590d': 'fix', Added: 'feature', Improved: 'improve', Fixed: 'fix' } as const
   if (lines.length > 1 && lines[0].trim() && lines.slice(1).every(line => {
-    const match = /^(新功能|优化|修复)：(.+)$/.exec(line)
+    const match = /^(\u65b0\u529f\u80fd|\u4f18\u5316|\u4fee\u590d|Added|Improved|Fixed)[\uff1a:]\s*(.+)$/.exec(line)
     if (!match || !match[2].trim()) return false
     changes[keys[match[1] as keyof typeof keys]].push(match[2].trim())
     return true
   })) return { title: lines[0].trim(), changes }
-  return { title: clean === 'Agent 自动保存改进' ? 'Agent 修改' : clean }
+  return { title: clean === '\u0041\u0067\u0065\u006e\u0074 \u81ea\u52a8\u4fdd\u5b58\u6539\u8fdb' ? t("Agent edit") : clean }
+}
+
+/** Format a version label for display: prepend `v` only to numeric versions (never to `Unverified` or `Pending`). */
+export function formatVersionBadge(label: string): string {
+  const trimmed = label.trim()
+  if (!trimmed) return 'Unverified'
+  return /^\d/.test(trimmed) ? `v${trimmed}` : trimmed
 }
 
 export function skillVersionDisplay(skill: Pick<LocalSkill, 'version' | 'localPath' | 'cloudDownload' | 'versionProblem'>): { label: string; problem: string | null } {
   const waitingForDownload = Boolean(skill.cloudDownload && !skill.localPath)
+  const rawProblem = skill.versionProblem ? userMessage(skill.versionProblem) : null
   return {
-    label: skill.version || (waitingForDownload ? '版本待获取' : '版本待核对'),
-    problem: skill.versionProblem || (!skill.version && !waitingForDownload ? '版本信息尚未确认，请刷新后重试或核对本机历史' : null),
+    label: skill.version || (waitingForDownload ? t("Pending") : 'Unverified'),
+    problem: rawProblem || (!skill.version && !waitingForDownload ? t("Version history has not been verified yet. Refresh or inspect local history.") : null),
   }
 }
 
@@ -45,10 +55,10 @@ export function suggestNextSkillVersion(currentVersion: string, knownVersions: s
 }
 
 export function skillVersionInputError(version: string, highWater: number, reserved: readonly string[] = []): string | null {
-  if (highWater >= 999) return '版本范围已用尽（9.9.9），不能覆盖或循环使用旧版本'
+  if (highWater >= 999) return t("Version range exhausted (9.9.9). Older numbers cannot be reused.")
   const ordinal = skillVersionOrdinal(version)
-  if (ordinal === null) return '版本号须为三段单个数字，例如 0.1.1；不接受 v、字母或后缀'
-  if (ordinal <= highWater || reserved.includes(version)) return '新版本必须高于所有历史版本，且不能使用已保留的编号'
+  if (ordinal === null) return t("Version must be three single digits like 0.1.1 (no v prefix or suffix).")
+  if (ordinal <= highWater || reserved.includes(version)) return t("New version must be higher than all previous versions and unused.")
   return null
 }
 
@@ -89,7 +99,7 @@ export function mergeSkillVersionHistory(localVersions: SkillVersion[], remoteVe
         receiptId: local?.receiptId,
         packageSha256: remote.packageSha256 ?? undefined,
         remote: true,
-        date: local?.date ?? new Date(remote.createdAt).toLocaleDateString('zh-CN'),
+        date: local?.date ?? new Date(remote.createdAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }),
         sortTime: local?.createdAtUnix !== undefined ? local.createdAtUnix * 1000 : (Date.parse(remote.createdAt) || 0),
         localIndex: local ? localIndex : undefined,
       }

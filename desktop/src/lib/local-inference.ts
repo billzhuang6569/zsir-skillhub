@@ -61,63 +61,63 @@ export function canApplyLocalAnalysisRefresh<T extends { updatedAt?: string }>(c
   return Number.isFinite(incoming) && (!Number.isFinite(previous) || incoming >= previous)
 }
 const WORKER_REASONS: Record<string, string> = {
-  CHECKING: '正在检测 Claude Code', PROBE_REQUIRED: '请重新检测 Claude Code', BUSY: '检测或测试正在运行',
-  CAPABILITY_MISSING: '实例不支持本机自动分析，请升级实例后重新打开 APP',
-  INSTANCE_AI_CONFIGURED: '实例已配置 AI 接口，10 分钟后再检查',
-  INSTANCE_MISMATCH: '实例身份不一致，请重新连接', INVALID_LEASE: '租约格式无效，请升级实例',
-  SIGN_IN_REQUIRED: '请重新登录此空间', NETWORK: '连接失败，稍后自动重试',
-  INTERRUPTED: '自动分析多次被中断，已暂停；点击继续重试',
-  INTERRUPTION_BACKOFF: '自动分析被中断，至少 30 秒后重试',
+  CHECKING: 'Checking Claude Code', PROBE_REQUIRED: 'Check Claude Code again', BUSY: 'A check or test is running',
+  CAPABILITY_MISSING: 'This instance does not support local auto-analysis. Upgrade it and reopen the app.',
+  INSTANCE_AI_CONFIGURED: 'Instance AI is configured. Checking again in 10 minutes.',
+  INSTANCE_MISMATCH: 'Instance identity mismatch. Reconnect and try again.', INVALID_LEASE: 'Invalid lease format. Upgrade the instance.',
+  SIGN_IN_REQUIRED: 'Sign in to this space again', NETWORK: 'Connection failed. Retrying automatically.',
+  INTERRUPTED: 'Auto-analysis was interrupted repeatedly and paused. Click Continue to retry.',
+  INTERRUPTION_BACKOFF: 'Auto-analysis was interrupted. Retry after at least 30 seconds.',
 }
 export function localWorkerText(status: LocalInferenceWorkerStatus | null, autoAnalyze: boolean): string {
-  if (!autoAnalyze) return '已暂停 · 你已暂停自动分析'
-  if (!status) return '正在读取自动分析状态…'
-  let reason = WORKER_REASONS[status.pausedReason ?? ''] ?? (status.lastError ? localInferenceError(status.lastError) : '等待检测')
+  if (!autoAnalyze) return 'Paused · Auto-analysis is paused'
+  if (!status) return 'Loading auto-analysis status…'
+  let reason = WORKER_REASONS[status.pausedReason ?? ''] ?? (status.lastError ? localInferenceError(status.lastError) : 'Waiting for check')
   if (status.state === 'paused' && status.pausedReason === 'PROBE_REQUIRED' && status.lastError) {
-    reason += `（${localInferenceError(status.lastError).replace(/。$/, '')}）`
+    reason += ` (${localInferenceError(status.lastError).replace(/\.$/, '')})`
   }
   switch (status.state) {
-    case 'off': return '自动分析已关闭'
-    case 'idle': return '空闲 · 没有待分析的 Skill 或头像提示词任务'
-    case 'running': return '运行中'
-    case 'paused': return `已暂停 · ${reason}`
-    case 'unavailable': return `不可用 · ${reason}`
-    case 'error': return `暂时失败 · ${reason}`
+    case 'off': return 'Auto-analysis is off'
+    case 'idle': return 'Idle · No Skills or avatar prompts awaiting analysis'
+    case 'running': return 'Running'
+    case 'paused': return `Paused · ${reason}`
+    case 'unavailable': return `Unavailable · ${reason}`
+    case 'error': return `Temporarily failed · ${reason}`
   }
 }
 export function localWorkerCounts(status: LocalInferenceWorkerStatus | null): string {
-  return `本次已分析 ${status?.analyzed ?? 0} 个 Skill，编写 ${status?.drafted ?? 0} 个头像提示词，失败 ${status?.failed ?? 0} 个`
+  return `This session: ${status?.analyzed ?? 0} Skills analyzed, ${status?.drafted ?? 0} avatar prompts drafted, ${status?.failed ?? 0} failed`
 }
 export const LOCAL_INFERENCE_ERRORS: Record<string, string> = {
-  LOCAL_AGENT_MANAGED_MCP: '组织策略下发了托管 MCP，本机推理无法在隔离模式运行，请改用实例 AI 或联系管理员。',
-  LOCAL_AGENT_SOCKS_PROXY: 'Claude Code 不支持 SOCKS 代理，请在终端使用 HTTP 代理后重启 APP。',
-  NOT_INSTALLED: '未找到可运行的 CLI；仅安装桌面 App 不代表已安装 CLI。',
-  EXECUTABLE: '无法确认 CLI 可执行文件或系统运行目录。',
-  SHIM_UNSUPPORTED: '无法安全解析 npm 启动脚本，请安装原生 CLI 或标准 npm 安装版本。',
-  VERSION_UNSUPPORTED: '当前支持 Claude Code 2.1.300 及以上的 2.1 版本',
-  ISOLATION_UNSUPPORTED: '当前版本的 Codex 无法关闭用户指令和 MCP 连接器，暂不支持本机分析',
-  NOT_LOGGED_IN: '请先在终端登录 Claude Code，然后重新检测。',
-  SPAWN: '无法启动 CLI 或建立进程隔离。', IO: 'CLI 输入输出失败，请重新检测。',
-  TIMEOUT: '本机任务超过 60 秒，已终止。', CANCELLED: '本次本机任务已取消。',
-  TERMINATION_FAILED: '系统拒绝终止完整的 CLI 进程树，请在系统中检查残留进程。',
-  OUTPUT_LIMIT: 'CLI 输出超过安全上限，已终止。', EXIT: 'CLI 异常退出，请检查终端登录状态。',
-  INVALID_JSON: 'CLI 未返回有效 JSON。', MODEL_ERROR: 'CLI 报告任务失败，请稍后重试。',
-  INVALID_RESULT: '结果不符合格式或安全要求，已丢弃。', INVALID_INPUT: '任务输入或格式不符合要求。',
-  BUSY: '已有本机任务、检测或测试正在运行，请稍后重试。', STALE_SPACE: '空间或账号已切换，本次结果已丢弃。',
-  UNAVAILABLE: '尚未满足前置条件，未执行此项检测。', MODELS_UNSUPPORTED: '此 CLI 不提供模型列表。',
+  LOCAL_AGENT_MANAGED_MCP: 'Your organization manages MCP, so local inference cannot run in isolation. Use instance AI or contact your administrator.',
+  LOCAL_AGENT_SOCKS_PROXY: 'Claude Code does not support SOCKS proxies. Configure an HTTP proxy in your terminal and restart the app.',
+  NOT_INSTALLED: 'No runnable CLI found. Installing the desktop app does not install the CLI.',
+  EXECUTABLE: 'Could not verify the CLI executable or system working directory.',
+  SHIM_UNSUPPORTED: 'Could not safely resolve the npm launcher. Install the native CLI or use a standard npm installation.',
+  VERSION_UNSUPPORTED: 'Claude Code 2.1.300 or later within the 2.1 series is supported.',
+  ISOLATION_UNSUPPORTED: 'This version of Codex cannot disable user instructions and MCP connectors, so local analysis is unavailable.',
+  NOT_LOGGED_IN: 'Sign in to Claude Code in your terminal, then check again.',
+  SPAWN: 'Could not start the CLI or isolate its process.', IO: 'CLI input or output failed. Check again.',
+  TIMEOUT: 'The local task exceeded 60 seconds and was stopped.', CANCELLED: 'The local task was canceled.',
+  TERMINATION_FAILED: 'The system could not terminate the entire CLI process tree. Check for remaining processes.',
+  OUTPUT_LIMIT: 'CLI output exceeded the safety limit and was stopped.', EXIT: 'The CLI exited unexpectedly. Check your terminal sign-in.',
+  INVALID_JSON: 'The CLI did not return valid JSON.', MODEL_ERROR: 'The CLI reported a failure. Try again later.',
+  INVALID_RESULT: 'The result failed format or safety checks and was discarded.', INVALID_INPUT: 'The task input or format is invalid.',
+  BUSY: 'A local task, check, or test is already running. Try again later.', STALE_SPACE: 'The space or account changed. The result was discarded.',
+  UNAVAILABLE: 'Prerequisites were not met, so this check was skipped.', MODELS_UNSUPPORTED: 'This CLI does not provide a model list.',
 }
 export function localInferenceError(error: unknown): string {
   const code = typeof error === 'string' ? error : error && typeof error === 'object' && 'code' in error ? String(error.code) : ''
-  return LOCAL_INFERENCE_ERRORS[code] ?? '本机检测或分析失败，请重新检测。'
+  return LOCAL_INFERENCE_ERRORS[code] ?? 'Local check or analysis failed. Check again.'
 }
 export function localInferenceStatus(probe: LocalInferenceProbe): string {
-  if (probe.available) return '可用'
+  if (probe.available) return 'Available'
   switch (probe.reason) {
-    case 'NOT_INSTALLED': return '未安装'
-    case 'NOT_LOGGED_IN': return '未登录'
-    case 'VERSION_UNSUPPORTED': return '版本不支持'
-    case 'ISOLATION_UNSUPPORTED': return '不能关闭用户设置'
-    default: return '不可用'
+    case 'NOT_INSTALLED': return 'Not installed'
+    case 'NOT_LOGGED_IN': return 'Not signed in'
+    case 'VERSION_UNSUPPORTED': return 'Unsupported version'
+    case 'ISOLATION_UNSUPPORTED': return 'Cannot disable user settings'
+    default: return 'Unavailable'
   }
 }
 export function canTestLocalInference(probes: LocalInferenceProbe[], agent: LocalInferenceAgent, busy: boolean): boolean {

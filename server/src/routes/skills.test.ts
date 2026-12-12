@@ -199,6 +199,12 @@ const mockMutationLocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../db.js', () => ({ db: mockDb }))
+vi.mock('../lib/scoped-taxonomy.js', () => ({
+  ensurePersonalClassification: vi.fn().mockResolvedValue(null),
+  ensureTeamClassification: vi.fn().mockResolvedValue(null),
+  teamClassifications: vi.fn(async (): Promise<Map<string, unknown>> => new Map()),
+}))
+vi.mock('../lib/change-proposals.js', () => ({ closeChangeProposals: vi.fn().mockResolvedValue(undefined) }))
 vi.mock('../config.js', () => ({ config: mockConfig }))
 vi.mock('../lib/mutation-lock.js', () => mockMutationLocks)
 vi.mock('../middleware/auth.js', () => ({
@@ -603,16 +609,16 @@ describe('skills routes', () => {
     expect(mockDb.skill.update).not.toHaveBeenCalled()
   })
 
-  it.each(['selfhost', 'yitan-official'] as const)('accepts both WorkBuddy compatibility keys on %s', (profile) => {
+  it.each(['selfhost', 'yitan-official'] as const)('accepts WorkBuddy and Cursor compatibility keys on %s', (profile) => {
     mockConfig.SKILLHUB_PROFILE = profile
     const parsed = ImportSkillBody.safeParse({
       name: 'workbuddy-fixture',
       skillMd: '# Fixture',
-      compatibleAgents: ['workbuddy', 'workbuddy-ai'],
+      compatibleAgents: ['workbuddy', 'workbuddy-ai', 'cursor'],
       aiAnalysisConsent: true,
     })
     expect(parsed.success).toBe(true)
-    if (parsed.success) expect(parsed.data.compatibleAgents).toEqual(['workbuddy', 'workbuddy-ai'])
+    if (parsed.success) expect(parsed.data.compatibleAgents).toEqual(['workbuddy', 'workbuddy-ai', 'cursor'])
   })
 
   it('stores raw metadata and creates the initial version without waiting for analysis', async () => {
@@ -1726,12 +1732,13 @@ describe('skills routes', () => {
     expect(response.json()).toEqual([
       {
         id: 'skill-shared',
+        teamClassification: null,
         sourceUrl: null,
         name: 'shared-skill',
         sharedBy: { id: 'sharer-001', displayName: '小王', avatarUrl: 'https://cdn.example.com/w.png' },
         sharedAt: '2026-10-14T08:00:00.000Z',
       },
-      { id: 'skill-orphan', name: 'orphan-skill', sourceUrl: null, sharedBy: null, sharedAt: '2026-10-13T08:00:00.000Z' },
+      { id: 'skill-orphan', teamClassification: null, name: 'orphan-skill', sourceUrl: null, sharedBy: null, sharedAt: '2026-10-13T08:00:00.000Z' },
     ])
     expect(response.body).not.toContain('private source')
     expect(response.body).not.toContain('private/object.zip')

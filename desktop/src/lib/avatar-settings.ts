@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import type { AvatarStyle, AvatarStyleApply, AvatarStylePreview, AvatarStyleResult, AvatarStyleSelection, InstanceSource } from './api.js'
 
 export type FalForm = { apiKey: string; draftToken: string | null; expiresAt: number }
@@ -8,11 +9,11 @@ export function canSaveFal(form: FalForm, source: InstanceSource, busy: boolean,
 export function falError(error: unknown): string {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : null
   switch (code) {
-    case 'FAL_KEY_INVALID': return 'Key 无效或已被撤销'
-    case 'FAL_UNREACHABLE': return '无法连接 fal.ai，请检查服务器网络'
-    case 'TEST_REQUIRED': return '配置已变化或测试已过期，请重新测试后保存。'
-    case 'ENV_OVERRIDE': return '由服务器环境变量配置，修改请编辑服务器配置。'
-    default: return '操作失败，请检查连接后重试。'
+    case 'FAL_KEY_INVALID': return t("Key is invalid or revoked")
+    case 'FAL_UNREACHABLE': return t("Cannot connect to fal.ai. Check the server network")
+    case 'TEST_REQUIRED': return t("Configuration changed or the test expired. Test again before saving.")
+    case 'ENV_OVERRIDE': return t("Configured by a server environment variable. Edit the server configuration to change it.")
+    default: return t("Operation failed. Check your connection and try again.")
   }
 }
 export function styleGallery(styles: AvatarStyle[], currentId: string, expanded: boolean, columns = 6): { visible: AvatarStyle[]; total: number; canExpand: boolean } {
@@ -30,18 +31,18 @@ export function styleUnavailable(error: unknown): boolean {
 }
 export function styleConfirmation(preview: AvatarStylePreview): { label: string; value: string }[] {
   return [
-    { label: '可复用', value: `${preview.reusable} 个` },
-    { label: '需生成', value: `${preview.needsGeneration} 个` },
-    { label: '预计费用', value: preview.needsGeneration === 0 ? '无需生成，不产生费用'
-      : preview.estimatedCostUsd === null ? '以 fal.ai 实际计费为准' : `约 $${preview.estimatedCostUsd.toFixed(2)}，以 fal.ai 实际计费为准` },
-    { label: '跳过的自定义头像', value: `${preview.customSkipped} 个` },
-    { label: '今日剩余额度', value: `${preview.quota.remaining}/${preview.quota.limit}` },
-    ...(preview.inFlight ? [{ label: '进行中', value: `${preview.inFlight} 个` }] : []),
+    { label: t("Reusable"), value: `${preview.reusable}` },
+    { label: t("To generate"), value: `${preview.needsGeneration}` },
+    { label: t("Estimated cost"), value: preview.needsGeneration === 0 ? t("No generation needed; no cost")
+      : preview.estimatedCostUsd === null ? t("Subject to actual fal.ai charges") : t("About ${value}; subject to actual fal.ai charges", { value: preview.estimatedCostUsd.toFixed(2) }) },
+    { label: t("Custom avatars skipped"), value: `${preview.customSkipped}` },
+    { label: t("Remaining today"), value: `${preview.quota.remaining}/${preview.quota.limit}` },
+    ...(preview.inFlight ? [{ label: t("In progress"), value: `${preview.inFlight}` }] : []),
   ]
 }
 export function styleApplyInput(styleId: string, mode: AvatarStyleApply['mode'], includeCustom: boolean): AvatarStyleApply {
   return { styleId, mode, includeCustom: mode === 'applyExisting' && includeCustom }
 }
 export function styleResultMessage(result: AvatarStyleResult): string {
-  return `风格已切换：复用 ${result.reused}，新建 ${result.queued}，跳过 ${result.skippedCustom}，因额度未排队 ${result.deferredByQuota}，已取消的未提交任务 ${result.cancelledUnsubmitted}`
+  return t("Style changed: {reused} reused, {queued} queued, {skippedCustom} custom avatars skipped, {deferredByQuota} deferred due to quota, {cancelledUnsubmitted} unsubmitted tasks canceled", { reused: result.reused, queued: result.queued, skippedCustom: result.skippedCustom, deferredByQuota: result.deferredByQuota, cancelledUnsubmitted: result.cancelledUnsubmitted })
 }

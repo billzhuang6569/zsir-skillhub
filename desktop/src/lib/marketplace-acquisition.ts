@@ -20,18 +20,18 @@ export async function acquireMarketplaceSkill(
   update = false,
 ): Promise<LocalSkill> {
   if (!skill.serverId || !skill.serverOwnerId || skill.marketplaceStatus !== 'approved') {
-    throw new Error('商店资料不完整，请刷新后重试')
+    throw new Error('Store information is incomplete. Refresh and try again.')
   }
   const catalogOrigin = OFFICIAL_ENDPOINTS.catalogOrigin.replace(/\/+$/, '')
   const official = !dependencies.spaceId || dependencies.spaceId === 'official'
   const existing = (await dependencies.localSkills()).find(item => item.serverId === skill.serverId && item.localPath
     && (official || item.catalogOrigin === catalogOrigin))
   if (existing && (!update || !isMarketplaceUpgrade(skill.version, existing.acquisitionVersion ?? existing.version))) return existing
-  if (update && !existing) throw new Error('本机 Skill 已变化，请刷新后重试')
-  if (!skill.marketplacePackageSha256) throw new Error('缺少审核包校验值，请刷新后重试')
+  if (update && !existing) throw new Error('The local Skill has changed. Refresh and try again.')
+  if (!skill.marketplacePackageSha256) throw new Error('Package checksum is missing. Refresh and try again.')
   const pkg = await dependencies.download(skill.serverId)
   if (pkg.sha256.toLowerCase() !== skill.marketplacePackageSha256.toLowerCase() || pkg.version !== skill.version) {
-    throw new Error('商店版本已更新，请刷新后重试')
+    throw new Error('The Store version has changed. Refresh and try again.')
   }
   const acquisitionSource = existing?.acquisitionSource ?? 'marketplace'
   return dependencies.importPackage({

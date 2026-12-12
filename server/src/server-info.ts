@@ -23,6 +23,7 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'skills.packages.v1',
   'skills.source-url.v1',
   'skills.version-mutation-digest.v1',
+  'skills.change-proposals.v1',
   'runtime.env.v1',
   'keys.unified.v1',
   'marketplace.public.v1',
@@ -38,7 +39,9 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'skills.library-sync.v1',
   'library.author-asset-inherit.v1',
   'skills.library-organizer.v1',
+  'skills.scoped-taxonomy.v1',
   'skills.version-policy.v1',
+  'skills.auto-revision.v1',
   'app-updates.manifest.v1',
 ] as const)
 
@@ -50,7 +53,7 @@ export function serverCapabilities(profile: Config['SKILLHUB_PROFILE']): readonl
 
 export type PublicServiceInfo = {
   profile: Config['SKILLHUB_PROFILE']
-  auth: { password: boolean; yitanOidc: boolean; registration: 'open' | 'invite' | 'closed' }
+  auth: { password: boolean; yitanOidc: boolean; yitanDeviceFlow: boolean; registration: 'open' | 'invite' | 'closed' }
   media: { allowedImageHosts: string[] }
   features: { marketplace: boolean; ai: boolean; avatars: boolean; localAiLeases?: true; catalogInstall?: true }
   minClientVersion: string | null
@@ -158,6 +161,8 @@ export function publicServiceInfo(
     auth: {
       password: selfhost || config.AUTH_MODE !== 'yitan',
       yitanOidc: config.AUTH_MODE !== 'legacy',
+      yitanDeviceFlow: !selfhost && config.AUTH_MODE !== 'legacy'
+        && (config.YITAN_OIDC_DEVICE_ALLOWED_AZP?.length ?? 0) > 0,
       registration: selfhost ? registrationMode() : !config.LOCAL_REGISTRATION_ENABLED
         || (config.REGISTRATION_MODE === 'invite' && !config.REGISTRATION_INVITE_CODE?.trim())
         ? 'closed' : config.REGISTRATION_MODE,

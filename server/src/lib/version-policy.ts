@@ -1,14 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type { LibraryEntry, Prisma } from '@prisma/client'
 import { z } from 'zod'
+import { config } from '../config.js'
 import { lockSkillMutation, lockTeamMutation } from './mutation-lock.js'
 
 export class VersionPolicyError extends Error {
   constructor(readonly code: string, message: string, readonly statusCode = 409) { super(message) }
 }
 
-export function versionOrdinal(label: string): number | null {
-  return /^[0-9]\.[0-9]\.[0-9]$/.test(label) ? Number(label.replaceAll('.', '')) : null
+export function versionOrdinal(label: string | null): number | null {
+  return label !== null && /^[0-9]\.[0-9]\.[0-9]$/.test(label) ? Number(label.replaceAll('.', '')) : null
 }
 
 export function requireVersion(label: string): number {
@@ -33,6 +34,10 @@ export function mappingDigest(rows: readonly { versionId: string; oldLabel: stri
 }
 
 export const VersionIntentSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('revision'), requestId: z.string().uuid(), cardSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    source: z.enum(['local_edit', 'agent_session', 'sync_landing', 'restore', 'team_update', 'copy', 'proposal']),
+    publishable: z.boolean(), publishError: z.string().min(1).max(64).optional(),
+    deviceLabel: z.string().trim().min(1).max(120).optional() }).strict(),
   z.object({ kind: z.literal('save'), requestId: z.string().uuid(), cardSha256: z.string().regex(/^[a-f0-9]{64}$/), allocation: z.enum(['auto', 'manual']), label: z.string().min(1).max(40) }).strict(),
   z.object({ kind: z.literal('select'), receiptId: z.string().uuid() }).strict(),
   z.object({ kind: z.literal('formal'), versionId: z.string().uuid() }).strict(),
@@ -49,9 +54,11 @@ export const receiptInclude = { formalVersion: { select: { version: true, aliase
 export type Receipt = Prisma.LibraryEntryVersionGetPayload<{ include: typeof receiptInclude }>
 
 export function receiptDto(receipt: Receipt): {
-  receiptId: string; label: string; cardSha256: string; formalVersionId: string | null; formalLabel: string | null
+  receiptId: string; label: string | null; cardSha256: string; formalVersionId: string | null; formalLabel: string | null
+  source: string; publishable: boolean; publishError: string | null; deviceLabel: string | null
 } {
   return { receiptId: receipt.id, label: receipt.label, cardSha256: receipt.cardSha256,
+    source: receipt.source, publishable: receipt.publishable, publishError: receipt.publishError, deviceLabel: receipt.deviceLabel,
     formalVersionId: receipt.formalVersionId, formalLabel: receipt.formalVersion?.version ?? null }
 }
 
@@ -65,7 +72,7 @@ const highWaterSelect = {
     id: true,
     currentVersion: true, versionHighWater: true,
     versions: { select: { version: true, aliases: { select: { oldLabel: true } } } },
-    libraryEntries: { select: { versionHighWater: true, receipts: { select: { label: true } } } },
+    libraryEntries: { select: { versionHighWater: true, receipts: { where: { label: { not: null } }, select: { label: true } } } },
 } as const satisfies Prisma.SkillSelect
 
 function completeSkillHighWater(skill: Prisma.SkillGetPayload<{ select: typeof highWaterSelect }>): number {
@@ -80,7 +87,7 @@ export async function skillHighWater(tx: Prisma.TransactionClient, skillId: stri
 
 export async function entryHighWater(tx: Prisma.TransactionClient, entry: LibraryEntry): Promise<number> {
   if (entry.authorSkillId) return Math.max(entry.versionHighWater, await skillHighWater(tx, entry.authorSkillId))
-  const receipts = await tx.libraryEntryVersion.findMany({ where: { entryId: entry.id }, select: { label: true } })
+  const receipts = await tx.libraryEntryVersion.findMany({ where: { entryId: entry.id, label: { not: null } }, select: { label: true } })
   return Math.max(entry.versionHighWater, ...receipts.map((r) => versionOrdinal(r.label) ?? -1))
 }
 
@@ -101,7 +108,7 @@ export async function entryVersionMetadataBatch(tx: Prisma.TransactionClient, en
   return new Map(entries.map((entry) => {
     const own = groups.get(entry.id) ?? []
     const current = own.find((row) => row.id === entry.currentVersionReceiptId)
-    if (own.length > 1000 || (entry.currentVersionReceiptId && (!current || current.cardSha256 !== entry.cardSha256))) throw new VersionPolicyError('VERSION_INTEGRITY_ERROR', 'Version receipt integrity check failed', 500)
+    if (entry.currentVersionReceiptId && (!current || current.cardSha256 !== entry.cardSha256)) throw new VersionPolicyError('VERSION_INTEGRITY_ERROR', 'Version receipt integrity check failed', 500)
     return [entry.id, { versionPolicy: 1 as const,
       versionHighWater: Math.max(entry.versionHighWater, highs.get(entry.authorSkillId ?? '') ?? -1, ...own.map((receipt) => versionOrdinal(receipt.label) ?? -1)),
       versionMappingDigest: mappingDigest(own.flatMap((receipt) => receipt.formalVersion?.aliases ?? [])), version: current ? receiptDto(current) : null }]
@@ -121,12 +128,15 @@ export async function lockEntryVersionSkills(tx: Prisma.TransactionClient, entry
   for (const id of teams) await lockTeamMutation(tx, id)
 }
 
-function saveDigest(entryId: string, intent: Extract<VersionIntent, { kind: 'save' }>): string {
+function saveDigest(entryId: string, intent: Extract<VersionIntent, { kind: 'save' | 'revision' }>): string {
+  if (intent.kind === 'revision') return createHash('sha256').update(JSON.stringify({ schema: 1, kind: 'revision', entryId,
+    cardSha256: intent.cardSha256, source: intent.source, publishable: intent.publishable,
+    publishError: intent.publishError ?? null, deviceLabel: intent.deviceLabel ?? null })).digest('hex')
   return createHash('sha256').update(JSON.stringify({ schema: 1, entryId, cardSha256: intent.cardSha256, allocation: intent.allocation, label: intent.label })).digest('hex')
 }
 
 export async function replayReceipt(tx: Prisma.TransactionClient, entry: LibraryEntry, intent?: VersionIntent): Promise<Receipt | null> {
-  if (intent?.kind !== 'save') return null
+  if (intent?.kind !== 'save' && intent?.kind !== 'revision') return null
   const existing = await tx.libraryEntryVersion.findUnique({ where: { id: intent.requestId }, include: receiptInclude })
   if (!existing) return null
   if (existing.entryId !== entry.id || existing.requestDigest !== saveDigest(entry.id, intent)) {
@@ -138,7 +148,17 @@ export async function replayReceipt(tx: Prisma.TransactionClient, entry: Library
 export async function acceptVersionIntent(tx: Prisma.TransactionClient, entry: LibraryEntry, targetCard: string, intent?: VersionIntent): Promise<Receipt | null> {
   if (!intent) return entry.currentVersionReceiptId && targetCard === entry.cardSha256
     ? tx.libraryEntryVersion.findUnique({ where: { id: entry.currentVersionReceiptId }, include: receiptInclude }) : null
-  if (await tx.libraryEntryVersion.count({ where: { entryId: entry.id } }) > 1000) throw new VersionPolicyError('VERSION_INTEGRITY_ERROR', 'Version receipt integrity check failed', 500)
+  const replay = await replayReceipt(tx, entry, intent)
+  if (replay) return replay
+  if (intent.kind === 'revision') {
+    if (intent.cardSha256 !== targetCard) throw new VersionPolicyError('VERSION_REQUEST_CONFLICT', 'Revision content does not match the entry')
+    await requireReceiptCapacity(tx, entry.id)
+    return tx.libraryEntryVersion.create({ data: {
+      id: intent.requestId, entryId: entry.id, label: null, cardSha256: targetCard,
+      source: intent.source, publishable: intent.publishable, publishError: intent.publishError ?? null,
+      deviceLabel: intent.deviceLabel ?? null, requestDigest: saveDigest(entry.id, intent),
+    }, include: receiptInclude })
+  }
   let label: string
   let formalVersionId: string | null = null
   if (intent.kind === 'select') {
@@ -178,7 +198,7 @@ export async function acceptVersionIntent(tx: Prisma.TransactionClient, entry: L
     if (versionOrdinal(formal.version) === null) throw new VersionPolicyError('VERSION_LABEL_MIGRATION_REQUIRED', 'The source version needs label migration; refresh later')
     formalVersionId = formal.id
     if (formal.skillId === entry.authorSkillId) {
-      const occupied = await tx.libraryEntryVersion.findUnique({ where: { entryId_label: { entryId: entry.id, label: formal.version } }, include: receiptInclude })
+      const occupied = await tx.libraryEntryVersion.findFirst({ where: { entryId: entry.id, label: formal.version }, include: receiptInclude })
       if (occupied) {
         if (occupied.formalVersionId || !await sameCardContent(tx, occupied.cardSha256, targetCard)) throw new VersionPolicyError('VERSION_LABEL_CONFLICT', 'Formal label conflicts with a reserved version')
         return tx.libraryEntryVersion.update({ where: { id: occupied.id }, data: { formalVersionId: formal.id, cardSha256: targetCard }, include: receiptInclude })
@@ -186,6 +206,7 @@ export async function acceptVersionIntent(tx: Prisma.TransactionClient, entry: L
       label = formal.version
     } else label = allocateVersion(highWater, formal.version)
   }
+  await requireReceiptCapacity(tx, entry.id)
   const receipt = await tx.libraryEntryVersion.create({ data: {
     id: intent.kind === 'save' ? intent.requestId : randomUUID(), entryId: entry.id, label, cardSha256: targetCard,
     formalVersionId, requestDigest: intent.kind === 'save' ? saveDigest(entry.id, intent) : null,
@@ -194,6 +215,13 @@ export async function acceptVersionIntent(tx: Prisma.TransactionClient, entry: L
   await tx.libraryEntry.update({ where: { id: entry.id }, data: { versionHighWater: nextHighWater } })
   if (entry.authorSkillId) await tx.skill.update({ where: { id: entry.authorSkillId }, data: { versionHighWater: nextHighWater } })
   return receipt
+}
+
+/** Call while holding the entry mutation lock, only when creating a new receipt. */
+export async function requireReceiptCapacity(tx: Prisma.TransactionClient, entryId: string): Promise<void> {
+  if (await tx.libraryEntryVersion.count({ where: { entryId } }) >= config.LIBRARY_MAX_REVISIONS_PER_ENTRY) {
+    throw new VersionPolicyError('REVISION_LIMIT_REACHED', 'This Skill has reached its saved revision limit; contact your server administrator to increase it')
+  }
 }
 
 export async function formalCandidates(tx: Prisma.TransactionClient, skillId: string, label: string): Promise<Prisma.SkillVersionGetPayload<{ include: { aliases: true } }>[]> {

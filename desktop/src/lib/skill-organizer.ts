@@ -99,9 +99,9 @@ export function tagKey(name: string): string {
 
 export function normalizeTagName(raw: string): { ok: true; name: string } | { ok: false; error: string } {
   const name = collapse(raw)
-  if (!name) return { ok: false, error: '请输入目录名' }
-  if (Array.from(name).length > TAG_NAME_MAX_LENGTH) return { ok: false, error: `目录名最多 ${TAG_NAME_MAX_LENGTH} 个字符` }
-  if (INVISIBLE_CHARACTERS.test(name)) return { ok: false, error: '目录名不能包含不可见字符' }
+  if (!name) return { ok: false, error: 'Enter a folder name' }
+  if (Array.from(name).length > TAG_NAME_MAX_LENGTH) return { ok: false, error: `Folder names can be at most ${TAG_NAME_MAX_LENGTH} characters` }
+  if (INVISIBLE_CHARACTERS.test(name)) return { ok: false, error: 'Folder names cannot contain invisible characters' }
   return { ok: true, name }
 }
 
@@ -215,7 +215,7 @@ function applyTagSets(state: OrganizerState, next: Record<string, string[]>): Or
   const tags = { ...state.tags }
   const changed: string[] = []
   for (const [skillKey, names] of Object.entries(next)) {
-    if (names.length > TAGS_PER_SKILL_MAX) return { ok: false, error: `每个 Skill 最多 ${TAGS_PER_SKILL_MAX} 个目录` }
+    if (names.length > TAGS_PER_SKILL_MAX) return { ok: false, error: `Each Skill can be in at most ${TAGS_PER_SKILL_MAX} folders` }
     if (sameNames(tags[skillKey] ?? [], names)) continue
     changed.push(skillKey)
     if (names.length === 0) delete tags[skillKey]
@@ -224,7 +224,7 @@ function applyTagSets(state: OrganizerState, next: Record<string, string[]>): Or
   if (changed.length === 0) return { ok: true, state }
   const candidate: OrganizerState = { ...state, tags }
   if (allTags(candidate).length > DISTINCT_TAGS_PER_ACCOUNT_MAX && allTags(candidate).length > allTags(state).length) {
-    return { ok: false, error: `每个账号最多 ${DISTINCT_TAGS_PER_ACCOUNT_MAX} 个目录` }
+    return { ok: false, error: `Each account can have at most ${DISTINCT_TAGS_PER_ACCOUNT_MAX} folders` }
   }
   return { ok: true, state: pruneQuickAccessTags({ ...candidate, sync: markDirty(state.sync, changed) }) }
 }
@@ -256,7 +256,7 @@ export function toggleTagOnSkills(state: OrganizerState, skillKeys: readonly str
     const has = current.some(tag => tagKey(tag) === key)
     if (checked && !has) {
       if (current.length >= TAGS_PER_SKILL_MAX) {
-        return { ok: false, error: skillKeys.length > 1 ? `有 Skill 已在 ${TAGS_PER_SKILL_MAX} 个目录中，无法再加入` : `每个 Skill 最多 ${TAGS_PER_SKILL_MAX} 个目录` }
+        return { ok: false, error: skillKeys.length > 1 ? `A Skill is already in ${TAGS_PER_SKILL_MAX} folders` : `Each Skill can be in at most ${TAGS_PER_SKILL_MAX} folders` }
       }
       next[skillKey] = [...current, name]
     } else if (!checked && has) {
@@ -288,7 +288,7 @@ export function renameTag(state: OrganizerState, from: string, rawTo: string): O
     if (!names.some(name => tagKey(name) === fromKey)) continue
     next[skillKey] = dedupe(names.map(name => tagKey(name) === fromKey ? target : tagKey(name) === toKey ? target : name))
   }
-  if (Object.keys(next).length === 0) return { ok: false, error: '目录不存在' }
+  if (Object.keys(next).length === 0) return { ok: false, error: 'Folder not found' }
   // A merge also takes the new spelling on Skills that only had the target tag.
   for (const [skillKey, names] of Object.entries(state.tags)) {
     if (next[skillKey] || !names.some(name => tagKey(name) === toKey && name !== target)) continue
@@ -346,9 +346,9 @@ export function isInQuickAccess(state: OrganizerState, item: QuickAccessItem): b
 
 export function addQuickAccess(state: OrganizerState, item: QuickAccessItem): OrganizerResult {
   if (isInQuickAccess(state, item)) return { ok: true, state }
-  if (state.quickAccess.items.length >= QUICK_ACCESS_ITEMS_MAX) return { ok: false, error: `快捷访问最多 ${QUICK_ACCESS_ITEMS_MAX} 项` }
+  if (state.quickAccess.items.length >= QUICK_ACCESS_ITEMS_MAX) return { ok: false, error: `Quick access can have at most ${QUICK_ACCESS_ITEMS_MAX} items` }
   const ref = item.kind === 'tag' ? canonicalTagName(state, item.ref) : item.ref
-  if (!ref) return { ok: false, error: '目录不存在' }
+  if (!ref) return { ok: false, error: 'Folder not found' }
   return { ok: true, state: withQuickAccess(state, [...state.quickAccess.items, { kind: item.kind, ref }]) }
 }
 

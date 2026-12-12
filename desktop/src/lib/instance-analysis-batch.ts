@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import { ApiError, apiAnalysisBatch, apiAnalysisSubmit, sameSpace, type AnalysisBatch } from './api.js'
 import { currentSpace, type SpaceHandle } from './tauri.js'
 import { instanceError } from './instance-settings.js'
@@ -32,7 +33,7 @@ export async function startInstanceAnalysis(groups: string[][], space: SpaceHand
   publish({}, true)
   try {
     for (const group of groups) {
-      if (!sameSpace(await currentSpace(), owner)) throw new ApiError('aborted', 'Space changed')
+      if (!sameSpace(await currentSpace(), owner)) throw new ApiError('aborted', t("Space changed"))
       let batch = await apiAnalysisSubmit(group, owner)
       publish(batch, true)
       while (batch.state === 'queued' || batch.state === 'running') {
@@ -45,7 +46,7 @@ export async function startInstanceAnalysis(groups: string[][], space: SpaceHand
     }
     publish({}, false)
     if (sameSpace(await currentSpace(), owner)) {
-      notify(`重新分析完成：已排队 ${totals.queued}，跳过 ${totals.skipped}，成功 ${totals.completed}，失败 ${totals.failed}`)
+      notify(t("Reanalysis complete: {queued} queued, {skipped} skipped, {completed} succeeded, {failed} failed", { queued: totals.queued, skipped: totals.skipped, completed: totals.completed, failed: totals.failed }))
       requestLibrarySync()
       window.dispatchEvent(new Event(LIBRARY_ENTRIES_CHANGED_EVENT))
     }

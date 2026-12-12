@@ -1,20 +1,39 @@
 /* ============================================================
-   一探 SkillHub · 全局基础样式
+   SkillHub Desktop · Global Base & Motion Foundations (v2 · Pearl & Obsidian)
    ============================================================ */
+:root {
+  --z-row: 1;
+  --z-row-raised: 2;
+  --z-popover: 120;
+  --z-peek: 121;
+  --z-menu: 130;
+  --z-toast: 200;
+}
+@property --aura-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
 html, body, #root {
   height: 100%;
   overflow: hidden;
+  background: transparent;
 }
 
 body {
-  font: 14px/1.6 var(--font-sans);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-body);
+  font-weight: var(--font-weight-body);
+  line-height: 1.45;
   color: var(--color-ink);
   background: transparent;
   -webkit-user-select: none;
   user-select: none;
   -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
   text-rendering: optimizeLegibility;
 }
 
@@ -28,21 +47,18 @@ code,
   user-select: text;
 }
 
-button { font-family: inherit; }
-
-button:focus-visible,
-[role="option"]:focus-visible,
-[role="dialog"]:focus-visible {
-  outline: 2px solid var(--color-brand);
-  outline-offset: 2px;
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
+  color: inherit;
 }
 
-/* Focus (#263): every interactive element gets the design-system ring (2px brand, offset 2px).
-   :where() keeps it at the lowest specificity so a component that draws its own ring
-   (search fields with :focus-within, list rows with an inset ring) still wins. */
+/* Focus ring (Design System v2): crisp iris outline at lowest specificity via :where(). */
 :where(a[href], button, input, select, textarea, summary, [tabindex]:not([tabindex="-1"]),
   [role="button"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [role="radio"], [role="checkbox"], [role="switch"]):focus-visible {
-  outline: 2px solid var(--color-brand);
+  outline: 2px solid var(--color-iris);
   outline-offset: 2px;
 }
 
@@ -52,11 +68,11 @@ button:focus-visible,
   left: var(--space-3);
   z-index: 200;
   padding: var(--space-2) var(--space-4);
-  border-radius: var(--radius-sm);
-  background: var(--color-brand);
-  color: var(--color-on-brand);
+  border-radius: var(--radius-pill);
+  background: var(--color-obsidian);
+  color: var(--color-on-obsidian);
   font-weight: var(--font-weight-label);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-obsidian);
 }
 .skip-link:focus { top: var(--space-3); }
 #main-content:focus { outline: none; }
@@ -74,15 +90,24 @@ button:focus-visible,
 }
 
 a { color: inherit; text-decoration: none; }
-
 svg { flex: none; display: block; }
-
 b, strong { font-weight: 600; }
 
-.mono { font-family: var(--font-code); font-size: .92em; letter-spacing: 0; }
-.skill-primary-name { font-family: var(--font-code); letter-spacing: 0; }
+.mono, .skill-primary-name {
+  font-family: var(--font-mono);
+  letter-spacing: 0;
+}
+.tabular, .seg-count, .ui-seg-count, .sidebar-nav-badge { font-variant-numeric: tabular-nums; }
 
-/* 钥匙别名（#288）：一个变量名一个等宽小标签，「钥匙」页、团队钥匙与 Skill 详情共用。 */
+/* R10c: the AA ink ramp is generated from desktop/design-tokens.json. */
+.btn.btn-iris { background: var(--color-iris); color: var(--color-on-obsidian); border-color: transparent; }
+@media (hover: hover) and (pointer: fine) {
+.btn.btn-iris:hover { filter: brightness(1.06); }
+}
+.btn.btn-installed { background: var(--color-success-tint); color: var(--color-success); border-color: transparent; }
+.avatar-update-dot { position: absolute; top: -3px; right: -3px; width: 9px; height: 9px; border-radius: 50%; background: var(--color-iris); box-shadow: 0 0 0 2px var(--color-surface); z-index: 3; pointer-events: none; }
+
+/* Key alias tag: compact mono pill shared across Keys, Teams and Skill Inspector. */
 .key-alias-tag {
   display: inline-flex;
   flex: none;
@@ -94,8 +119,8 @@ b, strong { font-weight: 600; }
   border: 1px solid var(--color-line);
   border-radius: var(--radius-sm);
   background: var(--color-surface-sunken);
-  color: var(--color-muted);
-  font: var(--font-weight-code) var(--font-size-caption)/1 var(--font-code);
+  color: var(--color-ink-secondary);
+  font: var(--font-weight-code) var(--font-size-micro)/1 var(--font-mono);
   letter-spacing: 0;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -108,61 +133,80 @@ b, strong { font-weight: 600; }
   gap: var(--space-1);
   margin-top: 0;
 }
-
 .settings-row-info .team-key-names b { margin-right: var(--space-1); }
 
 /* Scrollbar */
-::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb {
   background: var(--color-scrollbar);
-  border-radius: 8px;
+  border-radius: var(--radius-pill);
   border: 2px solid transparent;
   background-clip: content-box;
 }
+@media (hover: hover) and (pointer: fine) {
 ::-webkit-scrollbar-thumb:hover {
   background: var(--color-scrollbar-hover);
   border: 2px solid transparent;
   background-clip: content-box;
 }
+}
 ::-webkit-scrollbar-track { background: transparent; }
 
-/* Animations */
+/* Safe scroll buffer so inset selected borders & subtle shadows are never clipped by overflow-y: auto. */
+.list-scroll {
+  overflow-y: auto;
+  padding: 2px 4px;
+  margin: -2px -4px;
+}
+
+/* Keyframes (emil-design-eng: modals enter from scale(0.96), aura rotates continuously). */
 @keyframes pop {
-  0%   { opacity: 0; transform: translateY(8px) scale(.985); }
-  100% { opacity: 1; transform: none; }
+  0%   { opacity: 0; transform: scale(var(--scale-enter)); }
+  100% { opacity: 1; transform: scale(1); }
+}
+@keyframes pop-out {
+  0%   { opacity: 1; transform: scale(1); }
+  100% { opacity: 0; transform: scale(var(--scale-enter)); }
+}
+@keyframes insp-swap {
+  0%   { opacity: 0; transform: translateY(6px); }
+  100% { opacity: 1; transform: translateY(0); }
 }
 @keyframes spin { to { transform: rotate(360deg); } }
-@keyframes glowin {
-  0%   { box-shadow: 0 0 0 0 rgba(14,124,111,.5); }
-  100% { box-shadow: 0 0 0 14px rgba(14,124,111,0); }
+@keyframes aura-spin {
+  from { --aura-angle: 0deg; }
+  to   { --aura-angle: 360deg; }
+}
+@keyframes badge-pop {
+  0%   { transform: scale(1); }
+  45%  { transform: scale(1.16); }
+  100% { transform: scale(1); }
 }
 
-/* Entrances (sheets, Toast) and exits share the motion tokens from design-tokens.json. */
-.pop-in { animation: pop var(--motion-base) var(--ease-standard); }
-@keyframes pop-out {
-  0%   { opacity: 1; transform: none; }
-  100% { opacity: 0; transform: translateY(8px) scale(.985); }
-}
-.pop-out { animation: pop-out var(--motion-base) var(--ease-standard) forwards; }
+.pop-in { animation: pop var(--dur-ui) var(--ease-out); }
+.pop-out { animation: pop-out var(--dur-ui) var(--ease-out) forwards; }
+.insp-swap { animation: insp-swap var(--dur-glider) var(--ease-out); }
+.spin { animation: spin var(--dur-spinner) linear infinite; }
 .spin-icon {
-  width: 16px; height: 16px;
-  border: 2px solid var(--color-brand-line);
-  border-top-color: var(--color-brand);
+  width: 15px;
+  height: 15px;
+  border: 1.75px solid var(--color-iris-line);
+  border-top-color: var(--color-iris);
   border-radius: 50%;
-  animation: spin .7s linear infinite;
+  animation: spin var(--dur-spinner) linear infinite;
 }
 
-/* Reduced motion, app-wide (#263): nothing keeps moving. Every animation runs one
-   imperceptible frame and stops; every transition is instant. Components add
-   static fallbacks where the final frame matters (team-share ring, skeletons). */
+/* Reduced motion (Design System v2 §7.2): strip transform slides, gliders, spinners, and aura rotation
+   while retaining <= 120ms opacity & color transitions. */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     scroll-behavior: auto !important;
     animation-duration: .01ms !important;
     animation-iteration-count: 1 !important;
     animation-delay: 0s !important;
-    transition-duration: .01ms !important;
+    transition-duration: 110ms !important;
     transition-delay: 0s !important;
   }
-  .spin-icon { animation: none !important; border-top-color: var(--color-brand-line); }
+  .spin, .spin-icon { animation: none !important; }
+  .spin-icon { border-top-color: var(--color-iris-line); }
 }

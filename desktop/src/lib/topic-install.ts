@@ -6,7 +6,7 @@ import type { TopicArticle } from './topic-article.ts'
 
 export type InstallAllResult = 'running' | 'done' | 'failed' | 'joined' | 'needs-update' | 'stopped'
 export const INSTALL_ALL_TEXT: Record<InstallAllResult, string> = {
-  running: '安装中…', done: '已加入', failed: '安装失败', joined: '已在我的 Skills', 'needs-update': '有更新，请单独确认', stopped: '已停止（账号已切换）',
+  running: 'Installing…', done: 'Added', failed: 'Install failed', joined: 'Already in My Skills', 'needs-update': 'Update available; confirm separately', stopped: 'Stopped (account changed)',
 }
 
 /** 全部安装 installs a Skill, or skips it because it is already joined / its update needs its own confirmation. */

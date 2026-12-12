@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import type {
   KeyConsentRequest,
   SkillEnvSource,
@@ -11,58 +12,58 @@ import type {
  * team names from the resolved policy; no function here ever sees a value.
  */
 
-export const KEYS_SECTION_TITLE = '需要的钥匙'
+export const KEYS_SECTION_TITLE = 'Required keys'
 
 export const KEY_COPY = {
-  personal: '你的钥匙',
-  personalOverride: '你的钥匙（仅此 Skill）',
+  get personal() { return t("Your key") },
+  get personalOverride() { return t("Your key (this Skill only)") },
   // #306 同名多把钥匙
-  personalDefault: '你的钥匙（默认）',
-  personalVariant: (label: string): string => `你的钥匙 · ${label}`,
-  variantFallbackLabel: '另一把',
-  unlabelledVariant: '不带标签的那一把',
-  saveAsVariant: '存为带标签的新钥匙',
-  saveAsVariantHint: '钥匙库里已经有这个变量名的默认值。存为带标签的新钥匙后，这个 Skill 用它，其他 Skill 继续用默认的那一把。',
-  variantLabel: '标签',
-  variantLabelPlaceholder: '例如 公司、个人、测试',
-  variantSavedToast: (name: string, label: string): string => `已存为 ${name} · ${label}，这个 Skill 现在使用它`,
-  needsChoice: '需要选择用哪把钥匙',
-  using: '正在使用',
-  fillHint: '保存到你的钥匙库，所有需要它的 Skill 都能用',
-  fillVault: '保存到钥匙库',
-  replaceHint: '新的值会替换钥匙库里的旧值，所有使用它的 Skill 都会用新的；单个 Skill 自己保存的值不受影响',
-  skillOnly: '仅此 Skill',
-  runtimeRequest: 'Agent 运行时发现需要',
-  shareKeysToTeam: '共享钥匙给团队',
+  get personalDefault() { return t("Your key (default)") },
+  personalVariant: (label: string): string => t("Your key · {label}", { label: label }),
+  get variantFallbackLabel() { return t("Another key") },
+  get unlabelledVariant() { return t("Unlabeled key") },
+  get saveAsVariant() { return t("Save as a new labeled key") },
+  get saveAsVariantHint() { return t("Your key vault already has a default value for this variable. Save a labeled key for this Skill; other Skills will keep using the default.") },
+  get variantLabel() { return t("Label") },
+  get variantLabelPlaceholder() { return t("e.g. Work, Personal, Test") },
+  variantSavedToast: (name: string, label: string): string => t("Saved as {name} · {label}. This Skill now uses it.", { name: name, label: label }),
+  get needsChoice() { return t("Choose a key") },
+  get using() { return t("Using") },
+  get fillHint() { return t("Save to your key vault for any Skill that needs it") },
+  get fillVault() { return t("Save to key vault") },
+  get replaceHint() { return t("The new value replaces the old one in your vault for all Skills using it. Values saved for individual Skills are unaffected.") },
+  get skillOnly() { return t("This Skill only") },
+  get runtimeRequest() { return t("Required by the Agent at runtime") },
+  get shareKeysToTeam() { return t("Share keys with team") },
   // Skill 详情 · 钥匙 (#289 board 2)
-  sectionSubtitle: '只注入已声明、已选择且获准使用的钥匙；界面不显示值，也不写进 Skill 包。',
-  shareToTeam: '共享给团队',
-  explainerTitle: '什么是钥匙？',
-  explainerDismiss: '不再显示',
-  explainerWhatTitle: '是什么',
-  explainerWhat: '有些 Skill 需要外部服务（如 fal.ai 作图），要用到 API Key，才能正常使用。',
-  explainerWhereTitle: '存在哪',
-  explainerWhere: '账号钥匙由 Server 加密保存，其运营者持有解密材料，本机保留加密缓存；仅本机空间只在这台电脑加密保存。',
-  explainerHowTitle: '怎么用',
-  explainerHow: '为每个 Skill 选择具体钥匙并按需允许使用。已有选择保持不变，失效后请明确重新选择。',
-  declarationsTitle: '钥匙声明',
-  declarationsSubtitle: '作者可见，决定这个 Skill 需要哪些钥匙',
-  writeBack: '写回 SKILL.md',
-  writeBackDone: '已写回 SKILL.md',
-  awaitingConsent: '等待授权',
-  ready: '可用',
-  needsValue: '需要填写',
-  choose: '需要选择',
-  guideReady: '已就绪',
+  get sectionSubtitle() { return t("Only declared, selected, and authorized keys are injected. Values are hidden and never included in the Skill package.") },
+  get shareToTeam() { return t("Share with team") },
+  get explainerTitle() { return t("What are keys?") },
+  get explainerDismiss() { return t("Don’t show again") },
+  get explainerWhatTitle() { return t("What they are") },
+  get explainerWhat() { return t("Some Skills need API keys to use external services, such as fal.ai for image generation.") },
+  get explainerWhereTitle() { return t("Where they are stored") },
+  get explainerWhere() { return t("Account keys are encrypted on the server, whose operator holds the decryption material, and cached locally in encrypted form. Local-only spaces store keys encrypted on this computer only.") },
+  get explainerHowTitle() { return t("How to use them") },
+  get explainerHow() { return t("Choose a key for each Skill and grant access as needed. Existing selections stay in place; choose again if one becomes invalid.") },
+  get declarationsTitle() { return t("Key declarations") },
+  get declarationsSubtitle() { return t("Visible to the author; defines which keys this Skill needs") },
+  get writeBack() { return t("Write to SKILL.md") },
+  get writeBackDone() { return t("Written to SKILL.md") },
+  get awaitingConsent() { return t("Awaiting permission") },
+  get ready() { return t("Available") },
+  get needsValue() { return t("Value required") },
+  get choose() { return t("Selection required") },
+  get guideReady() { return t("Ready") },
   // 「变量名不一致」（#288）：钥匙库里已有同一家服务的钥匙，只是名字不同。
-  aliasSuggestionTitle: (service: string): string => `你已有一把 ${service} 钥匙：`,
-  aliasSuggestionMiddle: '。它们是同一家服务的 Key，只是变量名不同。用它的话，运行这个 Skill 时会以 ',
-  aliasSuggestionTail: ' 的名字注入，值不需要再填一遍。',
-  aliasSuggestionBody: (key: string): string => `。它们是同一家服务的 Key，只是变量名不同。用它的话，运行这个 Skill 时会以 ${key} 的名字注入，值不需要再填一遍。`,
-  aliasUseButton: (existingKey: string): string => `用 ${existingKey}`,
-  aliasFillNew: '填写新的值',
-  aliasLinking: '关联中…',
-  aliasLinkedToast: (key: string, existingKey: string): string => `已关联：${key} 现在也使用你的 ${existingKey}`,
+  aliasSuggestionTitle: (service: string): string => t("You already have a {service} key: ", { service: service }),
+  get aliasSuggestionMiddle() { return t(". These keys are for the same service but have different variable names. Use it to inject the value as ") },
+  get aliasSuggestionTail() { return t(" when this Skill runs, without entering it again.") },
+  aliasSuggestionBody: (key: string): string => `. These keys are for the same service but have different variable names. Use it to inject the value as ${key} when this Skill runs, without entering it again.`,
+  aliasUseButton: (existingKey: string): string => t("Use {existingKey}", { existingKey: existingKey }),
+  get aliasFillNew() { return t("Enter a new value") },
+  get aliasLinking() { return t("Linking…") },
+  aliasLinkedToast: (key: string, existingKey: string): string => t("Linked: {key} now uses your {existingKey}", { key: key, existingKey: existingKey }),
 } as const
 
 /** One piece of the alias prompt; `code` pieces render as mono tags. */
@@ -87,11 +88,11 @@ export function aliasSuggestionText(service: string, existingKey: string, key: s
 }
 
 export function teamKeyLabel(teamName: string): string {
-  return `${teamName} 团队的钥匙`
+  return t("{teamName} team key", { teamName: teamName })
 }
 
 export function needsValueLabel(count: number): string {
-  return `需要填写 ${count} 把钥匙`
+  return t("{count} {value2} a value", { count: count, value2: count === 1 ? 'key needs' : 'keys need' })
 }
 
 export type KeyRowState = 'ready' | 'needs_value' | 'needs_choice'
@@ -139,7 +140,7 @@ export function sourceFromOption(option: SkillEnvSourceOption): SkillEnvSource {
 }
 
 export function sourceOptionLabel(option: SkillEnvSourceOption, personalSource?: SkillEnvSourcePolicyRow['personalSource']): string {
-  if (option.kind === 'team') return teamKeyLabel(option.teamName || '团队')
+  if (option.kind === 'team') return teamKeyLabel(option.teamName || t("Team"))
   return personalSource === 'override' ? KEY_COPY.personalOverride : KEY_COPY.personal
 }
 
@@ -236,7 +237,7 @@ export function usingLabel(row: PolicyLike): string | null {
     : keyChoices(row)[0]
   if (!option) return null
   const variant = option.kind === 'personal' ? personalVariantInUse(row) : null
-  return `使用：${variant ? KEY_COPY.personalVariant(variant) : sourceOptionLabel(option, row.personalSource)}`
+  return t("Using: {value}", { value: variant ? KEY_COPY.personalVariant(variant) : sourceOptionLabel(option, row.personalSource) })
 }
 
 /** Ready rows can be switched only when there is something to switch to. */
@@ -418,7 +419,7 @@ export function offerKeyInstallGuide(
 export function keyGuideSummary(statuses: readonly KeyRowStatus[]): { allReady: boolean; pending: number; title: string } {
   const pending = statuses.filter((status) => status !== 'ready').length
   const allReady = statuses.length > 0 && pending === 0
-  return { allReady, pending, title: allReady ? KEY_COPY.guideReady : `还有 ${pending} 把钥匙要处理` }
+  return { allReady, pending, title: allReady ? KEY_COPY.guideReady : t("{pending} {value2} attention", { pending: pending, value2: pending === 1 ? 'key needs' : 'keys need' }) }
 }
 
 // ── Consent ──

@@ -29,6 +29,7 @@ services:
       TRUSTED_PROXIES: 172.30.41.0/24
       PORT: "3001"
       SKILLHUB_PROFILE: selfhost
+      LIBRARY_MAX_REVISIONS_PER_ENTRY: ${LIBRARY_MAX_REVISIONS_PER_ENTRY:-2000}
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?Run install.sh first}
       DATABASE_URL: postgresql://skillhub:${POSTGRES_PASSWORD:?Run install.sh first}@postgres:5432/skillhub
       JWT_SECRET: ${JWT_SECRET:?Run install.sh first}

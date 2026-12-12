@@ -32,6 +32,7 @@ import { adminAgentKeyRoutes } from './routes/admin-agent-keys.js'
 import { adminAgentApiRoutes } from './routes/admin-agent-api.js'
 import { createAdminAgentAccess } from './middleware/admin-agent.js'
 import { catalogBoundary } from './middleware/catalog-auth.js'
+import { scopedTaxonomyRoutes } from './routes/scoped-taxonomy.js'
 
 export async function registerRoutes(server: FastifyInstance, config: Pick<Config, 'SKILLHUB_PROFILE'>): Promise<void> {
   server.addHook('onRequest', catalogBoundary)
@@ -71,6 +72,7 @@ export async function registerRoutes(server: FastifyInstance, config: Pick<Confi
   await server.register(avatarStylesRoutes, { prefix: '/api/avatar-styles' })
   await server.register(libraryRoutes, { prefix: '/api' })
   await server.register(libraryOrganizerRoutes, { prefix: '/api' })
+  await server.register(scopedTaxonomyRoutes, { prefix: '/api' })
   if (config.SKILLHUB_PROFILE === 'yitan-official') {
     await server.register(adminAgentKeyRoutes, { prefix: '/api/marketplace' })
     const adminAgentAccess = createAdminAgentAccess()

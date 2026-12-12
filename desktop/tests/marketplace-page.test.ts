@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -14,6 +14,8 @@ const api = readFileSync(resolve(desktopRoot, 'src/lib/api.ts'), 'utf8')
 const sidebar = readFileSync(resolve(desktopRoot, 'src/components/Sidebar.tsx'), 'utf8')
 const storeUi = readFileSync(resolve(desktopRoot, 'src/components/store/StoreUI.tsx'), 'utf8')
 const storeCss = readFileSync(resolve(desktopRoot, 'src/components/store/StoreUI.css'), 'utf8')
+const boardUi = readFileSync(resolve(desktopRoot, 'src/components/store/StoreBoard.tsx'), 'utf8')
+const boardCss = readFileSync(resolve(desktopRoot, 'src/components/store/StoreBoard.css'), 'utf8')
 const storeFeed = readFileSync(resolve(desktopRoot, 'src/components/store/StoreFeed.tsx'), 'utf8')
 
 test('Marketplace loads a real public catalog without gating guest browsing', () => {
@@ -26,42 +28,50 @@ test('Marketplace loads a real public catalog without gating guest browsing', ()
 })
 
 test('Marketplace supports search, stable Skill directories, sorting, filters and card/list views', () => {
-  assert.match(page, /aria-label="搜索 Skill 商店"/)
+  assert.match(boardUi, /aria-label="Search Skill Store" placeholder="Search store catalog…"/)
+  // Esc clears a non-empty query; the clear button also refocuses the input.
+  assert.match(boardUi, /event\.key === 'Escape' && value/)
+  assert.match(boardUi, /aria-label="Clear search"/)
   assert.match(page, /const MARKETPLACE_DIRECTORIES =/)
-  assert.match(page, /\{ value: '协作与办公', label: '办公' \}/)
-  assert.match(page, /\{ value: '开发与工程', label: '编程' \}/)
+  assert.match(page, /label: 'Work'/)
+  assert.match(page, /label: 'Development'/)
   assert.match(page, /setKnownCategories/)
   // Phase 2: 场景分类 options come from /marketplace/categories, with the page facet and directories as fallback.
   assert.match(page, /result\.categories\?\.length/)
   assert.match(page, /apiGetMarketplaceCategories\(\)/)
   assert.match(api, /categories\?: string\[\]/)
-  assert.match(page, /aria-label="Skill 商店目录"/)
+  assert.match(page, /aria-label="Skill Store Catalog"/)
   // The Agent filter is back per #209 §C, built only from the platform's detected agents (never AGENT_KEYS).
-  assert.match(page, /\{ id: 'agent', label: 'Agent', value: catalog\.agent, options: \[\{ value: '', label: '所有 Agent' \}/)
+  assert.match(page, /\{ id: 'agent', label: 'Agent', value: catalog\.agent, options: \[\{ value: '', label: 'All Agents' \}/)
   assert.match(page, /agentCapabilities\.map\(\(agent\) => agent\.key\)/)
   assert.match(page, /visibleReviewCompatibleAgents/)
   assert.doesNotMatch(page, /import \{[^}]*AGENT_KEYS/)
   // Sort tabs replaced 按最新 / 按热门 with the five design-system sorts.
-  assert.match(storeFeed, /role="radiogroup" aria-label="Skill 商店排序"/)
-  assert.match(page, /sorts=\{visibleSorts\(capabilities\)\}/)
+  assert.match(page, /aria-label="Sort Skill Store"/)
+  assert.match(page, /visibleSorts\(capabilities\)\.map\(\(sort\) => <option key=\{sort\.id\} value=\{sort\.id\}>\{sort\.label\}<\/option>\)/)
   assert.match(page, /apiGetMarketplaceHome/)
-  assert.match(page, />精选专题</)
-  // 「查看全部」 from 精选 Skills presets 全部技能 to featured listings only.
+  assert.match(page, /aria-label="Curated topics"/)
+  // 「View all」 from Featured presets All Skills to featured listings only.
   assert.match(page, /openCatalog\(\{ featured: true, sort: 'popular' \}\)/)
   assert.match(page, /type MarketplaceView = 'card' \| 'list'/)
   assert.match(page, /skillhub:marketplace-view/)
-  assert.match(storeFeed, /aria-label="卡片视图"/)
-  assert.match(storeFeed, /aria-label="列表视图"/)
-  // The topic page keeps the existing card / row rendering.
-  assert.match(page, /marketplace-skill-list/)
-  // Page-number pagination was replaced by the lazy feed (加载更多 / 已显示全部).
+  assert.match(page, /<span className="sb-sr">Card view<\/span>/)
+  assert.match(page, /<span className="sb-sr">List view<\/span>/)
+  // The topic page lists its Skills with the same store rows.
+  assert.match(page, /<MotionList className="list-stack">\{skills\.map\(\(skill\) => <StoreRow key=\{skill\.id\} \{\.\.\.storeItemProps\(skill\)\} \/>\)\}<\/MotionList>/)
+  // Page-number pagination was replaced by the lazy feed (Load More / Showing all).
   assert.doesNotMatch(page, /aria-label="Skill 商店分页"/)
 })
 
 test('Marketplace shows the filtered count and refreshes when its sidebar entry is selected', () => {
-  // The count is now the 「共 N 个」 title line fed by the feed snapshot.
-  assert.match(page, /if \(snapshot\.total !== null\) setTotal\(snapshot\.total\)/)
-  assert.match(page, /· 共 <span className="tsh-num">\{formatStoreCount\(total\)\}<\/span> 个/)
+  // The count is shown beside the catalog heading fed by the feed snapshot.
+  // No separate count line: the toolbar goes straight to the cards and the feed keeps its own footer count.
+  assert.doesNotMatch(page, /catalogHeading|setTotal\(/)
+  assert.match(page, /<CatalogFilterButton filters=\{catalogFilters\} onChange=\{onCatalogFilterChange\} activeCount=/)
+  assert.match(storeFeed, /Showing all <span className="tabular">\{formatStoreCount\(snapshot\.items\.length\)\}<\/span> results/)
+  // The count lives in the feed footer only, so it always matches the rows actually shown.
+  assert.match(storeFeed, /Showing all <span className="tabular">/)
+  assert.doesNotMatch(page, /\{formatStoreCount\(total\)\}/)
   assert.match(page, /skillhub:refresh-marketplace/)
   assert.match(page, /else if \(mode === 'catalog'\) setCatalogRefresh\(\(value\) => value \+ 1\)/)
   assert.match(sidebar, /item\.view === 'marketplace'.*skillhub:refresh-marketplace/)
@@ -71,9 +81,9 @@ test('Marketplace shows the filtered count and refreshes when its sidebar entry 
 })
 
 test('Marketplace keeps public, author, and admin surfaces separate and fully stateful', () => {
-  // Tabs come from storeTabs (首页 / 全部技能 / 我的 / 审核队列); 「我的」 is the former 我的提交 panel.
+  // Tabs come from storeTabs (Discover / All Skills / Submissions / Review).
   assert.match(page, /storeTabs\(\{ signedIn: Boolean\(currentUser\), admin: isMarketplaceAdmin \}\)/)
-  assert.match(page, /<h2>我的提交<\/h2>/)
+  assert.match(page, /<h2>Submissions<\/h2>/)
   assert.match(page, /item\.listing/)
   assert.match(page, /item\.latestSubmission/)
   assert.match(page, /apiWithdrawMarketplaceSubmission/)
@@ -85,27 +95,26 @@ test('Marketplace keeps public, author, and admin surfaces separate and fully st
   assert.match(page, /apiGetMarketplacePackageInspection\(submissionId\)/)
   assert.match(page, /packageInspection\.versionId !== detail\.version\.id/)
   assert.match(page, /reviewPackage\.packageSha256/)
-  assert.match(page, /固定安装包文件树/)
-  assert.match(page, /二进制文件不回传内容/)
+  assert.match(page, /Pinned package file tree/)
+  assert.match(page, /Binary file contents are not returned/)
   assert.match(page, /reviewPackageChecked/)
   assert.match(page, /!reviewPackage \|\| !reviewPackageChecked/)
   assert.match(page, /disabled=\{Boolean\(reviewBusyId\) \|\| !reviewPackage \|\| !reviewPackageChecked\}/)
-  assert.match(page, /我已检查 SHA-256/)
-  assert.match(page, /'查看内容'/)
+  assert.match(page, /I have checked the pinned package with SHA-256/)
+  assert.match(page, /'Audit Package'/)
   assert.match(page, /reviewDetail\.snapshot\.skillMd/)
   assert.match(page, /reviewDetail\.snapshot\.envDependencies/)
   assert.match(page, /reviewDetail\.submitterNote/)
-  assert.match(page, /aria-label="审核队列分页"/)
+  assert.match(page, /aria-label="Review pagination"/)
   assert.match(page, /REVIEW_PAGE_SIZE/)
   assert.match(api, /pageSize: String\(pageSize\)/)
-  assert.match(page, /Marketplace 固定版本审核/)
+  assert.match(page, /Marketplace package review/)
   assert.match(api, /\/marketplace\/admin\/submissions\/\$\{encodeURIComponent\(submissionId\)\}/)
   assert.match(api, /\/package-inspection/)
-  // Catalog loading / failure / empty copy moved to the design-system feed (skeletons, 加载失败 + 重试, 没有找到相关技能).
-  // The sentences come from lib/state-copy.ts (#263).
+  // Catalog loading / failure / empty copy moved to the design-system feed.
   assert.match(storeFeed, /\{LOAD_FAILED_TITLE\}<button/)
   assert.match(storeFeed, /<strong>\{EMPTY_COPY\.storeNoResults\.title\}<\/strong>\{EMPTY_COPY\.storeNoResults\.hint\}/)
-  assert.deepEqual(EMPTY_COPY.storeNoResults, { title: '没有找到相关技能', hint: '换个关键词，或清除筛选条件再试试。' })
+  assert.deepEqual(EMPTY_COPY.storeNoResults, { title: 'No matching skills', hint: 'Try another keyword or reset filters.' })
 })
 
 test('Marketplace clears and render-gates private author and reviewer state on account changes', () => {
@@ -139,71 +148,51 @@ test('Marketplace catalog identity never contaminates My Skills state', () => {
   assert.match(store, /setMarketplaceSkills/)
   assert.match(store, /resolveSkillFromSources/)
   assert.match(page, /marketplaceSkills/)
-  const outsideAcquisition = page.replace(/  const joinMySkills =[\s\S]*?  const renderCatalogSkills =/, '')
+  const outsideAcquisition = page.replace(/  const joinMySkills =[\s\S]*?  const loadMine = useCallback/, '')
   assert.doesNotMatch(outsideAcquisition, /setSkills\(/)
   assert.match(card, /context\?: 'library' \| 'marketplace'/)
   assert.match(card, /isMarketplace\s*\?\s*skill\.authorName/)
-  assert.match(card, /title="安装量"/)
-  assert.match(card, /title="正在使用"/)
+  assert.match(card, /title="Installs"/)
+  assert.match(card, /title="Active users"/)
 })
 
-test('Marketplace keeps its compact blue controls while featured topics use readable cover art', () => {
-  assert.match(styles, /background: var\(--color-surface\)/)
-  assert.match(styles, /background: var\(--color-brand-tint\)/)
-  assert.match(styles, /color: var\(--color-brand\)/)
-  // The old cover-art topic card (blurred, masked ::after) is gone (ex-#183); the topic hero keeps one plain gradient layer.
-  assert.doesNotMatch(styles, /\.marketplace-topic-card/)
-  assert.match(styles, /\.marketplace-topic-hero::before\s*\{/)
-  assert.match(storeCss, /prefers-reduced-motion: reduce/)
-  assert.match(styles, /@media \(max-width: 720px\)/)
-  assert.match(styles, /\.marketplace-catalog-controls\s*\{[^}]*margin-left: auto;/s)
-  assert.match(styles, /\.marketplace-directory\s*\{/)
+test('Marketplace keeps compact controls while topic covers use the board dark and pearl tones', () => {
+  // The old cover-art topic card (blurred, masked ::after) stays gone (ex-#183).
+  assert.doesNotMatch(styles + boardCss, /\.marketplace-topic-card/)
+  assert.doesNotMatch(boardCss, /\.topic-[a-z-]+[^{]*\{[^}]*(mask|z-index: -)/)
+  assert.match(boardCss, /prefers-reduced-motion: reduce/)
+  assert.match(boardCss, /@media \(max-width: 760px\)/)
+  assert.match(boardCss, /\.sb-select select \{[^}]*border-radius: var\(--radius-pill\);/s)
   assert.doesNotMatch(styles, /\.marketplace-agent-filter\s*\{/)
   assert.doesNotMatch(styles, /\.marketplace-intro\s*\{/)
 })
 
-test('the topic page uses the pastel design hero and keeps its full introduction', () => {
+test('the topic page shows a back button, the large topic card and the full introduction', () => {
   assert.match(api, /export type ApiMarketplaceTopic = \{[^}]*introContent\?: string \| null/s)
-  // #230: the hero follows the article design — lilac tone, mint and blush glows, dark ink, no cover image.
   assert.doesNotMatch(page, /TopicArtwork|coverImageUrl/)
-  assert.match(page, /<span className="marketplace-topic-art" aria-hidden="true" \/>/)
-  assert.match(page, /<span className="marketplace-topic-kicker">精选专题<\/span>/)
-  assert.match(styles, /\.marketplace-topic-hero \{[^}]*min-height: 340px;[^}]*background: var\(--color-logo-lilac\);[^}]*color: var\(--color-on-pastel\);/s)
-  assert.match(styles, /\.marketplace-topic-art \{[^}]*var\(--color-logo-mint\)[^}]*var\(--color-logo-blush\)/s)
-  assert.match(styles, /\.marketplace-topic-hero h2 \{[^}]*font-size: 36px; line-height: 44px; font-weight: 780;/)
-  assert.match(styles, /@media \(max-width: 900px\) \{\s*\.marketplace-topic-hero \{[^}]*min-height: 220px;/)
-  // ex-#183: plain positive layers only.
-  assert.doesNotMatch(styles, /\.marketplace-topic-[a-z-]+[^{]*\{[^}]*(backdrop-filter|mask|z-index: -)/)
-  assert.doesNotMatch(styles, /\.marketplace-topic-hero-content \{[^}]*text-shadow/)
-  assert.match(page, /topic\.introContent && <p className="marketplace-topic-intro"/)
-  assert.match(page, />返回首页</)
-  // The two-line clamp belonged to the removed cover-art card copy; topic cards now clamp in StoreUI.css.
-  assert.match(storeCss, /\.tsh-topic-desc \{[^}]*-webkit-line-clamp: 2;/)
+  assert.match(page, /<Icon name="arrow-left" size=\{12\} strokeWidth=\{1\.75\} \/>Discover<\/button>/)
+  assert.match(page, /<TopicCard large title=\{topic\.title\} body=\{topic\.description\} count=\{topicSkills\.length\} cover="dark-cover" \/>/)
+  assert.match(page, /topic\.introContent && <p className="sb-topic-intro">/)
+  assert.match(page, /<b>Bundle<\/b>/)
+  assert.match(page, />Back to Discover</)
+  assert.match(boardCss, /\.topic-card\.is-large \{ min-height: 142px; \}/)
+  assert.match(boardCss, /\.topic-body \{[^}]*-webkit-line-clamp: 2;/)
 })
 
-test('精选专题 is a 1/3-width TopicCarousel of logo-palette TopicCards with arrows only when overflowing', () => {
-  // Home cards are design-system TopicCards (tone tiles + avatar stack), no blurred cover overlay (#183).
-  assert.match(page, /homeTopics\.map\(\(topic, index\) => <TopicCard key=\{topic\.id \|\| topic\.slug\} topic=\{topic\} tone=\{topicTone\(index\)\}/)
-  assert.doesNotMatch(page, /homeTopics\.slice\(0, 4\)/)
-  assert.match(storeUi, /\{topic\.items\.length\} 个 Skill<StoreIcon name="arrow-right"/)
-  assert.match(storeUi, /\{edges\.overflow && <div className="tsh-carousel-nav">/)
-  assert.match(storeUi, /aria-label="上一个" disabled=\{edges\.atStart\}/)
-  assert.match(storeUi, /aria-label="下一个" disabled=\{edges\.atEnd\}/)
-  assert.match(storeCss, /\.tsh-carousel-track > \* \{ flex: 0 0 calc\(\(100% - 32px\) \/ 3\);/)
-  assert.doesNotMatch(storeCss, /backdrop-filter/)
+test('Discover topics are board topic cards; real categories fill in when there are no curated topics', () => {
+  assert.match(page, /homeTopics\.map\(\(topic, index\) => <TopicCard key=\{topic\.id \|\| topic\.slug\} title=\{topic\.title\} body=\{topic\.description\} count=\{topic\.items\.length\} cover=\{topicCover\(index\)\}/)
+  assert.match(page, /const categoryCards = homeTopics\.length === 0 \? homeCategories\.filter\(\(category\) => categoryCounts\[category\.name\] !== undefined\)/)
+  assert.match(page, /onOpen=\{\(\) => openCatalog\(\{ category: category\.name \}\)\}/)
+  assert.match(boardUi, /<span className="topic-badge">\{count\} \{count === 1 \? 'Skill' : 'Skills'\}<\/span>/)
+  assert.match(boardCss, /\.topic-grid \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/)
+  assert.doesNotMatch(boardCss, /backdrop-filter: blur\(8px\);\s*-webkit-backdrop-filter/)
 })
 
-test('list rows put store badges and editorial labels beside the name and the other name on the next line', () => {
-  const row = page.slice(page.indexOf('function MarketplaceSkillRow('), page.indexOf('export default function MarketplacePage()'))
-  // Line 1 holds the primary name, the store badges and the editorial labels (without a repeated 精选), in that order.
-  assert.match(row, /<span className="marketplace-skill-row-title"><strong[^>]*>\{title\.primary\}<\/strong><MarketplaceBadges badges=\{skill\.marketplaceBadges\} \/><EditorialLabels labels=\{editorialLabelsBesideBadges\(skill\.marketplaceEditorialLabels, skill\.marketplaceBadges\)\} limit=\{2\}\/><\/span>/)
-  // Line 2 is only the secondary name, so a Skill without one stays one line tall.
-  assert.match(row, /<\/span>\s*\n\s*\{title\.secondary && <small[^>]*>\{title\.secondary\}<\/small>\}\s*\n\s*<\/span>/)
-  assert.equal(row.match(/<EditorialLabels/g)?.length, 1)
-  // The name truncates first; labels never wrap onto a line of their own and fold into +N when narrow.
-  assert.match(styles, /\.marketplace-skill-row-title \{[^}]*display: flex;[^}]*container: marketplace-row-title \/ inline-size;/)
-  assert.match(styles, /\.marketplace-skill-row-title > \.editorial-labels \{[^}]*flex: none;[^}]*container-type: normal;/)
-  assert.match(styles, /\.marketplace-skill-row-title \.editorial-label-line \{ flex-wrap: nowrap; \}/)
-  assert.match(styles, /@container marketplace-row-title \(max-width: 380px\) \{[^@]*\.editorial-more\.narrow \{ display: inline-flex; \}/)
-  assert.doesNotMatch(styles, /\.marketplace-skill-row-name > \.editorial-labels/)
+test('list rows put the name, version, store badges and key beside each other, with category · uploader · users below', () => {
+  const row = boardUi.slice(boardUi.indexOf('export function StoreRow('), boardUi.indexOf('export function StoreSkeleton('))
+  assert.match(row, /<div className="sb-row-top">\s*<b className=\{`sb-name\$\{title\.mono \? ' mono' : ''\}`\}[^>]*>\{title\.primary\}<\/b>\s*\{skill\.version && <span className="chip mono">\{skill\.version\}<\/span>\}\s*<BoardBadges badges=\{skill\.marketplaceBadges\} \/>/)
+  assert.match(row, /\{needsApiKey\(skill\.envDeps\) && <span className="chip chip-warn"/)
+  assert.match(row, /\[skill\.category, uploader\(skill\), `\$\{formatStoreCount\(users\)\} users`\]/)
+  // The name truncates first; the key and version chips never wrap onto their own line.
+  assert.match(boardCss, /\.sb-name \{[^}]*overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;/)
 })

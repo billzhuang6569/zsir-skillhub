@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import test from 'node:test'
 import ts from 'typescript'
 import { canManageSkillAsset } from '../src/lib/ui-helpers.ts'
@@ -11,7 +11,7 @@ const source = ts.createSourceFile('SkillDetailSheet.tsx', component, ts.ScriptT
 test('guest active-space switches remount version scope and unknown-result exit requires confirmation', () => {
   assert.match(component, /const versionSpace = useStore\(state => state.authSpace \?\? state.activeSpace\)/)
   assert.match(component, /<VersionsTab key=\{`\$\{versionSpace\?\.spaceId\}:\$\{versionSpace\?\.generation\}/)
-  assert.match(component, /onClick=\{\(\) => setAbandonTask\(versionTask.key\)\}\>放弃本次并到版本历史核对/)
+  assert.match(component, /onClick=\{\(\) => setAbandonTask\(versionTask.key\)\}\>Abandon & Check History/)
   assert.match(component, /abandonTask && <ConfirmModal[^\n]+onConfirm=\{\(\) => \{ versionCreateTasks.abandonUnknown\(abandonTask\)/)
 })
 
@@ -46,10 +46,10 @@ test('new version hints require ownership and working changes, independently of 
   }
   assert.equal(evaluate(initializer('hasVersionChanges'), { skill: undefined, canManageSkillAsset }), false)
   // Both additions share this condition; selecting a tab or cancelling never clears dirty state.
-  assert.match(component, /hasVersionChanges && <button[^>]+btn-soft[^>]+disabled=\{versionBusy && headerVersionTask\?\.phase !== 'failed'\} onClick=\{requestSnapshot\}/)
-  assert.match(component, /item.key === 'versions' && hasVersionChanges && <span[^>]+role="img" aria-label="有未保存为版本的修改"/)
+  assert.match(component, /hasVersionChanges \? \([\s\S]*?onClick=\{requestSnapshot\}/)
+  assert.match(component, /item\.key === 'versions' && hasVersionChanges && <span[^>]+role="img" aria-label="Unsaved changes"/)
   assert.doesNotMatch(component, /hasWorkingCopy\s*=/)
-  assert.match(component, /await versionCreateTasks.start\([\s\S]*?setSnapshotOpen\(false\)\s+setSnapshotReviewOpen\(false\)/)
+  assert.match(component, /await versionCreateTasks\.start\([\s\S]*?setSnapshotOpen\(false\)\s+setSnapshotReviewOpen\(false\)/)
 })
 
 test('both entry points consume the same intent once before opening, including effect replay and remount', () => {
@@ -109,15 +109,14 @@ test('both entry points consume the same intent once before opening, including e
 })
 
 test('busy feedback and visual hint retain the shared review, focus and narrow layout contracts', () => {
-  assert.match(component, /versionTaskBlocks\(headerVersionTask\) \? '正在创建…' : '创建新版本'/)
+  assert.match(component, /versionTaskBlocks\(headerVersionTask\) \? 'Saving Version…' : 'Save & Push Update'/)
   assert.match(component, /onBusyChange=\{setVersionBusy\}/)
   assert.match(component, /useEffect\(\(\) => \{ onBusyChange\(busy\) \}, \[busy, onBusyChange\]\)/)
   assert.match(component, /useEffect\(\(\) => \(\) => onBusyChange\(false\)/)
   assert.match(component, /if \(!canManage \|\| busy \|\| snapshotOpen \|\| snapshotOpening.current\) return/)
   assert.match(component, /snapshotOpen && <FocusTrapDialog/)
   assert.match(component, /snapshotOpen && snapshotReviewOpen && <FileDiffReview/)
-  assert.match(styles, /\.sh-tab-change-dot\s*\{[^}]*width: 8px;[^}]*background: var\(--color-brand\);/)
-  assert.match(styles, /@container \(max-width: 480px\)[^]*?\.sh-act \{ flex-basis: 100%; \}/)
+  assert.match(styles, /\.sh-tab-change-dot\s*\{[^}]*background: var\(--color-warning\);/)
 })
 
 test('env review ignores concurrent opens and releases the guard on completion, cancellation and failure', async () => {

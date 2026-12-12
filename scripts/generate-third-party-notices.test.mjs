@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { spawnSync } from 'node:child_process'
 
 import {
   normalizeLicenseText,
@@ -13,6 +14,17 @@ import {
 } from './generate-third-party-notices.mjs'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+
+test('CLI license output must be explicit and cannot overwrite Desktop notices', () => {
+  const path = resolve(root, 'desktop/THIRD_PARTY_NOTICES.txt')
+  const before = readFileSync(path)
+  for (const args of [['--cli'], ['--cli', '--output', path]]) {
+    const result = spawnSync(process.execPath, [resolve(root, 'scripts/generate-third-party-notices.mjs'), ...args], { encoding: 'utf8' })
+    assert.equal(result.status, 1)
+    assert.match(result.stderr, /Desktop notices/)
+    assert.deepEqual(readFileSync(path), before)
+  }
+})
 
 test('production npm inventory excludes packages marked development-only', () => {
   const entries = productionNpmEntries({
@@ -53,6 +65,18 @@ test('Cargo inventory follows normal and build edges but not dev-only edges', ()
   }
 
   assert.deepEqual(new Set(reachableCargoPackageIds(metadata)), new Set(['runtime', 'build', 'transitive']))
+})
+
+test('Cargo workspace crates are first-party while their dependencies remain inventoried', () => {
+  const metadata = {
+    workspace_members: ['root', 'core', 'cli'],
+    resolve: { root: 'root', nodes: [
+      { id: 'root', deps: [{ pkg: 'core', dep_kinds: [{ kind: null }] }] },
+      { id: 'core', deps: [{ pkg: 'rustls', dep_kinds: [{ kind: null }] }] },
+      { id: 'rustls', deps: [] },
+    ] },
+  }
+  assert.deepEqual(reachableCargoPackageIds(metadata), ['rustls'])
 })
 
 test('license normalization and SPDX extraction are deterministic', () => {

@@ -397,7 +397,7 @@ async fn upload_avatar(
 #[tauri::command]
 pub(crate) async fn pick_and_upload_avatar(
     app: AppHandle,
-    state: tauri::State<'_, crate::server_request::SpaceRegistry>,
+    state: tauri::State<'_, std::sync::Arc<crate::server_request::SpaceRegistry>>,
     account_user_id: String,
     space: crate::server_request::SpaceHandle,
 ) -> Result<Option<AvatarUploadResult>, String> {

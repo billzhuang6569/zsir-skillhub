@@ -1,6 +1,7 @@
-// APP colour theme (#258). `system` follows the OS through the
-// `prefers-color-scheme` rules in design-tokens.css; `light` / `dark` force a
-// theme through <html data-theme>, which those rules check first.
+import { t } from './i18n.ts'
+// APP colour theme (Design System v2 · Pearl & Obsidian). `system` follows the OS
+// through the `prefers-color-scheme` rules in design-tokens.css; `light` / `dark`
+// force a theme through <html data-theme>, which those rules check first.
 
 export type ThemePreference = 'system' | 'light' | 'dark'
 export type ResolvedTheme = 'light' | 'dark'
@@ -8,8 +9,8 @@ export type ResolvedTheme = 'light' | 'dark'
 export const THEME_PREFERENCE_KEY = 'yitan-skillhub.theme-preference.v1'
 export const DARK_SCHEME_QUERY = '(prefers-color-scheme: dark)'
 export const THEME_PREFERENCES: readonly ThemePreference[] = ['system', 'light', 'dark']
-/** Settings 「外观」 segment labels, in THEME_PREFERENCES order (#262). */
-export const THEME_PREFERENCE_LABELS: Readonly<Record<ThemePreference, string>> = { system: '跟随系统', light: '浅色', dark: '深色' }
+/** Settings Appearance segment labels, in THEME_PREFERENCES order. */
+export const THEME_PREFERENCE_LABELS: Readonly<Record<ThemePreference, string>> = { get system() { return t("System") }, get light() { return t("Pearl") }, get dark() { return t("Obsidian") } }
 
 export function parseThemePreference(value: unknown): ThemePreference {
   return value === 'light' || value === 'dark' ? value : 'system'

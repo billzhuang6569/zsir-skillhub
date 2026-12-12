@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { ApiError, sameSpace } from '../lib/api.js'
@@ -22,24 +23,26 @@ import { cancelCatalogLogin, catalogSessionStatus, startCatalogLogin, type Catal
 import { catalogSwitchChoice } from '../lib/catalog-login.js'
 
 export function ConnectionStatus({ children, success = false }: { children: ReactNode; success?: boolean }) {
+  useI18n()
   return <div className={`connection-alert connection-status${success ? ' success' : ''}`} role="status">{children}</div>
 }
 
 export function ConnectionChecklist({ report, testing = false }: { report: ConnectionReport | null; testing?: boolean }) {
+  useI18n()
   if (testing) return (
     <ConnectionStatus>
-      <span className="spin-icon" aria-hidden="true" />正在检查服务器连接…
+      <span className="spin-icon" aria-hidden="true" />{t("Checking server connection…")}
     </ConnectionStatus>
   )
   if (!report) return null
   return (
-    <ul className="connection-checklist" aria-label="连接检查" aria-live="polite">
+    <ul className="connection-checklist" aria-label={t("Connection checks")} aria-live="polite">
       {connectionChecks(report).map((check, index) => (
         <li key={check.item} data-state={check.state}>
-          <span className="connection-check-icon" aria-label={check.state === 'pass' ? '通过' : check.state === 'blocked' ? '已阻止' : check.state === 'unavailable' ? '尚未验证' : '需要处理'}>
+          <span className="connection-check-icon" aria-label={check.state === 'pass' ? t("Passed") : check.state === 'blocked' ? t("Blocked") : check.state === 'unavailable' ? t("Not verified") : t("Action needed")}>
             <Icon name={check.state === 'pass' ? 'check' : check.state === 'blocked' ? 'circle-x' : check.state === 'unavailable' ? 'info' : 'circle-alert'} size={16} />
           </span>
-          <b>{CONNECTION_ITEMS[index][1]}</b>
+          <b>{t(CONNECTION_ITEMS[index][1])}</b>
           <span>{check.message}</span>
         </li>
       ))}
@@ -48,6 +51,7 @@ export function ConnectionChecklist({ report, testing = false }: { report: Conne
 }
 
 export function DeploymentHelp({ setup = false }: { setup?: boolean }) {
+  useI18n()
   const [error, setError] = useState<string | null>(null)
   return (
     <span className={setup ? 'connection-help connection-caption' : 'connection-help'}>
@@ -56,10 +60,10 @@ export function DeploymentHelp({ setup = false }: { setup?: boolean }) {
         className="connection-link"
         onClick={() => {
           void openUrl(setup ? SETUP_CODE_DOCS : SELF_HOST_DOCS)
-            .catch(() => setError('无法打开系统浏览器，请稍后重试'))
+            .catch(() => setError(t("Could not open the system browser. Please try again")))
         }}
       >
-        {setup ? '找不到初始化码？查看部署文档' : '查看自部署教程'}
+        {setup ? t("Can’t find the setup code? View deployment docs") : t("View self-hosting guide")}
         <Icon name="external-link" size={12} />
       </button>
       {error && <span role="alert">{error}</span>}
@@ -78,6 +82,7 @@ type Props = {
 }
 
 export default function ConnectServerDialog({ target, initialReport = null, onClose, onConnected, lockAddress = false, teamInvite = false, migrationSource = false }: Props) {
+  useI18n()
   const migration = useMigrationFlow()
   const selfhost = target !== 'official' && target !== 'local'
   const [address, setAddress] = useState(displayServerAddress(target))
@@ -168,10 +173,10 @@ export default function ConnectServerDialog({ target, initialReport = null, onCl
       const source = await authState()
       if (source.pending || closed.current) return
       const result = await switchSpace(source, selfhost ? address : target, async candidate => {
-        if (closed.current) throw new Error('已取消连接')
+        if (closed.current) throw new Error(t("Connection cancelled"))
         if (target === 'official' || report?.deployment?.profile === 'official') {
           const product = await startYitanPortalAuth('login', null, candidate, otherAccount)
-          if (!migrationSource && catalog.user && product.user.id !== catalog.user.id) toast('商店登录与当前官方账号不同', 'warn')
+          if (!migrationSource && catalog.user && product.user.id !== catalog.user.id) toast(t("The store account differs from your current official account"), 'warn')
         } else {
           await authenticateSelfhost(candidate, setup ? 'setup' : register ? 'register' : 'login', fields, () => {
             initializedRef.current = true
@@ -179,32 +184,32 @@ export default function ConnectServerDialog({ target, initialReport = null, onCl
             setReport(current => current ? {
               ...current,
               checks: current.checks.map(check => check.item === 'instance'
-                ? { ...check, state: 'pass', message: '已初始化' }
+                ? { ...check, state: 'pass', message: t("Initialized") }
                 : check),
             } : current)
           })
         }
-        if (closed.current) throw new Error('已取消连接')
+        if (closed.current) throw new Error(t("Connection cancelled"))
       }, async (from, candidate) => {
-        if (closed.current) return '取消'
-        if (rebind) return '只切换'
+        if (closed.current) return '\u53d6\u6d88'
+        if (rebind) return '\u53ea\u5207\u6362'
         return migration.begin(from, candidate, migrationSource)
       }, Boolean(rebind))
       if (migration.migrationId.current) {
         await migrationRun(migration.migrationId.current).catch(() => {
-          toast('迁移尚未开始，可在“账号与数据”中继续', 'warn')
+          toast(t("Migration has not started. Continue in Account & Data"), 'warn')
         })
         window.dispatchEvent(new Event('skillhub-migration-refresh'))
       }
       if (result) {
         if (!migrationSource && !rebind && choice === 'retain' && retainCatalog && source.userId) {
           retaining.current = true
-          await startCatalogLogin(source.userId).catch((failure: unknown) => { toast(`已切换，商店尚未登录：${String(failure)}`, 'warn') }).finally(() => { retaining.current = false })
+          await startCatalogLogin(source.userId).catch((failure: unknown) => { toast(t("Switched, but store sign-in failed: {value}", { value: String(failure) }), 'warn') }).finally(() => { retaining.current = false })
         }
         if (rebind) {
           const state = await authState()
           if (state.pending || (!sameSpace(state, result) && (state.spaceId !== result.spaceId || state.userId))) {
-            throw new ApiError('aborted', '空间已切换')
+            throw new ApiError('aborted', t("Space switched"))
           }
           const verification = rebind.active && source.userId && state.userId === source.userId
             ? await verifyReboundLogin(result, source.userId) : undefined
@@ -247,33 +252,33 @@ export default function ConnectServerDialog({ target, initialReport = null, onCl
       if (closed.current) onClose()
     }
   }
-  const title = migrationSource ? '连接迁移来源' : rebind ? '这是你之前的实例' : selfhost ? '连接自部署服务器' : target === 'local' ? '切换到仅本机？' : '切换到一探官方'
+  const title = migrationSource ? t("Connect migration source") : rebind ? t("This is your previous instance") : selfhost ? t("Connect to a self-hosted server") : target === 'local' ? t("Switch to local only?") : t("Switch to Yitan Official")
   return (
     <>
     <FocusTrapDialog className="modal-layer auth-dialog-layer" label={title} onEscape={close} closeOnBackdrop>
       <div className="modal-card connect-server-dialog" onPointerDown={event => event.stopPropagation()}>
         <div className="modal-head">
-          <div><span className="eyebrow">服务与账号</span><h2>{title}</h2></div>
-          <button type="button" className="ico-btn" onClick={close} aria-label="关闭连接窗口"><Icon name="x" size={16} /></button>
+          <div><span className="eyebrow">{t("Service & account")}</span><h2>{title}</h2></div>
+          <button type="button" className="ico-btn" onClick={close} aria-label={t("Close connection dialog")}><Icon name="x" size={16} /></button>
         </div>
         <form className="connection-form" onSubmit={event => void submit(event)}>
           <div className="connection-dialog-body">
-            {teamInvite && <p className="connection-caption">登录后将继续加入团队。</p>}
+            {teamInvite && <p className="connection-caption">{t("Sign in to continue joining the team.")}</p>}
             {!selfhost && (
               <p className="modal-copy">
-                {migrationSource ? '读取来源中的 Skill 后恢复当前账号，不切换服务。' : target === 'local'
-                  ? '当前空间的数据会保留在这台电脑上，随时可以切回。仅本机保留导入、版本、安装和个人钥匙；同步、团队、AI 分析和生成头像需要服务器。'
-                  : '需要用一探账号登录。当前空间的数据会保留，随时可以切回。'}
+                {migrationSource ? t("Read Skills from the source, then restore the current account without switching services.") : target === 'local'
+                  ? t("Your current space remains on this computer, and you can switch back anytime. Local mode supports imports, versions, installation and personal keys. Sync, teams, AI analysis and avatar generation require a server.")
+                  : t("Sign in with a Yitan account. Your current space will be preserved, and you can switch back anytime.")}
               </p>
             )}
-            {selfhost && !rebind && <p className="connection-caption">{migrationSource ? '只读取来源数据，完成后恢复当前账号。' : '原空间数据保留，登录后可选择迁移 Skill。'}</p>}
-            {choice === 'reuse' && <div className="connection-field"><p className="connection-caption">将继续使用已登录的一探账号 {catalog.user?.displayName}。</p><label className="connection-check"><input type="checkbox" checked={otherAccount} disabled={busy} onChange={e => setOtherAccount(e.target.checked)} />改用其他一探账号</label></div>}
-            {choice === 'retain' && <label className="connection-check"><input type="checkbox" checked={retainCatalog} disabled={busy} onChange={e => setRetainCatalog(e.target.checked)} />保留此一探账号用于商店发布</label>}
+            {selfhost && !rebind && <p className="connection-caption">{migrationSource ? t("Only source data will be read; your current account will be restored afterward.") : t("Your current space is preserved. You can choose to migrate Skills after signing in.")}</p>}
+            {choice === 'reuse' && <div className="connection-field"><p className="connection-caption">{t("Continue with the signed-in Yitan account")} {catalog.user?.displayName}.</p><label className="connection-check"><input type="checkbox" checked={otherAccount} disabled={busy} onChange={e => setOtherAccount(e.target.checked)} />{t("Use another Yitan account")}</label></div>}
+            {choice === 'retain' && <label className="connection-check"><input type="checkbox" checked={retainCatalog} disabled={busy} onChange={e => setRetainCatalog(e.target.checked)} />{t("Keep this Yitan account for publishing to the store")}</label>}
             {selfhost && (
               <>
                 <div className="connection-field">
                   <div className="connection-label-row">
-                    <label htmlFor="connect-server-address">服务器地址</label>
+                    <label htmlFor="connect-server-address">{t("Server address")}</label>
                     <DeploymentHelp />
                   </div>
                   <div className="connection-address">
@@ -300,46 +305,46 @@ export default function ConnectServerDialog({ target, initialReport = null, onCl
                       }}
                     />
                     <button type="button" className="btn btn-ghost" disabled={busy || testing || !address.trim()} onClick={() => void test()}>
-                      {testing ? '测试中…' : '重新测试'}
+                      {testing ? t("Testing…") : t("Test again")}
                     </button>
                   </div>
                 </div>
                 <ConnectionChecklist report={report} testing={testing} />
-                {report?.error && <div role="alert" className="auth-dialog-alert connection-alert">{report.error.message}<DocHelp topic={connectionHelpTopic(report.error.code)} label="查看解决办法" /></div>}
+                {report?.error && <div role="alert" className="auth-dialog-alert connection-alert">{report.error.message}<DocHelp topic={connectionHelpTopic(report.error.code)} label={t("View solutions")} /></div>}
               </>
             )}
             {initialized && (
               <ConnectionStatus success>
-                实例已初始化。取消连接不会撤销服务器端已完成的初始化；可使用管理员账号登录。
+                {t("The instance is initialized. Cancelling will not undo server setup; you can sign in with the admin account.")}
               </ConnectionStatus>
             )}
             {rebindMessage && <ConnectionStatus>{rebindMessage}</ConnectionStatus>}
-            {error && <div className="auth-dialog-alert connection-alert" role="alert">{error}<DocHelp topic={setup ? 'setupError' : 'connectionError'} label="查看解决办法" /></div>}
-            {rebind && <p className="modal-copy">{report?.origin ?? address} 证明自己就是你之前在 {rebind.previousOrigin} 使用的实例。{rebind.active ? '改用新地址后，数据和登录状态保持不变。' : '改用新地址后，数据保持不变，需要重新登录。'}</p>}
+            {error && <div className="auth-dialog-alert connection-alert" role="alert">{error}<DocHelp topic={setup ? 'setupError' : 'connectionError'} label={t("View solutions")} /></div>}
+            {rebind && <p className="modal-copy">{report?.origin ?? address} {t("is the same instance you previously used at")} {rebind.previousOrigin}. {rebind.active ? t("Your data and sign-in remain unchanged at the new address.") : t("Your data remains unchanged at the new address, but you must sign in again.")}</p>}
             {selfhost && allowed && !rebind && report?.deployment?.profile !== 'official' && (
               <>
                 {setup && (
                   <div className="connection-field">
-                    <label htmlFor="connect-setup-code">初始化码</label>
+                    <label htmlFor="connect-setup-code">{t("Setup code")}</label>
                     <input id="connect-setup-code" className="form-input" required value={code} disabled={busy} autoComplete="off" onChange={event => setCode(event.target.value)} />
-                    <p className="connection-caption">初始化码显示在启动服务器的终端里，30 分钟内有效。重启服务器会换一个新码。</p>
+                    <p className="connection-caption">{t("The setup code appears in the server terminal and expires after 30 minutes. Restarting the server generates a new code.")}</p>
                     <DeploymentHelp setup />
                   </div>
                 )}
                 <div className={setup || register ? 'connection-fields-pair' : 'connection-field'}>
                   <label className="connection-field">
-                    {setup ? '管理员邮箱' : '邮箱'}
+                    {setup ? t("Admin email") : t("Email")}
                     <input className="form-input" required type="email" autoComplete="email" disabled={busy} value={email} onChange={event => setEmail(event.target.value)} />
                   </label>
                   {(setup || register) && (
                     <label className="connection-field">
-                      显示名称
+                      {t("Display name")}
                       <input className="form-input" required maxLength={50} autoComplete="name" disabled={busy} value={displayName} onChange={event => setDisplayName(event.target.value)} />
                     </label>
                   )}
                 </div>
                 <label className="connection-field">
-                  密码
+                  {t("Password")}
                   <input
                     className="form-input"
                     required type="password" minLength={6} maxLength={128}
@@ -349,13 +354,13 @@ export default function ConnectServerDialog({ target, initialReport = null, onCl
                 </label>
                 {!setup && register && registration === 'invite' && (
                   <label className="connection-field">
-                    注册邀请码
+                    {t("Registration invite code")}
                     <input className="form-input" required disabled={busy} autoComplete="off" value={inviteCode} onChange={event => setInviteCode(event.target.value)} />
                   </label>
                 )}
                 {!setup && (
                   <div className="connection-field">
-                    <p className="connection-caption">忘记密码？请联系实例管理员通过服务器 CLI 重置。</p>
+                    <p className="connection-caption">{t("Forgot your password? Ask the instance admin to reset it using the server CLI.")}</p>
                     {!migrationSource && registration !== 'closed' && (
                       <button
                         type="button"
@@ -366,7 +371,7 @@ export default function ConnectServerDialog({ target, initialReport = null, onCl
                           setPassword('')
                           setError(null)
                         }}
-                      >{register ? '已有账号？登录' : '注册账号'}</button>
+                      >{register ? t("Already have an account? Sign in") : t("Create account")}</button>
                     )}
                   </div>
                 )}
@@ -375,16 +380,16 @@ export default function ConnectServerDialog({ target, initialReport = null, onCl
             {busy && (
               <ConnectionStatus>
                 <span className="spin-icon" aria-hidden="true" />
-                {closed.current ? '正在取消并恢复原空间…' : '正在连接，请稍候…'}
+                {closed.current ? t("Cancelling and restoring the previous space…") : t("Connecting, please wait…")}
               </ConnectionStatus>
             )}
           </div>
           <div className="modal-actions">
-            {rebind ? <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setAsNew(true)}>作为新实例</button> : <button type="button" className="btn btn-ghost" onClick={close}>取消</button>}
+            {rebind ? <button type="button" className="btn btn-ghost" disabled={busy} onClick={() => setAsNew(true)}>{t("Treat as a new instance")}</button> : <button type="button" className="btn btn-ghost" onClick={close}>{t("Cancel")}</button>}
             <button type="submit" className="btn btn-primary" disabled={busy || testing || !allowed}>
-              {rebind ? '改用新地址' : target === 'local' ? migrationSource ? '读取本机 Skill' : '切换'
-                : target === 'official' || report?.deployment?.profile === 'official' ? '使用一探账号登录'
-                : setup ? '创建管理员并连接' : register ? '注册并连接' : '登录并连接'}
+              {rebind ? t("Use new address") : target === 'local' ? migrationSource ? t("Read local Skills") : t("Switch")
+                : target === 'official' || report?.deployment?.profile === 'official' ? t("Sign in with a Yitan account")
+                : setup ? t("Create admin and connect") : register ? t("Register and connect") : t("Sign in and connect")}
             </button>
           </div>
         </form>

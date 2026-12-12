@@ -9,6 +9,8 @@ import { redactSensitiveContent } from './sensitive-content.js'
 import { requestConfiguredAiDraft } from '../routes/skills.js'
 import { SKILL_AVATAR_SYSTEM, SKILL_ART_FIXED_STYLE, SKILL_AVATAR_CANVAS, SKILL_AVATAR_PROMPT_VERSION } from './skill-avatar-prompt.js'
 import { downloadFalAvatar, pollFalAvatar, submitFalAvatar, FalError } from './fal.js'
+import { avatarDependencyEpoch, avatarDependencyReason, avatarProgressAge, AVATAR_RECOVERY_COOLDOWN_MS,
+  AVATAR_REVIEW_AFTER_MS, AVATAR_SLOW_POLL_AFTER_MS, AVATAR_SLOW_POLL_MS, recordAvatarHeartbeat } from './avatar-recovery-state.js'
 import { publicImageUrl, uploadMedia } from './media.js'
 import { AvatarInput, type Input } from './skill-avatar-input.js'
 import { imageSize, type ImageMimeType } from './image-dimensions.js'
@@ -482,7 +484,7 @@ export async function hasEnrichmentAvatar(transaction: Tx, ownerId: string, skil
   const tasks = new Map<string, { id: string; skillId: string | null }>()
   const cloud = await transaction.skillAvatar.findUnique({ where: { skillId } })
   if (cloud) tasks.set(cloud.id, cloud)
-  const entries = await transaction.libraryEntry.findMany({ where: { userId: ownerId, authorSkillId: skillId }, select: { id: true } })
+  const entries = await transaction.libraryEntry.findMany({ where: { userId: ownerId, authorSkillId: skillId, deletedAt: null }, select: { id: true } })
   // Before the first entry exists there is no #526 evidence to disambiguate a device-first import.
   if (!cloud && !entries.length && await transaction.skillAvatar.findFirst({
     where: { ownerId, skillId: null, status: { not: SUPERSEDED } }, select: { id: true },
@@ -500,11 +502,32 @@ export async function hasEnrichmentAvatar(transaction: Tx, ownerId: string, skil
 
 /** Check and create under the same owner lock as device registration/custom upload. */
 export async function ensureEnrichmentAvatar(ownerId: string, skillId: string): Promise<void> {
-  if (!avatarGenerationEnabled()) return
   await db.$transaction(async transaction => {
     await lockUserMutation(transaction, ownerId)
     const skill = await transaction.skill.findFirst({ where: { id: skillId, authorId: ownerId, deletedAt: null } })
-    if (!skill || skill.avatarUrl || await hasEnrichmentAvatar(transaction, ownerId, skillId)) return
+    if (!skill || skill.avatarUrl) return
+    if (await hasEnrichmentAvatar(transaction, ownerId, skillId)) {
+      let existing = await transaction.skillAvatar.findUnique({ where: { skillId } })
+      if (!existing) {
+        const entries = await transaction.libraryEntry.findMany({ where: { userId: ownerId, authorSkillId: skillId, deletedAt: null }, select: { id: true } })
+        for (const entry of entries) {
+          existing = await resolveAvatarKey(transaction, ownerId, entry.id)
+          if (existing) break
+        }
+      }
+      if (!existing || existing.status === 'superseded') return
+      if (!existing.skillId) existing = await transaction.skillAvatar.update({ where: { id: existing.id }, data: { skillId } })
+      if (variantsMode()) {
+        // A valid selection is the display authority; never rebuild it from the mirror.
+        if (existing.currentJobId) await mirrorAvatarJob(transaction, existing.id)
+        await fillEmptyListingAvatar(transaction, ownerId, skillId)
+      } else {
+        await mirrorSkillAvatar(transaction, existing.id)
+        await transaction.skill.update({ where: { id: skillId }, data: skillAvatarColumns(existing) })
+      }
+      return
+    }
+    if (!avatarGenerationEnabled()) return
     const retryAfter = avatarRegistrationLimiter.consume(ownerId, 60, 60 * 60 * 1000)
     if (retryAfter !== null) throw new AvatarError(429, '头像请求过于频繁', 'AVATAR_RATE_LIMITED', retryAfter)
     const resolved = await resolveAvatarIdentity(transaction, { ownerId, skillId })
@@ -679,6 +702,9 @@ export function nextAvatarAttemptAt(now: Date, failure: AvatarFailure | null, at
 }
 
 async function persist(avatar: AvatarTask, data: Prisma.SkillAvatarUpdateManyMutationInput): Promise<boolean> {
+  if ((typeof data.status === 'string' && data.status !== avatar.status)
+    || data.requestId || data.imageData || data.imageUrl || data.assetId) data = { ...data, lastProgressAt: new Date() }
+  if (data.errorCode === null) data = { ...data, recoveryReason: null, recoveryAfter: null }
   if (variantsMode()) return persistAvatarJob(avatar, data)
   return db.$transaction(async (transaction): Promise<boolean> => {
     const updated = await transaction.skillAvatar.updateMany({ where: { id: avatar.id, leaseToken: avatar.leaseToken,
@@ -697,12 +723,24 @@ async function persist(avatar: AvatarTask, data: Prisma.SkillAvatarUpdateManyMut
   })
 }
 
+async function quarantineAvatarSubmission(avatar: AvatarTask, error?: unknown): Promise<void> {
+  const dependency = error instanceof FalError ? avatarDependencyReason(error.code, 'prompting') : null
+  const retryAfter = error instanceof FalError ? error.retryAfterMs ?? 0 : 0
+  await persist(avatar, { status: 'needs_review', errorCode: 'submission_unknown',
+    recoveryReason: dependency ?? 'submission_unknown',
+    recoveryAfter: new Date(Date.now() + Math.max(AVATAR_RECOVERY_COOLDOWN_MS, retryAfter)) })
+}
+
 export async function processAvatar(avatar: AvatarTask): Promise<void> {
   const job = variantsMode() ? avatar.job : undefined
   if (variantsMode() && !job) throw new Error('AVATAR_JOB_REQUIRED')
   const fal = job ? { model: job.falModel, parameters: job.falParameters as Record<string, Prisma.JsonValue> } : undefined
+  if (job && avatar.status === 'drafting' && !job.prompt && job.draftDeadline && job.draftDeadline > new Date()) {
+    await persistAvatarJob(avatar, { nextAttemptAt: job.draftDeadline, leaseToken: null, leaseUntil: null })
+    return
+  }
   if (avatar.status === 'submitting') {
-    await persist(avatar, { status: 'needs_review', errorCode: 'submission_unknown' })
+    await quarantineAvatarSubmission(avatar)
     return
   }
   if (avatar.status === 'queued' || avatar.status === 'prompting' || (job && avatar.status === 'drafting')) {
@@ -743,8 +781,8 @@ export async function processAvatar(avatar: AvatarTask): Promise<void> {
       if (!await persistAvatarJob(avatar, { prompt, path, promptSource, falModel: fixed.model, falParameters: fixed.parameters,
         status: 'submitting', submittedAt: new Date() })) return
       let requestId: string
-      try { requestId = await submitFalAvatar(prompt, fixed) } catch {
-        await persist(avatar, { status: 'needs_review', errorCode: 'submission_unknown' })
+      try { requestId = await submitFalAvatar(prompt, fixed) } catch (error: unknown) {
+        await quarantineAvatarSubmission(avatar, error)
         return
       }
       await persist(avatar, { requestId, status: 'awaiting', errorCode: null, attempts: 0 })
@@ -765,8 +803,8 @@ export async function processAvatar(avatar: AvatarTask): Promise<void> {
     // Commit intent before the only paid submission. Crash/unknown response is quarantined.
     if (!await persist(avatar, { prompt, status: 'submitting', submittedAt: new Date() })) return
     let requestId: string
-    try { requestId = await submitFalAvatar(prompt) } catch {
-      await persist(avatar, { status: 'needs_review', errorCode: 'submission_unknown' })
+    try { requestId = await submitFalAvatar(prompt) } catch (error: unknown) {
+      await quarantineAvatarSubmission(avatar, error)
       return
     }
     await persist(avatar, { requestId, status: 'awaiting', errorCode: null, attempts: 0 })
@@ -774,6 +812,10 @@ export async function processAvatar(avatar: AvatarTask): Promise<void> {
   }
   if (avatar.status === 'awaiting') {
     if (!avatar.requestId) throw new FalError('missing_request_id')
+    if (avatarProgressAge(avatar) >= AVATAR_REVIEW_AFTER_MS) {
+      await persist(avatar, { status: 'needs_review', errorCode: 'awaiting_stalled', recoveryReason: 'awaiting_stalled' })
+      return
+    }
     const imageUrl = fal ? await pollFalAvatar(avatar.requestId, fal) : await pollFalAvatar(avatar.requestId)
     if (imageUrl) await persist(avatar, { imageUrl, status: 'transferring', attempts: 0, errorCode: null })
     return
@@ -878,22 +920,36 @@ export async function runAvatarWorkerOnce(logger: FastifyBaseLogger): Promise<vo
 }
 
 /** One step of a claimed task: failure classification, retry budget and lease release are unchanged by #235. */
-export async function runClaimedAvatar(avatar: SkillAvatar, logger: FastifyBaseLogger): Promise<void> {
+export async function runClaimedAvatar(avatar: AvatarTask, logger: FastifyBaseLogger): Promise<void> {
   const leaseToken = avatar.leaseToken
   let failure: AvatarFailure | null = null
   let attemptsAfter = avatar.attempts
   try {
     if (avatar.skillId && !await db.skill.findFirst({ where: { id: avatar.skillId, deletedAt: null }, select: { id: true } })) {
       await persist(avatar, { status: 'failed', errorCode: 'skill_deleted' })
-    } else await processAvatar(avatar)
+    } else {
+      await processAvatar(avatar)
+      await (async (): Promise<void> => {
+        const owned = variantsMode()
+          ? await db.avatarGenerationJob.count({ where: { id: avatar.job?.id ?? avatar.id, leaseToken } })
+          : await db.skillAvatar.count({ where: { id: avatar.id, leaseToken } })
+        if (owned === 1) await recordAvatarHeartbeat('lastSuccessAt')
+      })().catch(() => undefined)
+    }
   } catch (error: unknown) {
     failure = classifyAvatarFailure(error, avatarStage(avatar.status))
+    const dependency = avatarDependencyReason(failure.code, failure.stage)
+    if (dependency) await persist(avatar, { recoveryReason: dependency, dependencyEpoch: avatarDependencyEpoch(),
+      recoveryAfter: new Date(Date.now() + Math.max(AVATAR_RECOVERY_COOLDOWN_MS, failure.retryAfterMs ?? 0)) })
     if (failure.kind === 'quota') {
       // A limiter refusal is a scheduled wait: record why, keep the attempt budget.
       await persist(avatar, { errorCode: failure.code })
     } else {
       attemptsAfter = avatar.attempts + 1
       await persist(avatar, { errorCode: failure.code, attempts: { increment: 1 },
+        ...(failure.kind === 'terminal' && !dependency ? { recoveryReason: null, recoveryAfter: null } : {}),
+        ...(!dependency && failure.kind === 'transient' ? { recoveryReason: 'transient_failure',
+          recoveryAfter: new Date(Date.now() + AVATAR_RECOVERY_COOLDOWN_MS) } : {}),
         ...((failure.kind === 'terminal' || attemptsAfter >= AVATAR_MAX_ATTEMPTS) ? { status: 'failed' } : {}) })
     }
     logger.warn({ avatarId: avatar.id, code: failure.code, stage: failure.stage, kind: failure.kind,
@@ -902,10 +958,18 @@ export async function runClaimedAvatar(avatar: SkillAvatar, logger: FastifyBaseL
     // The lease release is the only place that schedules the next run, so the
     // wait computed from the failure (including Retry-After) is never
     // overwritten by a fixed interval.
-    if (variantsMode()) await persist(avatar, { leaseToken: null, leaseUntil: null, nextAttemptAt: nextAvatarAttemptAt(new Date(), failure, attemptsAfter) })
+    let nextAttemptAt = nextAvatarAttemptAt(new Date(), failure, attemptsAfter)
+    const dependency = failure && avatarDependencyReason(failure.code, failure.stage)
+    if (dependency && /:(credentials|balance|unconfigured)$/.test(dependency)) {
+      nextAttemptAt = new Date(Math.max(nextAttemptAt.getTime(), Date.now() + AVATAR_RECOVERY_COOLDOWN_MS))
+    }
+    if (!failure && avatar.status === 'awaiting' && avatarProgressAge(avatar) >= AVATAR_SLOW_POLL_AFTER_MS) {
+      nextAttemptAt = new Date(Date.now() + AVATAR_SLOW_POLL_MS)
+    }
+    if (variantsMode()) await persist(avatar, { leaseToken: null, leaseUntil: null, nextAttemptAt })
     else await db.$transaction(async (transaction): Promise<void> => {
       const released = await transaction.skillAvatar.updateMany({ where: { id: avatar.id, leaseToken }, data: {
-        leaseToken: null, leaseUntil: null, nextAttemptAt: nextAvatarAttemptAt(new Date(), failure, attemptsAfter),
+        leaseToken: null, leaseUntil: null, nextAttemptAt,
       } })
       if (released.count === 1) await mirrorSkillAvatar(transaction, avatar.id)
     })
@@ -1018,6 +1082,16 @@ export function avatarWorkerLogger(logger: FastifyBaseLogger): FastifyBaseLogger
 
 export function startAvatarWorker(logger: FastifyBaseLogger): () => Promise<void> {
   const pool = createAvatarWorkerPool(avatarWorkerLogger(logger), { total: config.SKILL_AVATAR_WORKER_CONCURRENCY, generate: config.SKILL_AVATAR_GENERATE_CONCURRENCY })
-  const timer = setInterval(() => { void pool.tick() }, 5_000); timer.unref(); void pool.tick()
-  return async (): Promise<void> => { clearInterval(timer); await pool.stop() }
+  let recovery: Promise<void> | null = null
+  let nextRecovery = 0
+  const tick = (): void => {
+    void pool.tick()
+    if (!recovery && Date.now() >= nextRecovery) {
+      nextRecovery = Date.now() + 30_000
+      recovery = import('./avatar-recovery.js').then(module => module.avatarRecoveryCycle())
+        .catch(() => { logger.warn('Skill avatar recovery scan unavailable') }).finally(() => { recovery = null })
+    }
+  }
+  const timer = setInterval(tick, 5_000); timer.unref(); tick()
+  return async (): Promise<void> => { clearInterval(timer); await Promise.all([pool.stop(), recovery]) }
 }

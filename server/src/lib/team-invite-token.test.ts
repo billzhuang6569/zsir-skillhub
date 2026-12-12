@@ -18,51 +18,51 @@ function legacyToken(expiresAt: number): string {
 }
 
 describe('team invite tokens', () => {
-  it.each(['yitan-official', 'selfhost'] as const)('round-trips signed claims and rejects tampering in %s', profile => {
+  it('round-trips bound claims and rejects tampering or a different binding', () => {
     const expiresAt = Date.now() + 60_000
     const token = createTeamInviteToken({ teamId, invitedBy, expiresAt, secret, binding })
 
-    expect(verifyTeamInviteToken(token, secret, binding, profile)).toEqual({
+    expect(verifyTeamInviteToken(token, secret, binding)).toEqual({
       version: 1,
       teamId,
       invitedBy,
       expiresAt,
     })
-    expect(verifyTeamInviteToken(`${token}x`, secret, binding, profile)).toBeNull()
+    expect(verifyTeamInviteToken(`${token}x`, secret, binding)).toBeNull()
     const tampered = `${token.slice(0, -1)}${token.endsWith('a') ? 'b' : 'a'}`
-    expect(verifyTeamInviteToken(tampered, secret, binding, profile)).toBeNull()
-    expect(verifyTeamInviteToken(token, secret, { ...binding, instanceId: 'instance-b' }, profile)).toBeNull()
-    expect(verifyTeamInviteToken(token, secret, { ...binding, publicBaseUrl: 'https://moved.example.test' }, profile)).toBeNull()
+    expect(verifyTeamInviteToken(tampered, secret, binding)).toBeNull()
+    expect(verifyTeamInviteToken(token, 'wrong-secret', binding)).toBeNull()
+    expect(verifyTeamInviteToken(token, secret, { ...binding, instanceId: 'instance-b' })).toBeNull()
+    expect(verifyTeamInviteToken(token, secret, { ...binding, publicBaseUrl: 'https://moved.example.test' })).toBeNull()
   })
 
-  it.each(['yitan-official', 'selfhost'] as const)('rejects expired tokens in %s', profile => {
-    const expiresAt = Date.now() - 1
+  it.each([-1, 0])('rejects expired bound tokens at now %i ms', offset => {
+    const now = 1_800_000_000_000
+    const expiresAt = now + offset
     const token = createTeamInviteToken({ teamId, invitedBy, expiresAt, secret, binding })
-    expect(verifyTeamInviteToken(token, secret, binding, profile)).toBeNull()
+    expect(verifyTeamInviteToken(token, secret, binding, now)).toBeNull()
   })
 
-  it('accepts unexpired legacy tokens only in the official profile', () => {
+  it('rejects unexpired legacy tokens', () => {
     const now = 1_800_000_000_000
     const expiresAt = now + 60_000
     const token = legacyToken(expiresAt)
-    expect(verifyTeamInviteToken(token, secret, binding, 'yitan-official', now)).toEqual({ version: 1, teamId, invitedBy, expiresAt })
-    expect(verifyTeamInviteToken(token, secret, binding, 'selfhost', now)).toBeNull()
+    expect(verifyTeamInviteToken(token, secret, binding, now)).toBeNull()
   })
 
-  it('rejects expired legacy tokens in the official profile, including the expiry boundary', () => {
+  it('rejects expired legacy tokens, including the expiry boundary', () => {
     const now = 1_800_000_000_000
     for (const expiresAt of [now - 1, now]) {
-      expect(verifyTeamInviteToken(legacyToken(expiresAt), secret, binding, 'yitan-official', now)).toBeNull()
+      expect(verifyTeamInviteToken(legacyToken(expiresAt), secret, binding, now)).toBeNull()
     }
   })
 
-  it('rejects invalid legacy signatures in the official profile', () => {
+  it('rejects invalid signatures and signature lengths', () => {
     const now = 1_800_000_000_000
-    const token = legacyToken(now + 60_000)
+    const token = createTeamInviteToken({ teamId, invitedBy, expiresAt: now + 60_000, secret, binding })
     const message = token.slice(0, token.lastIndexOf('.'))
     for (const size of [19, 20, 21]) {
-      expect(verifyTeamInviteToken(`${message}.${Buffer.alloc(size).toString('base64url')}`, secret, binding, 'yitan-official', now)).toBeNull()
+      expect(verifyTeamInviteToken(`${message}.${Buffer.alloc(size).toString('base64url')}`, secret, binding, now)).toBeNull()
     }
-    expect(verifyTeamInviteToken(token, 'wrong-secret', binding, 'yitan-official', now)).toBeNull()
   })
 })

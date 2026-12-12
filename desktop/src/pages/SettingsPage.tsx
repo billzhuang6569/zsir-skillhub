@@ -1,4 +1,10 @@
+import MotionPresence from '../components/MotionPresence.js'
+import Collapse from '../components/Collapse.js'
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import ServiceSettings from '../components/ServiceSettings.js'
+import { refreshDeployments, setDevicePolicy } from '../lib/deployments.js'
+import { BrandMark } from '../components/BrandMark.js'
+import LocalStorage from '../components/LocalStorage.js'
 import { useUnifiedKeys } from '../lib/use-unified-keys.js'
 import OrganizerSyncStatus from '../components/OrganizerSyncStatus.js'
 import MigrationSettings from '../components/MigrationActivity.js'
@@ -31,7 +37,7 @@ import {
   revealEnvBackups,
   setKeyAutoAllow,
 } from '../lib/tauri.js'
-import { refreshAgentCapabilities } from '../lib/agent-detection.js'
+import { refreshAgentCapabilities, refreshAgentCapabilitiesIfStale } from '../lib/agent-detection.js'
 import { UNCONFIRMED_SKILL_ROOT_HINT, agentAcceptsSkillWrites, agentStateLabel, agentStateTitle } from '../lib/agents.js'
 import type { AgentInfo, EnvBackupSummary, RuntimeCliStatus, RuntimeCliStorage, TrashItem } from '../lib/tauri.js'
 import { apiGetSkillTrash, apiRestoreSkill } from '../lib/api.js'
@@ -56,22 +62,19 @@ import './SettingsPage.css'
 function messageOf(error: unknown): string { return userMessage(error) }
 
 const TITLE_OPTIONS: readonly SegmentedOption<SkillTitlePreference>[] = [
-  { value: 'skill-name', label: 'Skill 名', icon: 'code' },
-  { value: 'ai-title', label: '友好名', icon: 'type' },
+  { value: 'skill-name', get label() { return t("Skill Slug") }, icon: 'code' },
+  { value: 'ai-title', get label() { return t("Friendly Name") }, icon: 'type' },
 ]
 
 const THEME_ICONS = { system: 'monitor', light: 'sun', dark: 'moon' } as const
 
-const THEME_OPTIONS: readonly SegmentedOption<ThemePreference>[] = THEME_PREFERENCES.map((value) => ({ value, label: THEME_PREFERENCE_LABELS[value], icon: THEME_ICONS[value] }))
+const THEME_OPTIONS: readonly SegmentedOption<ThemePreference>[] = THEME_PREFERENCES.map((value) => ({ value, get label() { return THEME_PREFERENCE_LABELS[value] }, icon: THEME_ICONS[value] }))
 
-/** #334: 卡片开关的说明收进开关的悬停提示，不再在面板底部铺一整句。 */
-const CARD_TOGGLE_HINT = '关闭后只收起 Skill 卡片上的快捷按钮；已安装到该工具的 Skill 仍显示它，详情页也始终可以安装。'
 
-/** #334: 来源、目录与诊断不再拼进卡片正文，只在「详情」悬停 / 聚焦时分行显示。 */
 function agentDetailText(agent: AgentInfo): string {
-  const lines = [agentStateLabel(agent), `Skill 目录：${agent.dir}`]
+  const lines = [agentStateLabel(agent), t("Skill dir: {dir}", { dir: agent.dir })]
   if (agent.detected) {
-    lines.push(agent.skillsStatus === 'unconfirmed' ? UNCONFIRMED_SKILL_ROOT_HINT : agent.skillsStatus === 'ready' ? '目录已存在' : '首次安装 Skill 时创建')
+    lines.push(agent.skillsStatus === 'unconfirmed' ? UNCONFIRMED_SKILL_ROOT_HINT : agent.skillsStatus === 'ready' ? t("Directory ready") : t("Created on first install"))
   }
   const issues = agentStateTitle(agent)
   if (issues) lines.push('', issues)
@@ -79,9 +82,10 @@ function agentDetailText(agent: AgentInfo): string {
 }
 
 function AgentDetailTip({ agent }: { agent: AgentInfo }) {
+  useI18n()
   const hasIssues = (agent.detectionIssues ?? []).length > 0
   return <Tooltip content={agentDetailText(agent)} align="start" className="agent-tool-tip">
-    <span className={`agent-tool-info${hasIssues ? ' warn' : ''}`} tabIndex={0} role="img" aria-label={`${agent.name} 检测详情`}>
+    <span className={`agent-tool-info${hasIssues ? ' warn' : ''}`} tabIndex={0} role="img" aria-label={t("{name} details", { name: agent.name })}>
       <Icon name={hasIssues ? 'circle-alert' : 'info'} size={14} />
     </span>
   </Tooltip>
@@ -90,118 +94,82 @@ function AgentDetailTip({ agent }: { agent: AgentInfo }) {
 type AgentToolsPanelProps = {
   agents: AgentInfo[]
   status: 'idle' | 'checking' | 'success' | 'error'
-  hiddenCardAgents: string[]
-  onToggleCard: (agentKey: string, visible: boolean) => void
   onDetect: () => void
-  /** 原样保留的 CLI / Shell 集成提示（agent-runtime-notices）。 */
   children?: ReactNode
 }
 
-/**
- * #334: 已检测的工具在上方列表，每行只有图标、名称和「显示在 Skill 卡片」开关；
- * 检测未完成（#335）单独以中性警示样式列出，不并入「未检测」；未检测的合并为一行，可展开看路径。
- */
-function AgentToolsPanel({ agents, status, hiddenCardAgents, onToggleCard, onDetect, children }: AgentToolsPanelProps) {
+export function AgentToolsPanel({ agents, status, onDetect, children }: AgentToolsPanelProps) {
+  useI18n()
+  const policy = useStore(state => state.deployments?.devicePolicy)
   const [showMissing, setShowMissing] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [policyError, setPolicyError] = useState<string | null>(null)
+  const savingRef = useRef(false)
   const checking = status === 'idle' || status === 'checking'
-  const detected = agents.filter((agent) => agent.detected)
-  // #335: 目录未确认的工具仍列在已检测里，但不算作可用，也不给卡片开关（卡片快捷按钮本就不显示它）。
-  const unconfirmed = detected.filter((agent) => !agentAcceptsSkillWrites(agent))
-  const incomplete = agents.filter((agent) => !agent.detected && agent.detectionState === 'incomplete')
-  const missing = agents.filter((agent) => !agent.detected && agent.detectionState !== 'incomplete')
-  const firstRun = agents.length === 0
-  const headline = checking
-    ? '正在检测本机工具…'
-    : status === 'error' && firstRun
-      ? '无法完成检测'
-      : detected.length > 0
-        ? `已检测到 ${detected.length} 个工具${unconfirmed.length > 0 ? `，${unconfirmed.length} 个目录未确认` : ''}`
-        : incomplete.length > 0 ? '部分工具检测未完成' : '未检测到可用工具'
-
-  return <div className="settings-group agent-tools-group" aria-busy={checking}>
-    <div className="agent-tools-head">
-      <span role="status">{headline}</span>
-      <button className="btn btn-ghost btn-sm" disabled={checking} onClick={onDetect}><Icon name="refresh" size={13} />重新检测</button>
+  const detected = agents.filter(agent => agent.detected)
+  const missing = agents.filter(agent => !agent.detected)
+  const defaults = policy?.autoEnableMode === 'default_agents' ? policy.defaultAgents : []
+  useEffect(() => { void refreshDeployments().catch((error: unknown) => setPolicyError(userMessage(error))) }, [])
+  const toggleDefault = async (key: string, enabled: boolean): Promise<void> => {
+    if (!policy || savingRef.current) return
+    savingRef.current = true; setSaving(true); setPolicyError(null)
+    const defaultAgents = enabled ? [...new Set([...defaults, key])] : defaults.filter(id => id !== key)
+    try { await setDevicePolicy({ ...policy, defaultAgents, autoEnableMode: defaultAgents.length ? 'default_agents' : 'library_only' }) }
+    catch (error: unknown) { setPolicyError(userMessage(error)) }
+    finally { savingRef.current = false; setSaving(false) }
+  }
+  const row = (agent: AgentInfo): ReactNode => {
+    const checked = defaults.includes(agent.key)
+    return <div key={agent.key} className="settings-row agent-unified-row">
+      <span className={`agent-icon-frame${agent.detected ? '' : ' is-muted'}`}><AgentBrandIcon agent={agent} size={22} /></span>
+      <div className="settings-row-info"><div className="agent-name-line"><b>{agent.name}</b><span className={`agent-status-pill ${agent.detected ? 'is-ok' : 'is-off'}`}><i className="agent-status-dot" />{agent.detected ? t('Detected') : t('Not detected')}</span><AgentDetailTip agent={agent} /></div><div className="agent-meta-line"><span>{agentStateLabel(agent)}</span><span>·</span><span className="mono" title={agent.dir}>{agent.dir}</span></div></div>
+      <div className="agent-default-ctl"><span className={`agent-default-lbl${checked ? ' is-on' : ''}`}>{t('Default enabled')}</span><Switch checked={checked} disabled={!policy || saving || !agent.detected || !agentAcceptsSkillWrites(agent)} aria-label={t('Default on sync: {name}', { name: agent.name })} onChange={enabled => void toggleDefault(agent.key, enabled)} /></div>
     </div>
-    {status === 'error' && <div className="agent-tools-error"><div className="banner banner-error full">无法检测本机 Agent，当前选项保持不变；可以重试。</div></div>}
-    {firstRun && checking && <div className="agent-tool-skeleton" aria-hidden="true"><span /><span /></div>}
-    {agents.some((agent) => agent.key === 'workbuddy-ai') && detected.some((agent) => agent.key === 'workbuddy' || agent.key === 'workbuddy-ai') && <p className="agent-tools-empty">WorkBuddy 与 WorkBuddy AI 使用不同的 Skill 目录。旧安装现属 WorkBuddy AI；若日常使用 WorkBuddy，请在 Skill 详情选择「WorkBuddy」安装，确认后可停用 WorkBuddy AI。</p>}
-    {detected.length > 0 && <ul className="agent-tool-list" aria-label="已检测到的工具">
-      {detected.map((agent) => {
-        const visible = !hiddenCardAgents.includes(agent.key)
-        if (!agentAcceptsSkillWrites(agent)) return <li key={agent.key} className="agent-tool-row unconfirmed">
-          <AgentBrandIcon agent={agent} size={28} />
-          <span className="agent-tool-name"><b>{agent.name}</b><AgentDetailTip agent={agent} /></span>
-          <span className="agent-tool-state-badge"><Icon name="circle-alert" size={12} />Skill 目录未确认</span>
-        </li>
-        return <li key={agent.key} className="agent-tool-row">
-          <AgentBrandIcon agent={agent} size={28} />
-          <span className="agent-tool-name"><b>{agent.name}</b><AgentDetailTip agent={agent} /></span>
-          <span className="agent-tool-toggle">
-            {/* Clicking the visible label toggles too; the switch keeps its own aria-label. */}
-            <span className="agent-tool-toggle-label" aria-hidden="true" onClick={() => onToggleCard(agent.key, !visible)}>显示在 Skill 卡片</span>
-            <Tooltip content={CARD_TOGGLE_HINT} align="end" className="agent-tool-tip">
-              <Switch checked={visible} onChange={(next) => onToggleCard(agent.key, next)} aria-label={`在 Skill 卡片上显示 ${agent.name}`} />
-            </Tooltip>
-          </span>
-        </li>
-      })}
-    </ul>}
-    {incomplete.length > 0 && <ul className="agent-tool-list agent-tool-list-incomplete" aria-label="检测未完成的工具">
-      {incomplete.map((agent) => <li key={agent.key} className="agent-tool-row incomplete">
-        <AgentBrandIcon agent={agent} size={28} />
-        <span className="agent-tool-name"><b>{agent.name}</b><AgentDetailTip agent={agent} /></span>
-        <span className="agent-tool-state-badge"><Icon name="circle-alert" size={12} />{agentStateLabel(agent)}</span>
-      </li>)}
-    </ul>}
-    {!checking && status === 'success' && detected.length === 0 && incomplete.length === 0 && <p className="agent-tools-empty">安装支持的 Agent 后，点「重新检测」。</p>}
-    {missing.length > 0 && <div className="agent-tools-missing">
-      <button type="button" className="agent-tools-missing-toggle" aria-expanded={showMissing} aria-controls={showMissing ? 'agent-tools-missing-list' : undefined} onClick={() => setShowMissing((open) => !open)}>
-        <Icon name="chev" size={12} />
-        <span>未检测：{missing.map((agent) => agent.name).join('、')}</span>
-      </button>
-      {showMissing && <ul id="agent-tools-missing-list" className="agent-tools-missing-list">
-        {missing.map((agent) => <li key={agent.key}>
-          <AgentBrandIcon agent={agent} size={20} />
-          <span><b>{agent.name}</b><small className="mono">{agent.dir}</small></span>
-        </li>)}
-      </ul>}
-    </div>}
+  }
+  return <div className="settings-group agents-unified-card" aria-busy={checking}>
+    <div className="settings-row s-head"><div className="settings-row-info"><div className="about-row-title"><b>{t('Agents')}</b><span className="agents-stat-pill" role="status"><i className="agents-stat-dot" />{t('{detected} detected · {defaults} default', { detected: detected.length, defaults: detected.filter(agent => defaults.includes(agent.key)).length })}</span></div><span className="agents-head-sub">{t('New or imported skills auto-enable on agents toggled as default')}</span></div><button type="button" className="btn btn-white btn-sm" disabled={checking} onClick={onDetect}><Icon name="refresh" size={12} />{t('Re-detect')}</button></div>
+    {status === 'error' && <div className="agent-tools-error"><div className="banner banner-error full">{t('Could not detect local agents. Current selections kept.')}</div></div>}
+    {policyError && <p className="agent-tools-error" role="alert">{policyError}</p>}
+    {agents.length === 0 && checking && <div className="agent-tool-skeleton" aria-hidden="true"><span /><span /></div>}
+    {detected.map(row)}
+    {!checking && status === 'success' && !detected.length && <p className="agent-tools-empty">{t('Install a supported coding agent and click Re-detect.')}</p>}
+    {missing.length > 0 && <><button type="button" className="agents-undetected-toggle" aria-expanded={showMissing} aria-controls="agents-undetected" onClick={() => setShowMissing(!showMissing)}><span className="agents-undetected-toggle-l">{t('Not detected ({count})', { count: missing.length })}</span><span className="agents-undetected-chev"><Icon name="chevron-down" size={13} /></span></button><Collapse collapsed={!showMissing} id="agents-undetected"><div className="agents-undetected-inner">{missing.map(row)}</div></Collapse></>}
+    <div className="policy-note"><Icon name="terminal" size={13} /><span>{t('Applied when new skills arrive on this machine. Manually disabled skills will not be re-enabled by future sync.')}</span></div>
     {children}
   </div>
 }
 
 function trashKindLabel(item: TrashItem): string {
-  if (item.reason === 'marketplace_version_replacement' && item.status === 'in_progress') return 'Skill 商店切换中断'
-  if (item.reason === 'marketplace_version_replacement') return 'Skill 商店版本备份'
-  if (item.kind === 'managed_asset') return '本机 Skill 备份'
-  if (item.kind === 'agent_name_conflict') return '同名 Skill 备份'
-  if (item.kind === 'agent_adoption') return 'Agent 原始备份'
-  return '恢复项目'
+  if (item.reason === 'marketplace_version_replacement' && item.status === 'in_progress') return t("Store switch interrupted")
+  if (item.reason === 'marketplace_version_replacement') return t("Store version backup")
+  if (item.kind === 'managed_asset') return t("Local skill backup")
+  if (item.kind === 'agent_name_conflict') return t("Name conflict backup")
+  if (item.kind === 'agent_adoption') return t("Agent original backup")
+  return t("Recovery item")
 }
 
 function trashSourceLabel(item: TrashItem): string {
   if (item.reason === 'marketplace_version_replacement' && item.status === 'in_progress') {
-    return '上次版本切换中断，两套内容均已保留；可恢复此版本，无法确认时不会覆盖'
+    return t("Previous version switch was interrupted; both versions are kept and nothing will be overwritten without confirmation.")
   }
-  if (item.reason === 'marketplace_version_replacement') return '可切换到此版本，当前版本也会继续保留'
-  if (item.kind === 'managed_asset') return '本机文件、版本和配置备份；云端内容另行管理'
-  if (item.sourceCount > 0) return `来自 ${item.sourceCount} 个 Agent 同名项`
-  return '来自 Agent 导入备份'
+  if (item.reason === 'marketplace_version_replacement') return t("Switch back to this version while keeping the current version.")
+  if (item.kind === 'managed_asset') return t("Backup of local files, versions, and config; cloud content is managed separately.")
+  if (item.sourceCount > 0) return t("From {sourceCount} agent conflict{value2}", { sourceCount: item.sourceCount, value2: currentLanguage() === 'zh-CN' ? '' : item.sourceCount === 1 ? '' : 's' })
+  return t("From agent import backup")
 }
 
 function trashStatusLabel(item: TrashItem): string {
-  if (item.status === 'restored') return '已恢复'
-  if (item.reason === 'marketplace_version_replacement' && item.status === 'in_progress') return '切换中断，内容待确认'
-  if (!item.restorable) return '暂不可恢复'
-  return '可恢复'
+  if (item.status === 'restored') return 'Restored'
+  if (item.reason === 'marketplace_version_replacement' && item.status === 'in_progress') return 'Interrupted · verify'
+  if (!item.restorable) return t("Not restorable")
+  return 'Restorable'
 }
 
 function trashActionLabel(item: TrashItem, restoring: boolean): string {
   const marketplaceVersion = item.reason === 'marketplace_version_replacement'
-  if (restoring) return marketplaceVersion ? '正在切换' : '正在恢复'
-  if (marketplaceVersion && item.status === 'in_progress') return '恢复此版本'
-  return marketplaceVersion ? '切换版本' : '恢复'
+  if (restoring) return marketplaceVersion ? t("Switching…") : t("Restoring…")
+  if (marketplaceVersion && item.status === 'in_progress') return t("Restore version")
+  return marketplaceVersion ? t("Switch version") : t("Restore")
 }
 
 function trashDate(timestamp: number): Date | null {
@@ -212,9 +180,9 @@ function trashDate(timestamp: number): Date | null {
 
 function formatTrashTime(timestamp: number): string {
   const date = trashDate(timestamp)
-  if (!date) return '时间未知'
+  if (!date) return t("Unknown date")
   const includeYear = date.getFullYear() !== new Date().getFullYear()
-  return new Intl.DateTimeFormat('zh-CN', {
+  return new Intl.DateTimeFormat('en-US', {
     ...(includeYear ? { year: 'numeric' as const } : {}),
     month: 'short',
     day: 'numeric',
@@ -225,29 +193,29 @@ function formatTrashTime(timestamp: number): string {
 
 function trashActionError(error: unknown): string {
   const message = messageOf(error)
-  if (message.includes('已有新内容') || message.includes('未覆盖')) {
-    return '原位置已有新的同名内容，SkillHub 没有覆盖它。请先打开文件夹检查。'
+  if (message.includes('\u5df2\u6709\u65b0\u5185\u5bb9') || message.includes('\u672a\u8986\u76d6')) {
+    return t("Target location already contains newer files; nothing was overwritten. Inspect the folder first.")
   }
-  if (message.includes('不可恢复') || message.includes('恢复内容不存在')) {
-    return '该项目已恢复，或恢复内容已不完整。'
+  if (message.includes('\u4e0d\u53ef\u6062\u590d') || message.includes('\u6062\u590d\u5185\u5bb9\u4e0d\u5b58\u5728')) {
+    return t("This item was already restored or its backup is incomplete.")
   }
   return message
 }
 
-function RuntimeCliPathNotice({ guidance }: { guidance: NonNullable<RuntimeCliStatus['pathGuidance']> }) {
+
+function RuntimeCliPathNotice({ guidance, ready = true }: { guidance: NonNullable<RuntimeCliStatus['pathGuidance']>; ready?: boolean }) {
+  useI18n()
   const command = guidance.command
-  return <div className="agent-runtime-notice cli-path-notice">
-    <Icon name="info" size={14} />
-    <div>
-      <b>终端 PATH 提示</b>
-      <span>{guidance.message}</span>
-      {command && <code className="mono">{command}</code>}
-      {command && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void navigator.clipboard.writeText(command).then(() => toast('PATH 命令已复制')).catch((error: unknown) => toast(userMessage(error), 'error'))}>复制 PATH 命令</button>}
-    </div>
-  </div>
+  const copy = async (): Promise<void> => {
+    if (!command) return
+    try { await navigator.clipboard.writeText(command); toast(t('PATH command copied')) }
+    catch (error: unknown) { toast(userMessage(error), 'error') }
+  }
+  return <div className="settings-row cli-path-row"><div className="settings-row-info about-row-main"><div className="about-row-title"><b>{t('Terminal PATH')}</b><span className={`agent-status-pill ${ready ? 'is-ok' : 'is-off'}`}><i className="agent-status-dot" />{ready ? t('CLI Ready') : t('CLI setup issue')}</span></div><span className="about-row-desc">{guidance.message}</span>{command && <button type="button" className="about-cmd-pill mono" onClick={() => void copy()}><code>{command}</code><Icon name="copy" size={11} /></button>}</div><div className="s-acts">{command && <button type="button" className="btn btn-white btn-sm" onClick={() => void copy()}><Icon name="copy" size={12} />{t('Copy Command')}</button>}</div></div>
 }
 
 export default function SettingsPage() {
+  useI18n()
   const unifiedVault = useUnifiedKeys()
   const contentRef = useRef<HTMLDivElement>(null)
   const [activeSection, setActiveSection] = useState('settings-service')
@@ -271,11 +239,11 @@ export default function SettingsPage() {
   const skillTitlePreference = useStore((state) => state.skillTitlePreference)
   const setSkillTitlePreference = useStore((state) => state.setSkillTitlePreference)
   const theme = useTheme()
+  const language = useStore((state) => state.language)
+  const setLanguage = useStore((state) => state.setLanguage)
   const appUpdate = useStore((state) => state.appUpdate)
   const agents = useStore((state) => state.agentCapabilities)
   const agentDetectionStatus = useStore((state) => state.agentDetectionStatus)
-  const hiddenCardAgents = useStore((state) => state.hiddenCardAgents)
-  const setCardAgentVisible = useStore((state) => state.setCardAgentVisible)
   const [shellIntegrated, setShellIntegrated] = useState<boolean | null>(null)
   const [confirmLegacyDisable, setConfirmLegacyDisable] = useState(false)
   const [disablingLegacy, setDisablingLegacy] = useState(false)
@@ -295,7 +263,7 @@ export default function SettingsPage() {
   const [trashRefreshing, setTrashRefreshing] = useState(false)
   const [trashError, setTrashError] = useState<string | null>(null)
   const [restoringTrashId, setRestoringTrashId] = useState<string | null>(null)
-  const [appVersion, setAppVersion] = useState('0.9.1')
+  const [appVersion, setAppVersion] = useState('')
   const trashGenerationRef = useRef(0)
   // 钥匙 rows (#289): the account-level auto-allow switch and the backup folder.
   const storedAutoAllow = useStore((state) => state.keyVault.autoAllow)
@@ -343,7 +311,7 @@ export default function SettingsPage() {
   }, [])
   const revealBackups = async (): Promise<void> => {
     try { await revealEnvBackups() }
-    catch (error: unknown) { toast(`无法打开文件夹：${messageOf(error)}`, 'error') }
+    catch (error: unknown) { toast(t("Could not open folder: {value}", { value: messageOf(error) }), 'error') }
   }
   const deleteBackups = async (): Promise<void> => {
     setDeletingBackups(true)
@@ -361,8 +329,8 @@ export default function SettingsPage() {
   useEffect(() => { void loadAutoAllow() }, [loadAutoAllow])
   useEffect(() => { void loadEnvBackups() }, [loadEnvBackups])
 
-  const detectAgents = useCallback(async (): Promise<void> => {
-    await refreshAgentCapabilities()
+  const detectAgents = useCallback(async (force = false): Promise<void> => {
+    await (force ? refreshAgentCapabilities() : refreshAgentCapabilitiesIfStale())
   }, [])
   const checkShell = useCallback(async (): Promise<void> => {
     try { setShellIntegrated(await checkShellIntegration()) }
@@ -395,7 +363,7 @@ export default function SettingsPage() {
     try {
       const result = await cleanupRuntimeCli()
       setCliCleanupWarnings(result.warnings)
-      toast(`已清理 ${result.deletedCount} 个旧副本，释放 ${formatBytes(result.freedBytes)}`, result.warnings.length ? 'warn' : 'default')
+      toast(t("Cleaned {deletedCount} old {value2}, freed {value3}", { deletedCount: result.deletedCount, value2: result.deletedCount === 1 ? t("copy") : t("copies"), value3: formatBytes(result.freedBytes) }), result.warnings.length ? 'warn' : 'default')
     } catch (error: unknown) {
       setCliCleanupWarnings([messageOf(error)])
     } finally {
@@ -445,18 +413,18 @@ export default function SettingsPage() {
       ) return false
       const errors: string[] = []
       if (libraryResult.status === 'fulfilled') setLibraryTrashList(libraryResult.value)
-      else errors.push(`无法读取账号同步回收站：${trashActionError(libraryResult.reason)}`)
+      else errors.push(t("Could not load sync trash: {value}", { value: trashActionError(libraryResult.reason) }))
       if (localResult.status === 'fulfilled') setTrashItems(localResult.value)
       else {
         setTrashItems([])
-        errors.push(`无法读取本机回收站：${trashActionError(localResult.reason)}`)
+        errors.push(t("Could not load local trash: {value}", { value: trashActionError(localResult.reason) }))
       }
       if (accountResult.status === 'fulfilled') setAccountTrashItems(accountResult.value)
       else {
         setAccountTrashItems([])
-        errors.push(`无法读取账号回收站：${trashActionError(accountResult.reason)}`)
+        errors.push(t("Could not load account trash: {value}", { value: trashActionError(accountResult.reason) }))
       }
-      setTrashError(errors.length > 0 ? errors.join('；') : null)
+      setTrashError(errors.length > 0 ? errors.join('; ') : null)
       return localResult.status === 'fulfilled'
     } catch (error: unknown) {
       if (
@@ -465,7 +433,7 @@ export default function SettingsPage() {
       ) {
         setTrashItems([])
         setAccountTrashItems([])
-        setTrashError(`无法读取回收站：${trashActionError(error)}`)
+        setTrashError(t("Could not load Trash: {value}", { value: trashActionError(error) }))
       }
       return false
     } finally {
@@ -482,7 +450,7 @@ export default function SettingsPage() {
     try {
       await openTrashItem(item.id)
     } catch (error: unknown) {
-      toast(`无法打开文件夹：${trashActionError(error)}`, 'error')
+      toast(t("Could not open folder: {value}", { value: trashActionError(error) }), 'error')
     }
   }
   const restoreTrash = async (item: TrashItem): Promise<void> => {
@@ -507,20 +475,20 @@ export default function SettingsPage() {
           await apiRestoreSkill(item.serverId)
         } catch (error: unknown) {
           accountRestored = false
-          accountRestoreError = `本机已恢复，但账号资产仍在回收站：${trashActionError(error)}`
+          accountRestoreError = t("Local files restored, but account copy is still in Trash: {value}", { value: trashActionError(error) })
         }
       }
       const refreshed = await refreshTrash()
       if (accountRestoreError) setTrashError(accountRestoreError)
       const target = marketplaceVersionSwap
-        ? '我的 Skills，当前版本已保留在回收站'
-        : item.kind === 'managed_asset' ? '我的 Skills' : '原 Agent 目录'
+        ? t("My Skills (previous version kept in Trash)")
+        : item.kind === 'managed_asset' ? t("My Skills") : t("original agent directory")
       toast(
-        refreshed && accountRestored ? `「${name}」已恢复到${target}` : `「${name}」已恢复本机内容，账号状态请稍后重试`,
+        refreshed && accountRestored ? t("\"{name}\" restored to {target}", { name: name, target: target }) : t("\"{name}\" restored locally; retry account sync later", { name: name }),
         refreshed && accountRestored ? 'default' : 'warn'
       )
     } catch (error: unknown) {
-      toast(`无法恢复「${name}」：${trashActionError(error)}`, 'error')
+      toast(t("Could not restore \"{name}\": {value2}", { name: name, value2: trashActionError(error) }), 'error')
     } finally {
       setRestoringTrashId(null)
     }
@@ -532,9 +500,9 @@ export default function SettingsPage() {
     try {
       await apiRestoreSkill(skill.id)
       await refreshTrash()
-      toast(`「${skill.displayName}」已恢复到账号资产`)
+      toast(t("\"{displayName}\" restored to account", { displayName: skill.displayName }))
     } catch (error: unknown) {
-      toast(`无法恢复「${skill.displayName}」：${trashActionError(error)}`, 'error')
+      toast(t("Could not restore \"{displayName}\": {value2}", { displayName: skill.displayName, value2: trashActionError(error) }), 'error')
     } finally {
       setRestoringTrashId(null)
     }
@@ -545,7 +513,7 @@ export default function SettingsPage() {
       const backup = await disableLegacyShellIntegration()
       setShellIntegrated(false)
       setConfirmLegacyDisable(false)
-      toast(backup ? `旧版全局加载已停用；原 .zshrc 已备份到 ${backup}` : '旧版全局加载已停用')
+      toast(backup ? t("Legacy global shell loading disabled; .zshrc backed up to {backup}", { backup: backup }) : t("Legacy global shell loading disabled"))
     } catch (error: unknown) {
       toast(messageOf(error), 'error')
     } finally {
@@ -573,18 +541,20 @@ export default function SettingsPage() {
   const runtimeCliIssue = runtimeCliError ?? runtimeCliStatus?.error ?? null
   const showFeedback = capabilities.profile === 'official' && currentUser?.marketplaceRole === 'admin'
   const settingsSections = [
-    { id: 'settings-service', label: '服务与账号' },
-    { id: 'settings-agents', label: 'Agent 工具' },
-    { id: 'settings-keys', label: '钥匙' },
-    ...(capabilities.profile === 'local' ? [] : [{ id: 'settings-ai', label: 'AI 与头像' }, { id: 'settings-sync', label: '同步与迁移' }]),
-    ...(capabilities.profile === 'official' ? [] : [{ id: 'settings-store', label: 'Skill 商店' }]),
-    { id: 'settings-preferences', label: '偏好' },
-    { id: 'settings-trash', label: '回收站' },
-    ...(showFeedback ? [{ id: 'settings-feedback', label: '反馈管理' }] : []),
-    { id: 'settings-help', label: '帮助与关于' },
+    { id: 'settings-service', label: t("Service & Account") },
+    { id: 'settings-agents', label: t("Agents") },
+    { id: 'settings-storage', label: t("Local Storage") },
+    { id: 'settings-keys', label: t("Keys") },
+    ...(capabilities.profile === 'local' ? [] : [{ id: 'settings-ai', label: t("AI & Avatars") }, { id: 'settings-sync', label: t("Sync & Migration") }]),
+    ...(capabilities.profile === 'official' ? [] : [{ id: 'settings-store', label: t("Store Account") }]),
+    { id: 'settings-preferences', label: t("Preferences") },
+    { id: 'settings-language', label: t("Language") },
+    { id: 'settings-trash', label: t("Trash") },
+    ...(showFeedback ? [{ id: 'settings-feedback', label: t("Feedback") }] : []),
+    { id: 'settings-help', label: t("About") },
   ]
   useEffect(() => {
-    const main = contentRef.current?.closest('.app-main')
+    const main = contentRef.current?.closest('.list-scroll') ?? contentRef.current?.closest('.app-main')
     if (!main) return
     const updateActive = (): void => {
       const headings = contentRef.current?.querySelectorAll<HTMLElement>('[data-settings-section]')
@@ -623,7 +593,7 @@ export default function SettingsPage() {
     try {
       const report = await libraryRestoreEntry(entry.entryId)
       if (useStore.getState().currentUser?.id !== expectedUserId) return
-      toast(report.problems.length ? '已恢复，文件稍后自动同步' : '已恢复，所有设备会自动下载')
+      toast(report.problems.length ? t("Restored; files will sync shortly") : t("Restored; syncing across devices"))
       window.dispatchEvent(new Event(LIBRARY_ENTRIES_CHANGED_EVENT))
       await refreshTrash()
     } catch (error: unknown) { toast(trashActionError(error), 'error') }
@@ -633,136 +603,144 @@ export default function SettingsPage() {
   if (instanceOpen && capabilities.profile === 'selfhost' && space && currentUser?.marketplaceRole === 'admin') {
     return <InstanceSettingsPage key={`${space.spaceId}:${space.generation}:${currentUser.id}`} space={space} focusServerUpdate={focusServerUpdate} serverUpdateNonce={serverUpdateNonce} onBack={() => setInstanceOpen(false)} />
   }
-  return <>
-    <PageHeading title="设置" subtitle="偏好与账号" />
-    <div className="page-body settings-page">
-      <nav className="settings-nav" aria-label="设置分组">{settingsSections.map(section => <button key={section.id} type="button" className={activeSection === section.id ? 'active' : ''} aria-current={activeSection === section.id ? 'location' : undefined} onClick={() => document.getElementById(section.id)?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })}>{section.label}</button>)}</nav>
+  return <div className="v2-page">
+    <PageHeading title={t("Settings")} />
+    <div className="list-scroll">
+    <div className="settings-page">
+      <nav className="settings-nav" aria-label={t("Settings sections")}>{settingsSections.map(section => <button key={section.id} type="button" className={activeSection === section.id ? 'active' : ''} aria-current={activeSection === section.id ? 'location' : undefined} onClick={() => document.getElementById(section.id)?.scrollIntoView({ behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'start' })}>{section.label}</button>)}</nav>
       <div className="settings-content" ref={contentRef}>
       <div id="settings-service" data-settings-section><ServiceSettings onOpenInstance={() => { setFocusServerUpdate(false); setInstanceOpen(true) }} /></div>
-      <p className="settings-label" id="settings-agents" data-settings-section>Agent 工具 <DocHelp topic="agents" variant="section" label="支持的工具" /></p>
-      <AgentToolsPanel agents={agents} status={agentDetectionStatus} hiddenCardAgents={hiddenCardAgents} onToggleCard={setCardAgentVisible} onDetect={() => void detectAgents()}>
+      <p className="settings-label" id="settings-agents" data-settings-section>{t("Agents")} <DocHelp topic="agents" variant="section" label={t("Supported agents")} /></p>
+      <AgentToolsPanel agents={agents} status={agentDetectionStatus} onDetect={() => void detectAgents(true)}>
         {(!runtimeCliChecking || shellIntegrated) && <div className="agent-runtime-notices">
-          {runtimeCliUnmanaged ? <div className="agent-runtime-notice"><Icon name="info" size={14} /><div><b>dev 构建不管理 CLI</b><span>Agent 继续使用正式版 CLI，dev 不会安装或更新它。</span></div></div> : !runtimeCliChecking && !runtimeCliReady && <div className={`agent-runtime-notice ${runtimeCliStatus?.commandPath ? 'danger' : ''}`}><Icon name="warn" size={14} /><div><b>{runtimeCliStatus?.commandPath ? 'CLI 安装有问题' : 'CLI 正在初始化'}</b><span>{runtimeCliIssue ?? '无法完成本机 skillhub 命令安装'}</span><small className="mono">命令路径：{runtimeCliStatus?.commandPath ?? '~/.local/bin/skillhub'}</small></div><button className="btn btn-ghost btn-sm" onClick={() => void checkRuntimeCli(true)}><Icon name="refresh" size={12} />重新检查</button></div>}
-          {shellIntegrated && <div className="agent-runtime-notice warning"><Icon name="warn" size={14} /><div><b>发现旧版 Shell 全局加载</b><span>停用后，Skill 配置只会在 Skill 实际使用时获取。</span></div><button className="btn btn-danger-soft btn-sm" onClick={() => setConfirmLegacyDisable(true)}><Icon name="trash" size={12} />安全停用</button></div>}
+          {runtimeCliUnmanaged ? <div className="agent-runtime-notice"><Icon name="info" size={14} /><div><b>{t("Dev build does not manage CLI")}</b><span>{t("Agents continue using the release CLI binary.")}</span></div></div> : !runtimeCliChecking && !runtimeCliReady && <div className={`agent-runtime-notice ${runtimeCliStatus?.commandPath ? 'danger' : ''}`}><Icon name="warn" size={14} /><div><b>{runtimeCliStatus?.commandPath ? t("CLI setup issue") : t("Initializing CLI")}</b><span>{runtimeCliIssue ?? t("Could not install local skillhub CLI")}</span><small className="mono">{t("Path:")} {runtimeCliStatus?.commandPath ?? '~/.local/bin/skillhub'}</small></div><button className="btn btn-white btn-sm" onClick={() => void checkRuntimeCli(true)}><Icon name="refresh" size={12} />{t("Recheck")}</button></div>}
+          {shellIntegrated && <div className="agent-runtime-notice warning"><Icon name="warn" size={14} /><div><b>{t("Legacy shell injection active")}</b><span>{t("Disable to load keys strictly per-skill at runtime.")}</span></div><button className="btn btn-danger-soft btn-sm" onClick={() => setConfirmLegacyDisable(true)}><Icon name="trash" size={12} />{t("Disable")}</button></div>}
         </div>}
       </AgentToolsPanel>
+      <p className="settings-label" id="settings-storage" data-settings-section>{t("Local Storage")}</p>
+      <LocalStorage />
 
-      <p className="settings-label" id="settings-keys" data-settings-section>钥匙 <DocHelp topic="keys" variant="section" label="钥匙是怎么用的" /></p>
+      <p className="settings-label" id="settings-keys" data-settings-section>{t("Keys")} <DocHelp topic="keys" variant="section" label={t("How keys work")} /></p>
       <div className="settings-group">
         {unifiedVault.context && <div className="settings-row settings-switch-row">
-          <div className="settings-row-info"><b id="settings-auto-allow-title">{SETTINGS_KEY_COPY.autoAllowTitle}</b><span id="settings-auto-allow-description">{autoAllowState === 'error' && !currentUser ? SETTINGS_KEY_COPY.autoAllowSignedOut : SETTINGS_KEY_COPY.autoAllowDescription}</span></div>
+          <div className="settings-row-info"><b id="settings-auto-allow-title">{t("Auto-allow personal keys")}</b><span id="settings-auto-allow-description">{t("Automatically grant your own keys to verified local skills without prompting.")}</span></div>
           <Switch checked={autoAllow} busy={autoAllowState === 'busy'} disabled={autoAllowState === 'loading' || autoAllowState === 'error'} onChange={(next) => void toggleAutoAllow(next)} aria-labelledby="settings-auto-allow-title" aria-describedby="settings-auto-allow-description" />
         </div>}
-        {unifiedVault.context?.enabled && <div className="banner banner-info">共享钥匙仍需按具体钥匙与 Skill 允许使用。同意只保存在这台电脑，其他设备会再次询问。</div>}
         <div className="settings-row settings-backup-row">
-          <div className="settings-row-info"><b>{envBackupTitle(envBackups)}</b><span>{envBackupError ? `无法读取钥匙备份文件：${envBackupError}` : SETTINGS_KEY_COPY.backupDescription} <DocHelp topic="backup" variant="inline" label="了解更多" /></span></div>
+          <div className="settings-row-info"><b>{t("Key backups")}</b><span>{envBackupError ? t("Could not read backups: {envBackupError}", { envBackupError: envBackupError }) : t("Encrypted snapshots created before key updates or migrations.")} <DocHelp topic="backup" variant="inline" label={t("Learn more")} /></span></div>
           {envBackups && envBackups.count > 0
             ? <div className="settings-row-actions">
-              <button type="button" className="btn btn-ghost btn-sm" title={envBackups.dir} onClick={() => void revealBackups()}><Icon name="folder" size={13} />{revealFolderLabel()}</button>
-              <button type="button" className="btn btn-danger-soft btn-sm" onClick={() => setConfirmBackupDelete(true)}><Icon name="trash" size={13} />{SETTINGS_KEY_COPY.backupDelete}</button>
+              <button type="button" className="btn btn-white btn-sm" title={envBackups.dir} onClick={() => void revealBackups()}><Icon name="folder" size={12} />{t("Reveal")}</button>
+              <button type="button" className="btn btn-danger-soft btn-sm" onClick={() => setConfirmBackupDelete(true)}><Icon name="trash" size={12} />{t("Delete")}</button>
             </div>
-            : !envBackupError && envBackups && <span className="settings-row-muted">{SETTINGS_KEY_COPY.backupEmpty}</span>}
+            : !envBackupError && envBackups && <span className="settings-row-muted">{t("No backups")}</span>}
         </div>
       </div>
 
       {capabilities.profile !== 'local' && <>
-        <p className="settings-label" id="settings-ai" data-settings-section>AI 与头像 <DocHelp topic="ai" variant="section" label="AI 与头像说明" /></p>
+        <p className="settings-label" id="settings-ai" data-settings-section>{t("AI & Avatars")} <DocHelp topic="ai" variant="section" label={t("AI & avatars")} /></p>
         <section className="settings-group">
           {capabilities.profile === 'official' ? <div className="settings-row">
-            <div className="settings-row-info"><b>AI 分析</b><span>分析 Skill 的用途、摘要和标签，由一探官方提供。</span></div>
-            <span className="chip">{serverInfo ? capabilities.ai ? '已提供' : '未启用' : '状态未知'}</span>
+            <div className="settings-row-info"><b>{t("AI Skill Analysis")}</b><span>{t("Generates summaries, triggers, and tags via Yitan Cloud.")}</span></div>
+            <span className="chip">{serverInfo ? capabilities.ai ? t("Enabled") : t("Disabled") : t("Unknown")}</span>
           </div> : space && currentUser && <InstanceAiSettings key={`${space.spaceId}:${space.generation}:${currentUser.id}:${currentUser.marketplaceRole}`} space={space} admin={currentUser.marketplaceRole === 'admin'} />}
           {space && currentUser ? <AvatarSettings key={`${space.spaceId}:${space.generation}:${currentUser.id}:${currentUser.marketplaceRole}`} space={space} admin={currentUser.marketplaceRole === 'admin'} selfhost={capabilities.profile === 'selfhost'} />
-            : <div className="settings-row"><div className="settings-row-info"><b>头像风格</b><span>登录后可选择头像风格</span></div></div>}
+            : <div className="settings-row"><div className="settings-row-info"><b>{t("Avatar Style")}</b><span>{t("Sign in to customize generated skill avatars.")}</span></div></div>}
         </section>
-        <p className="settings-label" id="settings-sync" data-settings-section>同步与迁移 <DocHelp topic="migrate" variant="section" label="迁移说明" /></p>
+        <p className="settings-label" id="settings-sync" data-settings-section>{t("Sync & Migration")} <DocHelp topic="migrate" variant="section" label={t("Migration guide")} /></p>
         <section className="settings-group">
           <OrganizerSyncStatus />
           <MigrationSettings />
         </section>
       </>}
       {capabilities.profile !== 'official' && <>
-        <p className="settings-label" id="settings-store" data-settings-section>Skill 商店 <DocHelp topic="storeLogin" variant="section" label="商店登录说明" /></p>
+        <p className="settings-label" id="settings-store" data-settings-section>{t("Store Account")} <DocHelp topic="storeLogin" variant="section" label={t("Store login")} /></p>
         <section className="settings-group"><CatalogLogin /></section>
       </>}
 
-      <p className="settings-label" id="settings-preferences" data-settings-section>偏好</p>
+      <p className="settings-label" id="settings-preferences" data-settings-section>{t("Preferences")}</p>
       <div className="settings-group">
         <div className="settings-row settings-choice-row">
-          <div className="settings-row-info"><b>列表主要显示</b><span>选择 Skill 列表中更醒目的名称。</span></div>
-          <SegmentedControl mode="radiogroup" size="sm" aria-label="列表主要显示" options={TITLE_OPTIONS} value={skillTitlePreference} onChange={setSkillTitlePreference} />
+          <div className="settings-row-info"><b>{t("Primary Skill Title")}</b><span>{t("Choose whether lists highlight the skill slug or friendly name.")}</span></div>
+          <SegmentedControl mode="radiogroup" size="sm" aria-label={t("Primary skill title")} options={TITLE_OPTIONS} value={skillTitlePreference} onChange={setSkillTitlePreference} />
         </div>
         <div className="settings-row settings-choice-row">
-          <div className="settings-row-info"><b>外观</b><span>跟随系统，或固定浅色 / 深色；切换立即生效并记住选择。</span></div>
-          <SegmentedControl mode="radiogroup" size="sm" aria-label="外观" options={THEME_OPTIONS} value={theme.preference} onChange={theme.setPreference} />
+          <div className="settings-row-info"><b>{t("Appearance")}</b><span>{t("Pearl light, Obsidian dark, or follow system.")}</span></div>
+          <SegmentedControl mode="radiogroup" size="sm" aria-label={t("Appearance")} options={THEME_OPTIONS} value={theme.preference} onChange={theme.setPreference} />
         </div>
       </div>
 
-      <p className="settings-label" id="settings-trash" data-settings-section>回收站</p>
+      <p className="settings-label" id="settings-language" data-settings-section>{t("Language")}</p>
+      <div className="settings-group">
+        <div className="settings-row settings-choice-row">
+          <div className="settings-row-info"><b>{t("Display Language")}</b><span>{t("Applies to every view instantly and is remembered on this device")}</span></div>
+          <SegmentedControl mode="radiogroup" size="sm" aria-label={t("Display Language")} options={[{ value: 'en', label: t("English") }, { value: 'zh-CN', label: '简体中文' }]} value={language} onChange={setLanguage} />
+        </div>
+      </div>
+
+      <p className="settings-label" id="settings-trash" data-settings-section>{t("Trash")}</p>
       <section className="settings-group trash-group" aria-busy={trashLoading || trashRefreshing} aria-labelledby="trash-heading">
         <div className="trash-head">
-          <div><b id="trash-heading">可恢复项目</b><span>本机 Skill、同名备份与当前账号资产都会保留在这里。</span></div>
+          <div><b id="trash-heading">{t("Recoverable Items")}</b><span>{t("Removed skills and version backups are kept here safely.")}</span></div>
           <div className="trash-head-actions">
-            {!trashLoading && <span className="trash-count">{trashItemCount} 个可恢复</span>}
-            <button className="ico-btn" type="button" title="刷新回收站" aria-label="刷新回收站" disabled={trashLoading || trashRefreshing || restoringTrashId !== null} onClick={() => void refreshTrash()}><Icon name="refresh" size={14} /></button>
+            {!trashLoading && <span className="trash-count">{trashItemCount} {t("items")}</span>}
+            <button className="ico-btn" type="button" title={t("Refresh trash")} aria-label={t("Refresh trash")} disabled={trashLoading || trashRefreshing || restoringTrashId !== null} onClick={() => void refreshTrash()}><Icon name="refresh" size={13} /></button>
           </div>
         </div>
-        {trashError && <div className="trash-error" role="alert"><span>{trashError}</span><button className="btn btn-ghost" type="button" onClick={() => void refreshTrash()}>重试</button></div>}
-        {trashLoading ? <div className="trash-loading" role="status"><span className="spin-icon" aria-hidden="true" /><span>正在读取回收站…</span></div>
-          : trashItems.length === 0 && accountOnlyTrash.length === 0 && libraryTrash.length === 0 ? <div className="trash-empty"><span className="trash-empty-icon" aria-hidden="true"><Icon name="trash" size={17} /></span><div><b>回收站为空</b><span>移出的 Skill 与同名冲突备份会保留在这里，不会直接覆盖或清除。</span></div></div>
+        {trashError && <div className="trash-error" role="alert"><span>{trashError}</span><button className="btn btn-white btn-sm" type="button" onClick={() => void refreshTrash()}>{t("Retry")}</button></div>}
+        {trashLoading ? <div className="trash-loading" role="status"><span className="spin-icon" aria-hidden="true" /><span>{t("Loading trash…")}</span></div>
+          : trashItems.length === 0 && accountOnlyTrash.length === 0 && libraryTrash.length === 0 ? <div className="trash-empty"><span className="trash-empty-icon" aria-hidden="true"><Icon name="trash" size={15} /></span><div><b>{t("Trash is empty")}</b><span>{t("Deleted skills and conflict backups appear here for recovery.")}</span></div></div>
             : <div className="trash-list">{trashItems.map((item) => {
                 const createdAt = trashDate(item.createdAt)
                 const name = item.displayName || item.skillId
                 return <article className="trash-item" key={item.id}>
-                  <span className={`trash-kind-icon ${item.kind === 'managed_asset' ? 'managed' : 'backup'}`} aria-hidden="true"><Icon name={item.kind === 'managed_asset' ? 'skills' : 'hist'} size={16} /></span>
+                  <span className={`trash-kind-icon ${item.kind === 'managed_asset' ? 'managed' : 'backup'}`} aria-hidden="true"><Icon name={item.kind === 'managed_asset' ? 'skills' : 'hist'} size={14} /></span>
                   <div className="trash-item-copy">
                     <div className="trash-item-name"><b title={name}>{name}</b><span>{trashKindLabel(item)}</span></div>
-                    <div className="trash-item-meta"><span>{trashSourceLabel(item)}</span><i aria-hidden="true" /><time dateTime={createdAt?.toISOString()}>{formatTrashTime(item.createdAt)}</time></div>
+                    <div className="trash-item-meta"><span>{trashSourceLabel(item)}</span><time dateTime={createdAt?.toISOString()}>{formatTrashTime(item.createdAt)}</time></div>
                   </div>
                   <div className="trash-actions">
-                    <button className="btn btn-ghost trash-action" type="button" title={item.location} disabled={restoringTrashId !== null} onClick={() => void openTrash(item)}><Icon name="folder" size={13} />打开文件夹</button>
-                    {item.restorable ? <button className="btn btn-soft trash-action" type="button" disabled={restoringTrashId !== null} onClick={() => void restoreTrash(item)}><Icon name="hist" size={13} />{trashActionLabel(item, restoringTrashId === item.id)}</button> : <span className="trash-item-status">{trashStatusLabel(item)}</span>}
+                    <button className="btn btn-white trash-action" type="button" title={item.location} disabled={restoringTrashId !== null} onClick={() => void openTrash(item)}><Icon name="folder" size={12} />{t("Reveal")}</button>
+                    {item.restorable ? <button className="btn btn-soft trash-action" type="button" disabled={restoringTrashId !== null} onClick={() => void restoreTrash(item)}><Icon name="hist" size={12} />{t("Restore")}</button> : <span className="trash-item-status">{trashStatusLabel(item)}</span>}
                   </div>
                 </article>
               })}{accountOnlyTrash.map((skill) => <article className="trash-item" key={`account:${skill.id}`}>
-                <span className="trash-kind-icon account" aria-hidden="true"><Icon name="server" size={16} /></span>
+                <span className="trash-kind-icon account" aria-hidden="true"><Icon name="server" size={14} /></span>
                 <div className="trash-item-copy">
-                  <div className="trash-item-name"><b title={skill.displayName}>{skill.displayName}</b><span>账号资产</span></div>
-                  <div className="trash-item-meta"><span>来自当前账号</span><i aria-hidden="true" /><time dateTime={skill.deletedAt}>{formatTrashTime(new Date(skill.deletedAt).getTime())}</time></div>
+                  <div className="trash-item-name"><b title={skill.displayName}>{skill.displayName}</b><span>{t("Cloud")}</span></div>
+                  <div className="trash-item-meta"><time dateTime={skill.deletedAt}>{formatTrashTime(new Date(skill.deletedAt).getTime())}</time></div>
                 </div>
                 <div className="trash-actions">
-                  <button className="btn btn-soft trash-action" type="button" disabled={restoringTrashId !== null} onClick={() => void restoreAccountTrash(skill)}><Icon name="hist" size={13} />{restoringTrashId === `account:${skill.id}` ? '正在恢复' : '恢复'}</button>
+                  <button className="btn btn-soft trash-action" type="button" disabled={restoringTrashId !== null} onClick={() => void restoreAccountTrash(skill)}><Icon name="hist" size={12} />{restoringTrashId === `account:${skill.id}` ? t("Restoring…") : t("Restore")}</button>
                 </div>
               </article>)}{libraryTrash.map(entry => <article className="trash-item" key={`library:${entry.entryId}`}>
-                <span className="trash-kind-icon account" aria-hidden="true"><Icon name="cloud" size={16} /></span>
-                <div className="trash-item-copy"><div className="trash-item-name"><b>{entry.displayName}</b><span>账号同步库</span></div><div className="trash-item-meta">恢复后自动同步到所有设备</div></div>
-                <div className="trash-actions"><button type="button" className="btn btn-soft trash-action" disabled={restoringTrashId !== null} onClick={() => void restoreLibraryTrash(entry)}><Icon name="hist" size={13} />{restoringTrashId === `library:${entry.entryId}` ? '正在恢复' : '恢复'}</button></div>
+                <span className="trash-kind-icon account" aria-hidden="true"><Icon name="cloud" size={14} /></span>
+                <div className="trash-item-copy"><div className="trash-item-name"><b>{entry.displayName}</b><span>{t("Synced")}</span></div><div className="trash-item-meta">{t("Restores across all signed-in devices")}</div></div>
+                <div className="trash-actions"><button type="button" className="btn btn-soft trash-action" disabled={restoringTrashId !== null} onClick={() => void restoreLibraryTrash(entry)}><Icon name="hist" size={12} />{restoringTrashId === `library:${entry.entryId}` ? t("Restoring…") : t("Restore")}</button></div>
               </article>)}</div>}
       </section>
 
-      {showFeedback && <><p className="settings-label" id="settings-feedback" data-settings-section>反馈管理</p><FeedbackAdminPanel /></>}
+      {showFeedback && <><p className="settings-label" id="settings-feedback" data-settings-section>{t("Feedback Admin")}</p><FeedbackAdminPanel /></>}
 
-      <p className="settings-label" id="settings-help" data-settings-section>帮助与关于</p>
-      <div className="settings-group">
-        {runtimeCliStatus?.pathGuidance && <div className="settings-row"><RuntimeCliPathNotice guidance={runtimeCliStatus.pathGuidance} /></div>}
-        <div className="settings-row"><div className="agent-runtime-notice cli-storage-notice" aria-busy={cliStorageBusy}>
-          <Icon name="info" size={14} />
-          <div><b>CLI 组件占用</b>
-            {cliStorage ? <span>当前副本 {formatBytes(cliStorage.currentBytes)} · 可清理旧副本 {cliStorage.reclaimableCount} 个（{formatBytes(cliStorage.reclaimableBytes)}）</span> : <span>{cliStorageError ? `无法读取占用：${cliStorageError}` : '正在统计占用…'}</span>}
-            {runtimeCliUnmanaged && <span>请在正式版中清理旧副本。</span>}
-            {[...new Set([...cliCleanupWarnings, ...(cliStorage?.warnings ?? [])])].map(warning => <small key={warning} role="alert">{warning}</small>)}
-          </div>
-          {runtimeCliStatus?.managed === true && cliStorage && cliStorage.reclaimableCount > 0 && <button type="button" className="btn btn-ghost btn-sm" disabled={cliStorageBusy || runtimeCliChecking} onClick={() => void cleanCliStorage()}><Icon name="trash" size={12} />{cliStorageBusy ? '正在清理…' : '清理旧副本'}</button>}
-          <button type="button" className="btn btn-ghost btn-sm" disabled={cliStorageBusy || runtimeCliChecking} onClick={() => void reloadCliStorage()}>刷新占用</button>
+      <p className="settings-label" id="settings-help" data-settings-section>{t("About")}</p>
+      <div className="settings-group about-card">
+        <RuntimeCliPathNotice guidance={runtimeCliStatus?.pathGuidance ?? { message: t('Add the user directory to PATH to run skillhub from any terminal.'), command: null }} ready={runtimeCliReady} />
+        <div className="settings-row cli-storage-row" aria-busy={cliStorageBusy}><div className="settings-row-info about-row-main"><div className="about-row-title"><b>{t('CLI Storage')}</b></div>
+          {cliStorage ? <span className="about-row-desc">{t('Active')} {formatBytes(cliStorage.currentBytes)} {t('· Reclaimable')} {formatBytes(cliStorage.reclaimableBytes)}</span> : <span className="about-row-desc">{cliStorageError ? t('Could not read storage: {cliStorageError}', { cliStorageError: cliStorageError }) : t('Calculating…')}</span>}
+          {[...new Set([...cliCleanupWarnings, ...(cliStorage?.warnings ?? [])])].map(warning => <small key={warning} role="alert">{warning}</small>)}
+          </div><div className="s-acts">
+          {runtimeCliStatus?.managed === true && cliStorage && cliStorage.reclaimableBytes > 0 && <button type="button" className="btn btn-ghost btn-sm" disabled={cliStorageBusy || runtimeCliChecking} onClick={() => void cleanCliStorage()}><Icon name="trash" size={12} />{cliStorageBusy ? t('Cleaning…') : t('Clean Old Copies')}</button>}
+          <button type="button" className="btn btn-white btn-sm" disabled={cliStorageBusy || runtimeCliChecking} onClick={() => void reloadCliStorage()}><Icon name="refresh" size={12} />{t('Refresh')}</button>
         </div></div>
-        <div className="settings-row"><div className="settings-row-info"><b>使用文档</b><span>安装 Skill、钥匙、团队、自部署与常见问题。</span></div><DocHelp topic="docs" label="打开文档中心" /></div>
-        <div className="settings-row"><div className="settings-row-info"><b>首次引导</b><span>重新了解使用方式和常用功能。</span></div><button className="btn btn-ghost btn-sm" onClick={() => window.dispatchEvent(new Event('skillhub-show-onboarding'))}>重新查看引导</button></div>
-        <div className="settings-row"><div className="settings-row-info"><b>应用更新</b><span>{appUpdate.phase === 'checking' ? '正在从安全更新通道检查…' : appUpdate.phase === 'latest' ? '当前已是最新版本' : appUpdate.phase === 'available' ? `v${appUpdate.version} 可以下载` : appUpdate.phase === 'downloading' ? '正在下载并校验签名…' : appUpdate.phase === 'ready' ? '更新已安装，等待重启' : appUpdate.phase === 'error' ? appUpdate.error : '签名整包更新，失败时继续使用当前版本'}</span></div><button type="button" className="btn btn-ghost btn-sm" disabled={!supportsAppUpdates() || appUpdate.phase === 'checking' || appUpdate.phase === 'downloading'} onClick={() => void checkForAppUpdate()}><Icon name="refresh" size={13} />检查更新</button></div>
-        <div className="settings-row settings-about-row"><div className="settings-row-info"><b>一探 SkillHub</b><span>v{appVersion} · 内部正式版</span></div><div className="settings-about-links">{LEGAL_LINKS.map((link) => <button key={link.url} type="button" className="btn btn-ghost btn-sm" onClick={() => void openLegalLink(link, openUrl, (message) => toast(message, 'error'), messageOf)}>{link.label}</button>)}</div></div>
+        <div className="settings-row"><div className="settings-row-info"><b>{t("Documentation")}</b><span>{t("Guides for skills, keys, teams, and self-hosting.")}</span></div><DocHelp topic="docs" label={t("Open Docs")} /></div>
+        <div className="settings-row"><div className="settings-row-info"><b>{t("Onboarding Tour")}</b><span>{t("Replay the introductory walkthrough.")}</span></div><button className="btn btn-white btn-sm" onClick={() => window.dispatchEvent(new Event('skillhub-show-onboarding'))}>{t("Replay")}</button></div>
+        <div className="settings-row"><div className="settings-row-info"><b>{t("App Updates")}</b><span>{appUpdate.phase === 'checking' ? t("Checking update channel…") : appUpdate.phase === 'latest' ? t("You are up to date") : appUpdate.phase === 'available' ? t("v{version} available", { version: appUpdate.version ?? "?" }) : appUpdate.phase === 'downloading' ? t("Downloading and verifying signature…") : appUpdate.phase === 'ready' ? t("Update installed — restart to apply") : appUpdate.phase === 'error' ? appUpdate.error : t("Signed automatic updates")}</span></div><button type="button" className="btn btn-white btn-sm" disabled={!supportsAppUpdates() || appUpdate.phase === 'checking' || appUpdate.phase === 'downloading'} onClick={() => void checkForAppUpdate()}><Icon name="refresh" size={12} />{t("Check Updates")}</button></div>
+        <div className="settings-row settings-about-row"><div className="about-brand-row"><BrandMark size={34} className="about-brand-mark" /><div className="about-row-main"><div className="about-row-title"><b>{t("Yitan SkillHub")}</b>{appVersion && <span className="chip mono">v{appVersion}</span>}</div><span className="about-row-desc">Copyright Reserved by @一探究竟的小庄Sir &amp; 北京超光子文化传媒有限公司</span></div></div><div className="s-acts">{LEGAL_LINKS.map((link) => <button key={link.url} type="button" className="btn btn-white btn-sm" onClick={() => void openLegalLink(link, openUrl, (message) => toast(message, 'error'), messageOf)}>{link.label}</button>)}</div></div>
       </div>
       </div>
     </div>
-    {confirmBackupDelete && envBackups && <ConfirmModal eyebrow="钥匙备份文件" title={envBackupConfirmTitle(envBackups.count)} description={SETTINGS_KEY_COPY.backupConfirmDescription} confirmLabel={SETTINGS_KEY_COPY.backupDelete} destructive busy={deletingBackups} onCancel={() => setConfirmBackupDelete(false)} onConfirm={() => void deleteBackups()} />}
-    {confirmLegacyDisable && <ConfirmModal eyebrow="安全迁移" title="停用旧版全局Skill 配置？" description="SkillHub 会先备份 .zshrc，再只移除包含 .skillhub/active.env 的加载行；每个 Skill 的本机值不会删除。" confirmLabel="备份并停用" destructive busy={disablingLegacy} onCancel={() => setConfirmLegacyDisable(false)} onConfirm={() => void disableLegacy()} />}
-  </>
+    </div>
+    <MotionPresence>{confirmBackupDelete && envBackups && <ConfirmModal eyebrow={t("Key Backups")} title={envBackupConfirmTitle(envBackups.count)} description={SETTINGS_KEY_COPY.backupConfirmDescription} confirmLabel={t("Delete Backups")} destructive busy={deletingBackups} onCancel={() => setConfirmBackupDelete(false)} onConfirm={() => void deleteBackups()} />}</MotionPresence>
+    <MotionPresence>{confirmLegacyDisable && <ConfirmModal eyebrow={t("Security")} title={t("Disable legacy global shell injection?")} description={t("SkillHub will back up .zshrc and remove only the .skillhub/active.env loader line. Your local key values remain intact.")} confirmLabel={t("Backup & Disable")} destructive busy={disablingLegacy} onCancel={() => setConfirmLegacyDisable(false)} onConfirm={() => void disableLegacy()} />}</MotionPresence>
+  </div>
 }

@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useState } from 'react'
 import { useStore, type LocalSkill } from '../store/index.js'
 import { deleteScopeFor } from '../lib/library-sync.js'
@@ -21,6 +22,7 @@ export default function DeleteSkillDialog({ skill, busy, error, onCancel, onConf
   onCancel: () => void
   onConfirm: (scope: DeleteScope) => void
 }) {
+  useI18n()
   const currentUserId = useStore((state) => state.currentUser?.id)
   const syncEnabled = useStore((state) => state.librarySyncEnabled)
   const [online, setOnline] = useState(() => navigator.onLine)
@@ -35,16 +37,16 @@ export default function DeleteSkillDialog({ skill, busy, error, onCancel, onConf
   }, [])
   const decision = deleteScopeFor({ signedInUserId: currentUserId, syncEnabled, online, skill })
   const unavailable = decision.kind === 'account' && !decision.available ? decision.reason : null
-  const title = `删除「${skill.displayName}」`
+  const title = t("Delete “{displayName}”", { displayName: skill.displayName })
   return <FocusTrapDialog className="modal-layer above-sheet" label={title} onEscape={onCancel} escapeDisabled={busy}>
     <div className="modal-card skill-dialog compact">
-      <div className="modal-head"><div><span className="eyebrow">删除 Skill</span><h2>{title}</h2></div><button className="ico-btn" onClick={onCancel} disabled={busy} aria-label="关闭删除对话框"><Icon name="x" size={16} /></button></div>
+      <div className="modal-head"><div><span className="eyebrow">{t("Delete Skill")}</span><h2>{title}</h2></div><button className="ico-btn" onClick={onCancel} disabled={busy} aria-label={t("Close delete dialog")}><Icon name="x" size={16} /></button></div>
       {decision.kind === 'account'
-        ? <div className="selection-box delete-scope-summary"><b>从我的账号删除</b><span>所有登录这个账号的设备都会把它移入回收站，可在账号回收站恢复。已经发布到商店或团队的版本不受影响。</span>{unavailable && <small className="delete-scope-reason">{unavailable}</small>}</div>
-        : <div className="selection-box delete-scope-summary"><b>移入本机回收站</b><span>{decision.note}</span></div>}
+        ? <div className="selection-box delete-scope-summary"><b>{t("Delete from my account")}</b><span>{t("All devices signed in to this account will move it to the trash. You can restore it from the account trash. Versions published to the store or teams are unaffected.")}</span>{unavailable && <small className="delete-scope-reason">{unavailable}</small>}</div>
+        : <div className="selection-box delete-scope-summary"><b>{t("Move to local trash")}</b><span>{decision.note}</span></div>}
       {error && <div className="banner banner-error" role="alert"><Icon name="warn" size={14} />{error}</div>}
-      {currentUserId && skill.serverOwnerId === currentUserId && Object.keys(skill.sharedTo).length > 0 && <p className="modal-copy">这个 Skill 仍共享到 {Object.keys(skill.sharedTo).length} 个团队，删除不会把它从团队移除；如需移除，请先取消共享</p>}
-      <div className="modal-actions"><button className="btn btn-ghost" onClick={onCancel} disabled={busy}>取消</button><button className="btn btn-danger" onClick={() => onConfirm(decision.kind)} disabled={busy || unavailable !== null}>{busy ? '正在删除…' : decision.kind === 'account' ? '从账号删除' : '移入本机回收站'}</button></div>
+      {currentUserId && skill.serverOwnerId === currentUserId && Object.keys(skill.sharedTo).length > 0 && <p className="modal-copy">{t("This Skill is still shared with")} {Object.keys(skill.sharedTo).length} {t("teams. Deleting it will not remove it from them; unshare it first if needed.")}</p>}
+      <div className="modal-actions"><button className="btn btn-ghost" onClick={onCancel} disabled={busy}>{t("Cancel")}</button><button className="btn btn-danger" onClick={() => onConfirm(decision.kind)} disabled={busy || unavailable !== null}>{busy ? t("Deleting…") : decision.kind === 'account' ? t("Delete from account") : t("Move to local trash")}</button></div>
     </div>
   </FocusTrapDialog>
 }

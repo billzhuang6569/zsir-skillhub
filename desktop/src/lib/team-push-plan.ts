@@ -20,9 +20,9 @@ export function teamPushPlan(versions: ApiSkillVersion[], pack: SkillPackage, st
 
 export function teamPushError(reason: unknown): string {
   const message = reason instanceof Error ? reason.message : String(reason)
-  if (/VERSION_SOURCE_UNAVAILABLE|Formal version is not available/.test(message)) return '正式版本与账号内容尚未对齐。请先完成账号同步，再重新打开推送窗口。'
-  if (/VERSION_.*CONFLICT|VERSION_LABEL/.test(message)) return '版本记录已变化。请刷新 Skill 后重新确认版本号。'
-  if (/SKILL_VERSION_LIMIT|VERSION_RANGE_EXHAUSTED/.test(message)) return '版本名额已用尽，请先整理版本记录。'
+  if (/VERSION_SOURCE_UNAVAILABLE|Formal version is not available/.test(message)) return 'The published version and account content are out of sync. Sync your account, then reopen the push window.'
+  if (/VERSION_.*CONFLICT|VERSION_LABEL/.test(message)) return 'Version history has changed. Refresh the Skill and confirm the version again.'
+  if (/SKILL_VERSION_LIMIT|VERSION_RANGE_EXHAUSTED/.test(message)) return 'Version limit reached. Clean up version history first.'
   if (/^[\u4e00-\u9fff]/.test(message) && !/[A-Z]{3,}_/.test(message)) return message
-  return '推送未完成。请检查网络、登录状态和团队权限，重新打开窗口核对后重试。'
+  return 'Push failed. Check your connection, sign-in status, and team permissions, then reopen the window and try again.'
 }

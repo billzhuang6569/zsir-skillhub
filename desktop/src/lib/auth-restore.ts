@@ -80,9 +80,9 @@ export async function restoreNativeAuth({ allowRenew = true }: { allowRenew?: bo
   await importLegacyAuth()
   const state = await authState()
   if ((state.error || initial.error) && !state.userId) {
-    throw new ApiError('http', state.error || initial.error || '无法读取本机登录信息', { status: 401, code: 'LOCAL_SESSION_UNREADABLE' })
+    throw new ApiError('http', state.error || initial.error || 'Could not read local sign-in information', { status: 401, code: 'LOCAL_SESSION_UNREADABLE' })
   }
-  if (state.pending) throw new Error('SkillHub APP 正在同步账号，请稍后重试')
+  if (state.pending) throw new Error('SkillHub is syncing your account. Try again shortly.')
   if (!state.userId) return null
   try {
     const { user, tokenIssuedAt, tokenExpiresAt } = await apiGetMe({ space: { spaceId: state.spaceId, generation: state.generation }, timeoutMs: 10_000 })
@@ -97,7 +97,7 @@ export async function restoreNativeAuth({ allowRenew = true }: { allowRenew?: bo
         space = renewed.space
       } catch (error: unknown) {
         if (error instanceof ApiError && error.status === 401) throw error
-        console.warn('SkillHub 会话续期失败，将在下次恢复时重试')
+        console.warn('SkillHub session renewal failed. It will retry on the next restore.')
       }
       const afterRenew = await authState()
       if (!sameSpace(afterRenew, space) || afterRenew.pending || afterRenew.userId !== user.id) {

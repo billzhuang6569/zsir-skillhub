@@ -53,6 +53,12 @@ model AvatarGenerationJob {
   url String?
   errorCode String?
   attempts Int @default(0)
+  lastProgressAt DateTime?
+  recoveryCount Int @default(0)
+  reconciliationCount Int @default(0)
+  recoveryAfter DateTime?
+  recoveryReason String?
+  dependencyEpoch String?
   nextAttemptAt DateTime @default(now())
   leaseToken String?
   leaseUntil DateTime?
@@ -173,6 +179,8 @@ model ServerSetting {
 }
 
 model User {
+  taxonomyScope TaxonomyScope?
+  changeProposals SkillChangeProposal[]
   keys Key[]
   keyGrants KeyGrant[]
   keySelections SkillKeySelection[]
@@ -341,6 +349,8 @@ model OidcLogoutWatermark {
 }
 
 model Team {
+  taxonomyScope TaxonomyScope?
+  changeProposals SkillChangeProposal[]
   keyGrants KeyGrant[]
   id          String    @id @default(uuid())
   name        String
@@ -395,6 +405,7 @@ model TeamJoinRequest {
 }
 
 model Skill {
+  changeProposals SkillChangeProposal[]
   enrichment SkillEnrichment?
   profileManuallyEdited Boolean @default(false)
   catalogSources CatalogSkillSource[]
@@ -450,6 +461,8 @@ model SkillEnrichment {
   phase String @default("analysis")
   attempts Int @default(0)
   awaitingAnalysis Boolean @default(false)
+  avatarCheckedAt DateTime?
+  avatarRecoveryReason String?
   errorCode String?
   nextAttemptAt DateTime @default(now())
   leaseToken String?
@@ -457,6 +470,7 @@ model SkillEnrichment {
   skill Skill @relation(fields: [skillId], references: [id], onDelete: Cascade)
 
   @@index([phase, nextAttemptAt])
+  @@index([avatarCheckedAt, skillId], map: "skill_enrichments_avatar_checked_idx")
   @@map("skill_enrichments")
 }
 
@@ -556,6 +570,13 @@ model SkillAvatar {
   url              String?
   errorCode        String?
   attempts         Int       @default(0)
+  lastProgressAt   DateTime?
+  /// Cumulative automatic paid recovery budget; never reset by a new generation.
+  recoveryCount    Int       @default(0)
+  reconciliationCount Int    @default(0)
+  recoveryAfter    DateTime?
+  recoveryReason   String?
+  dependencyEpoch  String?
   nextAttemptAt    DateTime  @default(now())
   leaseToken       String?
   leaseUntil       DateTime?
@@ -626,6 +647,8 @@ model SkillAvatarAlias {
 }
 
 model SkillVersion {
+  baseProposals SkillChangeProposal[] @relation("ProposalBase")
+  mergedProposals SkillChangeProposal[] @relation("ProposalMerged")
   id                     String   @id @default(uuid())
   skillId                String
   version                String
@@ -669,6 +692,7 @@ model SkillVersion {
 // One immutable Skill content snapshot, deduplicated site-wide by the SHA-256
 // of its canonical ZIP bytes. Only storage attribution may be repointed after verification.
 model SkillCard {
+  proposals SkillChangeProposal[]
   sha256          String   @id
   contentHash     String // skillhub-content-v1 hash of relative paths and file bytes
   executablePaths Json     @default("[]") // sorted string[] of files with executable semantics
@@ -694,7 +718,7 @@ model SkillCard {
 model CardGrant {
   userId     String
   cardSha256 String
-  reason     String // upload | marketplace | catalog | team | authored
+  reason     String // upload | marketplace | catalog | team | authored | proposal
   sourceRef  String?
   uploadedAt DateTime?
   priorSourceRef String? // Preserve the original local grant when promoted to catalog.
@@ -711,6 +735,7 @@ model CardGrant {
 // One Skill in a user's synced library. The client generates the id so that
 // a lost response can be retried without creating a duplicate entry.
 model LibraryEntry {
+  classification SkillClassification?
   id              String    @id
   userId          String
   cardSha256      String
@@ -739,6 +764,7 @@ model LibraryEntry {
   currentVersionReceipt LibraryEntryVersion? @relation("CurrentReceipt", fields: [currentVersionReceiptId, id], references: [id, entryId], onDelete: NoAction, onUpdate: NoAction)
 
   @@unique([userId, migrationKey])
+  @@unique([id, userId])
   @@index([userId, deletedAt])
   @@index([cardSha256])
   @@map("library_entries")
@@ -779,7 +805,11 @@ model LibraryQuickAccess {
 model LibraryEntryVersion {
   id String @id @default(uuid())
   entryId String
-  label String
+  label String?
+  source String @default("local_edit") // local_edit | agent_session | sync_landing | restore | team_update | copy | proposal
+  publishable Boolean @default(true)
+  publishError String? @db.VarChar(64)
+  deviceLabel String? @db.VarChar(120)
   cardSha256 String
   formalVersionId String?
   requestDigest String?
@@ -790,7 +820,8 @@ model LibraryEntryVersion {
   card SkillCard @relation(fields: [cardSha256], references: [sha256], onDelete: Restrict, onUpdate: NoAction)
   formalVersion SkillVersion? @relation(fields: [formalVersionId], references: [id], onDelete: Restrict, onUpdate: NoAction)
 
-  @@unique([entryId, label])
+  // Non-null labels are unique per entry via a partial SQL index (Prisma 5 cannot express it).
+  @@index([entryId])
   @@unique([id, entryId])
   @@unique([entryId, formalVersionId])
   @@index([cardSha256])
@@ -1058,7 +1089,43 @@ model TeamActivity {
   @@map("team_activities")
 }
 
+enum SkillChangeProposalStatus {
+  open
+  merged
+  closed
+}
+
+model SkillChangeProposal {
+  id String @id @default(uuid())
+  skillId String
+  teamId String
+  proposerId String
+  baseVersionId String
+  headCardSha256 String
+  note String @db.VarChar(200)
+  status SkillChangeProposalStatus @default(open)
+  mergedVersionId String?
+  createdAt DateTime @default(now())
+  resolvedAt DateTime?
+
+  skill Skill @relation(fields: [skillId], references: [id], onDelete: Cascade)
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  proposer User @relation(fields: [proposerId], references: [id], onDelete: Cascade)
+  baseVersion SkillVersion @relation("ProposalBase", fields: [baseVersionId, skillId], references: [id, skillId], onDelete: NoAction, onUpdate: NoAction)
+  mergedVersion SkillVersion? @relation("ProposalMerged", fields: [mergedVersionId, skillId], references: [id, skillId], onDelete: NoAction, onUpdate: NoAction)
+  headCard SkillCard @relation(fields: [headCardSha256], references: [sha256], onDelete: Restrict)
+
+  @@index([skillId, status, createdAt])
+  @@index([teamId, proposerId, status])
+  @@index([baseVersionId, skillId])
+  @@index([mergedVersionId, skillId])
+  @@index([headCardSha256])
+  @@index([proposerId])
+  @@map("skill_change_proposals")
+}
+
 model SkillTeamShare {
+  classification SkillClassification?
   skillId    String
   teamId     String
   sharedById String
@@ -1072,6 +1139,136 @@ model SkillTeamShare {
   @@id([skillId, teamId])
   @@index([versionId])
   @@map("skill_team_shares")
+}
+
+model TaxonomyScope {
+  id String @id @default(uuid())
+  userId String? @unique
+  teamId String? @unique
+  taxonomyVersion Int @default(1)
+  catalogRevision Int @default(1)
+  allowAiNewTags Boolean @default(true)
+  updatedAt DateTime @updatedAt
+  user User? @relation(fields: [userId], references: [id], onDelete: Cascade)
+  team Team? @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  categories TaxonomyCategory[]
+  tags TaxonomyTag[]
+  personalClassifications SkillClassification[] @relation("PersonalScope")
+  teamClassifications SkillClassification[] @relation("TeamScope")
+  cursors TaxonomyReconcileCursor[]
+  @@unique([id, userId])
+  @@unique([id, teamId])
+  @@map("taxonomy_scopes")
+}
+
+model TaxonomyCategory {
+  id String @id @default(uuid())
+  scopeId String
+  name String
+  nameKey String
+  position Int @default(0)
+  presetKey String?
+  origin String @default("manual")
+  retiredAt DateTime?
+  createdAt DateTime @default(now())
+  scope TaxonomyScope @relation(fields: [scopeId], references: [id], onDelete: Cascade)
+  classifications SkillClassification[]
+  @@unique([scopeId, id])
+  @@index([scopeId, position])
+  @@map("taxonomy_categories")
+}
+
+model TaxonomyTag {
+  id String @id @default(uuid())
+  scopeId String
+  name String
+  nameKey String
+  position Int @default(0)
+  presetKey String?
+  origin String @default("manual")
+  retiredAt DateTime?
+  createdAt DateTime @default(now())
+  scope TaxonomyScope @relation(fields: [scopeId], references: [id], onDelete: Cascade)
+  classifications ClassificationTag[]
+  @@unique([scopeId, id])
+  @@index([scopeId, position])
+  @@index([scopeId, nameKey, retiredAt])
+  @@map("taxonomy_tags")
+}
+
+model SkillClassification {
+  id String @id @default(uuid())
+  scopeId String
+  userId String?
+  entryId String? @unique
+  teamId String?
+  skillId String?
+  categoryId String?
+  legacyCategoryName String?
+  categorySource String @default("ai")
+  tagsSource String @default("ai")
+  manualRevision Int @default(0)
+  resultRevision Int @default(0)
+  targetTaxonomyVersion Int
+  appliedTaxonomyVersion Int @default(0)
+  targetInputKey String
+  appliedInputKey String?
+  classificationStatus String @default("pending")
+  retryCount Int @default(0)
+  nextRetryAt DateTime?
+  leaseUntil DateTime?
+  leaseToken String?
+  lastError String?
+  dependencyEpoch Int?
+  updatedAt DateTime @updatedAt
+  personalScope TaxonomyScope? @relation("PersonalScope", fields: [scopeId, userId], references: [id, userId], onDelete: Cascade, onUpdate: NoAction)
+  teamScope TaxonomyScope? @relation("TeamScope", fields: [scopeId, teamId], references: [id, teamId], onDelete: Cascade, onUpdate: NoAction)
+  entry LibraryEntry? @relation(fields: [entryId, userId], references: [id, userId], onDelete: Cascade, onUpdate: NoAction)
+  share SkillTeamShare? @relation(fields: [skillId, teamId], references: [skillId, teamId], onDelete: Cascade, onUpdate: NoAction)
+  category TaxonomyCategory? @relation(fields: [scopeId, categoryId], references: [scopeId, id], onDelete: NoAction, onUpdate: NoAction)
+  tags ClassificationTag[]
+  @@unique([skillId, teamId])
+  @@unique([entryId, userId])
+  @@unique([scopeId, id])
+  @@index([scopeId, targetTaxonomyVersion, id])
+  @@index([scopeId, categoryId])
+  @@index([classificationStatus, nextRetryAt, leaseUntil])
+  @@map("skill_classifications")
+}
+
+model ClassificationTag {
+  scopeId String
+  classificationId String
+  tagId String
+  classification SkillClassification @relation(fields: [scopeId, classificationId], references: [scopeId, id], onDelete: Cascade, onUpdate: NoAction)
+  tag TaxonomyTag @relation(fields: [scopeId, tagId], references: [scopeId, id], onDelete: Cascade, onUpdate: NoAction)
+  @@id([classificationId, tagId])
+  @@map("classification_tags")
+}
+
+model TaxonomyReconcileCursor {
+  scopeId String
+  scanKind String
+  targetVersion Int @default(1)
+  afterKey String?
+  leaseUntil DateTime?
+  completedAt DateTime?
+  scope TaxonomyScope @relation(fields: [scopeId], references: [id], onDelete: Cascade)
+  @@id([scopeId, scanKind])
+  @@index([leaseUntil])
+  @@map("taxonomy_reconcile_cursors")
+}
+
+// Instance-wide provider circuit and execution lane. Fingerprints never contain credentials.
+model TaxonomyDependency {
+  id Int @id @default(1)
+  epoch Int @default(1)
+  fingerprint String
+  blockedUntil DateTime?
+  lastError String?
+  leaseToken String?
+  leaseUntil DateTime?
+  @@map("taxonomy_dependency")
 }
 
 // Acquisition survives unsharing; membership is rechecked before notifying.

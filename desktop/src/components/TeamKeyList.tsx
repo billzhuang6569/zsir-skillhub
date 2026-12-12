@@ -1,3 +1,5 @@
+import MotionPresence from './MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
 import type { SpaceHandle } from '../lib/tauri.js'
 import { useCallback, useEffect, useState } from 'react'
@@ -47,7 +49,7 @@ export type TeamKeysBinding = {
 
 /**
  * Loads the selected team's keys into the store slice (#254) and re-reads
- * them after any key change. Lives on the 钥匙 page so the 团队 tab count is
+ * them after any key change. Lives on the Key page so the 团队 tab count is
  * known before the tab is opened.
  */
 export function useTeamKeys(): TeamKeysBinding {
@@ -86,13 +88,14 @@ export function useTeamKeys(): TeamKeysBinding {
 }
 
 /**
- * 「钥匙 · 团队」 (#294 board 5, moved here from 设置). Any member can put one
+ * 「Key · 团队」 (#294 board 5, moved here from 设置). Any member can put one
  * of their vault keys into the team; the holder and the team owner can
  * 换新值 (#320: write the same-named vault value as the next revision; the
  * writer becomes the holder), revoke, turn Skills off and read the usage record. Values never
  * pass through here: the native side reads the account vault.
  */
 export default function TeamKeyList({ binding }: { binding: TeamKeysBinding }) {
+  useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const teams = useStore((state) => state.teams)
   const personal = useStore((state) => state.keyVault.keys)
@@ -115,7 +118,7 @@ export default function TeamKeyList({ binding }: { binding: TeamKeysBinding }) {
 
   const run = async (action: (current: { space: SpaceHandle; userId: string }) => Promise<void>, success: string): Promise<void> => {
     const current = session()
-    if (!current) { toast('请重新登录后再试', 'error'); return }
+    if (!current) { toast(t("Please sign in again and try again"), 'error'); return }
     setBusy(true)
     try {
       await action(current)
@@ -155,14 +158,14 @@ export default function TeamKeyList({ binding }: { binding: TeamKeysBinding }) {
   const toggleChip = (key: TeamKey, chip: KeySkillChip): void => {
     setBusyChip(`${key.key}:${chip.id}`)
     void run(async (current) => { await setTeamKeyExclusion(teamId, key.key, chip.id, chip.enabled, current.userId) },
-      chip.enabled ? `${chip.name} 已停用团队的 ${key.key}` : `${chip.name} 已启用团队的 ${key.key}`).finally(() => setBusyChip(null))
+      chip.enabled ? t("{name} disabled the team’s {key}", { name: chip.name, key: key.key }) : t("{name} enabled the team’s {key}", { name: chip.name, key: key.key })).finally(() => setBusyChip(null))
   }
 
   return <div className="keys-team" aria-busy={state?.status === 'loading' || busy}>
     <div className="keys-team-bar">
-      <span className="keys-team-label" id="keys-team-picker-label">团队</span>
+      <span className="keys-team-label" id="keys-team-picker-label">{t("Team")}</span>
       {teams.length <= 3
-        ? <SegmentedControl mode="radiogroup" size="sm" aria-label="选择团队" value={teamId} onChange={setTeamId} options={teams.map((item) => ({ value: item.id, label: item.name }))} />
+        ? <SegmentedControl mode="radiogroup" size="sm" aria-label={t("Choose a team")} value={teamId} onChange={setTeamId} options={teams.map((item) => ({ value: item.id, label: item.name }))} />
         : <select className="compact-select" aria-labelledby="keys-team-picker-label" value={teamId} onChange={(event) => setTeamId(event.target.value)}>{teams.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}</select>}
       <span className="keys-team-line">{team ? teamMembersLine(team.memberCount) : KEYS_PAGE_COPY.teamAnyMember}</span>
       <MenuButton
@@ -171,12 +174,12 @@ export default function TeamKeyList({ binding }: { binding: TeamKeysBinding }) {
         align="end"
         disabled={busy || state?.status !== 'ready' || shareable.length === 0}
         title={shareable.length === 0 ? KEYS_PAGE_COPY.putMineEmpty : undefined}
-        items={shareable.map((key) => ({ id: key, label: key, icon: 'key-round', onSelect: () => void run(async (current) => { await putTeamKey(teamId, key, current.userId) }, `${key} 已放进${team?.name ?? '团队'}`) }))}
+        items={shareable.map((key) => ({ id: key, label: key, icon: 'key-round', onSelect: () => void run(async (current) => { await putTeamKey(teamId, key, current.userId) }, t("{key} added to {value2}", { key: key, value2: team?.name ?? 'team' })) }))}
       ><Icon name="plus" size={13} />{KEYS_PAGE_COPY.putMine}</MenuButton>
     </div>
     {state?.status === 'error' && (isTeamKeysUnavailable(state.error)
       ? <p className="share-key-note keys-team-unavailable" role="status"><Icon name="info" size={14} /><span>{TEAM_KEYS_UNAVAILABLE}</span></p>
-      : <LoadError message={loadFailedMessage('团队钥匙', state.error)} onRetry={() => void reload()} />)}
+      : <LoadError message={loadFailedMessage(t("Team keys"), state.error)} onRetry={() => void reload()} />)}
     {(!state || state.status === 'loading' || state.status === 'idle') && <SkeletonBlock layout="rows" count={2} label={LOADING_COPY.keys} />}
     {state?.status === 'ready' && keys.length === 0 && <div className="keys-empty"><span className="keys-empty-icon" aria-hidden="true"><Icon name="key-round" size={22} /></span><p>{KEYS_PAGE_COPY.teamEmpty}</p></div>}
     {state?.status === 'ready' && keys.length > 0 && <div className="keys-cards">
@@ -193,18 +196,18 @@ export default function TeamKeyList({ binding }: { binding: TeamKeysBinding }) {
           open={open}
           onToggle={() => setExpanded(open ? null : key.key)}
           names={<KeyNames name={view.key} aliases={view.aliases} />}
-          meta={<><UserChip name={view.holder} me={view.holderId === accountUserId} /> 放的钥匙 · {view.revision} · 最近使用 {view.lastUsed}</>}
+          meta={<><UserChip name={view.holder} me={view.holderId === accountUserId} /> {t("added this key ·")} {view.revision} {t("· Last used")} {view.lastUsed}</>}
           summary={view.summary}
           actions={view.canManage ? <>
-            <button type="button" className="btn btn-ghost btn-sm" aria-label={`${KEYS_PAGE_COPY.teamReplace}：${key.key}`} aria-expanded={replaceOpen} aria-controls={replaceOpen ? replacePanelId : undefined} disabled={busy} onClick={() => setReplacing(replaceOpen ? null : key.key)}>{KEYS_PAGE_COPY.teamReplace}</button>
-            <button type="button" className="btn btn-ghost btn-sm key-menu-danger" aria-label={`${KEYS_PAGE_COPY.revoke}：${key.key}`} title={KEYS_PAGE_COPY.teamRevokeHint} disabled={busy} onClick={() => setRevoking(key.key)}>{KEYS_PAGE_COPY.revoke}</button>
+            <button type="button" className="btn btn-ghost btn-sm" aria-label={`${KEYS_PAGE_COPY.teamReplace}: ${key.key}`} aria-expanded={replaceOpen} aria-controls={replaceOpen ? replacePanelId : undefined} disabled={busy} onClick={() => setReplacing(replaceOpen ? null : key.key)}>{KEYS_PAGE_COPY.teamReplace}</button>
+            <button type="button" className="btn btn-ghost btn-sm key-menu-danger" aria-label={`${KEYS_PAGE_COPY.revoke}: ${key.key}`} title={KEYS_PAGE_COPY.teamRevokeHint} disabled={busy} onClick={() => setRevoking(key.key)}>{KEYS_PAGE_COPY.revoke}</button>
           </> : undefined}
-          panel={replaceOpen ? <div className="key-req-panel" id={replacePanelId} role="group" aria-label={`${KEYS_PAGE_COPY.teamReplace}：${key.key}`}>
+          panel={replaceOpen ? <div className="key-req-panel" id={replacePanelId} role="group" aria-label={`${KEYS_PAGE_COPY.teamReplace}: ${key.key}`}>
             <p className="key-req-hint">{KEYS_PAGE_COPY.teamReplaceHint}</p>
             <p className="key-req-hint">{replaceable ? KEYS_PAGE_COPY.teamReplaceSource : KEYS_PAGE_COPY.teamReplaceNeedsMine}{replaceable && view.holderId !== accountUserId ? ` ${KEYS_PAGE_COPY.teamReplaceHolder}` : ''}</p>
             <div className="key-req-panel-actions">
-              <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setReplacing(null)}>取消</button>
-              {replaceable && <button type="button" className="btn btn-soft btn-sm" disabled={busy} onClick={() => void run(async (current) => { await putTeamKey(teamId, key.key, current.userId); setReplacing(null) }, `团队的 ${key.key} 已换成新值`)}>{KEYS_PAGE_COPY.teamReplaceFromMine}</button>}
+              <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setReplacing(null)}>{t("Cancel")}</button>
+              {replaceable && <button type="button" className="btn btn-soft btn-sm" disabled={busy} onClick={() => void run(async (current) => { await putTeamKey(teamId, key.key, current.userId); setReplacing(null) }, t("Updated the team’s {key} value", { key: key.key }))}>{KEYS_PAGE_COPY.teamReplaceFromMine}</button>}
             </div>
           </div> : undefined}
         >
@@ -215,7 +218,7 @@ export default function TeamKeyList({ binding }: { binding: TeamKeysBinding }) {
           </KeySkillSection>
           {view.canManage && <KeySkillSection title={KEYS_PAGE_COPY.usageTitle} hint={KEYS_PAGE_COPY.usageHint}>
             {usageError
-              ? <LoadError message={loadFailedMessage('使用记录', usageError)} onRetry={() => void loadUsage(key.key)} />
+              ? <LoadError message={loadFailedMessage(t("Usage history"), usageError)} onRetry={() => void loadUsage(key.key)} />
               : usage?.key !== key.key
               ? <SkeletonBlock layout="rows" count={2} compact label={LOADING_COPY.keys} />
               : usage.usage.length === 0
@@ -233,6 +236,6 @@ export default function TeamKeyList({ binding }: { binding: TeamKeysBinding }) {
         </KeyCard>
       })}
     </div>}
-    {revoking && <ConfirmModal eyebrow="团队钥匙" title={`从团队撤销 ${revoking}？`} description={KEYS_PAGE_COPY.teamRevokeHint} confirmLabel={KEYS_PAGE_COPY.revoke} destructive busy={busy} onCancel={() => setRevoking(null)} onConfirm={() => { const key = revoking; void run(async (current) => { await deleteTeamKey(teamId, key, current.userId); setRevoking(null) }, `${key} 已从团队撤销`) }} />}
+    <MotionPresence>{revoking && <ConfirmModal eyebrow={t("Team keys")} title={t("Revoke {revoking} from the team?", { revoking: revoking })} description={KEYS_PAGE_COPY.teamRevokeHint} confirmLabel={KEYS_PAGE_COPY.revoke} destructive busy={busy} onCancel={() => setRevoking(null)} onConfirm={() => { const key = revoking; void run(async (current) => { await deleteTeamKey(teamId, key, current.userId); setRevoking(null) }, t("{key} revoked from the team", { key: key })) }} />}</MotionPresence>
   </div>
 }

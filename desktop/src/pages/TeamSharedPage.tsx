@@ -1,6 +1,14 @@
+import MotionPresence from '../components/MotionPresence.js'
+import TeamSwitcher from '../components/TeamSwitcher.js'
+import TaxonomyBar from '../components/TaxonomyBar.js'
+import { useTaxonomy } from '../lib/use-taxonomy.js'
+import TeamSpotlight from '../components/TeamSpotlight.js'
+import { matchesTeamPortal, teamSkillCategories } from '../lib/team-portal.js'
+import { SCOPED_TAXONOMY, UNCLASSIFIED, classificationPending, taxonomyLabel } from '../lib/taxonomy.js'
+import AnchoredPopover from '../components/AnchoredPopover.js'
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import { userMessage } from '../lib/user-message.js'
-import { useMediaUrl } from '../lib/media.js'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { createRefreshCoalescer } from '../lib/refresh-coalescer.js'
 import { LIBRARY_ENTRIES_CHANGED_EVENT } from '../lib/library-sync.js'
@@ -11,7 +19,7 @@ import { EmptyState, LoadError, SkeletonBlock } from '../components/StateViews.j
 import { CLEAR_FILTERS_LABEL, EMPTY_COPY, LOADING_COPY, RETRY_LABEL, loadFailedMessage } from '../lib/state-copy.js'
 import { BlankDragSpacer } from '../components/WindowDragRegion.js'
 import { PageHeading } from '../components/PageHeading.js'
-import { useStore, type Team, type PendingCommentNavigation } from '../store/index.js'
+import { useStore, type PendingCommentNavigation } from '../store/index.js'
 import { ApiError, apiGetMySkills, apiGetTeams, apiGetTeamSkills, sameSpace } from '../lib/api.js'
 import { readAuthSpace } from '../store/index.js'
 import {
@@ -39,23 +47,10 @@ function messageOf(error: unknown): string {
   return userMessage(error)
 }
 
-function TeamMark({ team, large = false }: { team: Team; large?: boolean }) {
-  const imageUrl = useMediaUrl(team.avatarUrl)
-  const [avatarFailed, setAvatarFailed] = useState(false)
-  useEffect(() => setAvatarFailed(false), [imageUrl])
-  return <span
-    className={`team-shared-team-mark${large ? ' large' : ''}`}
-    style={{ background: team.color }}
-    aria-hidden="true"
-  >
-    <span>{team.name.trim().slice(0, 1) || 'T'}</span>
-    {imageUrl && !avatarFailed
-      && <img src={imageUrl} alt="" onError={() => setAvatarFailed(true)} />}
-  </span>
-}
-
-export default function TeamSharedPage() {
+function TeamSharedPage() {
+  useI18n()
   const capabilities = useSpaceCapabilities()
+  const scopedTaxonomy = useStore(state => Boolean(state.serverInfo?.capabilities?.includes(SCOPED_TAXONOMY)))
   const {
     currentUser, teams, activeTeamId, teamSkills: cachedTeamSkills, setTeamSkills,
     setTeams, setActiveTeam, setView, openTeamSheet,
@@ -67,6 +62,7 @@ export default function TeamSharedPage() {
     closeSheet: state.closeSheet, pendingCommentNavigation: state.pendingCommentNavigation, setPendingCommentNavigation: state.setPendingCommentNavigation,
   })))
   const activeSpace = useStore(state => state.activeSpace)
+  const taxonomy = useTaxonomy(activeTeamId ?? undefined, scopedTaxonomy && Boolean(activeTeamId))
   const [loading, setLoading] = useState(() => !activeTeamId || !cachedTeamSkills[activeTeamId])
   const [loadedTeamId, setLoadedTeamId] = useState<string | null>(null)
   const [loadedNavigation, setLoadedNavigation] = useState<PendingCommentNavigation | null>(null)
@@ -76,6 +72,10 @@ export default function TeamSharedPage() {
   const [unavailableTeamIds, setUnavailableTeamIds] = useState<Set<string>>(() => new Set())
   const [searchQuery, setSearchQuery] = useState('')
   const [availabilityFilter, setAvailabilityFilter] = useState<TeamSkillAvailability>('all')
+  const [categoryFilter, setCategoryFilter] = useState('')
+  const [keysOnly, setKeysOnly] = useState(false)
+  const [spotlightCollapsed, setSpotlightCollapsed] = useState(false)
+  const filterActive = Boolean(searchQuery.trim() || categoryFilter || keysOnly || availabilityFilter !== 'all')
   const [sortMode, setSortMode] = useState<TeamSkillSort>('latest')
   const envIdentity = envSummaryIdentity(currentUser?.id, activeSpace)
   const [envKeysBySkill, setEnvKeysBySkill] = useState<Record<string, EnvKeySummary>>(() => (envIdentity && envSummaryMemory.get(envIdentity)?.keys) || {})
@@ -88,8 +88,6 @@ export default function TeamSharedPage() {
   })
   const loadGenerationRef = useRef(0)
   const envPolicyGenerationRef = useRef(0)
-  const teamMenuRef = useRef<HTMLDivElement>(null)
-  const [teamMenuOpen, setTeamMenuOpen] = useState(false)
   const sortMenuRef = useRef<HTMLDivElement>(null)
   const [sortMenuOpen, setSortMenuOpen] = useState(false)
 
@@ -181,14 +179,14 @@ export default function TeamSharedPage() {
           authoritativeTeamIds.push(team.id)
           setTeamSkills(team.id, result.value.map(remote => mergeApiSkill(remote,
             merged.find(skill => skill.serverId === remote.id && skill.localPath), team.id, expectedUserId, capabilities.profile === 'selfhost')),
-            localResult.status === 'rejected' || ownedResult.status === 'rejected' || teamsResult.status === 'rejected' ? '未能刷新部分数据，请重试' : null)
+            localResult.status === 'rejected' || ownedResult.status === 'rejected' || teamsResult.status === 'rejected' ? t("Could not refresh some data. Try again.") : null)
         } else {
           const revoked = result?.status === 'rejected' && result.reason instanceof ApiError
             && [403, 404].includes(result.reason.status ?? 0)
           if (revoked) authoritativeTeamIds.push(team.id)
           const known = useStore.getState().teamSkills[team.id]
           if (!revoked && !known) {
-            setTeamSkills(team.id, undefined, '未能刷新团队共享，请重试')
+            setTeamSkills(team.id, undefined, t("Could not refresh team shared skills. Try again."))
             return
           }
           const retained = localResult.status === 'fulfilled' ? (known ?? []).map(skill => {
@@ -197,7 +195,7 @@ export default function TeamSharedPage() {
               : skill.localPath ? { ...skill, localPath: '', installed: false, agents: {} } : skill
           }) : known ?? []
           setTeamSkills(team.id, revoked ? [] : retained,
-            '未能刷新团队共享，请重试')
+            t("Could not refresh team shared skills. Try again."))
         }
       })
       if (teamsResult.status === 'fulfilled' && expectedSpace) {
@@ -231,25 +229,25 @@ export default function TeamSharedPage() {
 
       const unavailable = new Set<string>()
       const errors: string[] = []
-      if (localResult.status === 'rejected') errors.push(`本机 Skill：${messageOf(localResult.reason)}`)
-      if (ownedResult.status === 'rejected') errors.push(`个人资产：${messageOf(ownedResult.reason)}`)
-      if (teamsResult.status === 'rejected') errors.push(`团队列表：${messageOf(teamsResult.reason)}`)
+      if (localResult.status === 'rejected') errors.push(t("Local skills: {value}", { value: messageOf(localResult.reason) }))
+      if (ownedResult.status === 'rejected') errors.push(t("Personal skills: {value}", { value: messageOf(ownedResult.reason) }))
+      if (teamsResult.status === 'rejected') errors.push(t("Teams: {value}", { value: messageOf(teamsResult.reason) }))
       teamResults.forEach((result, index) => {
         if (result.status !== 'rejected') return
         const team = membershipTeams[index]
         if (team) unavailable.add(team.id)
-        errors.push(`${team?.name ?? '团队'}：${messageOf(result.reason)}`)
+        errors.push(`${team?.name ?? t("Team")}: ${messageOf(result.reason)}`)
       })
       setUnavailableTeamIds(unavailable)
       setLoadedTeamId(selectedTeamId)
       setLoadedNavigation(navigation)
-      setMembershipError(errors.length > 0 ? '未能刷新部分数据，请重试' : null)
+      setMembershipError(errors.length > 0 ? t("Could not refresh some data. Try again.") : null)
     } catch (error: unknown) {
       if (
         generation === loadGenerationRef.current
         && sameSpace(expectedSpace, readAuthSpace())
         && useStore.getState().currentUser?.id === expectedUserId
-      ) setMembershipError(loadFailedMessage('团队共享', messageOf(error)))
+      ) setMembershipError(loadFailedMessage(t("Team Shared"), messageOf(error)))
     } finally {
       if (
         generation === loadGenerationRef.current
@@ -312,25 +310,9 @@ export default function TeamSharedPage() {
   }, [loadTeamLibrary, coalescer])
 
   useEffect(() => {
-    if (!teamMenuOpen) return
-    const closeOutside = (event: PointerEvent): void => {
-      if (!teamMenuRef.current?.contains(event.target as Node)) setTeamMenuOpen(false)
-    }
-    const closeOnEscape = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') setTeamMenuOpen(false)
-    }
-    document.addEventListener('pointerdown', closeOutside)
-    window.addEventListener('keydown', closeOnEscape)
-    return () => {
-      document.removeEventListener('pointerdown', closeOutside)
-      window.removeEventListener('keydown', closeOnEscape)
-    }
-  }, [teamMenuOpen])
-
-  useEffect(() => {
     if (!sortMenuOpen) return
     const closeOutside = (event: PointerEvent): void => {
-      if (!sortMenuRef.current?.contains(event.target as Node)) setSortMenuOpen(false)
+      if (!sortMenuRef.current?.contains(event.target as Node) && !(event.target instanceof Element && event.target.closest('[data-overlay-root]'))) setSortMenuOpen(false)
     }
     const closeOnEscape = (event: KeyboardEvent): void => {
       if (event.key === 'Escape') setSortMenuOpen(false)
@@ -346,8 +328,9 @@ export default function TeamSharedPage() {
   const activeTeam = teams.find((team) => team.id === activeTeamId) ?? null
   const teamSkills = useMemo(() => {
     if (!activeTeamId) return []
-    return cachedTeamSkills[activeTeamId] ?? []
-  }, [activeTeamId, cachedTeamSkills])
+    const rows = cachedTeamSkills[activeTeamId] ?? []
+    return scopedTaxonomy ? rows.map(skill => skill.teamClassification === undefined ? { ...skill, teamClassification: null } : skill) : rows
+  }, [activeTeamId, cachedTeamSkills, scopedTaxonomy])
 
   useEffect(() => {
     if (!pendingCommentNavigation || loadedNavigation !== pendingCommentNavigation || loading || loadedTeamId !== activeTeamId || pendingCommentNavigation.teamId !== activeTeamId) return
@@ -366,17 +349,19 @@ export default function TeamSharedPage() {
         const localId = target.marketplaceLocalId ?? target.id
         const installed = useStore.getState().skills.find(s => s.localPath && (s.id === localId || s.marketplaceLocalId === localId))
         if (installed) { useStore.getState().setView('skills'); useStore.getState().setSkillTab('skillhub'); openSkillSheet(installed.id, 'environment', 'env') }
-        else toast('这个安装副本当前不可用，请刷新我的 Skills。', 'error')
+        else toast(t("This installed copy is currently unavailable. Refresh My Skills."), 'error')
         setPendingCommentNavigation(null)
         return
       }
       if (pendingCommentNavigation.tab === 'environment' && pendingCommentNavigation.teamVersionId && pendingCommentNavigation.teamVersionId !== target.teamVersionId) {
-        toast('这个钥匙标签对应的 Skill 版本已变化。请刷新钥匙页，再定位当前版本。', 'error')
+        toast(t("The skill version for this key tag has changed. Refresh Keys to locate the current version."), 'error')
         setPendingCommentNavigation(null)
         return
       }
-      if (pendingCommentNavigation.teamVersionId && pendingCommentNavigation.teamVersionId !== target.teamVersionId) toast('团队共享版本已更新，已打开当前版本')
+      if (pendingCommentNavigation.teamVersionId && pendingCommentNavigation.teamVersionId !== target.teamVersionId) toast(t("Team shared version updated; opened the current version"))
       setSearchQuery('')
+      setCategoryFilter('')
+      setKeysOnly(false)
       setAvailabilityFilter('all')
       openSkillSheet(target.id, pendingCommentNavigation.tab ?? 'profile', pendingCommentNavigation.commentId ? `comment:${pendingCommentNavigation.commentId}` : pendingCommentNavigation.focus)
     } else {
@@ -425,17 +410,37 @@ export default function TeamSharedPage() {
     })
   }, [currentUser?.id, activeSpace?.spaceId, activeSpace?.generation, teamSkills, capabilities.teamKeys])
 
+  const categories = useMemo(() => {
+    const counts = new Map<string, number>()
+    teamSkills.forEach(skill => teamSkillCategories(skill, scopedTaxonomy).forEach(category => counts.set(category, (counts.get(category) ?? 0) + 1)))
+    return [...counts].sort(([a], [b]) => a.localeCompare(b))
+  }, [teamSkills, scopedTaxonomy])
+  const taxonomyPending = scopedTaxonomy && teamSkills.some(skill => classificationPending(skill.teamClassification))
+  useEffect(() => {
+    if (!taxonomyPending || !activeTeamId) return
+    let stopped = false, attempts = 0, timer: ReturnType<typeof setTimeout> | undefined
+    const run = async (): Promise<void> => {
+      if (stopped || document.hidden || attempts >= 8) return
+      attempts++; await loadTeamLibrary(true)
+      if (!stopped && useStore.getState().teamSkills[activeTeamId]?.some(skill => classificationPending(skill.teamClassification))) timer = setTimeout(() => void run(), Math.min(30000, 2000 * 2 ** attempts))
+    }
+    timer = setTimeout(() => void run(), 2000)
+    const resume = (): void => { clearTimeout(timer); if (!document.hidden) { attempts = 0; void run() } }
+    document.addEventListener('visibilitychange', resume)
+    return () => { stopped = true; clearTimeout(timer); document.removeEventListener('visibilitychange', resume) }
+  }, [taxonomyPending, activeTeamId, activeSpace?.spaceId, activeSpace?.generation, currentUser?.id, loadTeamLibrary])
+  useEffect(() => { if (categoryFilter && !categories.some(([category]) => category === categoryFilter) && !taxonomy.taxonomy?.categories.some(category => category.id === categoryFilter)) setCategoryFilter('') }, [categories, categoryFilter, taxonomy.taxonomy])
+  const categoryName = (id: string): string => {
+    if (id === UNCLASSIFIED) return t('Unclassified')
+    const category = scopedTaxonomy ? teamSkills.find(skill => teamSkillCategories(skill, true)[0] === id)?.teamClassification?.category : undefined
+    return category ? taxonomyLabel(category, currentLanguage()) : id
+  }
   const filteredSkills = useMemo(() => {
-    const query = searchQuery.trim().toLocaleLowerCase('zh-CN')
-    const matches = teamSkills.filter((skill) => (
-      (!query
-        || skill.displayName.toLocaleLowerCase('zh-CN').includes(query)
-        || skill.name.toLocaleLowerCase('zh-CN').includes(query)
-        || skill.labels.some((label) => label.toLocaleLowerCase('zh-CN').includes(query)))
-    ))
+    const matches = teamSkills.filter(skill => matchesTeamPortal(skill, searchQuery, categoryFilter, keysOnly, scopedTaxonomy))
     return orderTeamSharedSkills(matches, availabilityFilter, sortMode)
-  }, [availabilityFilter, searchQuery, sortMode, teamSkills])
+  }, [availabilityFilter, searchQuery, categoryFilter, keysOnly, sortMode, teamSkills, scopedTaxonomy])
 
+  const initialSkillSelected = useRef(false)
   useEffect(() => {
     if (pendingCommentNavigation) return
     if (loading || refreshing) return
@@ -444,6 +449,9 @@ export default function TeamSharedPage() {
       return
     }
     if (sheet?.kind === 'team') return
+    const firstSelection = !initialSkillSelected.current
+    initialSkillSelected.current = true
+    if (!firstSelection && sheet?.kind !== 'skill') return
     if (sheet?.kind !== 'skill' || !filteredSkills.some((skill) => skill.id === sheet.skillId)) {
       const firstSkill = filteredSkills[0]
       if (firstSkill) openSkillSheet(firstSkill.id)
@@ -456,111 +464,103 @@ export default function TeamSharedPage() {
   const selectedTeamUnavailable = Boolean(activeTeamId && unavailableTeamIds.has(activeTeamId))
 
   const chooseTeam = (teamId: string): void => {
-    setTeamMenuOpen(false)
     if (teamId === activeTeamId) return
     setAvailabilityFilter('all')
+    setSearchQuery('')
+    setCategoryFilter('')
+    setKeysOnly(false)
+    closeSheet()
     setActiveTeam(teamId)
   }
 
-  if (!currentUser) return <div className="page-body team-shared-page-body">
-    <EmptyState copy={EMPTY_COPY.teamSignedOut} icon="team" className="team-shared-empty" />
-  </div>
+  if (!currentUser) return <div className="v2-page"><PageHeading title={t("Team Shared")} /><div className="list-scroll">
+    <EmptyState copy={EMPTY_COPY.teamSignedOut} icon="team" className="team-shared-empty">
+      <button type="button" className="btn btn-white btn-sm" onClick={() => useStore.getState().promptForAuth({ reason: t("Sign in to view team skills."), intent: { kind: 'view', view: 'team-skills' } })}>{t("Sign in")}</button>
+    </EmptyState>
+  </div></div>
 
-  return <>
+  return <div className="v2-page team-portal-page">
     <PageHeading
-      title="团队共享"
-      subtitle="从团队目录选择 Skill，在右侧查看和安装"
+      title={t("Team Shared")}
       className="team-shared-title-row"
       actions={<>
+        {activeTeam && <TeamSwitcher teams={teams} activeTeam={activeTeam} teamSkills={cachedTeamSkills} identity={JSON.stringify([activeSpace?.spaceId, currentUser.id])} onChoose={chooseTeam} onManage={() => setView('teams')} />}
         <BlankDragSpacer />
-        {activeTeam && <div className="team-shared-selector" ref={teamMenuRef}>
-          <button type="button" className="team-shared-selector-trigger" aria-haspopup="menu" aria-expanded={teamMenuOpen} onClick={() => { setTeamMenuOpen((open) => !open); void loadTeamLibrary(true) }}>
-            <TeamMark team={activeTeam} />
-            <span>{activeTeam.name}</span>
-            {(loading || refreshing) ? <span className="spin-icon" /> : <Icon name="chev" size={13} />}
-          </button>
-          {teamMenuOpen && <div className="team-shared-selector-menu" role="menu" aria-label="切换团队">
-            {teams.map((team) => <button key={team.id} type="button" role="menuitemradio" aria-checked={team.id === activeTeamId} onClick={() => chooseTeam(team.id)}>
-              <TeamMark team={team} />
-              <span><b>{team.name}</b><small>{team.role === 'owner' ? '我的团队' : '已加入团队'}</small></span>
-              {team.id === activeTeamId && <Icon name="check" size={13} />}
-            </button>)}
-          </div>}
-        </div>}
+        <div className="head-actions">
+          <button type="button" className="ico-btn sm" aria-label={t("Refresh")} disabled={refreshing} onClick={() => void loadTeamLibrary(true)}><Icon name="refresh-cw" size={13} /></button>
+          {activeTeam && <button type="button" className="btn btn-white btn-sm" onClick={() => openTeamSheet(activeTeam.id)}>{t("Manage")}</button>}
+        </div>
       </>}
     />
 
-    <div className="page-body team-shared-page-body">
-      {(loadError || membershipError) && <LoadError message={`${loadError || membershipError || '未能刷新'}${lastUpdatedAt && !refreshComplete ? ` · 上次更新于 ${cacheUpdatedLabel(lastUpdatedAt, Date.now())}` : ''}`} retrying={loading} onRetry={() => void loadTeamLibrary()} />}
+    <div className="team-shared-v2-body">
+      {(loadError || membershipError) && <LoadError message={`${loadError || membershipError || t("Refresh failed")}${lastUpdatedAt && !refreshComplete ? t(" · Updated {value}", { value: cacheUpdatedLabel(lastUpdatedAt, Date.now()) }) : ''}`} retrying={loading} onRetry={() => void loadTeamLibrary()} />}
 
-      {loading && teams.length === 0 ? <SkeletonBlock layout="rows" label={LOADING_COPY.teamShared} /> : teams.length === 0 ? membershipError ? null : <EmptyState copy={EMPTY_COPY.teamNone} icon="team" className="team-shared-empty">
-        <button className="btn btn-primary" onClick={() => setView('teams')}><Icon name="plus" size={14} />前往 My Team</button>
-      </EmptyState> : <>
-        {activeTeam && <section className="team-shared-context" aria-label="当前团队">
-          <button className="team-shared-context-identity" type="button" onClick={() => openTeamSheet(activeTeam.id)} aria-label={`查看 ${activeTeam.name} 团队详情`}>
-            <TeamMark team={activeTeam} large />
-            <span className="team-shared-context-copy">
-              <span>当前团队</span>
-              <b>{activeTeam.name}</b>
-              <small>{activeTeam.description || '团队成员共享的 Skill 会集中显示在这里。'}</small>
-            </span>
-          </button>
-          <div className="team-shared-context-stats" aria-label="团队 Skill 状态">
-            <span><b>{teamSkills.length}</b>共享</span>
-            <span><b>{installedCount}</b>已在本机</span>
-            <span className="team-shared-stat-available"><b>{availableCount}</b>可获取</span>
-            <span><b>{activeTeam.credentialCount ?? '—'}</b>团队钥匙</span>
-          </div>
-        </section>}
+      {loading && teams.length === 0 ? <div className="list-scroll"><SkeletonBlock layout="rows" label={LOADING_COPY.teamShared} /></div> : teams.length === 0 ? membershipError ? null : <div className="list-scroll"><EmptyState copy={EMPTY_COPY.teamNone} icon="team" className="team-shared-empty">
+        <button className="btn btn-obsidian" onClick={() => setView('teams')}><Icon name="plus" size={14} />{t("Open My Teams")}</button>
+      </EmptyState></div> : <section id="team-shared-panel" className="list-scroll team-portal-scroll">
+        <div className="tp-stack">
+          {activeTeam && <div className="tp-dash" role="group" aria-label={t("Team Dashboard")}>
+            <button type="button" className={`tp-stat-tile${!filterActive ? ' active' : ''}`} onClick={() => { setAvailabilityFilter('all'); setCategoryFilter(''); setSearchQuery(''); setKeysOnly(false) }}><span className="tp-stat-top"><b>{teamSkills.length}</b><Icon name="package" size={15} /></span><span>{t("Shared")}</span></button>
+            <button type="button" className={`tp-stat-tile${availabilityFilter === 'installed' ? ' active' : ''}`} aria-pressed={availabilityFilter === 'installed'} onClick={() => setAvailabilityFilter(value => value === 'installed' ? 'all' : 'installed')}><span className="tp-stat-top"><b>{installedCount}</b><Icon name="download" size={15} /></span><span>{t("Installed locally")}</span></button>
+            <button type="button" className={`tp-stat-tile has-updates${availabilityFilter === 'updates' ? ' active' : ''}`} aria-pressed={availabilityFilter === 'updates'} onClick={() => setAvailabilityFilter(value => value === 'updates' ? 'all' : 'updates')}><span className="tp-stat-top"><b>{updateCount}</b><Icon name="arrow-up" size={15} /></span><span>{t("Pending updates")}</span></button>
+            <div className="tp-stat-tile-wrap">
+              <button type="button" className={`tp-stat-tile${keysOnly ? ' active' : ''}`} aria-pressed={keysOnly} onClick={() => setKeysOnly(value => !value)}><span className="tp-stat-top"><b>{activeTeam.credentialCount ?? 0}</b><Icon name="key-round" size={15} /></span><span>{t("Team Keys")}</span></button>
+              <button type="button" className="tp-stat-ext-btn ico-btn sm" aria-label={t("Open Team Keys")} onClick={() => setView('keys')}><Icon name="external-link" size={12} /></button>
+            </div>
+          </div>}
 
-        <div className="toolbar team-shared-toolbar">
-          <label className="search-bar"><Icon name="search" size={14} /><input aria-label="搜索团队共享 Skill" placeholder="搜索团队里的 Skill" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} /></label>
-          <div className="team-shared-catalog-controls">
+          <TeamSpotlight skills={teamSkills} collapsed={spotlightCollapsed} resetKey={activeTeamId ?? ''} onToggle={() => setSpotlightCollapsed(value => !value)} />
+
+          <section className="tp-catalog-sec" aria-label={t("All Team Skills")}>
+            <div className="tp-catalog-head"><h2>{t("All Team Skills")}<span className="chip">{teamSkills.length}</span></h2>
+              <div className="team-shared-sort" ref={sortMenuRef}>
+                <button type="button" className="team-shared-sort-trigger" aria-haspopup="menu" aria-expanded={sortMenuOpen} aria-label={t("Sort by: {value}", { value: sortMode === 'latest' ? t("Latest") : t("Downloads") })} onClick={() => setSortMenuOpen(open => !open)}>{sortMode === 'latest' ? t("Latest") : t("Downloads")}<Icon name="chevron-down" size={12} /></button>
+                <MotionPresence>{sortMenuOpen && <AnchoredPopover anchor={sortMenuRef} className="team-shared-sort-menu" align="end" onClose={() => setSortMenuOpen(false)}><div role="menu" aria-label={t("Sort order")}>
+                  {([['latest', t("Latest")], ['downloads', t("Downloads")]] as const).map(([value, label]) => <button key={value} type="button" role="menuitemradio" aria-checked={sortMode === value} onClick={() => { setSortMode(value); setSortMenuOpen(false) }}><span>{label}</span>{sortMode === value && <Icon name="check" size={13} />}</button>)}
+                </div></AnchoredPopover>}</MotionPresence>
+              </div>
+            </div>
+            <label className="team-shared-search"><Icon name="search" size={14} /><input aria-label={t("Search team skills")} placeholder={t("Filter team skills…")} value={searchQuery} onChange={event => setSearchQuery(event.target.value)} />
+              {filterActive && <span className="tp-hit-badge" role="status">{t("{count} matches", { count: filteredSkills.length })}</span>}
+              {searchQuery && <button type="button" className="ico-btn sm" aria-label={t("Clear search")} onClick={() => setSearchQuery('')}><Icon name="x" size={12} /></button>}
+            </label>
+            {taxonomy.supported && taxonomy.taxonomy ? <div className="tp-cats tp-taxonomy-bar" role="group" aria-label={t("Categories")}>
+              <TaxonomyBar key={taxonomy.key} model={taxonomy} selected={categoryFilter || 'All'} onSelect={id => setCategoryFilter(id === 'All' ? '' : id)} batch={false} counts={Object.fromEntries(categories)} allCount={teamSkills.length} extraCategories={categories.filter(([id]) => !taxonomy.taxonomy!.categories.some(category => category.id === id)).map(([id, count]) => ({ id, name: categoryName(id), count }))} />
+            </div> : <>
+            <div className="tp-cats" role="group" aria-label={t("Categories")}>
+              <button className={`tp-cat-pill${!categoryFilter ? ' active' : ''}`} type="button" aria-pressed={!categoryFilter} onClick={() => setCategoryFilter('')}>{t("All")}<span>{teamSkills.length}</span></button>
+              {categories.map(([category, count]) => <button key={category} className={`tp-cat-pill${categoryFilter === category ? ' active' : ''}`} type="button" aria-pressed={categoryFilter === category} onClick={() => setCategoryFilter(category)}>{categoryName(category)}<span>{count}</span></button>)}
+            </div>
+            </>}
             <SegmentedControl
               className="team-shared-availability"
               mode="radiogroup"
               size="sm"
-              aria-label="安装状态"
+              aria-label={t("Install status")}
               value={availabilityFilter}
               onChange={setAvailabilityFilter}
               options={[
-                { value: 'all', label: '全部' },
-                { value: 'uninstalled', label: '可获取', count: availableCount },
-                { value: 'updates', label: '有更新', count: updateCount },
+                { value: 'all', label: t("All") },
+                { value: 'uninstalled', label: t("Ready to install"), count: availableCount },
+                { value: 'installed', label: t("Installed"), count: installedCount },
+                { value: 'updates', label: t("Has updates"), count: updateCount },
               ]}
             />
-            <div className="team-shared-sort" ref={sortMenuRef}>
-              <button type="button" className="team-shared-sort-trigger" aria-haspopup="menu" aria-expanded={sortMenuOpen} aria-label={`排序方式：${sortMode === 'latest' ? '按最新' : '按下载'}`} onClick={() => setSortMenuOpen((open) => !open)}>
-                {sortMode === 'latest' ? '按最新' : '按下载'}<Icon name="chev" size={12} />
-              </button>
-              {sortMenuOpen && <div className="team-shared-sort-menu" role="menu" aria-label="排序方式">
-                {([['latest', '按最新'], ['downloads', '按下载']] as const).map(([value, label]) => <button key={value} type="button" role="menuitemradio" aria-checked={sortMode === value} onClick={() => { setSortMode(value); setSortMenuOpen(false) }}>
-                  <span>{label}</span>{sortMode === value && <Icon name="check" size={13} />}
-                </button>)}
-              </div>}
-            </div>
-          </div>
-        </div>
 
-        <section
-          id="team-shared-panel"
-          className="team-shared-results"
-        >
-          {loading && teamSkills.length === 0 ? <SkeletonBlock layout="rows" label={LOADING_COPY.teamSharedSkills} /> : (selectedTeamUnavailable || loadError) && teamSkills.length === 0 ? <EmptyState copy={EMPTY_COPY.teamSharedUnavailable} icon="warn" compact className="team-shared-empty">
-            <button className="btn btn-ghost" disabled={loading} onClick={() => void loadTeamLibrary()}>{RETRY_LABEL}</button>
-          </EmptyState> : teamSkills.length === 0 ? <EmptyState copy={EMPTY_COPY.teamSharedNone} icon="skills" compact className="team-shared-empty">
-            {activeTeam && <button className="btn btn-ghost" onClick={() => openTeamSheet(activeTeam.id)}>查看团队详情</button>}
-          </EmptyState> : filteredSkills.length === 0 ? <EmptyState copy={EMPTY_COPY.skillsNoMatch} icon="search" compact className="team-shared-empty">
-            <button className="btn btn-ghost" onClick={() => { setSearchQuery(''); setAvailabilityFilter('all') }}>{CLEAR_FILTERS_LABEL}</button>
-          </EmptyState> : <SkillLibraryList
-            context="team"
-            skills={filteredSkills}
-            envKeysBySkill={envKeysBySkill}
-            envPolicyErrorBySkill={envPolicyErrorBySkill}
-          />}
-        </section>
-      </>}
+            {loading && teamSkills.length === 0 ? <SkeletonBlock layout="rows" label={LOADING_COPY.teamSharedSkills} /> : (selectedTeamUnavailable || loadError) && teamSkills.length === 0 ? <EmptyState copy={EMPTY_COPY.teamSharedUnavailable} icon="warn" compact className="team-shared-empty">
+              <button className="btn btn-white btn-sm" disabled={loading} onClick={() => void loadTeamLibrary()}>{RETRY_LABEL}</button>
+            </EmptyState> : teamSkills.length === 0 ? <EmptyState copy={EMPTY_COPY.teamSharedNone} icon="skills" compact className="team-shared-empty">
+              {activeTeam && <button className="btn btn-white btn-sm" onClick={() => openTeamSheet(activeTeam.id)}>{t("Manage Team")}</button>}
+            </EmptyState> : filteredSkills.length === 0 ? <EmptyState copy={EMPTY_COPY.skillsNoMatch} icon="search" compact className="team-shared-empty">
+              <button className="btn btn-white btn-sm" onClick={() => { setSearchQuery(''); setAvailabilityFilter('all'); setCategoryFilter(''); setKeysOnly(false) }}>{CLEAR_FILTERS_LABEL}</button>
+            </EmptyState> : <SkillLibraryList context="team" selectionResetKey={JSON.stringify([activeTeamId, searchQuery, availabilityFilter, categoryFilter, keysOnly, sortMode])} skills={filteredSkills} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />}
+          </section>
+        </div>
+      </section>}
     </div>
-  </>
+  </div>
 }
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
+
+export default memo(TeamSharedPage)

@@ -23,14 +23,14 @@ function paths(node: ts.Expression): string[] {
   if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) return [node.text]
   if (ts.isConditionalExpression(node)) return [...paths(node.whenTrue), ...paths(node.whenFalse)]
   if (ts.isTemplateExpression(node)) {
-    let value = node.head.text
+    let values = [node.head.text]
     for (const span of node.templateSpans) {
-      if (value.includes('?')) break
+      if (values.some(value => value.includes('?'))) break
       // Feedback's optional query suffix is not a path parameter.
-      value += ts.isConditionalExpression(span.expression) ? '' : 'fixture'
-      value += span.literal.text
+      const substitutions = ts.isCallExpression(span.expression) && span.expression.expression.getText(ast) === 'classificationPath' ? paths(span.expression) : [ts.isConditionalExpression(span.expression) ? '' : 'fixture']
+      values = values.flatMap(value => substitutions.map(substitution => value + substitution + span.literal.text))
     }
-    return [value.split('?')[0]]
+    return values.map(value => value.split('?')[0])
   }
   if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
     return paths(node.left).flatMap(left => paths(node.right).map(right => left + right))
@@ -38,6 +38,7 @@ function paths(node: ts.Expression): string[] {
   if (ts.isCallExpression(node)) {
     if (node.expression.getText(ast) === 'marketplaceCatalogPath') return ['/marketplace']
     if (node.expression.getText(ast) === 'encodeURIComponent') return ['fixture']
+    if (node.expression.getText(ast) === 'classificationPath') return ['/library/fixture/classification', '/teams/fixture/skills/fixture/classification']
   }
   throw new Error(`Unhandled endpoint expression: ${node.getText(ast)}`)
 }
@@ -47,7 +48,7 @@ test('every API call is registered with its method/path and every registry entry
   let count = 0
   function visit(node: ts.Node): void {
     if (ts.isCallExpression(node) && ['apiFetch', 'apiResponse'].includes(node.expression.getText(ast))
-      && node.getStart(ast) > source.indexOf('export type ApiTeam')) {
+      && node.getStart(ast) >= source.indexOf('export async function apiGetTaxonomy')) {
       const method = node.arguments[1]?.getText(ast).match(/method: '(\w+)'/)?.[1] ?? 'GET'
       for (const path of paths(node.arguments[0])) {
         const full = node.expression.getText(ast) === 'apiFetch' ? `/api${path}` : path
@@ -61,10 +62,10 @@ test('every API call is registered with its method/path and every registry entry
     ts.forEachChild(node, visit)
   }
   visit(ast)
-  assert.equal(count, 122) // Includes the scoped instance health read for Server updates.
+  assert.equal(count, 133) // Includes all eleven scoped-taxonomy routes.
   // Lease bodies are native-only; count their actual Rust callers, never add a
   // WebView API merely to satisfy this reachability check.
-  const worker = readFileSync(new URL('../src-tauri/src/local_inference/worker.rs', import.meta.url), 'utf8')
+  const worker = readFileSync(new URL('../src-tauri/crates/skillhub-core/src/local_inference/worker.rs', import.meta.url), 'utf8')
   for (const match of worker.matchAll(/\.request\(\s*"(localAi\.[^"]+)"/g)) reached.add(match[1])
   assert.deepEqual([...reached].sort(), Object.keys(routes).sort())
 })

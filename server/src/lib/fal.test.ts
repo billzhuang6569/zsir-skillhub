@@ -71,4 +71,15 @@ describe('FAL avatar boundary', () => {
     await expect(findSubmittedFalAvatar('same', submittedAt)).rejects.toMatchObject({ code: 'fal_history_incomplete' })
     await expect(findSubmittedFalAvatar('same', submittedAt)).rejects.toMatchObject({ code: 'fal_history_http_403' })
   })
+  it('compares nested parameters structurally and rejects extra provider inputs', async () => {
+    const submittedAt = new Date()
+    const options = { model: 'fixture/nested', parameters: { size: { width: 256, height: 256 }, num_images: 1 } }
+    const item = { request_id: '11111111-1111-4111-8111-111111111111', endpoint_id: options.model,
+      sent_at: submittedAt.toISOString(), json_input: falAvatarPayload('saved', options) }
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(Response.json({ items: [item], has_more: false, next_cursor: null }))
+      .mockResolvedValueOnce(Response.json({ items: [{ ...item, json_input: { ...item.json_input, extra_image: 'unrelated' } }], has_more: false, next_cursor: null })))
+    expect(await findSubmittedFalAvatar('saved', submittedAt, options)).toBe(item.request_id)
+    expect(await findSubmittedFalAvatar('saved', submittedAt, options)).toBeNull()
+  })
 })

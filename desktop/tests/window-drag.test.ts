@@ -28,22 +28,20 @@ test('page heads and the detail header carry the drag region on their blank cont
   assert.match(heading, /className="page-head-inner" \{\.\.\.blankDragRegion\(\)\}/)
   assert.match(heading, /className=\{\['page-title-row', className \?\? ''\]\.filter\(Boolean\)\.join\(' '\)\} \{\.\.\.blankDragRegion\(\)\}/)
   assert.doesNotMatch(heading, /<h1 \{\.\.\.blankDragRegion|page-subtitle" \{\.\.\.blankDragRegion/)
-  for (const page of ['SkillsPage', 'MarketplacePage', 'TeamSharedPage', 'TeamsPage', 'SettingsPage', 'KeysPage']) {
+  for (const page of ['SkillsPage', 'MarketplacePage', 'TeamSharedPage', 'SettingsPage', 'KeysPage', 'NotificationsPage']) {
     const text = source(`src/pages/${page}.tsx`)
     assert.match(text, /<PageHeading\b/, page)
     assert.doesNotMatch(text, /className="page-head"|<h1/, `${page}: the head comes from PageHeading`)
     assert.doesNotMatch(text, /<span className="sp" \/>/, `${page}: spacer must be the drag spacer`)
-    // Scrollers, list bodies and the marquee canvas are never drag regions.
     assert.doesNotMatch(text, /className="page-body[^"]*" \{\.\.\.blankDragRegion|className="category-scroll" \{\.\.\.blankDragRegion|data-tauri-drag-region="deep"/, page)
   }
+  const teams = source('src/pages/TeamsPage.tsx')
+  assert.match(teams, /className="teams-rail-head" \{\.\.\.blankDragRegion\(\)\}/)
+  assert.match(teams, /<BlankDragSpacer \/>/)
   const skills = source('src/pages/SkillsPage.tsx')
-  assert.match(skills, /className="toolbar skills-filter-row" \{\.\.\.blankDragRegion\(\)\}/)
   assert.match(skills, /<BlankDragSpacer \/>/)
   const sheet = source('src/components/SkillDetailSheet.tsx')
-  for (const cls of ['sh-head', 'sh-id', 'sh-idtx', 'sh-meta', 'sh-act']) {
-    assert.match(sheet, new RegExp(`className="${cls}" \\{\\.\\.\\.blankDragRegion\\(\\)\\}`), cls)
-  }
-  // Text, tabs' buttons, the body panel and dialogs are not marked.
+  assert.match(sheet, /className="insp-head" \{\.\.\.blankDragRegion\(\)\}/)
   assert.doesNotMatch(sheet, /<h2 \{\.\.\.blankDragRegion|<p[^>]*\{\.\.\.blankDragRegion|className="sh-body"[^>]*blankDragRegion|data-tauri-drag-region="deep"/)
   const list = source('src/components/SkillLibraryList.tsx')
   assert.doesNotMatch(list, /blankDragRegion|data-tauri-drag-region/)
@@ -64,7 +62,7 @@ test('the sidebar resize separator is never part of a window drag region', () =>
   const sidebar = source('src/components/Sidebar.tsx')
   // The separator is a direct child of the sidebar, outside the drag-marked brand
   // row and window chrome, and the sidebar itself is not a drag region.
-  assert.match(sidebar, /<SidebarResizer targetRef=\{sidebarRef\}[^\n]*\/>\n\s+<\/aside>/)
+  assert.match(sidebar, /<SidebarResizer targetRef=\{sidebarRef\}[^\n]*\/>/)
   assert.doesNotMatch(sidebar, /<aside className="sidebar"[^>]*data-tauri-drag-region/)
   const css = source('src/styles/app.css')
   assert.match(css, /\.sidebar-resizer \{[^}]*-webkit-app-region: no-drag;/)

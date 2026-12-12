@@ -81,13 +81,17 @@ describe('recovery envelope', () => {
     expect(process.env.SKILLHUB_BACKUP_PASSPHRASE).toBeUndefined()
   })
   it('CLI failure is fixed and contains no input, key, password or database URL', () => {
+    const parentNodeOptions = process.env.NODE_OPTIONS
+    const env: NodeJS.ProcessEnv = { ...process.env, SKILLHUB_BACKUP_PASSPHRASE: password, DATABASE_URL: 'postgresql://private:private@invalid/db' }
+    delete env.NODE_OPTIONS
     const result = spawnSync(process.execPath, ['--import', 'tsx', 'src/ops/instance-backup.ts', 'open-recovery', '--field', 'env'], {
       input: 'SECRET=do-not-print', encoding: 'utf8',
-      env: { ...process.env, SKILLHUB_BACKUP_PASSPHRASE: password, DATABASE_URL: 'postgresql://private:private@invalid/db' },
+      env,
     })
     expect(result.status).toBe(1)
     expect(result.stdout).toBe('')
     expect(result.stderr).toBe('恢复口令错误或恢复文件已损坏\n')
+    expect(process.env.NODE_OPTIONS).toBe(parentNodeOptions)
   })
 })
 

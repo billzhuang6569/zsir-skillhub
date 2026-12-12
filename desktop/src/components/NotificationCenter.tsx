@@ -1,3 +1,6 @@
+import MotionList from './MotionList.js'
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
+import { useShallow } from 'zustand/react/shallow'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { useStore } from '../store/index.js'
 import { useUnifiedKeys } from '../lib/use-unified-keys.js'
@@ -13,7 +16,7 @@ import {
 } from '../lib/tauri.js'
 import { applyConsentChoice, type ConsentChoice } from '../lib/keys.js'
 import {
-  buildNotificationEntries, filterNotificationEntries, notificationTabCount, notificationTimeLabel,
+  buildNotificationEntries, filterNotificationEntries, notificationTimeLabel,
   markLocalNotificationsRead, payloadText, readLocalNotificationReads, runFailureAction, runFailureActionLabel, tracksLocalRead, unreadNotificationCount,
   type NotificationEntry, type NotificationFilter, type RichSegment,
 } from '../lib/notification-center.js'
@@ -81,10 +84,11 @@ export function useNotificationEntries(): NotificationEntry[] {
       vaultKeys,
       localRead: space && currentUserId && !pending ? readLocalNotificationReads(space.spaceId, currentUserId) : null,
     })
-  }, [consentRequests, currentUserId, lastRunFailures, notifications, skills, vaultKeys, space, pending, readRevision, vault.context])
+  }, [consentRequests, currentUserId, lastRunFailures, notifications, skills, vaultKeys, space, pending, readRevision, vault.context, currentLanguage()])
 }
 
 function Rich({ segments }: { segments: readonly RichSegment[] }) {
+  useI18n()
   return <>{segments.map((segment, index) => typeof segment === 'string'
     ? <span key={index}>{segment}</span>
     : 'code' in segment
@@ -92,30 +96,73 @@ function Rich({ segments }: { segments: readonly RichSegment[] }) {
       : <UserChip key={index} name={segment.user.name} me={segment.user.me} />)}</>
 }
 
-type NotificationCenterProps = {
-  entries: NotificationEntry[]
-  onClose: () => void
-}
-
-/** Popover body of the sidebar bell (#295 board 3). */
-export default function NotificationCenter({ entries, onClose }: NotificationCenterProps) {
-  const unifiedVault = useUnifiedKeys()
-  const {
-    setNotifications, closeSheet, setView, openSkillSheet, setActiveTeam, setPendingCommentNavigation,
-    setKeysPageIntent, setKeyConsentRequests,
-  } = useStore()
-  const [filter, setFilter] = useState<NotificationFilter>('all')
-  const [busyId, setBusyId] = useState<string | null>(null)
+/** Read-state actions shared by the page head ("Mark all read") and the rows. */
+function useNotificationReadActions(entries: NotificationEntry[]): { markLocalRead: (items: readonly NotificationEntry[]) => void; markAllRead: () => Promise<void>; unread: number } {
+  const setNotifications = useStore((state) => state.setNotifications)
   const unread = unreadNotificationCount(entries)
-  const visible = filterNotificationEntries(entries, filter)
   const serverUnread = entries.some((entry) => !tracksLocalRead(entry) && entry.unread)
-
   const markLocalRead = (items: readonly NotificationEntry[]): void => {
     const { activeSpace, currentUser, spacePending } = useStore.getState()
     if (!activeSpace || !currentUser || spacePending || !items.some((item) => tracksLocalRead(item) && item.unread)) return
     if (markLocalNotificationsRead(activeSpace.spaceId, currentUser.id, items)) window.dispatchEvent(new Event(LOCAL_READ_EVENT))
-    else toast('标记通知失败', 'error')
+    else toast(t("Could not mark notification"), 'error')
   }
+
+  const markAllRead = async (): Promise<void> => {
+    const space = useStore.getState().activeSpace
+    if (!space || useStore.getState().spacePending) return
+    markLocalRead(entries)
+    if (!serverUnread) return
+    try {
+      await apiMarkAllRead(space)
+      if (!sameSpace(space, useStore.getState().activeSpace)) return
+      setNotifications(useStore.getState().notifications.map((item) => ({ ...item, read: true })))
+      toast(t("All notifications marked as read"))
+    } catch {
+      toast(t("Could not mark as read"), 'error')
+    }
+  }
+  return { markLocalRead, markAllRead, unread }
+}
+
+/** v2.3 head actions: All / Action / Team / Store filter + "Mark all read". */
+export function NotificationHeadActions({ entries, filter, onFilterChange }: { entries: NotificationEntry[]; filter: NotificationFilter; onFilterChange: (filter: NotificationFilter) => void }) {
+  useI18n()
+  const { markAllRead, unread } = useNotificationReadActions(entries)
+  return <div className="head-actions">
+    <SegmentedControl
+      className="notification-filter"
+      aria-label={t("Notification categories")}
+      value={filter}
+      onChange={onFilterChange}
+      options={[
+        { value: 'all', label: t("All") },
+        { value: 'action', label: t("Action") },
+        { value: 'team', label: t("Team") },
+        { value: 'store', label: t("Store") },
+      ]}
+    />
+    <button type="button" className="btn btn-white btn-sm" disabled={unread === 0} onClick={() => void markAllRead()}><Icon name="check" size={12} /> {t("Mark all read")}</button>
+  </div>
+}
+
+type NotificationCenterProps = {
+  entries: NotificationEntry[]
+  filter?: NotificationFilter
+  onClose: () => void
+}
+
+/** Full-page Notifications inbox (v2.3 renderNotificationsPage): head + filter + row list. */
+export default function NotificationCenter({ entries, filter = 'all', onClose }: NotificationCenterProps) {
+  useI18n()
+  const unifiedVault = useUnifiedKeys()
+  const {
+    setNotifications, closeSheet, setView, openSkillSheet, setActiveTeam, setPendingCommentNavigation,
+    setKeysPageIntent, setKeyConsentRequests,
+  } = useStore(useShallow(state => ({ setNotifications: state.setNotifications, closeSheet: state.closeSheet, setView: state.setView, openSkillSheet: state.openSkillSheet, setActiveTeam: state.setActiveTeam, setPendingCommentNavigation: state.setPendingCommentNavigation, setKeysPageIntent: state.setKeysPageIntent, setKeyConsentRequests: state.setKeyConsentRequests })))
+  const { markLocalRead } = useNotificationReadActions(entries)
+  const visible = filterNotificationEntries(entries, filter)
+  const [busyId, setBusyId] = useState<string | null>(null)
 
   const markReadLocally = (notificationId: string): void => {
     setNotifications(useStore.getState().notifications.map((item) => item.id === notificationId ? { ...item, read: true } : item))
@@ -131,22 +178,7 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
       if (!sameSpace(space, useStore.getState().activeSpace)) return
       markReadLocally(notificationId)
     } catch {
-      toast('标记通知失败', 'error')
-    }
-  }
-
-  const markAllRead = async (): Promise<void> => {
-    const space = useStore.getState().activeSpace
-    if (!space || useStore.getState().spacePending) return
-    markLocalRead(entries)
-    if (!serverUnread) return
-    try {
-      await apiMarkAllRead(space)
-      if (!sameSpace(space, useStore.getState().activeSpace)) return
-      setNotifications(useStore.getState().notifications.map((item) => ({ ...item, read: true })))
-      toast('通知已全部标记为已读')
-    } catch {
-      toast('标记失败', 'error')
+      toast(t("Could not mark notification"), 'error')
     }
   }
 
@@ -172,7 +204,7 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
       if (teamId && skillId) {
         onClose()
         useStore.getState().openTeamSkill(teamId, skillId)
-      } else toast('这条提醒缺少跳转信息', 'error')
+      } else toast(t("This notification has no destination"), 'error')
       if (!notification.read) void markRead(notification.id)
       return
     }
@@ -184,7 +216,7 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
     const serverSkillId = payloadText(notification.payload, 'skillId')
     const commentId = payloadText(notification.payload, 'commentId')
     if (!teamId || !serverSkillId || !commentId) {
-      toast('这条提醒缺少跳转信息', 'error')
+      toast(t("This notification has no destination"), 'error')
       if (!notification.read) void markRead(notification.id)
       return
     }
@@ -196,7 +228,7 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
     markReadLocally(notification.id)
     const space = useStore.getState().activeSpace
     if (!notification.read && space) void apiMarkNotificationRead(notification.id, space).catch(() => {
-      toast('通知已打开，但已读状态暂未同步', 'warn')
+      toast(t("Notification opened, but read status has not synced yet"), 'warn')
     })
   }
 
@@ -205,7 +237,7 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
     if (!notification || busyId) return
     const teamId = payloadText(notification.payload, 'teamId')
     const requestId = payloadText(notification.payload, 'requestId')
-    if (!teamId || !requestId) return toast('申请信息不完整，请到团队详情处理', 'error')
+    if (!teamId || !requestId) return toast(t("Request details are incomplete. Open the team details to respond"), 'error')
     const space = useStore.getState().activeSpace
     if (!space || useStore.getState().spacePending) return
     setBusyId(entry.id)
@@ -219,10 +251,10 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
       if (!sameSpace(space, useStore.getState().activeSpace)) return
       setNotifications(freshNotifications)
       useStore.getState().setTeams(freshTeams)
-      toast(approve ? '已通过加入申请' : '已拒绝加入申请')
+      toast(approve ? t("Join request approved") : t("Join request denied"))
     } catch {
       if (!sameSpace(space, useStore.getState().activeSpace)) return
-      toast('处理申请失败，请到团队详情检查当前状态', 'error')
+      toast(t("Could not process the request. Check its status in team details"), 'error')
       try {
         const fresh = await apiGetNotifications(space)
         if (sameSpace(space, useStore.getState().activeSpace)) setNotifications(fresh)
@@ -256,7 +288,7 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
       }, useStore.getState().keyVault.keys)
       if (!sameSpace(space, useStore.getState().activeSpace)) return
       setKeyConsentRequests(useStore.getState().keyConsentRequests.filter((item) => item.skillId !== request.skillId))
-      if (choice !== 'deny') toast(`已${choice === 'once' ? '允许这一次' : '允许'}，请让 Agent 重试`)
+      if (choice !== 'deny') toast(`${choice === 'once' ? t("Allowed once") : 'Allowed'}. Ask the Agent to retry`)
     } catch (error: unknown) {
       toast(error instanceof Error ? error.message : String(error), 'error')
     } finally { setBusyId(null) }
@@ -268,67 +300,47 @@ export default function NotificationCenter({ entries, onClose }: NotificationCen
       return <button type="button" className="btn btn-primary btn-sm" onClick={() => openRunFailure(entry)}>{runFailureActionLabel(entry.runFailure)}</button>
     }
     if (entry.origin === 'consent') {
-      if (!unifiedVault.context || unifiedVault.context.enabled) return <button type="button" className="btn btn-primary btn-sm" onClick={() => { const state = useStore.getState(); const skill = state.skills.find(s => s.id === entry.consent?.skillId || s.marketplaceLocalId === entry.consent?.skillId); if (!skill) { toast('这个 Skill 当前不可用，请刷新。', 'error'); return }; onClose(); state.setView('skills'); state.openSkillSheet(skill.id, 'environment', 'env') }}>核对并允许使用</button>
+      if (!unifiedVault.context || unifiedVault.context.enabled) return <button type="button" className="btn btn-primary btn-sm" onClick={() => { const state = useStore.getState(); const skill = state.skills.find(s => s.id === entry.consent?.skillId || s.marketplaceLocalId === entry.consent?.skillId); if (!skill) { toast(t("This Skill is unavailable. Please refresh."), 'error'); return }; onClose(); state.setView('skills'); state.openSkillSheet(skill.id, 'environment', 'env') }}>{t("Review and allow")}</button>
       return <>
-        <button type="button" className="btn btn-primary btn-sm" disabled={Boolean(busyId)} onClick={() => void answerConsent(entry, 'allow')}>{busy ? '处理中…' : '允许'}</button>
-        <button type="button" className="btn btn-ghost btn-sm" disabled={Boolean(busyId)} onClick={() => void answerConsent(entry, 'once')}>仅这次</button>
-        <button type="button" className="btn btn-ghost btn-sm" disabled={Boolean(busyId)} onClick={() => void answerConsent(entry, 'deny')}>拒绝</button>
+        <button type="button" className="btn btn-primary btn-sm" disabled={Boolean(busyId)} onClick={() => void answerConsent(entry, 'allow')}>{busy ? t("Processing…") : t("Allow")}</button>
+        <button type="button" className="btn btn-ghost btn-sm" disabled={Boolean(busyId)} onClick={() => void answerConsent(entry, 'once')}>{t("Once")}</button>
+        <button type="button" className="btn btn-ghost btn-sm" disabled={Boolean(busyId)} onClick={() => void answerConsent(entry, 'deny')}>{t("Deny")}</button>
       </>
     }
     if (entry.type === 'join_request' && entry.actionable) {
       return <>
-        <button type="button" className="btn btn-primary btn-sm" disabled={Boolean(busyId)} onClick={() => void respondToJoinRequest(entry, true)}>{busy ? '处理中…' : '通过'}</button>
-        <button type="button" className="btn btn-ghost btn-sm" disabled={Boolean(busyId)} onClick={() => void respondToJoinRequest(entry, false)}>拒绝</button>
+        <button type="button" className="btn btn-primary btn-sm" disabled={Boolean(busyId)} onClick={() => void respondToJoinRequest(entry, true)}>{busy ? t("Processing…") : t("Approve")}</button>
+        <button type="button" className="btn btn-ghost btn-sm" disabled={Boolean(busyId)} onClick={() => void respondToJoinRequest(entry, false)}>{t("Decline")}</button>
       </>
     }
     return null
   }
 
   return <>
-    <div className="notification-head">
-      <h2>通知</h2>
-      {unread > 0 && <span className="notification-unread">{unread} 条未读</span>}
-      {unread > 0
-        ? <button type="button" onClick={() => void markAllRead()}>全部已读</button>
-        : unread === 0 && <span>全部已读</span>}
-    </div>
-    <SegmentedControl
-      className="notification-filter"
-      aria-label="通知分类"
-      size="sm"
-      value={filter}
-      onChange={setFilter}
-      options={[
-        { value: 'all', label: '全部', icon: 'inbox', count: notificationTabCount(entries, 'all') },
-        { value: 'action', label: '需要处理', icon: 'circle-alert', count: notificationTabCount(entries, 'action') },
-        { value: 'team', label: '团队', icon: 'users-round', count: notificationTabCount(entries, 'team') },
-        { value: 'store', label: '商店', icon: 'market', count: notificationTabCount(entries, 'store') },
-      ]}
-    />
-    <div className="notification-list">
-      {visible.length === 0
-        ? <div className="notification-empty"><b>{filter === 'action' ? '没有需要处理的事' : EMPTY_COPY.notificationsNone.title}</b><span>{filter === 'action' ? '运行失败、钥匙授权和加入申请会出现在这里。' : EMPTY_COPY.notificationsNone.hint}</span></div>
-        : visible.map((entry) => {
-          const actions = actionsFor(entry)
-          const body = <>
-            <span className={`notification-icon tone-${entry.tone}`} aria-hidden="true"><Icon name={entry.icon} size={16} /></span>
-            <span className="notification-copy">
-              <span className="notification-title"><Rich segments={entry.title} /></span>
-              <span className="notification-desc"><Rich segments={entry.description} /></span>
+    <div className="list-scroll">
+      <MotionList className="list-stack notification-list" resetKey={filter}>
+        {visible.length === 0
+          ? <div className="notification-empty"><b>{filter === 'action' ? t("Nothing needs your attention") : EMPTY_COPY.notificationsNone.title}</b><span>{filter === 'action' ? t("Failed runs, key permissions, and join requests appear here.") : EMPTY_COPY.notificationsNone.hint}</span></div>
+          : visible.map((entry) => {
+            const actions = actionsFor(entry)
+            const body = <>
+              <span className="notification-icon" aria-hidden="true"><Icon name={entry.icon} size={15} /></span>
+              <span className="notification-copy">
+                <span className="notification-title"><Rich segments={entry.title} />{entry.unread && <span className="notification-dot" aria-label={t("Unread")} />}</span>
+                <span className="notification-time">{notificationTimeLabel(entry.at)}</span>
+                <span className="notification-desc"><Rich segments={entry.description} /></span>
+              </span>
               {actions && <span className="notification-actions">{actions}</span>}
-            </span>
-            <small className="notification-time">{notificationTimeLabel(entry.at)}</small>
-            {entry.unread && <span className="notification-dot" aria-label="未读" />}
-          </>
-          // Actionable rows hold their own buttons; plain server rows are one button (mark read / navigate).
-          if (actions && entry.origin !== 'server') return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`} onClick={(event) => { if (!(event.target instanceof Element && event.target.closest('button'))) markLocalRead([entry]) }}>{body}{entry.unread && <button type="button" className="notification-read-target" onClick={() => markLocalRead([entry])}>标为已读</button>}</article>
-          if (actions) return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`}>{body}</article>
-          const clickable = entry.origin === 'server' && (entry.type === 'comment_mention' || entry.type === 'team_key_scope_added' || entry.type === 'key_access_changed' || entry.unread)
-          return clickable
-            ? <button key={entry.id} type="button" className={`notification-item${entry.unread ? ' unread' : ' read'}`} onClick={() => openServerEntry(entry)}>{body}</button>
-            : <article key={entry.id} className="notification-item read">{body}</article>
-        })}
+            </>
+            // Actionable rows hold their own buttons; plain server rows are one button (mark read / navigate).
+            if (actions && entry.origin !== 'server') return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`} onClick={(event) => { if (!(event.target instanceof Element && event.target.closest('button'))) markLocalRead([entry]) }}>{body}{entry.unread && <button type="button" className="notification-read-target" onClick={() => markLocalRead([entry])}>{t("Mark as read")}</button>}</article>
+            if (actions) return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`}>{body}</article>
+            const clickable = entry.origin === 'server' && (entry.type === 'comment_mention' || entry.type === 'team_key_scope_added' || entry.type === 'key_access_changed' || entry.unread)
+            return clickable
+              ? <button key={entry.id} type="button" className={`notification-item${entry.unread ? ' unread' : ' read'}`} onClick={() => openServerEntry(entry)}>{body}</button>
+              : <article key={entry.id} className="notification-item read">{body}</article>
+          })}
+      </MotionList>
     </div>
-    <footer className="notification-foot">只显示最近 30 天的通知</footer>
   </>
 }

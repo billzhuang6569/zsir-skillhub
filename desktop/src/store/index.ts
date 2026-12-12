@@ -1,5 +1,7 @@
 import type { SpaceHandle } from '../lib/tauri.js'
 import { create } from 'zustand'
+import type { DeploymentSnapshot } from '../lib/deployments.js'
+import { withDeploymentStates } from '../lib/deployment-skills.js'
 import { EMPTY_UNIFIED_KEYS_STATE, type UnifiedKeysState } from '../lib/unified-keys.js'
 import { reconcileSkillList, sameListData, shareList, sameSkillIdentity } from '../lib/stable-list.js'
 import { type AuthUser } from '../lib/auth.js'
@@ -14,6 +16,8 @@ import type { MarketplaceDeepLink } from '../lib/marketplace-deep-link.js'
 import type { SkillSortPreference } from '../lib/skill-library.js'
 import type { SkillTitlePreference } from '../lib/skill-title.js'
 import { parseThemePreference, THEME_PREFERENCE_KEY, type ThemePreference } from '../lib/theme.js'
+import { LANGUAGE_PREFERENCE_KEY, parseLanguage, type Language } from '../lib/language.js'
+import { configureI18n } from '../lib/i18n.js'
 import { clampSidebarWidth, parseSidebarWidth, SIDEBAR_WIDTH_KEY } from '../lib/sidebar-width.js'
 import { parseHiddenCardAgents } from '../lib/agents.js'
 import {
@@ -37,14 +41,14 @@ import {
 import { organizerLoad, organizerSave, readOrganizerSpace } from '../lib/tauri.js'
 
 // ---- Types ----
-export type View = 'skills' | 'team-skills' | 'teams' | 'marketplace' | 'keys' | 'settings'
+export type View = 'skills' | 'agents' | 'team-skills' | 'teams' | 'marketplace' | 'keys' | 'notifications' | 'settings'
 export type SkillTab = 'skillhub' | 'tags' | 'local'
 /** A request to reveal one group on the 标签 page (#324); `nonce` makes repeats distinct. */
 export type TagGroupFocus = { key: string; nonce: number }
 export type AcquisitionSource = 'local' | 'team' | 'marketplace'
 export type SheetKind = 'skill' | 'team' | 'market'
 export type SkillDetailTab = 'profile' | 'details' | 'environment' | 'versions' | 'logs'
-export type SkillDetailFocus = 'env' | `env:${string}` | 'share' | 'discuss' | 'install' | 'delete' | `install:${string}` | `comment:${string}` | `share:${string}` | `run:${number}`
+export type SkillDetailFocus = 'env' | `env:${string}` | 'share' | 'discuss' | 'install' | 'delete' | 'sync' | `install:${string}` | `comment:${string}` | `share:${string}` | `run:${number}`
 
 /** One-shot hint for the 钥匙 page: open a tab (and later a key) when it mounts (#289). */
 export type KeysPageIntent = { tab: 'personal' | 'team'; key?: string }
@@ -117,6 +121,7 @@ export type SkillVersion = {
 }
 
 export type LocalSkill = {
+  teamClassification?: import('../lib/taxonomy.js').SkillClassificationDto | null
   /** Server analysis state; independent from the local import/analysis job status. */
   serverAnalysisStatus?: 'unanalysed' | 'completed'
   enrichmentPending?: boolean
@@ -155,7 +160,7 @@ export type LocalSkill = {
   marketplaceOriginal?: boolean
   marketplaceFirstPublishedAt?: string
   marketplaceEditorialLabels?: string[]
-  sources: string[]     // e.g. ['本机创建', '一探究竟团队']
+  sources: string[]     // e.g. ['Local', 'Engineering']
   agents: Record<string, 'on' | 'off' | 'broken' | null> // codex | claude
   installed: boolean
   isOwn: boolean
@@ -395,7 +400,7 @@ export async function flushOrganizerSave(strict = false): Promise<void> {
     const state = useStore.getState()
     if (pending && state.organizerAccount === pending.accountKey) {
       if (!pendingOrganizerSave) pendingOrganizerSave = pending
-      useStore.setState({ organizerProblem: `目录保存失败：${error instanceof Error ? error.message : String(error)}` })
+      useStore.setState({ organizerProblem: `Failed to save collections: ${error instanceof Error ? error.message : String(error)}` })
     }
     if (strict) throw error
   }
@@ -485,6 +490,7 @@ export type SkillHubStore = {
   // Data
   teams: Team[]
   skills: LocalSkill[]
+  deployments: DeploymentSnapshot | null
   marketplaceSkills: LocalSkill[]
   notifications: Notification[]
   agentCapabilities: AgentInfo[]
@@ -514,8 +520,12 @@ export type SkillHubStore = {
   skillSortPreference: SkillSortPreference
   /** APP colour theme (#258); `system` follows the OS. Device-wide, not per account. */
   themePreference: ThemePreference
+  language: Language
+  setLanguage: (language: Language) => void
   /** Preferred sidebar width in CSS px (#182), 220–320; rendering clamps it to the window. Device-wide. */
   sidebarWidth: number
+  sidebarCollapsed: boolean
+  inspectorWidth: number
   /** Set when the persisted avatar parking could not be read; new avatar requests stay paused. */
   avatarParkingProblem: string | null
   hiddenCardAgents: string[]
@@ -559,6 +569,8 @@ export type SkillHubStore = {
   setSkillSortPreference: (preference: SkillSortPreference) => void
   setThemePreference: (preference: ThemePreference) => void
   setSidebarWidth: (width: number) => void
+  toggleSidebar: (collapsed?: boolean) => void
+  setInspectorWidth: (width: number) => void
   setCardAgentVisible: (agentKey: string, visible: boolean) => void
 
   // App update
@@ -644,12 +656,13 @@ export type SkillHubStore = {
 }
 
 export const useStore = create<SkillHubStore>((set, get) => ({
+  deployments: null,
   activeSpace: null,
   spacePending: false,
   serverInfo: null,
   resetSpace: (space, pending) => {
     get().clearAuthSession()
-    set({ activeSpace: space, spacePending: pending, serverInfo: null, pendingServerUpdateNavigation: null, skills: [], marketplaceSkills: [],
+    set({ activeSpace: space, spacePending: pending, deployments: null, serverInfo: null, pendingServerUpdateNavigation: null, skills: [], marketplaceSkills: [],
       notifications: [], teams: [], teamsLoaded: false, pendingMarketplaceIntent: null, unifiedKeys: EMPTY_UNIFIED_KEYS_STATE,
       librarySyncEnabled: false, librarySync: INITIAL_LIBRARY_SYNC_STATE })
   },
@@ -816,16 +829,22 @@ export const useStore = create<SkillHubStore>((set, get) => ({
   pendingMarketplaceIntent: null,
   pendingCommentNavigation: null,
   searchQuery: '',
-  categoryFilter: '全部',
-  statusFilter: '全部',
+  categoryFilter: 'All',
+  statusFilter: 'All',
   skillTitlePreference: readSkillTitlePreference(),
   skillSortPreference: readSkillSortPreference(),
   themePreference: readThemePreference(),
+  language: parseLanguage(readPreference(LANGUAGE_PREFERENCE_KEY)),
   sidebarWidth: parseSidebarWidth(readPreference(SIDEBAR_WIDTH_KEY)),
+  sidebarCollapsed: readPreference('skillhub.sidebar-collapsed.v2') === '1',
+  inspectorWidth: (() => {
+    const parsed = Number.parseInt(readPreference('skillhub.inspector-width.v2') ?? '', 10)
+    return Number.isFinite(parsed) ? Math.max(276, Math.min(440, parsed)) : 340
+  })(),
   avatarParkingProblem: null,
   hiddenCardAgents: parseHiddenCardAgents(readPreference(HIDDEN_CARD_AGENTS_KEY)),
   setSkills: (skills) => set(state => {
-    const next = reconcileSkillList(state.skills, skills)
+    const next = reconcileSkillList(state.skills, withDeploymentStates(skills, state.deployments))
     return next === state.skills ? state : { skills: next,
       listSelections: reconcileListSelections(state.listSelections, state.skills, next),
       sheet: reconcileListSheet(state.sheet, state.skills, next) }
@@ -953,10 +972,25 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     writePreference(THEME_PREFERENCE_KEY, themePreference)
     set({ themePreference })
   },
+  setLanguage: (preference) => {
+    const language = parseLanguage(preference)
+    writePreference(LANGUAGE_PREFERENCE_KEY, language)
+    set({ language })
+  },
   setSidebarWidth: (width) => {
     const sidebarWidth = clampSidebarWidth(width)
     writePreference(SIDEBAR_WIDTH_KEY, String(sidebarWidth))
     set({ sidebarWidth })
+  },
+  toggleSidebar: (collapsed) => set((state) => {
+    const next = typeof collapsed === 'boolean' ? collapsed : !state.sidebarCollapsed
+    writePreference('skillhub.sidebar-collapsed.v2', next ? '1' : '0')
+    return { sidebarCollapsed: next }
+  }),
+  setInspectorWidth: (width) => {
+    const inspectorWidth = Math.max(276, Math.min(440, Math.round(width)))
+    writePreference('skillhub.inspector-width.v2', String(inspectorWidth))
+    set({ inspectorWidth })
   },
   setCardAgentVisible: (agentKey, visible) => set((state) => {
     const hidden = new Set(state.hiddenCardAgents)
@@ -1045,7 +1079,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     } catch (error) {
       const now = get()
       if (epoch === organizerEpoch && organizerAccountKey(now.currentUser?.id) === accountKey) {
-        set({ organizerProblem: `无法读取目录：${error instanceof Error ? error.message : String(error)}` })
+        set({ organizerProblem: `Could not load collections: ${error instanceof Error ? error.message : String(error)}` })
       }
     } finally {
       if (organizerLoadInFlight === loadKey) organizerLoadInFlight = null
@@ -1055,7 +1089,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     const state = get()
     const accountKey = state.organizerAccount
     if (!accountKey || accountKey !== organizerAccountKey(state.currentUser?.id)) {
-      return state.organizerProblem ?? '目录数据尚未加载，请稍后再试'
+      return state.organizerProblem ?? 'Collections are still loading. Try again shortly.'
     }
     const result = mutate(state.organizer)
     let next: OrganizerState
@@ -1087,7 +1121,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     view: 'skills',
     skillTab: 'skillhub',
     searchQuery: '',
-    categoryFilter: '全部',
+    categoryFilter: 'All',
     sheet: { kind: 'skill', skillId, tab: state.sheet?.kind === 'skill' ? state.sheet.tab : 'profile' },
     skillReveal: { skillId, nonce: (state.skillReveal?.nonce ?? 0) + 1 },
   })),
@@ -1156,3 +1190,10 @@ export const useStore = create<SkillHubStore>((set, get) => ({
 
 /** Credential-free handle captured by long-running account operations. */
 export function readAuthSpace(): SpaceHandle | null { return useStore.getState().authSpace }
+
+configureI18n({
+  read: () => useStore.getState().language,
+  subscribe: (listener) => useStore.subscribe((state, previous) => {
+    if (state.language !== previous.language) listener()
+  }),
+})

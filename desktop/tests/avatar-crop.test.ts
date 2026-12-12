@@ -7,7 +7,8 @@ import { serverFixture } from './helpers/server-ipc.ts'
  * request reuses the avatar registration, and late responses are dropped.
  */
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { registerHooks } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
@@ -104,8 +105,8 @@ test('WebP 0.9 output, JPEG 0.9 where the engine cannot write WebP; originals un
   assert.equal(sourceTooSmall(256, 256), false)
   const dialog = source('src/components/AvatarCropDialog.tsx')
   assert.match(dialog, /createImageBitmap\(blob, \{ imageOrientation: 'from-image' \}\)/)
-  assert.match(dialog, /图片太小，至少 256×256/)
-  assert.match(dialog, /'使用这张'/)
+  assert.match(dialog, /Image is too small\. Minimum size is 256×256/)
+  assert.match(dialog, /'Use image'/)
 })
 
 const ownLocal = {
@@ -128,9 +129,9 @@ test('only the owner of a Skill that may generate an avatar can change it: never
   assert.equal(avatars.canChangeSkillAvatar({ ...cloud, serverOwnerId: 'someone-else' }, 'owner'), false)
   const sheet = source('src/components/SkillDetailSheet.tsx')
   assert.match(sheet, /if \(!capabilities\.avatarUpload \|\| !currentUser \|\| !canChangeSkillAvatar\(skill, currentUser\.id\)\) return icon/)
-  assert.match(sheet, /aria-label="更换头像"/)
+  assert.match(sheet, /aria-label="Change avatar"/)
   assert.match(sheet, /<Icon name="camera" size=\{11\} \/>/)
-  assert.match(sheet, /<SkillAvatarControl key=\{skill\.id\} skill=\{skill\} \/>/)
+  assert.match(sheet, /function SkillAvatarControl\(/)
 })
 
 test('responses are applied only for the same account, space and open sheet', () => {
@@ -224,21 +225,21 @@ test('restore keeps the custom image when the quota is full, and words each fail
   await withBridge(async () => json({ error: '头像生成额度已达上限，请稍后重试', code: 'AVATAR_DAILY_QUOTA' }, 429, { 'retry-after': '3600' }), async (sent, _cached, space) => {
     useStore.setState({ skills: [custom] })
     await assert.rejects(avatars.restoreGeneratedSkillAvatar(custom, 'owner', space, () => true), (error: unknown) => {
-      assert.equal(avatars.customAvatarErrorMessage(error, 'restore'), '暂时无法恢复默认头像，请稍后再试；当前头像已保留')
+      assert.equal(avatars.customAvatarErrorMessage(error, 'restore'), 'Could not restore the default avatar. Your current avatar was kept; try again later')
       return true
     })
     assert.match(sent[0]!.url, /\/skill-avatars\/local\/entry-id\/custom$/)
     assert.equal(sent[0]!.method, 'DELETE')
     assert.deepEqual(useStore.getState().skills[0], custom)
   })
-  const rate = new ApiError('http', '上传过于频繁', { status: 429, code: 'AVATAR_CUSTOM_RATE_LIMITED', retryAfterSeconds: 42 })
-  assert.equal(avatars.customAvatarErrorMessage(rate, 'upload'), '上传过于频繁，42 秒后再试')
-  assert.equal(avatars.customAvatarErrorMessage(new ApiError('http', 'x', { status: 503 }), 'upload'), '头像服务暂时不可用，请稍后重试')
-  assert.equal(avatars.customAvatarErrorMessage(new ApiError('network', 'fetch failed'), 'upload'), '头像服务暂时不可用，请稍后重试')
-  assert.equal(avatars.customAvatarErrorMessage(new ApiError('http', 'x', { status: 400, code: 'AVATAR_IMAGE_DIMENSIONS' }), 'upload'), '图片太小，至少 256×256')
+  const rate = new ApiError('http', 'Too many uploads', { status: 429, code: 'AVATAR_CUSTOM_RATE_LIMITED', retryAfterSeconds: 42 })
+  assert.equal(avatars.customAvatarErrorMessage(rate, 'upload'), 'Too many uploads. Try again in 42 seconds')
+  assert.equal(avatars.customAvatarErrorMessage(new ApiError('http', 'x', { status: 503 }), 'upload'), 'Avatar service is unavailable. Try again later')
+  assert.equal(avatars.customAvatarErrorMessage(new ApiError('network', 'fetch failed'), 'upload'), 'Avatar service is unavailable. Try again later')
+  assert.equal(avatars.customAvatarErrorMessage(new ApiError('http', 'x', { status: 400, code: 'AVATAR_IMAGE_DIMENSIONS' }), 'upload'), 'Image is too small; minimum size is 256×256')
   const sheet = source('src/components/SkillDetailSheet.tsx')
-  assert.match(sheet, /<span>自定义头像<\/span>/)
-  assert.match(sheet, />恢复默认头像<\/button>/)
+  assert.match(sheet, /<span>Custom avatar<\/span>/)
+  assert.match(sheet, />Restore default<\/button>/)
   assert.doesNotMatch(sheet, /生成额度|头像生成中|头像生成失败/)
 })
 

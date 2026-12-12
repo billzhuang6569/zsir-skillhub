@@ -1,12 +1,13 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useStore } from '../store/index.js'
 import { organizerPendingCount } from '../lib/organizer-sync.js'
 import { Icon } from './Icon.js'
 import './SkillTags.css'
 
 function syncedAtText(value: string | null): string {
-  if (!value) return '尚未同步'
+  if (!value) return t("Not yet synced")
   const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '尚未同步' : `上次同步 ${date.toLocaleString('zh-CN', { hour12: false })}`
+  return Number.isNaN(date.getTime()) ? t("Not yet synced") : t("Last synced {value}", { value: date.toLocaleString('en-US', { hour12: false }) })
 }
 
 /**
@@ -14,6 +15,7 @@ function syncedAtText(value: string | null): string {
  * changes waiting for upload, the last error, and 立即同步.
  */
 export default function OrganizerSyncStatus() {
+  useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const status = useStore((state) => state.organizerSync)
   const organizer = useStore((state) => state.organizer)
@@ -23,19 +25,19 @@ export default function OrganizerSyncStatus() {
   const pending = loaded ? organizerPendingCount(organizer) : 0
   const enabled = status.capability === 'supported'
   const detail = status.capability === 'unsupported'
-    ? '当前服务端暂不支持同步，目录与快捷访问只保存在这台电脑'
+    ? t("This server does not support sync. Categories and shortcuts are saved only on this device.")
     : status.capability === 'unknown'
-      ? status.probeFailed ? '暂时无法连接服务器，稍后自动重试' : '正在连接服务器…'
+      ? status.probeFailed ? t("Cannot connect to the server. Retrying shortly.") : t("Connecting to server…")
     : status.running
-      ? '正在同步…'
+      ? t("Syncing…")
       : status.error
-        ? `同步失败：${status.error}`
-        : `${syncedAtText(organizer.sync.lastSyncedAt)}${pending > 0 ? ` · 待上传 ${pending} 项` : ''}`
+        ? t("Sync failed: {error}", { error: status.error })
+        : `${syncedAtText(organizer.sync.lastSyncedAt)}${pending > 0 ? t(" · {pending} pending upload", { pending: pending }) : ''}`
   return <div className="settings-row organizer-sync-group">
       <div className="settings-row-info">
-        <b>目录与快捷访问同步</b>
-        <span role="status" className={status.error ? 'organizer-sync-error' : undefined}>{detail}{status.error && pending > 0 ? ` · 待上传 ${pending} 项` : ''}</span>
+        <b>{t("Categories and shortcuts sync")}</b>
+        <span role="status" className={status.error ? 'organizer-sync-error' : undefined}>{detail}{status.error && pending > 0 ? t(" · {pending} pending upload", { pending: pending }) : ''}</span>
       </div>
-      {enabled && <button type="button" className="btn btn-ghost btn-sm" disabled={status.running || !loaded} onClick={() => void runOrganizerSync()}><Icon name="refresh" size={13} />立即同步</button>}
+      {enabled && <button type="button" className="btn btn-ghost btn-sm" disabled={status.running || !loaded} onClick={() => void runOrganizerSync()}><Icon name="refresh" size={13} />{t("Sync now")}</button>}
   </div>
 }

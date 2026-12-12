@@ -1,3 +1,5 @@
+import MotionPresence from './MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import {
   apiGetCommentMentionCandidates,
@@ -5,6 +7,7 @@ import {
   type ApiUser,
 } from '../lib/api.js'
 import { userMessage } from '../lib/user-message.js'
+import AnchoredPopover from './AnchoredPopover.js'
 
 type Props = {
   skillId: string
@@ -17,6 +20,9 @@ type Props = {
   rows?: number
   autoFocus?: boolean
   disabled?: boolean
+  /** Compact one-line pill input (v2.3 Discussion); Enter calls onSubmit. */
+  singleLine?: boolean
+  onSubmit?: () => void
 }
 
 type ActiveQuery = { start: number; end: number; text: string }
@@ -50,8 +56,11 @@ export default function MentionComposer({
   rows = 2,
   autoFocus = false,
   disabled = false,
+  singleLine = false,
+  onSubmit,
 }: Props) {
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  useI18n()
+  const textareaRef = useRef<HTMLTextAreaElement & HTMLInputElement>(null)
   const [query, setQuery] = useState<ActiveQuery | null>(null)
   const [candidates, setCandidates] = useState<ApiCommentMentionCandidate[]>([])
   const [loading, setLoading] = useState(false)
@@ -109,9 +118,10 @@ export default function MentionComposer({
     })
   }
 
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>): void => {
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>): void => {
     if (!query || visibleCandidates.length === 0) {
       if (event.key === 'Escape') setQuery(null)
+      else if (singleLine && event.key === 'Enter' && !event.nativeEvent.isComposing) { event.preventDefault(); onSubmit?.() }
       return
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -134,7 +144,24 @@ export default function MentionComposer({
   }
 
   return <div className="mention-composer">
-    <textarea
+    {singleLine ? <input
+      ref={textareaRef}
+      type="text"
+      className="mention-pill-input"
+      autoFocus={autoFocus}
+      disabled={disabled}
+      maxLength={2000}
+      value={value}
+      placeholder={placeholder}
+      onChange={(event) => {
+        const nextValue = event.target.value
+        onChange(nextValue)
+        onMentionsChange(mentions.filter((mention) => nextValue.includes(`@${mention.displayName}`)))
+        updateQuery(nextValue, event.target.selectionStart ?? nextValue.length)
+      }}
+      onClick={(event) => updateQuery(value, event.currentTarget.selectionStart ?? value.length)}
+      onKeyDown={onKeyDown}
+    /> : <textarea
       ref={textareaRef}
       autoFocus={autoFocus}
       disabled={disabled}
@@ -151,10 +178,11 @@ export default function MentionComposer({
       onClick={(event) => updateQuery(value, event.currentTarget.selectionStart ?? value.length)}
       onKeyDown={onKeyDown}
     />
-    {query && <div className="mention-menu" role="listbox" aria-label="选择要提醒的团队成员">
-      {loading ? <div className="mention-menu-state">正在读取团队成员…</div>
+    }
+    <MotionPresence>{query && <AnchoredPopover anchor={textareaRef} className="overlay-menu" placement="top" onClose={() => setQuery(null)}><div className="mention-menu" role="listbox" aria-label={t("Select a team member to mention")}>
+      {loading ? <div className="mention-menu-state">{t("Loading team members…")}</div>
         : loadError ? <div className="mention-menu-state error">{loadError}</div>
-          : visibleCandidates.length === 0 ? <div className="mention-menu-state">没有匹配的成员</div>
+          : visibleCandidates.length === 0 ? <div className="mention-menu-state">{t("No matching members")}</div>
             : visibleCandidates.map((candidate, index) => <button
               key={candidate.id}
               type="button"
@@ -170,6 +198,6 @@ export default function MentionComposer({
               <span><b>{candidate.displayName}</b><small>{candidate.teams.map((team) => team.name).join(' · ')}</small></span>
               {!candidate.canMention && <em>{candidate.reason}</em>}
             </button>)}
-    </div>}
+    </div></AnchoredPopover>}</MotionPresence>
   </div>
 }

@@ -1,6 +1,8 @@
 # 钥匙与安全运行
 
-钥匙是 API Key、Token 等凭据。输出目录和模型选择等普通配置由 Skill 自己处理。通常只讨论变量名、用途和状态，不主动索取实际值，不读取私有库。用户明确提供值并同意保存时，只通过下方 `env set` 的标准输入代存。不得展示、转述值，或把值写入文件、日志、Skill 内容和 CLI 参数。
+双模式均用 CLI 查看脱敏状态；Standalone 的填写、来源选择和授权全部由人在自己可控终端完成。文中的 APP 页签仅为 Desktop 可选入口；没有 APP 时用 env status/sources/select/consent/grant/revoke。严禁 Agent 接触明文钥匙或代签授权，不创建 TTY 冒充本人，不读取钥匙库。
+
+钥匙是 API Key、Token 等凭据。输出目录和模型选择等普通配置由 Skill 自己处理。只讨论变量名、用途和状态，不索取实际值，不读取私有库。人必须在自己可控终端通过下方 `env set` 无回显输入；Agent 不经手明文。禁止向对话或命令行参数粘贴明文钥匙值，也不得写入文件、日志或 Skill 内容。
 
 ## 查看当前需求
 
@@ -20,9 +22,9 @@ skillhub env status --json
 | `undeclared` | 尚未确认需要哪些钥匙，不能说“不需要钥匙” |
 | `invalid` | 需求说明有误，请作者修正 |
 
-每项 `state` 为 `configured` 时说“已配置”；`missing` 时说“未配置，需要填写 N 把钥匙”；`needs_choice` 时说“需要选择用哪把钥匙”；`needs_consent` 时说“待允许，请在 APP 确认”。可以说明候选是“你的钥匙”或“XX 团队的钥匙”，不要把已配置说成“正在使用”，也不代表服务已经验证它有效。
+每项 `state` 为 `configured` 时说“已配置”；`missing` 时说“未配置，需要填写 N 把钥匙”；`needs_choice` 时说“需要选择用哪把钥匙”；`needs_consent` 时说“待允许，请在 APP 或自己可控 TTY 中确认”。可以说明候选是“你的钥匙”或“XX 团队的钥匙”，不要把已配置说成“正在使用”，也不代表服务已经验证它有效。
 
-没有选择或使用同意时，请用户在 APP 中选择或允许，不自行挑选，不尝试通过 CLI 绕过。未配置的变量不注入；程序照常启动，其他已配置变量不受影响。已有选择失效时保留原因，不自动换另一把，不自动重试付费任务。状态查看不会替用户保存选择。
+没有选择或使用同意时，请用户在 APP 或自己可控的 TTY 终端中选择或允许，不自行挑选，不尝试通过 CLI 绕过。未配置的变量不注入；程序照常启动，其他已配置变量不受影响。已有选择失效时保留原因，不自动换另一把，不自动重试付费任务。状态查看不会替用户保存选择。
 
 `ok: true` 仍须检查 `data.complete`；为 `false` 时，`data.skipped` 中的 Skill 未能查询，不能当成缺钥匙。`VALIDATION_FAILED` / `NOT_FOUND` 是查询失败，报告脱敏原因并引导在 APP 检查，不改读其他目录或凭据文件。
 
@@ -54,7 +56,7 @@ skillhub env declare "<local-skill-id>" --key "<KEY>" --description "<用途>" -
 | --- | --- |
 | 程序因缺少变量失败，或提示「未配置，未注入」 | 请用户在 APP 该 Skill 的钥匙页添加，再明确继续 |
 | `NEEDS_CHOICE` | 请用户选择具体钥匙，不自行选第一把 |
-| `<ENV> 待允许，未注入；请在 APP 确认使用` / `NEEDS_CONSENT` | 钥匙已经保存，只缺使用同意；请用户在 APP 允许，不要再次 env set |
+| `<ENV> 待允许，未注入；请在 APP 确认使用` / `NEEDS_CONSENT` | 钥匙已经保存，只缺使用同意；请用户在 APP 允许，或在自己可控 TTY 运行 env grant，不要再次 env set |
 | 目标服务明确拒绝当前凭据 | 建议检查、更新或更换当前已选钥匙；不重复创建需求 |
 | 网络、超时、限流、额度不足 | 按实际证据说明网络、限流或余额问题，不断言钥匙无效 |
 | 未知退出或普通脚本异常 | 报告退出与脱敏证据，保留当前配置，不猜凭据原因 |
@@ -72,25 +74,15 @@ skillhub env request --skill-id "<local-skill-id>" --key "<KEY>" --reason "<用�
 
 重复登记幂等，`alreadyDeclared` 只表示实际内容是否已声明。`--key` 仅允许大写字母、数字和下划线，以大写字母开头；`--reason` 单行且不超过 200 字，不含值或 `KEY=<token>`。这不会读取库中同名值。补声明与填写值是两件事，完成后由用户或 Agent 明确继续。
 
-## 用户明确同意后代存值
+## 人在自己终端无回显输入
 
-只有用户在本次对话里明确提供实际值，并明确同意为指定 Skill 保存时，才使用：
+先说明目标 Skill 和变量名，再请人在自己可控终端亲自运行。POSIX Shell 和 PowerShell 都直接运行同一个不含值的命令：
 
 ```sh
-printf '%s' '<用户明确提供并同意保存的值>' | skillhub env set "<local-skill-id>" --key "<KEY>" --json
+skillhub env set "<local-skill-id>" --key "<KEY>" --json
 ```
 
-POSIX Shell 的值用单引号包裹，不用双引号：值中的单引号写成 `'\''`，例如 `a'b` 写成 `'a'\''b'`，避免美元符号、反引号或命令替换被执行。
-
-PowerShell 使用单引号字符串（值中的单引号写成两个单引号）：
-
-Windows PowerShell 5.1 默认以 ASCII 将内容传给原生命令；非 ASCII 值请改用 PowerShell 7，或在 APP 中填写。
-
-```powershell
-'<用户明确提供并同意保存的值>' | skillhub env set '<local-skill-id>' --key '<KEY>' --json
-```
-
-管道追加的 CRLF 会由 CLI 去掉。不要使用 cmd 的 echo 传值。不得启用命令回显或调试日志，不把值写入临时文件，不通过 `--value` 等参数传值，不读回值，完成后不再提及值；只报告是否保存成功。没有明确同意时，请用户在 APP 该 Skill 的钥匙页添加。会话中的值不是授权读取其他钥匙的依据。
+CLI 从终端关闭回显读取输入；可选 `--note "<不含值的备注>"`。不要在 Agent 控制或录制输入的终端填值，不使用带明文字面量的管道、Shell/PowerShell 变量赋值、环境变量或临时文件传值。没有可控交互终端时可由人配置外部凭据提供器连接 `--stdin` 或 Unix 的 `--value-fd <fd>`（至少为 3，Windows 用 `--stdin`），Agent 不读取这些输入。不要通过 `--value` 等参数传值；完成后不再提及值，只报告 `localSkillId`、`key`、`keyId`、`valuesExposed: false` 与是否成功，不要求读回值。
 
 `env set` 创建一把独立的本人钥匙并选给该变量；可编辑 Skill 尚未声明该变量时同时补声明，不能编辑时返回 `NEEDS_AUTHOR_OR_PERSONAL_COPY` 和 APP 定位。不自动建立个人副本、不替用户同意第三方 Skill 使用。云端账号在服务器支持时直接保存到该服务器；仅本机或旧服务器保留本机加密值。缺值或未选择均不阻止程序启动；程序报错后按证据引导，不能擅自重试付费任务。
 
@@ -102,6 +94,36 @@ Windows PowerShell 5.1 默认以 ASCII 将内容传给原生命令；非 ASCII �
 skillhub run <skill-id> -- <program> [args...]
 ```
 
-按 Agent 投影生成的固定运行入口执行：macOS 的私有 runtime launcher，Windows 的 `%USERPROFILE%\.skillhub\runtime\bin\skillhub.cmd`。不自行猜路径，不改用其他同名程序。SkillHub 只向目标子进程注入实际声明且已允许的钥匙，不输出 Shell export，不改当前 Shell。直接运行脚本看不到这些变量时，应使用生成的入口，不补读私有存储，不执行 env、printenv 或环境枚举。目标程序输出也不能包含真实值。
+按 Agent 投影生成的固定 `yitan-skillhub-runtime` 运行入口执行，保留生成的 `--workspace-scope` / `--asset-id` 来源绑定。不要自行猜路径、来源或改用其他同名程序。旧 Agent 提示词跨账号触发 `WORKSPACE_IDENTITY_MISMATCH` 时刷新/重启 Agent；只有人明确在终端确认当前工作区，才可用 `--current-workspace`，Agent 不能代确认。SkillHub 只向目标子进程注入实际声明且已允许的钥匙，不输出 Shell export，不改当前 Shell。统一钥匙缺失、未选或未同意时跳过该变量并启动程序；实际能否完成取决于程序。直接运行脚本看不到这些变量时应使用生成的入口，不读私有存储，不执行 env、printenv 或环境枚举。目标程序输出也不能包含真实值。
 
-`lastRun` 是上次运行诊断，与当前配置状态分开；没有记录时不能制造成功记录。团队共享的钥匙值不能在编辑、复制、快照或发布时复制。CLI 的 `env set` 仅创建本人钥匙并选给指定 Skill；使用同意仍须在 APP 完成。
+`lastRun` 是上次运行诊断，与当前配置状态分开；没有记录时不能制造成功记录。团队共享的钥匙值不能在编辑、复制、快照或发布时复制。CLI 的 `env set --key-id <keyId>` 可更新准确的本人钥匙，更新前必须由人在 TTY 二次确认，已共享值会影响使用者。
+
+## 人类选择、授权与撤销
+
+下列命令只显示脱敏元数据。Agent 可以查看 `sources` 与 `consent`；选择、授权、撤销命令交给人在自己可控终端运行，并阅读范围后输入本次随机确认码。没有 `--yes` 或无人值守同意，TTY 也必须由本人掌控，Agent 不得创建终端代签。
+
+```sh
+skillhub env sources --skill-id "<local-skill-id>" --key "<KEY>" --json
+skillhub env select --skill-id "<local-skill-id>" --key "<KEY>" --key-id "<keyId>" --json
+skillhub env consent --skill-id "<local-skill-id>" --key "<KEY>" --json
+skillhub env grant --skill-id "<local-skill-id>" --key "<KEY>" --key-id "<keyId>" --permission once --json
+skillhub env grant --skill-id "<local-skill-id>" --key "<KEY>" --key-id "<keyId>" --permission always --json
+skillhub env revoke --skill-id "<local-skill-id>" --key "<KEY>" --key-id "<keyId>" --json
+```
+
+`sources` 给 keyId、个人/团队来源、备注与范围，不给实际值。`once` 十分钟内仅一次注入，消耗后再次运行被拒绝；`always` 持续至撤销或会话变化。许可绑定空间、稳定 Skill 身份、keyId 和当前会话，切号再切回也须重新授权。共享钥匙运行前仍须联网复验，离线或撤权不偷换其他钥匙。本机空间可使用本人本机钥匙；旧 selfhost 缺少 `keys.unified.v1` 时沿用本机与旧团队来源，统一共享功能提示升级，不伪造统一钥匙清单。
+
+## 人类维护的高影响恢复工具
+
+`keys` 不是普通配钥匙流程。以下是语法参考，**仅由人类维护**，Agent 不代执行、不索取口令、不查看恢复内容：
+
+```text
+skillhub keys generations [--json]
+skillhub keys rotate-data-key --confirm [--json]
+skillhub keys reset-cloud --confirm [--json]
+skillhub keys export-data-key --destination <绝对路径> [--generation <代号>] --passphrase-stdin [--json]
+skillhub keys restore --backup <路径> --confirm [--generation <代号>] [--key-file <文件> --passphrase-stdin] [--json]
+skillhub keys recovery-delete --path <恢复目录> --confirm [--json]
+```
+
+换代保留旧材料与密文，不会让旧未同步值自动可读；reset-cloud 重建本机云缓存，不是删除云端钥匙。导出是口令加密文件，口令只经人控制的无回显输入设施送入 stdin（该命令不接受交互 TTY 直接读口令），不要生成含口令字面量的管道。`keys restore` 会产生含明文钥匙的恢复目录，不会自动合并进当前库；人处理完后按回执完整路径执行 `keys recovery-delete`。保留原备份，禁止通配删除。

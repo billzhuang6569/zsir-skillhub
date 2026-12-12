@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useRef, useState } from 'react'
 import { apiLogout, apiLogoutAll, apiUpdateProfile, sameSpace, ApiError } from '../lib/api.js'
 import { browserCacheStorage, clearTeamSharedCache } from '../lib/team-shared-cache.js'
@@ -9,6 +10,7 @@ import {
 } from '../lib/tauri.js'
 import { useStore } from '../store/index.js'
 import AvatarUploader from './AvatarUploader.js'
+import { Icon } from './Icon.js'
 import { toast } from './Toast.js'
 import './AccountSettings.css'
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
@@ -17,13 +19,14 @@ type Editor = 'profile' | null
 
 function messageOf(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
-  if (message === 'Invalid profile data') return '个人资料不符合要求，请检查后重试'
-  if (message === 'Too many attempts. Try again later.') return '尝试次数过多，请稍后再试'
-  if (message === 'Unauthorized') return '登录状态已失效，请重新登录'
-  return message || '操作失败，请稍后再试'
+  if (message === 'Invalid profile data') return t("Invalid profile data. Check your details and try again.")
+  if (message === 'Too many attempts. Try again later.') return t("Too many attempts. Try again later.")
+  if (message === 'Unauthorized') return t("Your session has expired. Sign in again.")
+  return message || t("Something went wrong. Try again later.")
 }
 
 export default function AccountSettings() {
+  useI18n()
   const capabilities = useSpaceCapabilities()
   const currentUser = useStore((state) => state.currentUser)
   const updateCurrentUser = useStore((state) => state.updateCurrentUser)
@@ -49,17 +52,17 @@ export default function AccountSettings() {
 
   if (!currentUser) return <div className="account-settings">
     <div className="settings-row account-summary account-summary-guest">
-      <span className="account-guest-avatar" aria-hidden="true">游</span>
+      <span className="account-guest-avatar" aria-hidden="true">{t("G")}</span>
       <div className="settings-row-info">
-        <b>{authStatus === 'restoring' ? '正在恢复账号' : '未登录'}</b>
-        <span>本机 Skill 无需登录即可管理和使用；团队共享与个人资料需要登录。</span>
+        <b>{authStatus === 'restoring' ? t("Restoring Session…") : t("Not Signed In")}</b>
+        <span>{t("Local skills work offline. Sign in to sync across devices and collaborate with teams.")}</span>
       </div>
       <button
         type="button"
-        className="btn btn-primary btn-sm"
+        className="btn btn-obsidian btn-sm"
         disabled={authStatus === 'restoring'}
-        onClick={() => promptForAuth({ reason: '登录后查看和修改个人资料', intent: { kind: 'account' } })}
-      >{authStatus === 'restoring' ? '正在恢复…' : '登录账号'}</button>
+        onClick={() => promptForAuth({ reason: t("Sign in to manage your account and teams"), intent: { kind: 'account' } })}
+      >{authStatus === 'restoring' ? t("Restoring…") : t("Sign In")}</button>
     </div>
   </div>
 
@@ -74,15 +77,15 @@ export default function AccountSettings() {
   const saveProfile = async (event: React.FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault()
     const name = displayName.trim()
-    if (!name) { setError('显示名称不能为空'); return }
-    if (name.length > 50) { setError('显示名称不能超过 50 个字符'); return }
+    if (!name) { setError(t("Display name is required")); return }
+    if (name.length > 50) { setError(t("Display name must be 50 characters or fewer")); return }
     setSaving(true)
     setError(null)
     try {
       const { user } = await apiUpdateProfile({ displayName: name })
       updateCurrentUser(user)
       setEditor(null)
-      toast('个人资料已更新')
+      toast(t("Profile updated"))
     } catch (requestError: unknown) {
       setError(messageOf(requestError))
     } finally {
@@ -96,7 +99,7 @@ export default function AccountSettings() {
     try {
       const { user } = await apiUpdateProfile({ avatarUrl })
       updateCurrentUser(user)
-      toast(avatarUrl ? '头像已更新' : '头像已移除')
+      toast(avatarUrl ? t("Avatar updated") : t("Avatar removed"))
     } finally {
       setSaving(false)
     }
@@ -109,7 +112,7 @@ export default function AccountSettings() {
     } catch (requestError: unknown) {
       const message = messageOf(requestError)
       setError(message)
-      toast(`无法打开一探账号门户：${message}`, 'error')
+      toast(t("Could not open the Yitan account portal: {message}", { message: message }), 'error')
     }
   }
 
@@ -122,16 +125,16 @@ export default function AccountSettings() {
       const session = await startYitanPortalAuth('link', currentUser.id)
       const state = await authState()
       if (!sameSpace(state, session.space) || state.userId !== session.user.id) {
-        throw new Error('绑定期间 SkillHub 账号已切换，请重新操作')
+        throw new Error(t("The SkillHub account changed during linking. Try again."))
       }
       setAuthSession(session.user, session.space)
-      toast('已绑定一探统一账号')
+      toast(t("Yitan account linked"))
     } catch (requestError: unknown) {
       const message = messageOf(requestError)
-      if (message.startsWith('本机 skillhub 命令同步失败：') && sameSpace(useStore.getState().authSpace, previousSpace)) {
+      if (message.startsWith('\u672c\u673a skillhub \u547d\u4ee4\u540c\u6b65\u5931\u8d25\uff1a') && sameSpace(useStore.getState().authSpace, previousSpace)) {
         clearAuthSession()
-        promptForAuth({ reason: '账号已绑定，但本机账号同步失败，请重新登录', intent: { kind: 'account' } })
-        toast('账号已绑定，但本机账号同步失败，已退出登录', 'warn')
+        promptForAuth({ reason: t("Account linked, but local account sync failed. Sign in again."), intent: { kind: 'account' } })
+        toast(t("Account linked, but local account sync failed. Signed out."), 'warn')
       }
       setError(message)
     } finally {
@@ -154,20 +157,20 @@ export default function AccountSettings() {
       const state = await authState()
       forgetCaches()
       if (!state.userId && !state.pending) clearAuthSession()
-      toast('已退出所有设备，服务端旧会话已全部撤销')
+      toast(t("Signed out of all devices. All previous server sessions were revoked."))
     } catch (requestError: unknown) {
       if (requestError instanceof ApiError && requestError.status === 401) {
         const state = await authState()
         forgetCaches()
         if (!state.userId && !state.pending) clearAuthSession()
-        toast('登录状态已失效，已清理本机账号', 'warn')
-      } else if (messageOf(requestError).startsWith('本机 skillhub 命令同步失败：') && sameSpace(useStore.getState().authSpace, previousSpace)) {
+        toast(t("Session expired. Local account cleared."), 'warn')
+      } else if (messageOf(requestError).startsWith('\u672c\u673a skillhub \u547d\u4ee4\u540c\u6b65\u5931\u8d25\uff1a') && sameSpace(useStore.getState().authSpace, previousSpace)) {
         forgetCaches()
         clearAuthSession()
-        promptForAuth({ reason: '服务端已退出，但本机账号同步失败，请重新登录', intent: { kind: 'account' } })
-        toast('服务端已退出，但本机账号同步失败', 'warn')
+        promptForAuth({ reason: t("Signed out on the server, but local account sync failed. Sign in again."), intent: { kind: 'account' } })
+        toast(t("Signed out on the server, but local account sync failed."), 'warn')
       } else {
-        toast(`退出失败：${messageOf(requestError)}`, 'error')
+        toast(t("Sign-out failed: {value}", { value: messageOf(requestError) }), 'error')
       }
     } finally {
       setSigningOut(false)
@@ -180,32 +183,30 @@ export default function AccountSettings() {
         <AvatarUploader
           avatarUrl={currentUser.avatarUrl}
           fallbackText={currentUser.displayName || currentUser.email}
-          label="个人头像"
+          label={t("Profile avatar")}
           className="account-avatar-uploader"
           disabled={busy || !capabilities.avatarUpload}
           onPersist={persistAvatar}
-          onError={(message) => { setError(message); toast(`头像更新失败：${message}`, 'error') }}
+          onError={(message) => { setError(message); toast(t("Avatar update failed: {message}", { message: message }), 'error') }}
         />
         <div className="settings-row-info">
-          <b>{capabilities.profile === 'selfhost' ? '当前账号' : currentUser.displayName} <span className="inline-status online">已登录</span></b>
-          <span>{currentUser.email} · {capabilities.profile === 'selfhost' ? currentUser.marketplaceRole === 'admin' ? '实例管理员' : '成员' : currentUser.yitanAccountLinked ? '已绑定一探统一账号' : 'SkillHub 原账号'}</span>
-          {capabilities.profile === 'selfhost' && <span>{currentUser.marketplaceRole === 'admin' ? '密码可在服务器上用 CLI 重置' : '密码重置请联系实例管理员'}</span>}
-          {capabilities.profile === 'official' && <span>退出所有设备会让所有设备上的一探 SkillHub 登录与商店登录失效。</span>}
+          <b><span className="account-name">{capabilities.profile === 'selfhost' ? t("Current Account") : currentUser.displayName}</span><span className="inline-status online">{t("Signed In")}</span></b>
+          <span>{currentUser.email} · {capabilities.profile === 'selfhost' ? currentUser.marketplaceRole === 'admin' ? t("Admin") : t("Member") : currentUser.yitanAccountLinked ? t("Yitan OIDC") : t("SkillHub Account")}</span>
         </div>
         <div className="account-actions">
-          {capabilities.profile === 'official' && currentUser.yitanAccountLinked !== true && <button type="button" className="btn btn-primary btn-sm" disabled={saving || signingOut} onClick={() => linking ? void cancelYitanPortalAuth().catch(() => undefined) : void linkYitanAccount()}>{linking ? '取消本次绑定' : '绑定一探账号'}</button>}
-          <button type="button" className="btn btn-ghost btn-sm" disabled={busy} aria-expanded={editor === 'profile'} aria-controls="account-profile-editor" onClick={() => switchEditor(editor === 'profile' ? null : 'profile')}>编辑资料</button>
-          {capabilities.profile === 'official' && <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void openAccountPortal()}>账号、密码与找回</button>}
-          <button type="button" className="btn btn-danger-soft btn-sm" title="撤销此账号在所有设备上的现有登录凭证" disabled={busy} onClick={() => void signOut()}>{signingOut ? '正在退出所有设备…' : '退出所有设备'}</button>
+          {capabilities.profile === 'official' && currentUser.yitanAccountLinked !== true && <button type="button" className="btn btn-obsidian btn-sm" disabled={saving || signingOut} onClick={() => linking ? void cancelYitanPortalAuth().catch(() => undefined) : void linkYitanAccount()}>{linking ? t("Cancel Link") : t("Link Yitan ID")}</button>}
+          <button type="button" className="btn btn-white btn-sm" disabled={busy} aria-expanded={editor === 'profile'} aria-controls="account-profile-editor" onClick={() => switchEditor(editor === 'profile' ? null : 'profile')}><Icon name="pencil" size={12} />{t("Edit Profile")}</button>
+          {capabilities.profile === 'official' && <button type="button" className="btn btn-white btn-sm" disabled={busy} onClick={() => void openAccountPortal()}><Icon name="external-link" size={12} />{t("Account Portal")}</button>}
+          <button type="button" className="btn btn-danger-soft btn-sm" title={t("Revoke business sessions on this server across all devices")} disabled={busy} onClick={() => void signOut()}><Icon name="log-out" size={12} />{signingOut ? t("Signing out…") : t("Sign Out All Devices")}</button>
         </div>
       </div>
 
       {error && editor === null && <p className="account-error account-error-standalone" role="alert">{error}</p>}
       {editor === 'profile' && (
         <form id="account-profile-editor" className="account-editor account-editor-profile" onSubmit={(event) => void saveProfile(event)}>
-          <label><span>显示名称</span><input value={displayName} onChange={(event) => { setDisplayName(event.target.value); setError(null) }} maxLength={50} autoComplete="name" /></label>
+          <label><span>{t("Display name")}</span><input value={displayName} onChange={(event) => { setDisplayName(event.target.value); setError(null) }} maxLength={50} autoComplete="name" /></label>
           {error && <p className="account-error" role="alert">{error}</p>}
-          <div className="account-editor-actions"><button type="button" className="btn btn-ghost btn-sm" disabled={saving} onClick={() => switchEditor(null)}>取消</button><button type="submit" className="btn btn-primary btn-sm" disabled={saving}>{saving ? '保存中…' : '保存资料'}</button></div>
+          <div className="account-editor-actions"><button type="button" className="btn btn-ghost btn-sm" disabled={saving} onClick={() => switchEditor(null)}>{t("Cancel")}</button><button type="submit" className="btn btn-primary btn-sm" disabled={saving}>{saving ? t("Saving…") : t("Save profile")}</button></div>
         </form>
       )}
     </div>

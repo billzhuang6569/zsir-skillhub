@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 export type TeamRole = 'owner' | 'member'
 export type RovingOrientation = 'horizontal' | 'vertical' | 'both'
 
@@ -55,22 +56,22 @@ export function settledCollection<T>(result: PromiseSettledResult<T[]>): Settled
 }
 
 const TEAM_ERROR_MESSAGES: Record<string, string> = {
-  'Active team not found': '团队不存在或已经解散',
-  'Team has been dissolved': '团队已经解散',
-  'Active team membership required': '当前账号不是这个团队的成员',
-  'Active team membership not found': '当前账号已经不在这个团队中',
-  'Active team member not found': '该成员已经不在这个团队中',
-  'Already a team member': '当前账号已经是这个团队的成员',
-  'Owner cannot leave — dissolve the team instead': '团队创建者不能直接退出，请使用解散团队',
-  'Team owner cannot be removed': '不能移出团队创建者',
-  'Request not pending': '这条加入申请已经被处理',
-  'Request belongs to another team': '这条加入申请不属于当前团队',
-  'Request already resolved': '这条加入申请已经被其他操作处理，请刷新',
+  get 'Active team not found'() { return t("Team not found or dissolved") },
+  get 'Team has been dissolved'() { return t("Team has been dissolved") },
+  get 'Active team membership required'() { return t("Your account is not a member of this team") },
+  get 'Active team membership not found'() { return t("Your account is no longer a member of this team") },
+  get 'Active team member not found'() { return t("This person is no longer a team member") },
+  get 'Already a team member'() { return t("Your account is already a team member") },
+  get 'Owner cannot leave — dissolve the team instead'() { return t("The owner cannot leave; dissolve the team instead") },
+  get 'Team owner cannot be removed'() { return t("The team owner cannot be removed") },
+  get 'Request not pending'() { return t("This join request has already been handled") },
+  get 'Request belongs to another team'() { return t("This join request belongs to another team") },
+  get 'Request already resolved'() { return t("This join request has already been handled. Refresh and try again") },
 }
 
 export function teamErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
-  return (TEAM_ERROR_MESSAGES[message] ?? message) || '团队操作失败，请稍后再试'
+  return (TEAM_ERROR_MESSAGES[message] ?? message) || t("Team action failed. Try again later")
 }
 
 export function partitionTeams<T extends { role: TeamRole }>(teams: T[]): {

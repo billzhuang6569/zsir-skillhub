@@ -131,7 +131,7 @@ test('cloud-only entries preserve confirmed receipt identity and distinguish exp
   assert.equal(rows[0].versionStatus, 'confirmed')
   assert.equal(rows[1].versionStatus, 'unversioned')
   assert.deepEqual(skillVersionDisplay(rows[0]), { label: '0.2.0', problem: null })
-  assert.deepEqual(skillVersionDisplay(rows[1]), { label: '版本待获取', problem: null })
+  assert.deepEqual(skillVersionDisplay(rows[1]), { label: 'Pending', problem: null })
   assert.equal(cloudLibrarySkills([], list, 'A')[0].versionStatus, undefined)
 })
 

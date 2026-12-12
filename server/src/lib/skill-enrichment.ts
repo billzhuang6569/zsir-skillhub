@@ -32,7 +32,9 @@ export async function scanSkillEnrichment(): Promise<void> {
   const skills = await db.skill.findMany({ where: { deletedAt: null, analysisStatus: 'unanalysed',
     avatarUrl: null, enrichment: null }, orderBy: { id: 'asc' }, take: BATCH_SIZE, select: { id: true } })
   if (skills.length) await db.skillEnrichment.createMany({
-    data: skills.map(skill => ({ skillId: skill.id, phase: 'analysis' })), skipDuplicates: true,
+    // Use the scheduler's clock. PostgreSQL TIMESTAMP(3) rounds now() upward,
+    // which can otherwise make a newly scanned row fall just outside this cycle.
+    data: skills.map(skill => ({ skillId: skill.id, phase: 'analysis', nextAttemptAt: new Date() })), skipDuplicates: true,
   })
 }
 

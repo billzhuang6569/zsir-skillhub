@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { isDeepStrictEqual } from 'node:util'
 import { config } from '../config.js'
 import { prepareTopicCover, MAX_TOPIC_COVER_BYTES } from './topic-cover-assets.js'
 import { parseRetryAfterMs } from '../utils/retry-after.js'
@@ -79,7 +80,7 @@ export async function findSubmittedFalAvatar(prompt: string, submittedAt: Date, 
     for (const item of result.items) {
       const sent = Date.parse(item.sent_at)
       if (item.endpoint_id === options.model && sent >= start && sent <= latestSentAt
-        && Object.entries(expected).every(([key, value]) => item.json_input?.[key] === value)) matches.add(item.request_id)
+        && isDeepStrictEqual(item.json_input, expected)) matches.add(item.request_id)
     }
     if (!result.has_more && !result.next_cursor) return matches.size === 1 ? [...matches][0] : null
     if (!result.has_more || !result.next_cursor || result.next_cursor === cursor) throw new FalError('fal_history_incomplete')

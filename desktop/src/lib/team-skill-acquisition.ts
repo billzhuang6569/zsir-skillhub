@@ -6,7 +6,7 @@ import { hydrateDownloadedSkill, remoteManagedSkillId } from './skills.ts'
 /** Download into SkillHub only. Agent projection remains an explicit separate action. */
 export async function acquireTeamSkill(skill: LocalSkill, userId: string, teamId: string, space?: SpaceHandle): Promise<LocalSkill> {
   if (skill.localPath) return skill
-  if (!skill.serverId || !skill.serverOwnerId || !userId) throw new Error('团队 Skill 缺少归属信息，请刷新后重试')
+  if (!skill.serverId || !skill.serverOwnerId || !userId) throw new Error('Team Skill ownership information is missing. Refresh and try again.')
   const expectedSpace = space ?? await currentSpace()
   const data = await apiDownloadSkillPackage(skill.serverId, expectedSpace, teamId)
   const imported = await importSkillPackage({

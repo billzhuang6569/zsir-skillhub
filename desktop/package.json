@@ -1,12 +1,12 @@
 {
   "name": "skillhub-desktop",
-  "version": "0.35.1",
+  "version": "0.36.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "test": "npm run tokens:check && node --experimental-strip-types --test tests/*.test.ts scripts/*.test.mjs",
+    "test": "npm run tokens:check && node --import ./tests/helpers/default-locale.mjs --experimental-strip-types --test tests/*.test.ts scripts/*.test.mjs",
     "tokens": "node scripts/generate-design-tokens.mjs",
     "tokens:check": "node scripts/generate-design-tokens.mjs --check",
     "preview": "vite preview",
@@ -15,6 +15,7 @@
     "tauri:build": "node scripts/tauri-channel.mjs official build"
   },
   "dependencies": {
+    "@fontsource/inter": "5.3.0",
     "@fontsource/jetbrains-mono": "5.3.0",
     "@tauri-apps/api": "^2.1.1",
     "@tauri-apps/plugin-dialog": "^2.0.3",

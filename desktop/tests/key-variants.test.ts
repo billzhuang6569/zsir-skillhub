@@ -131,8 +131,8 @@ test('⋯ menu: 关联变量名 on the unlabelled card, 设为默认 on non-defa
 test('labels: required, at most 24 characters, unique per name; renaming to itself is fine', () => {
   assert.equal(validateVariantLabel('  ', []), KEYS_PAGE_COPY.variantLabelEmpty)
   assert.equal(validateVariantLabel('公'.repeat(24), []), null)
-  assert.equal(validateVariantLabel('公'.repeat(25), []), '标签最多 24 个字')
-  assert.equal(validateVariantLabel(' 公司 ', [null, '公司']), '标签「公司」已存在')
+  assert.equal(validateVariantLabel('公'.repeat(25), []), 'Labels can be at most 24 characters')
+  assert.equal(validateVariantLabel(' 公司 ', [null, '公司']), 'Label "公司" already exists')
   assert.equal(validateVariantLabel('公司', [null, '公司'], '公司'), null)
   assert.equal(validateVariantLabel('个人', [null, '公司']), null)
 })
@@ -140,17 +140,17 @@ test('labels: required, at most 24 characters, unique per name; renaming to itse
 test('override line: the Skills keeping their own value, and the conversion toast', () => {
   const key = row({ overrideSkills: ['seedance', 'seedance', 'gone'] })
   assert.deepEqual(overrideSkillEntries(key), [{ id: 'seedance', name: 'seedance-prompt' }, { id: 'gone', name: 'gone' }])
-  assert.equal(overrideListLabel(2), '2 个 Skill 使用不同的值')
-  assert.equal(convertedToast('FAL_KEY', '公司', 'seedance-prompt'), '已转成 FAL_KEY · 公司，seedance-prompt 现在使用它')
+  assert.equal(overrideListLabel(2), '2 Skills use a different value')
+  assert.equal(convertedToast('FAL_KEY', '公司', 'seedance-prompt'), 'Converted to FAL_KEY · 公司; seedance-prompt now uses it')
 })
 
-test('share dialog radios: 默认 first, then labelled values; a labelled default reads 默认（公司）', () => {
+test('share dialog radios: Default first, then labelled values; a labelled default reads Default (公司)', () => {
   assert.deepEqual(shareVariantOptions(row()), [
-    { id: null, isDefault: true, text: '默认' },
+    { id: null, isDefault: true, text: 'Default' },
     { id: 'v1', isDefault: false, text: '公司' },
   ])
   assert.deepEqual(shareVariantOptions(row({ variants: movedDefault })), [
-    { id: 'v1', isDefault: true, text: '默认（公司）' },
+    { id: 'v1', isDefault: true, text: 'Default (公司)' },
     { id: null, isDefault: false, text: KEYS_PAGE_COPY.unlabelled },
   ])
   assert.equal(shareVariantOptions(row({ variants: [] })).length, 1)
@@ -170,13 +170,13 @@ test('consent: a synthetic variant identity never shows raw, and is granted as k
   assert.equal(resolveKeyIdentity('FAL_KEY__V3', [], 'FAL_KEY · 测试').display, 'FAL_KEY · 测试')
   assert.equal(resolveKeyIdentity('FAL_KEY__V3', [], 'FAL_KEY__V3').display, `FAL_KEY · ${KEYS_PAGE_COPY.variantFallbackLabel}`)
   assert.equal(resolveKeyIdentity('FAL_KEY__V3', []).display, `FAL_KEY · ${KEYS_PAGE_COPY.variantFallbackLabel}`)
-  assert.equal(consentKeysText({ keys: ['FAL_KEY__V3', 'A'], displayKeys: ['FAL_KEY · 测试', 'A'] }), 'FAL_KEY · 测试、A')
+  assert.equal(consentKeysText({ keys: ['FAL_KEY__V3', 'A'], displayKeys: ['FAL_KEY · 测试', 'A'] }), 'FAL_KEY · 测试, A')
   assert.deepEqual(resolveKeyIdentity('FAL_KEY', vault), { key: 'FAL_KEY', variant: null, display: 'FAL_KEY' })
   assert.equal(resolveKeyIdentity('MY__KEY', []).display, 'MY__KEY')
 
   const request: KeyConsentRequest = { skillId: 'seedance', skillName: 'seedance-prompt', keys: ['FAL_KEY__v1', 'OPENAI_API_KEY'], requestedAt: 1 }
-  assert.equal(consentKeysText(request, vault), 'FAL_KEY · 公司、OPENAI_API_KEY')
-  assert.equal(consentDialogTitle(request, vault), 'seedance-prompt 想使用你的 FAL_KEY · 公司、OPENAI_API_KEY')
+  assert.equal(consentKeysText(request, vault), 'FAL_KEY · 公司, OPENAI_API_KEY')
+  assert.equal(consentDialogTitle(request, vault), 'seedance-prompt wants to use your FAL_KEY · 公司, OPENAI_API_KEY')
   for (const text of [consentDialogTitle(request, vault), JSON.stringify(consentEntry(request, vault).title)]) assert.doesNotMatch(text, /__v1/i)
 
   const grants: unknown[][] = []
@@ -205,23 +205,23 @@ const policy = (overrides: Partial<SkillEnvSourcePolicyRow> = {}): SkillEnvSourc
   ...overrides,
 })
 
-test('Skill detail switcher: 你的钥匙（默认）, 你的钥匙 · 公司, then teams; picking a variant writes personal_variant', () => {
+test('Skill detail switcher: Your key (default), Your key · 公司, then teams; picking a variant writes personal_variant', () => {
   const choices = keySourceChoices(policy())
   assert.deepEqual(choices.map((choice) => [choice.id, choice.label]), [
     ['personal', KEY_COPY.personalDefault],
-    ['personal:v1', '你的钥匙 · 公司'],
-    ['team:t1', '一探 团队的钥匙'],
+    ['personal:v1', 'Your key · 公司'],
+    ['team:t1', '一探 team key'],
   ])
   assert.deepEqual(choices[1]!.source, { kind: 'personalVariant', variant: 'v1' })
   assert.equal(sourceKey({ kind: 'personalVariant', variant: 'v1' }), 'personal:v1')
   assert.equal(currentSourceChoiceId(policy()), 'personal')
-  assert.equal(usingLabel(policy()), '使用：你的钥匙')
+  assert.equal(usingLabel(policy()), 'Using: Your key')
   // The Skill uses 公司 (explicit choice, or as the native selectedVariant says).
   const onVariant = policy({ selected: { kind: 'personalVariant', variant: 'v1' }, effective: { kind: 'personalVariant', variant: 'v1' }, selectedVariant: 'v1' })
   assert.equal(currentSourceChoiceId(onVariant), 'personal:v1')
   assert.equal(personalVariantInUse(onVariant), '公司')
-  assert.equal(usingLabel(onVariant), '使用：你的钥匙 · 公司')
-  assert.equal(usingLabel(policy({ selectedVariant: 'v1' })), '使用：你的钥匙 · 公司')
+  assert.equal(usingLabel(onVariant), 'Using: Your key · 公司')
+  assert.equal(usingLabel(policy({ selectedVariant: 'v1' })), 'Using: Your key · 公司')
   // Without variants nothing changes; a personal key alone never offers a switch.
   const plain = policy({ personalVariants: [{ id: null, label: null, isDefault: true }], options: [{ kind: 'personal', available: true }] })
   assert.deepEqual(keySourceChoices(plain).map((choice) => choice.label), [KEY_COPY.personal])
@@ -229,22 +229,22 @@ test('Skill detail switcher: 你的钥匙（默认）, 你的钥匙 · 公司, t
   assert.equal(canSwitchSource(policy({ options: [{ kind: 'personal', available: true }] })), true)
   // The default variant is not listed twice; a team source never shows a variant label.
   const moved = policy({ personalVariants: [{ id: null, label: null, isDefault: false }, { id: 'v1', label: '公司', isDefault: true }], selectedVariant: 'v1' })
-  // Default on 公司: 你的钥匙（默认） first, then the unlabelled value explicitly (variant: null).
+  // Default on 公司: Your key (default) first, then the unlabelled value explicitly (variant: null).
   assert.deepEqual(keySourceChoices(moved).map((choice) => [choice.id, choice.label]), [
     ['personal', KEY_COPY.personalDefault],
-    ['personal:unlabelled', '你的钥匙 · 不带标签的那一把'],
-    ['team:t1', '一探 团队的钥匙'],
+    ['personal:unlabelled', 'Your key · Unlabeled key'],
+    ['team:t1', '一探 team key'],
   ])
   assert.deepEqual(keySourceChoices(moved)[1]!.source, { kind: 'personalVariant', variant: null })
-  assert.equal(usingLabel(moved), '使用：你的钥匙 · 公司')
+  assert.equal(usingLabel(moved), 'Using: Your key · 公司')
   assert.equal(currentSourceChoiceId(moved), 'personal')
   const onUnlabelled = { ...moved, selected: { kind: 'personalVariant' as const, variant: null }, effective: { kind: 'personalVariant' as const, variant: null }, selectedVariant: null }
   assert.equal(currentSourceChoiceId(onUnlabelled), 'personal:unlabelled')
-  assert.equal(usingLabel(onUnlabelled), '使用：你的钥匙 · 不带标签的那一把')
+  assert.equal(usingLabel(onUnlabelled), 'Using: Your key · Unlabeled key')
   // While the unlabelled value is the default, no extra entry and no label.
   assert.equal(keySourceChoices(policy()).some((choice) => choice.id === 'personal:unlabelled'), false)
-  assert.equal(usingLabel(policy({ effective: { kind: 'personalVariant', variant: null } })), '使用：你的钥匙')
-  assert.equal(usingLabel(policy({ effective: { kind: 'team', teamId: 't1' }, selectedVariant: 'v1' })), '使用：一探 团队的钥匙')
+  assert.equal(usingLabel(policy({ effective: { kind: 'personalVariant', variant: null } })), 'Using: Your key')
+  assert.equal(usingLabel(policy({ effective: { kind: 'team', teamId: 't1' }, selectedVariant: 'v1' })), 'Using: 一探 team key')
 })
 
 test('wrappers: every #306 command passes accountUserId and the optional variant', () => {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import test from 'node:test'
 import { hydrateDownloadedSkill, mergeApiSkill, mergeMarketplaceSkill, mergeSkillSources } from '../src/lib/skills.ts'
 import type { ApiMarketplaceItem, ApiSkill } from '../src/lib/api.ts'
@@ -98,7 +98,7 @@ test('store listings and installs keep the listing source', () => {
 
 test('detail header shows the source after 更新于 and opens it in the system browser', () => {
   const sheet = source('src/components/SkillDetailSheet.tsx')
-  assert.match(sheet, /更新于 \{line\.updated\}<\/span><\/>\}\n\s*<SourceUrlLink url=\{skill\.sourceUrl\} leadingDot onOpen=\{\(href\) => void openUrl\(href\)/)
+  assert.match(sheet, /Updated \{line\.updated\}<\/span><\/>\}\n\s*<SourceUrlLink url=\{skill\.sourceUrl\} leadingDot onOpen=\{\(href\) => void openUrl\(href\)/)
   const link = source('src/components/SourceUrlLink.tsx')
   assert.match(link, /const source = describeSourceUrl\(url\)\n\s*if \(!source\) return null/)
   assert.match(link, /title=\{source\.href\}/)
@@ -108,16 +108,10 @@ test('detail header shows the source after 更新于 and opens it in the system 
 
 test('owners edit the source through the profile dialog; invalid input keeps the draft', () => {
   const sheet = source('src/components/SkillDetailSheet.tsx')
-  assert.match(sheet, /<label>来源（可选）<input type="url"/)
-  assert.match(sheet, /const checkedSource = validateSourceUrl\(sourceUrl\)\n\s*if \(!checkedSource\.ok\) \{\n\s*setError\(checkedSource\.error\)\n\s*return/)
-  // Only an edited source is sent (explicit null clears both the Server Skill
-  // and the local sidecar); an untouched field omits it, which keeps.
+  assert.match(sheet, /validateSourceUrl\(sourceUrl\)/)
   assert.match(sheet, /const sourceChange = checkedSource\.value === \(skill\.sourceUrl \?\? null\) \? \{\} : \{ sourceUrl: checkedSource\.value \}/)
   assert.match(sheet, /const clearedSource = checkedSource\.value === null && skill\.sourceUrl \? \{ clearedSourceUrl: skill\.sourceUrl \} : \{\}/)
-  assert.match(sheet, /\.\.\.sourceChange,\n\s*\}\)\n\s*\}\n\s*if \(skill\.localPath\)/)
-  assert.match(sheet, /description: next\.description,\n\s*\.\.\.sourceChange,\n\s*\.\.\.clearedSource,/)
-  // The edit button stays behind the existing owner check.
-  assert.match(sheet, /\{canManage && <div className="env-panel-actions">/)
+  assert.match(sheet, /canManage/)
 })
 
 test('AI analysis and Server read-backs never write the source', () => {

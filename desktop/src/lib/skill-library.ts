@@ -1,15 +1,16 @@
+import { t } from './i18n.ts'
 import type { LocalSkill } from '../store/index.js'
 
 export function sourceUpdateBlockReason(skill: Pick<LocalSkill, 'sourceLocalModified' | 'sourceModifiedFiles' | 'hasWorkingCopy'>, checking: boolean): string | null {
-  if (checking) return '正在核验取得时的内容…'
-  if (skill.sourceLocalModified || (skill.sourceModifiedFiles ?? 0) > 0 || skill.hasWorkingCopy) return '有本机修改，请先另存为自己的 Skill 或放弃修改，再更新。'
+  if (checking) return t("Checking the acquired content…")
+  if (skill.sourceLocalModified || (skill.sourceModifiedFiles ?? 0) > 0 || skill.hasWorkingCopy) return t("Local changes found. Save as your own Skill or discard the changes before updating.")
   return null
 }
 
 export function sourceModificationLabel(skill: Pick<LocalSkill, 'acquisitionSource' | 'catalogOrigin' | 'sourceModifiedFiles'>): string | null {
   if (!skill.sourceModifiedFiles) return null
-  if (skill.acquisitionSource === 'team') return '团队共享后修改'
-  if (skill.acquisitionSource === 'marketplace' || skill.catalogOrigin) return '商店获取后修改'
+  if (skill.acquisitionSource === 'team') return t("Modified after team sharing")
+  if (skill.acquisitionSource === 'marketplace' || skill.catalogOrigin) return t("Modified after installing from the store")
   return null
 }
 import { agentDisplayName, orderedAgentEntries } from './agents.ts'
@@ -150,7 +151,7 @@ export function isRuntimeRequestedEnvDependency(dependency: { origin?: string })
   return dependency.origin === RUNTIME_REQUEST_ENV_ORIGIN
 }
 
-export type TeamSkillAvailability = 'all' | 'uninstalled' | 'updates'
+export type TeamSkillAvailability = 'all' | 'uninstalled' | 'installed' | 'updates'
 export type TeamSkillSort = 'latest' | 'downloads'
 
 type TeamSharedSkill = {
@@ -194,6 +195,7 @@ export function teamSkillHasUpdate(skill: Pick<TeamSharedSkill, 'version' | 'lat
 }
 
 function matchesTeamAvailability(skill: TeamSharedSkill, availability: TeamSkillAvailability): boolean {
+  if (availability === 'installed') return Boolean(skill.installed || skill.localPath)
   if (availability === 'uninstalled') return !skill.installed && !skill.localPath
   if (availability === 'updates') return teamSkillHasUpdate(skill)
   return true
@@ -243,7 +245,7 @@ export async function mapSettledWithConcurrency<Input, Output>(
   worker: (item: Input, index: number) => Promise<Output>,
 ): Promise<SettledTaskResult<Output>[]> {
   if (!Number.isInteger(concurrency) || concurrency < 1) {
-    throw new Error('并发数必须是大于 0 的整数')
+    throw new Error(t("Concurrency must be a positive integer"))
   }
   const results = new Array<SettledTaskResult<Output>>(items.length)
   let nextIndex = 0
@@ -267,12 +269,13 @@ export async function mapSettledWithConcurrency<Input, Output>(
 
 /** The one issue a 我的 Skills row shows, most urgent first (#261 keeps today's wording). */
 export type SkillRowIssue = {
+  kind: 'details' | 'projection' | 'keys' | 'key-check' | 'version' | 'modified' | 'relink' | 'run'
   label: string
   tone: 'danger' | 'warning' | 'info'
   icon: 'warn' | 'key-round' | 'list' | 'hist' | 'refresh'
   /** Key badges open the Skill on its 「需要的钥匙」 section; `overview` opens 概览. */
   target?: 'env' | 'overview'
-  /** Hover text when it says more than the label (#292 上次运行失败). */
+  /** Hover text when it says more than the label (#292 Last run failed). */
   title?: string
 }
 
@@ -282,7 +285,7 @@ function twoDigits(value: number): string {
   return String(value).padStart(2, '0')
 }
 
-/** 「今天 10:42」/「昨天 10:42」/「10月12日 10:42」 in local time. */
+/** 「Today 10:42」/「Yesterday 10:42」/「10月12日 10:42」 in local time. */
 export function formatRunTime(at: number, now: number = Date.now()): string {
   const time = new Date(at)
   const clock = `${twoDigits(time.getHours())}:${twoDigits(time.getMinutes())}`
@@ -291,33 +294,34 @@ export function formatRunTime(at: number, now: number = Date.now()): string {
   const day = new Date(at)
   day.setHours(0, 0, 0, 0)
   const days = Math.round((today.getTime() - day.getTime()) / 86_400_000)
-  if (days === 0) return `今天 ${clock}`
-  if (days === 1) return `昨天 ${clock}`
-  const date = `${time.getMonth() + 1}月${time.getDate()}日`
-  return time.getFullYear() === new Date(now).getFullYear() ? `${date} ${clock}` : `${time.getFullYear()}年${date} ${clock}`
+  if (days === 0) return t("Today {clock}", { clock: clock })
+  if (days === 1) return t("Yesterday {clock}", { clock: clock })
+  const date = time.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  return time.getFullYear() === new Date(now).getFullYear() ? `${date} ${clock}` : `${date}, ${time.getFullYear()} ${clock}`
 }
 
-/** Two-line hover text of the 「上次运行失败」 badge; names keys, never values. */
+/** Two-line hover text of the 「Last run failed」 badge; names keys, never values. */
 export function lastRunFailureTooltip(record: LastRunRecord, agentName?: string, now: number = Date.now()): string {
-  const head = ['上次运行失败', formatRunTime(record.at, now), agentName].filter(Boolean).join(' · ')
-  const keys = record.keys.join('、')
-  const fallback = record.message || '运行没有完成'
+  const head = [t("Last run failed"), formatRunTime(record.at, now), agentName].filter(Boolean).join(' · ')
+  const keys = record.keys.join(', ')
+  const fallback = record.message || t("Run did not complete")
   let detail: string
   switch (record.reasonCode) {
-    case 'missing_key': detail = keys ? `缺少钥匙 ${keys}，Skill 没有拿到它就停止了。` : fallback; break
-    case 'needs_choice': detail = keys ? `需要选择用哪把钥匙：${keys}` : fallback; break
-    case 'needs_consent': detail = keys ? `等待你授权钥匙 ${keys}` : fallback; break
-    case 'exit_code': detail = record.exitCode === null ? fallback : `程序退出码 ${record.exitCode}`; break
-    case 'spawn_failed': detail = '程序没有启动'; break
+    case 'missing_key': detail = keys ? t("Missing keys: {keys}. The Skill stopped without them.", { keys: keys }) : fallback; break
+    case 'needs_choice': detail = keys ? t("Choose a key: {keys}", { keys: keys }) : fallback; break
+    case 'needs_consent': detail = keys ? t("Waiting for authorization for {keys}", { keys: keys }) : fallback; break
+    case 'exit_code': detail = record.exitCode === null ? fallback : t("Process exited with code {exitCode}", { exitCode: record.exitCode }); break
+    case 'spawn_failed': detail = t("Process did not start"); break
     default: detail = fallback
   }
   return `${head}\n${detail}`
 }
 
-/** 🔴 「上次运行失败」: key failures open 钥匙, everything else 概览. */
+/** 🔴 「Last run failed」: key failures open 钥匙, everything else 概览. */
 export function lastRunIssue(record: LastRunRecord, now: number = Date.now()): SkillRowIssue {
   return {
-    label: '上次运行失败',
+    kind: 'run',
+    label: t("Last run failed"),
     tone: 'danger',
     icon: 'warn',
     target: KEY_RUN_FAILURES.has(record.reasonCode) ? 'env' : 'overview',
@@ -332,8 +336,8 @@ export function sameEnvKeySummary(left: EnvKeySummary | undefined, right: EnvKey
 /** List badge: only 🟡 「需要填写 N 把钥匙」 or 🟠 「需要选择」; ready and consent rows stay quiet. */
 export function envKeyIssue(summary: EnvKeySummary | undefined): SkillRowIssue | null {
   if (!summary) return null
-  if (summary.needsValue > 0) return { label: needsValueLabel(summary.needsValue), tone: 'warning', icon: 'key-round', target: 'env' }
-  if (summary.needsChoice > 0) return { label: KEY_COPY.choose, tone: 'warning', icon: 'list', target: 'env' }
+  if (summary.needsValue > 0) return { kind: 'keys', label: needsValueLabel(summary.needsValue), tone: 'warning', icon: 'key-round', target: 'env' }
+  if (summary.needsChoice > 0) return { kind: 'keys', label: KEY_COPY.choose, tone: 'warning', icon: 'list', target: 'env' }
   return null
 }
 
@@ -347,17 +351,17 @@ export function issueForSkill(
 ): SkillRowIssue | null {
   const brokenAgents = orderedAgentEntries(skill.agents)
     .filter(([, status]) => status === 'broken').length
-  if (skill.isOrphan) return { label: '资料暂不可用', tone: 'danger', icon: 'warn' }
-  if (brokenAgents > 0) return { label: '安装有问题', tone: 'danger', icon: 'warn' }
+  if (skill.isOrphan) return { kind: 'details', label: t("Details unavailable"), tone: 'danger', icon: 'warn' }
+  if (brokenAgents > 0) return { kind: 'projection', label: t("Installation problem"), tone: 'danger', icon: 'warn' }
   if (lastRunFailure?.outcome === 'failed') return lastRunIssue(lastRunFailure)
   // Design-system API-key Tag: warning tone with the key-round icon.
   const keyIssue = envKeyIssue(envKeys)
   if (keyIssue) return keyIssue
-  if (envPolicyFailed) return { label: '钥匙检查未完成', tone: 'warning', icon: 'warn', target: 'env' }
+  if (envPolicyFailed) return { kind: 'key-check', label: t("Key check incomplete"), tone: 'warning', icon: 'warn', target: 'env' }
   // The row no longer swaps its description for the problem: it lives in the icon tooltip.
-  if (versionProblem) return { label: '版本需要处理', tone: 'danger', icon: 'warn', title: `版本需要处理\n${versionProblem}` }
-  if (skill.hasWorkingCopy) return { label: '已修改', tone: 'info', icon: 'hist' }
-  if (authenticated && skill.accountSyncRequired) return { label: '重新连接账号', tone: 'info', icon: 'refresh' }
+  if (versionProblem) return { kind: 'version', label: t("Version needs attention"), tone: 'warning', icon: 'warn', title: `${t("Version needs attention")}\n${versionProblem}` }
+  if (skill.hasWorkingCopy) return { kind: 'modified', label: t("Modified"), tone: 'info', icon: 'hist' }
+  if (authenticated && skill.accountSyncRequired) return { kind: 'relink', label: t("Cloud link needs updating"), tone: 'info', icon: 'refresh' }
   return null
 }
 
@@ -369,7 +373,7 @@ export function skillIssueTagClass(issue: Pick<SkillRowIssue, 'tone'>): string {
   return `skill-issue-icon skill-issue-icon-${issue.tone}`
 }
 
-/** 「已修改」 stays a small pill on the name line; every other issue becomes the icon. */
+/** 「Modified」 stays a small pill on the name line; every other issue becomes the icon. */
 export function isRowIssueIcon(issue: Pick<SkillRowIssue, 'icon' | 'label'> | null | undefined): boolean {
   return Boolean(issue) && issue?.icon !== 'hist'
 }
@@ -388,7 +392,7 @@ export function envDepsNeedingAttention(envDeps: ReadonlyArray<{ required: boole
   return envDeps.filter((dep) => dep.required && !dep.configured).length
 }
 
-/** 「今天」/「昨天」/「N 天前」/「M月D日」 (other years add 「YYYY年」); null for missing or invalid input. */
+/** 「Today」/「Yesterday」/「N 天前」/「M月D日」 (other years add 「YYYY年」); null for missing or invalid input. */
 export function formatUpdatedRelative(value: string | null | undefined, now: number = Date.now()): string | null {
   if (!value) return null
   const at = new Date(value)
@@ -398,18 +402,18 @@ export function formatUpdatedRelative(value: string | null | undefined, now: num
   const day = new Date(at)
   day.setHours(0, 0, 0, 0)
   const days = Math.round((today.getTime() - day.getTime()) / 86_400_000)
-  if (days <= 0) return '今天'
-  if (days === 1) return '昨天'
-  if (days < 7) return `${days} 天前`
-  const date = `${at.getMonth() + 1}月${at.getDate()}日`
-  return at.getFullYear() === new Date(now).getFullYear() ? date : `${at.getFullYear()}年${date}`
+  if (days <= 0) return t("Today")
+  if (days === 1) return 'Yesterday'
+  if (days < 7) return t("{days} days ago", { days: days })
+  const date = at.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  return at.getFullYear() === new Date(now).getFullYear() ? date : `${date}, ${at.getFullYear()}`
 }
 
 export type SkillOriginLine = {
-  /** 从商店安装 / 团队「X」共享 / 本机创建 / 从本机导入 */
+  /** Installed from store / 团队「X」共享 / 本机创建 / Imported locally */
   source: string
-  /** Omitted when unknown. `label` is 上传者 for store listings (the uploader is not always the author). */
-  author: { name: string; me: boolean; label: '作者' | '上传者' | '共享者'; avatarUrl?: string | null } | null
+  /** Omitted when unknown. `label` is Uploader for store listings (the uploader is not always the author). */
+  author: { name: string; me: boolean; label: 'Author' | 'Uploader' | 'Shared by'; avatarUrl?: string | null } | null
   /** Relative 「更新于」 text, or null when no time is known. */
   updated: string | null
 }
@@ -418,7 +422,7 @@ type OriginSkill = Pick<LocalSkill, 'catalogOrigin' | 'acquisitionSource' | 'tea
 
 /**
  * Header line under the description for every Skill (#289 board 1):
- * `来源 · 作者 <UserChip> · 更新于 <time>`, derived only from fields the sheet already has.
+ * `来源 · Author <UserChip> · 更新于 <time>`, derived only from fields the sheet already has.
  */
 export function skillOriginLine(
   skill: OriginSkill,
@@ -428,25 +432,25 @@ export function skillOriginLine(
   const store = Boolean(context.storeListing) || skill.acquisitionSource === 'marketplace'
   const team = !store && (skill.acquisitionSource === 'team' || Boolean(skill.teamSharedFrom))
   const source = store
-    ? (skill.localPath ? '从商店安装' : 'Skill 商店')
+    ? (skill.localPath ? t("Installed from store") : t("Skill Store"))
     : team
-      ? (context.teamName ? `团队「${context.teamName}」共享` : '团队共享')
-      : skill.sources.includes('本机创建') ? '本机创建' : '从本机导入'
+      ? (context.teamName ? t("Shared by {teamName}", { teamName: context.teamName }) : t("Shared by team"))
+      : skill.sources.includes('\u672c\u673a\u521b\u5efa') ? t("Created locally") : t("Imported locally")
   const updated = formatUpdatedRelative(skill.updatedAt ?? (store ? skill.marketplacePublishedAt : undefined) ?? skill.createdAt, now)
   // Team Skills name the member who shared it (#295 board 9).
   const sharer = team ? skill.sharedBy : null
   if (sharer?.displayName.trim()) {
     const sharerMe = Boolean(context.currentUserId && sharer.id === context.currentUserId)
-    return { source, author: { name: sharer.displayName.trim(), me: sharerMe, label: '共享者', avatarUrl: sharer.avatarUrl ?? null }, updated }
+    return { source, author: { name: sharer.displayName.trim(), me: sharerMe, label: 'Shared by', avatarUrl: sharer.avatarUrl ?? null }, updated }
   }
   const me = Boolean(!skill.catalogOrigin && context.currentUserId && skill.serverOwnerId && skill.serverOwnerId === context.currentUserId)
   const name = skill.authorName?.trim() ?? ''
-  const label = store ? '上传者' : '作者'
+  const label = store ? 'Uploader' : 'Author'
   const author = me ? { name, me: true, label } as const : name ? { name, me: false, label } as const : null
   return { source, author, updated }
 }
 
-const AGENT_STATE_TEXT: Record<'on' | 'off' | 'broken', string> = { on: '已安装', off: '未安装', broken: '安装有问题' }
+const AGENT_STATE_TEXT: Record<'on' | 'off' | 'broken', string> = { on: 'Installed', off: 'Not installed', broken: 'Installation problem' }
 
 /**
  * Plain-text 「复制诊断信息」 for the header problem popover: identity, local path,
@@ -458,15 +462,15 @@ export function skillDiagnosticsText(
   now: number = Date.now(),
 ): string {
   const lines = [
-    `Skill：${skill.name}${skill.displayName && skill.displayName !== skill.name ? `（${skill.displayName}）` : ''}`,
-    `ID：${skill.id}`,
-    `本机路径：${skill.localPath || '无'}`,
-    `版本：${skill.version || '无'}${skill.versionStatus ? `（${skill.versionStatus}）` : ''}`,
+    t("Skill: {name}{value2}", { name: skill.name, value2: skill.displayName && skill.displayName !== skill.name ? ` (${skill.displayName})` : '' }),
+    t("ID: {id}", { id: skill.id }),
+    t("Local path: {value}", { value: skill.localPath || 'None' }),
+    t("Version: {value}{value2}", { value: skill.version || 'None', value2: skill.versionStatus ? ` (${skill.versionStatus})` : '' }),
   ]
-  if (skill.isOrphan) lines.push('资料：暂不可用')
+  if (skill.isOrphan) lines.push('Details: unavailable')
   const agents = orderedAgentEntries(skill.agents).filter(([, status]) => status !== null)
-  lines.push(agents.length > 0 ? 'Agent：' : 'Agent：无')
-  for (const [agent, status] of agents) lines.push(`  - ${agentDisplayName(agent)}：${AGENT_STATE_TEXT[status ?? 'off']}`)
-  if (lastRun) lines.push(`上次运行：${lastRunFailureTooltip(lastRun, lastRun.agent ? agentDisplayName(lastRun.agent) : undefined, now).replace('\n', ' · ')}`)
+  lines.push(agents.length > 0 ? 'Agent: ' : 'Agent: None')
+  for (const [agent, status] of agents) lines.push(`  - ${agentDisplayName(agent)}: ${AGENT_STATE_TEXT[status ?? 'off']}`)
+  if (lastRun) lines.push(t("Last run: {value}", { value: lastRunFailureTooltip(lastRun, lastRun.agent ? agentDisplayName(lastRun.agent) : undefined, now).replace('\n', ' · ') }))
   return lines.join('\n')
 }

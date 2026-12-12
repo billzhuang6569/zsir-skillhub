@@ -43,8 +43,8 @@ const GITHUB_RESERVED = new Set(['orgs', 'settings', 'topics', 'marketplace', 'e
 export function validateSourceUrl(value: string | null | undefined): { ok: true; value: string | null } | { ok: false; error: string } {
   const trimmed = (value ?? '').trim()
   if (!trimmed) return { ok: true, value: null }
-  if (trimmed.length > SOURCE_URL_MAX_LENGTH) return { ok: false, error: `来源网址不能超过 ${SOURCE_URL_MAX_LENGTH} 个字符` }
-  const invalid = { ok: false as const, error: '来源须为不含账号密码的 HTTP/HTTPS 网址' }
+  if (trimmed.length > SOURCE_URL_MAX_LENGTH) return { ok: false, error: `Source URL must be at most ${SOURCE_URL_MAX_LENGTH} characters` }
+  const invalid = { ok: false as const, error: 'Source must be an HTTP/HTTPS URL without credentials' }
   if (!/^https?:\/\//i.test(trimmed) || /[\s\\<>"\u0000-\u001f\u007f]/.test(trimmed)) return invalid
   let url: URL
   try {
@@ -85,7 +85,7 @@ function pathSummary(url: URL): string | null {
 function xDetail(url: URL): string | null {
   const [handle, kind] = pathSegments(url)
   if (!handle || X_RESERVED.has(handle.toLowerCase()) || !/^[A-Za-z0-9_]{1,15}$/.test(handle)) return null
-  return kind === 'status' ? `@${handle} 的帖子` : `@${handle}`
+  return kind === 'status' ? `@${handle}'s post` : `@${handle}`
 }
 
 function githubDetail(url: URL): string | null {

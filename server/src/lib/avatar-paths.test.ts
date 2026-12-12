@@ -92,7 +92,8 @@ describe('variants prompt paths', () => {
     mock.ai.mockResolvedValue({}); mock.submit.mockRejectedValue(new Error('timeout'))
     await processAvatar(task())
     expect(mock.submit).toHaveBeenCalledTimes(1)
-    expect(mock.persist).toHaveBeenLastCalledWith(expect.anything(), { status: 'needs_review', errorCode: 'submission_unknown' })
+    expect(mock.persist).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ status: 'needs_review', errorCode: 'submission_unknown',
+      recoveryAfter: expect.any(Date), recoveryReason: 'submission_unknown' }))
     await processAvatar(task('submitting')); expect(mock.submit).toHaveBeenCalledTimes(1)
   })
   it('does not claim generate work or call providers when fal is disabled', async (): Promise<void> => {

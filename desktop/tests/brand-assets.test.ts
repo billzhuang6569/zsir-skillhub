@@ -46,6 +46,7 @@ test('release UI bundles fonts and favicon locally under the Tauri CSP', () => {
   assert.match(html, /\/src\/assets\/brand-mark\.png/)
   assert.doesNotMatch(entrypoint, /@fontsource\/manrope/)
   assert.match(entrypoint, /@fontsource\/jetbrains-mono\/latin-400\.css/)
+  for (const weight of [400, 500, 600, 700]) assert.match(entrypoint, new RegExp(`@fontsource/inter/latin-${weight}\\.css`))
 
   const resources = tauriConfig.bundle?.resources ?? {}
   const dependencies = (JSON.parse(readFileSync(resolve(desktopRoot, 'package.json'), 'utf8')) as {
@@ -60,4 +61,5 @@ test('release UI bundles fonts and favicon locally under the Tauri CSP', () => {
     if (packageName) assert.ok(packageName in dependencies, `${source} needs ${packageName} in dependencies`)
   }
   assert.equal(resources['../node_modules/@fontsource/jetbrains-mono/LICENSE'], 'licenses/JetBrains-Mono-OFL.txt')
+  assert.equal(resources['../node_modules/@fontsource/inter/LICENSE'], 'licenses/Inter-OFL.txt')
 })

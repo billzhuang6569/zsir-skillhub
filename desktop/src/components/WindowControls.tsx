@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect } from 'react'
 import { getCurrentWindow } from '@tauri-apps/api/window'
 import './WindowControls.css'
@@ -8,6 +9,7 @@ function invokeWindowAction(action: 'close' | 'minimize' | 'toggleMaximize'): vo
 }
 
 export default function WindowControls() {
+  useI18n()
   useEffect(() => {
     let active = true
     let unlisten: (() => void) | undefined
@@ -24,12 +26,12 @@ export default function WindowControls() {
     return () => { active = false; unlisten?.() }
   }, [])
   const windows = typeof navigator !== 'undefined' && /Windows/i.test(navigator.userAgent)
-  return <div className={`window-chrome ${windows ? 'windows' : 'macos'}`} data-tauri-drag-region aria-label="窗口控制区">
-    <div className="window-controls" aria-label="窗口控制">
-      {!windows && <button type="button" className="window-control close" aria-label="关闭窗口" onClick={() => invokeWindowAction('close')} />}
-      <button type="button" className="window-control minimize" aria-label="最小化窗口" onClick={() => invokeWindowAction('minimize')}>{windows ? '−' : ''}</button>
-      <button type="button" className="window-control maximize" aria-label="最大化或还原窗口" onClick={() => invokeWindowAction('toggleMaximize')}>{windows ? '□' : ''}</button>
-      {windows && <button type="button" className="window-control close" aria-label="关闭窗口" onClick={() => invokeWindowAction('close')}>×</button>}
+  return <div className={`window-chrome ${windows ? 'windows' : 'macos'}`} data-tauri-drag-region aria-label={t("Window controls area")}>
+    <div className="window-controls" aria-label={t("Window controls")}>
+      {!windows && <button type="button" className="window-control close" aria-label={t("Close window")} onClick={() => invokeWindowAction('close')} />}
+      <button type="button" className="window-control minimize" aria-label={t("Minimize window")} onClick={() => invokeWindowAction('minimize')}>{windows ? '−' : ''}</button>
+      <button type="button" className="window-control maximize" aria-label={t("Maximize or restore window")} onClick={() => invokeWindowAction('toggleMaximize')}>{windows ? '□' : ''}</button>
+      {windows && <button type="button" className="window-control close" aria-label={t("Close window")} onClick={() => invokeWindowAction('close')}>×</button>}
     </div>
     {/* Drag and double-click-to-maximize are both handled natively by Tauri's
         drag-region script (core:default grants internal_toggle_maximize); a

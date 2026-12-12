@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -14,8 +14,8 @@ test('legal links are fixed public HTTPS addresses without account or tracking p
   assert.equal(LEGAL_PRIVACY_URL, 'https://sk.woe.show/privacy/')
   assert.equal(LEGAL_TERMS_URL, 'https://sk.woe.show/terms/')
   assert.deepEqual(LEGAL_LINKS.map((link) => [link.label, link.url]), [
-    ['隐私与数据安全', 'https://sk.woe.show/privacy/'],
-    ['使用条款', 'https://sk.woe.show/terms/'],
+    ['Privacy & Data Security', 'https://sk.woe.show/privacy/'],
+    ['Terms of Use', 'https://sk.woe.show/terms/'],
   ])
   for (const link of LEGAL_LINKS) {
     const url = new URL(link.url)
@@ -46,16 +46,16 @@ test('openLegalLink reports opener failures without throwing', async () => {
     (error) => (error instanceof Error ? error.message : String(error)),
   )
   assert.equal(ok, false)
-  assert.deepEqual(errors, ['无法打开「使用条款」：denied'])
+  assert.deepEqual(errors, ['Could not open Terms of Use: denied'])
 })
 
 test('Settings About version row keeps name/version left and the two legal buttons right, in order', () => {
-  const about = settings.indexOf('id="settings-help" data-settings-section>帮助与关于</p>')
+  const about = settings.indexOf('id="settings-help" data-settings-section>About</p>')
   assert.ok(about >= 0)
   const firstRow = settings.indexOf('<div className="settings-row settings-about-row">', about)
-  const info = settings.indexOf('<b>一探 SkillHub</b><span>v{appVersion} · 内部正式版</span>', firstRow)
-  const links = settings.indexOf('<div className="settings-about-links">', firstRow)
-  const update = settings.indexOf('<b>应用更新</b>', about)
+  const info = settings.indexOf('<b>Yitan SkillHub</b>{appVersion && <span className="chip mono">v{appVersion}</span>}', firstRow)
+  const links = settings.indexOf('<div className="s-acts">', firstRow)
+  const update = settings.indexOf('<b>App Updates</b>', about)
   assert.ok(firstRow > about)
   assert.ok(info > firstRow && links > info, 'version info stays left of the buttons')
   assert.ok(update > about && update < firstRow, 'app update precedes the version and legal row')
@@ -63,7 +63,7 @@ test('Settings About version row keeps name/version left and the two legal butto
   assert.match(settings, /import \{ LEGAL_LINKS, openLegalLink \} from '\.\.\/lib\/legal-links\.js'/)
   assert.match(
     settings,
-    /\{LEGAL_LINKS\.map\(\(link\) => <button key=\{link\.url\} type="button" className="btn btn-ghost btn-sm" onClick=\{\(\) => void openLegalLink\(link, openUrl, \(message\) => toast\(message, 'error'\), messageOf\)\}>\{link\.label\}<\/button>\)\}/,
+    /\{LEGAL_LINKS\.map\(\(link\) => <button key=\{link\.url\} type="button" className="btn btn-white btn-sm" onClick=\{\(\) => void openLegalLink\(link, openUrl, \(message\) => toast\(message, 'error'\), messageOf\)\}>\{link\.label\}<\/button>\)\}/,
   )
 })
 

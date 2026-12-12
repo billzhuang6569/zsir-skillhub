@@ -105,7 +105,7 @@ test('a parking read that fails or is corrupt keeps the whole session from ensur
       await pass(space) // focus / re-render
       assert.equal(counters.posts, 0, 'no ensure while parking is unreadable')
       assert.deepEqual(counters.writes, [], 'a damaged record is never overwritten')
-      assert.match(useStore.getState().avatarParkingProblem ?? '', /无法读取/)
+      assert.match(useStore.getState().avatarParkingProblem ?? '', /Cannot read/)
     })
   }
 })

@@ -1,10 +1,11 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { isValidElement, type ReactElement } from 'react'
 import ts from 'typescript'
 import { buildReviewTree, diffRowsWithHunkSeparators } from '../src/lib/file-diff-review.ts'
+import { matchesPushContent, teamPushError, teamPushPlan } from '../src/lib/team-push-plan.ts'
 import type { SkillPackageDiffLine, SkillPackageFileDiff } from '../src/lib/tauri.ts'
 
 test('review tree includes all local files and deleted paths with directory status', () => {
@@ -46,7 +47,7 @@ test('diff hunks insert non-clickable gap rows for unchanged lines only', () => 
 })
 
 test('team push review uses the per-file Rust command and shares the existing push action', () => {
-  const rust = readFileSync(new URL('../src-tauri/src/source_edits.rs', import.meta.url), 'utf8')
+  const rust = readFileSync(new URL('../src-tauri/crates/skillhub-core/src/source_edits.rs', import.meta.url), 'utf8')
   const registered = readFileSync(new URL('../src-tauri/src/lib.rs', import.meta.url), 'utf8')
   const bridge = readFileSync(new URL('../src/lib/tauri.ts', import.meta.url), 'utf8')
   const component = readFileSync(new URL('../src/components/TeamSkillPushButton.tsx', import.meta.url), 'utf8')
@@ -62,6 +63,65 @@ test('team push review uses the per-file Rust command and shares the existing pu
   assert.match(component, /setReviewOpen\(true\)/)
   assert.match(component, /covered=\{reviewOpen\}/)
   assert.doesNotMatch(component, /<details>|<summary>/)
+})
+
+test('team push can confirm a large diff using the bounded per-file preview', async () => {
+  const source = readFileSync(new URL('../src/components/TeamSkillPushButton.tsx', import.meta.url), 'utf8')
+  const compiled = ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS } }).outputText
+  const require = createRequire(import.meta.url)
+  const states: unknown[] = []
+  let cursor = 0
+  let preload: (() => void) | undefined
+  const space = { spaceId: 'test', generation: 1 }
+  const skill = { id: 'sample', serverId: 'remote', localPath: '/sample', version: '0.1.3' }
+  const info = { version: '0.1.0', versionId: 'old', recipientCount: 3, packageSha256: 'old', contentIdentity: { contentHash: 'old', executablePaths: [] } }
+  const pack = { sha256: 'new', contentHash: 'new', executablePaths: [] }
+  const files = Array.from({ length: 50 }, (_, i) => ({ path: `file-${i}.md`, status: 'deleted', tooLarge: i === 0, binary: false, lines: [] }))
+  const mocks: Record<string, unknown> = {
+    react: {
+      useEffect: (effect: () => void) => { preload = effect },
+      useRef: (current: unknown) => ({ current }),
+      useState: (initial: unknown) => {
+        const i = cursor++
+        if (!(i in states)) states[i] = initial
+        return [states[i], (value: unknown) => { states[i] = value }]
+      },
+    },
+    '../store/index.js': { useStore: { getState: () => ({ activeSpace: space, currentUser: { id: 'author' } }) } },
+    '../lib/api.js': {
+      apiTeamPushInfo: async () => info, apiGetSkillVersions: async () => [],
+      apiDownloadSkillPackage: async () => ({ ...info, base64: '', sha256: 'old' }),
+      sameSpace: () => true,
+    },
+    '../lib/tauri.js': {
+      createSkillPackage: async () => pack, getSkillTree: async () => [], getLocalSkills: async () => [skill],
+      getSkillVersionState: async () => ({ highWater: 13, pending: false }),
+      getSkillPackageFileDiffs: async () => files,
+      getSkillPackageDiff: async () => { throw new Error('git_diff_print callback returned -7') },
+    },
+    '../lib/team-push-plan.js': { matchesPushContent, teamPushError, teamPushPlan },
+    './ConfirmModal.js': { default: () => null }, './FileDiffReview.js': { default: () => null },
+    './MotionPresence.js': { default: 'motion-presence' },
+    './VersionChange.js': { default: () => null }, './InfoRows.js': { default: () => null },
+    './TeamSkillPushButton.css': {}, './Toast.js': {},
+  }
+  type Element = ReactElement<Record<string, unknown>>
+  const exports: { default?: (props: { skill: typeof skill; team: { id: string } }) => Element } = {}
+  new Function('require', 'exports', compiled)((id: string) => id in mocks ? mocks[id] : require(id), exports)
+  function render(): Element { cursor = 0; return exports.default!({ skill, team: { id: 'team' } }) }
+  render()
+  preload!()
+  await new Promise(resolve => setImmediate(resolve))
+  const [, trigger] = render().props.children as [Element, Element]
+  assert.equal(trigger.props.disabled, false)
+  ;(trigger.props.onClick as () => void)()
+  await new Promise(resolve => setImmediate(resolve))
+  const [, , presence] = render().props.children as [Element, Element, Element]
+  const dialog = presence.props.children as Element
+  assert.equal(dialog.props.confirmDisabled, false)
+  const children = (dialog.props.children as Element).props.children as Element[]
+  assert.equal(children[0].props.next, '0.1.4')
+  assert.deepEqual((children[1].props.rows as unknown[])[0], { label: 'Changed files', value: '50 files' })
 })
 
 test('replacement rows do not create false hunk gaps and gaps may start with a deletion', () => {
@@ -161,17 +221,17 @@ test('shared review selects the first change, filters files, explains omitted co
   rendered = render()
   assert.ok(!rendered.some(node => node.type === 'option' && node.props.value === 'keep.md'))
   ;(rendered.find(node => node.type === 'select')!.props.onChange as (event: unknown) => void)({ target: { value: 'large.md' } })
-  assert.ok(render().some(node => typeof node.props.children === 'string' && node.props.children.includes('超过审阅显示限额')))
+  assert.ok(render().some(node => typeof node.props.children === 'string' && node.props.children.includes('review limit exceeded')))
   states[1] = 'image.dat'
-  assert.ok(render().some(node => node.props.children === '这是二进制文件，无法显示逐行差异。'))
+  assert.ok(render().some(node => node.props.children === 'Line-by-line diff is unavailable for binary files.'))
   states[1] = 'mode.sh'
   rendered = render()
-  assert.ok(rendered.some(node => node.props.className === 'compact-empty' && node.props.children === '没有可显示的逐行差异（空文件或仅权限变化）'))
+  assert.ok(rendered.some(node => node.props.className === 'compact-empty' && node.props.children === 'No line-by-line changes to show (empty file or permissions only).'))
   assert.ok(!rendered.some(node => node.type === 'pre'))
   props.busy = true
   rendered = render()
   assert.equal(rendered[0].props.escapeDisabled, true)
-  assert.ok(rendered.filter(node => node.type === 'button' && ['返回确认', '处理中…', '取消'].includes(String(node.props['aria-label'] ?? node.props.children))).every(node => node.props.disabled))
+  assert.ok(rendered.filter(node => node.type === 'button' && ['Back to confirmation', 'Processing…', 'Cancel'].includes(String(node.props['aria-label'] ?? node.props.children))).every(node => node.props.disabled))
 })
 
 test('snapshot review keeps errors by actions, version summary and optional tree fallback', () => {
@@ -181,7 +241,7 @@ test('snapshot review keeps errors by actions, version summary and optional tree
   assert.match(source, /summary=\{<><VersionChange current=\{skill.version \|\| '—'\} next=\{version \|\| '—'\} \/><InfoRows/)
   assert.equal(source.match(/getSkillTree\(managedSkillId\)\.catch\(\(\): SkillTreeEntry\[\] => \[\]\)/g)?.length, 2)
   assert.match(source, /snapshotSubmitDisabled = diffLoading \|\| snapshotDiff === null/)
-  assert.match(source, /点击「查看区别」可审阅/)
+  assert.match(source, /Click "Review Diff" to compare current files/)
 })
 
 test('covered confirmations are hidden from accessibility while the review owns focus', () => {

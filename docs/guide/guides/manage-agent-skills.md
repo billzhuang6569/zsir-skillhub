@@ -64,6 +64,10 @@ skillhub skill show --skill-id "<local-skill-id>" --json
 
 停用只移除某个 Agent 的投影；卸载移除全部投影，两者都保留托管源。删除另走回收站或账号删除流程。
 
+`My Agents` 可按工具查看启用情况，并对已选或筛选结果批量启用、停用。`Settings → Agents` 的 `Default Agents · This Device` 决定首次同步后的默认行为；手动停用的内容不会被同步重新打开。部署意图只保存在本设备，切号时只激活当前账号的托管内容。
+
+游客内容、账号切换及 `Settings → Local Storage` 的 14 天可恢复清理，见 [空间与本机数据](../account-and-data/switch-spaces.md)。
+
 ## 历史演示与边界
 
 原指南记录过 macOS Apple Silicon、v0.28.1、未登录的 CLI 演示：导入演示 Skill 得到 `0.1.0`，安全编辑后保存为 `0.1.1`，安装到 Codex 后读回 `installed`，最后卸载并移入可恢复回收站。演示未覆盖图形界面或 Windows 全流程，本页不把它扩展为本次验证结果。

@@ -45,6 +45,8 @@ struct ClipboardPoll {
     failures: Option<Failure>,
     /// A finished read nobody has consumed yet, e.g. one that outlived the caller's timeout.
     pending: Option<(u32, Result<String, String>)>,
+    #[cfg(test)]
+    before_claim: Option<Box<dyn FnOnce() + Send>>,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +62,8 @@ impl ClipboardPoll {
             handled: None,
             failures: None,
             pending: None,
+            #[cfg(test)]
+            before_claim: None,
         }
     }
 
@@ -103,7 +107,8 @@ impl ClipboardPoll {
 }
 
 static CLIPBOARD_POLL: Mutex<ClipboardPoll> = Mutex::new(ClipboardPoll::new());
-/// Set while a worker is reading; cleared only when that worker really finishes.
+/// Set while a worker is reading; mutations also hold CLIPBOARD_POLL's lock so a
+/// new reader cannot overtake an unconsumed result.
 static CLIPBOARD_READING: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
 pub struct PendingDeepLinks(Mutex<Vec<String>>);
@@ -301,12 +306,20 @@ fn lock_poll(state: &Mutex<ClipboardPoll>) -> std::sync::MutexGuard<'_, Clipboar
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Clears the in-flight flag when the worker finishes, after its result has been parked.
-struct ReadingGuard(&'static AtomicBool);
+/// Releases the reader on panic too. Normal completion disarms this under the state lock
+/// after parking the result, so this guard cannot clear a later worker's claim.
+struct ReadingGuard {
+    state: &'static Mutex<ClipboardPoll>,
+    reading: &'static AtomicBool,
+    armed: bool,
+}
 
 impl Drop for ReadingGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
+        if self.armed {
+            let _poll = lock_poll(self.state);
+            self.reading.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -340,18 +353,29 @@ where
         if sequence != 0 && (poll.handled == Some(sequence) || poll.cooling(sequence, now)) {
             return None;
         }
-    }
-    if reading.swap(true, Ordering::SeqCst) {
-        return None;
+        #[cfg(test)]
+        if let Some(hook) = poll.before_claim.take() {
+            hook();
+        }
+        if reading.swap(true, Ordering::SeqCst) {
+            return None;
+        }
     }
     let (done, finished) = tokio::sync::oneshot::channel::<()>();
     let worker = tauri::async_runtime::spawn_blocking(move || {
-        let guard = ReadingGuard(reading);
+        let mut guard = ReadingGuard {
+            state,
+            reading,
+            armed: true,
+        };
         let result = read();
-        lock_poll(state).pending = Some((sequence, result));
-        // Clear the in-flight flag before waking the caller: a poll that starts right after
-        // `done` must be able to read again instead of seeing a finished worker as busy (#376).
-        drop(guard);
+        {
+            let mut poll = lock_poll(state);
+            poll.pending = Some((sequence, result));
+            // Publish and release atomically, before waking the caller (#376, #378).
+            reading.store(false, Ordering::SeqCst);
+            guard.armed = false;
+        }
         let _ = done.send(());
     });
     drop(worker);
@@ -426,8 +450,8 @@ mod tests {
         clipboard_retry_delay, is_app_open_link, poll_clipboard, unique_invite_links,
         ClipboardPoll, APP_OPEN_LINK, CLIPBOARD_RETRY_BASE, CLIPBOARD_RETRY_MAX,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Mutex};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc, Barrier, Mutex};
     use std::time::{Duration, Instant};
 
     type Poll = &'static Mutex<ClipboardPoll>;
@@ -545,6 +569,137 @@ mod tests {
         let fresh_copy =
             poll_clipboard(poll, reading, 34, t0(), FAST, || Ok("invite".into())).await;
         assert_eq!(fresh_copy, text("invite"), "sequence 34 is still read");
+    }
+
+    /// Pause B immediately after it found no pending result. On the old implementation A
+    /// can publish before B claims reading, so B overwrites A. With an atomic claim B still
+    /// holds the state lock here, and A can only publish after B observes the busy reader.
+    async fn publication_during_claim(sequence: u32, result: Result<String, String>) {
+        let (poll, reading) = fresh();
+        let (release_a, wait_a) = mpsc::channel();
+        let active = Arc::new(AtomicUsize::new(0));
+        let active_a = active.clone();
+        let first_result = result.clone();
+        assert_eq!(
+            poll_clipboard(poll, reading, sequence, t0(), SHORT, move || {
+                assert_eq!(active_a.fetch_add(1, Ordering::SeqCst), 0);
+                wait_a.recv_timeout(FAST).expect("release A");
+                active_a.fetch_sub(1, Ordering::SeqCst);
+                first_result
+            })
+            .await,
+            None,
+            "A times out while its worker is still reading"
+        );
+        assert_eq!(
+            poll_clipboard(poll, reading, sequence + 1, t0(), FAST, || {
+                panic!("a second native reader ran while A was blocked")
+            })
+            .await,
+            None
+        );
+        let checked = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let checked_b = checked.clone();
+        let resume_b = resume.clone();
+        super::lock_poll(poll).before_claim = Some(Box::new(move || {
+            checked_b.wait();
+            resume_b.wait();
+        }));
+        let controller = std::thread::spawn(move || {
+            checked.wait();
+            // B has checked pending. If it released the lock (the old code), park A's
+            // result before allowing B to claim reading. Otherwise A must wait for B.
+            let lock_released = poll.try_lock().is_ok();
+            release_a.send(()).expect("finish A's native read");
+            if lock_released {
+                let deadline = Instant::now() + FAST;
+                while reading.load(Ordering::SeqCst) {
+                    if Instant::now() >= deadline {
+                        resume.wait();
+                        panic!("A did not publish");
+                    }
+                    std::thread::yield_now();
+                }
+            }
+            resume.wait();
+        });
+        let active_b = active.clone();
+        let b = poll_clipboard(poll, reading, sequence + 1, t0(), FAST, move || {
+            assert_eq!(
+                active_b.fetch_add(1, Ordering::SeqCst),
+                0,
+                "native reads overlap"
+            );
+            active_b.fetch_sub(1, Ordering::SeqCst);
+            Ok("B".into())
+        })
+        .await;
+        controller.join().expect("interleaving controller");
+        assert_eq!(b, None, "B must observe A's in-flight claim");
+        wait_until_idle(reading).await;
+        assert_eq!(
+            poll_clipboard(poll, reading, sequence + 1, t0(), FAST, || {
+                panic!("deliver A before another native read")
+            })
+            .await,
+            Some(result.clone()),
+            "A's result is delivered exactly once"
+        );
+        if sequence == 0 {
+            let state = super::lock_poll(poll);
+            assert!(state.handled.is_none());
+            assert!(state.failures.is_none());
+        }
+        if sequence != 0 && result.is_err() {
+            assert_eq!(
+                poll_clipboard(poll, reading, sequence, t0(), FAST, || panic!("cooling")).await,
+                None
+            );
+        }
+        let active_b = active.clone();
+        assert_eq!(
+            poll_clipboard(poll, reading, sequence + 1, t0(), FAST, move || {
+                assert_eq!(active_b.fetch_add(1, Ordering::SeqCst), 0);
+                active_b.fetch_sub(1, Ordering::SeqCst);
+                Ok("B".into())
+            })
+            .await,
+            text("B")
+        );
+        assert_eq!(
+            poll_clipboard(poll, reading, sequence + 1, t0(), FAST, || panic!(
+                "B delivered"
+            ))
+            .await,
+            None
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn pending_publication_cannot_be_overtaken_by_a_new_claim() {
+        publication_during_claim(33, Ok("A".into())).await;
+        publication_during_claim(0, Ok("A without sequence".into())).await;
+        publication_during_claim(33, Err("clipboard busy".into())).await;
+        publication_during_claim(0, Err("clipboard busy without sequence".into())).await;
+    }
+
+    #[tokio::test]
+    async fn a_panicking_reader_releases_its_claim() {
+        let (poll, reading) = fresh();
+        assert_eq!(
+            poll_clipboard(poll, reading, 33, t0(), FAST, || panic!(
+                "native read panic"
+            ))
+            .await,
+            None
+        );
+        assert!(!reading.load(Ordering::SeqCst));
+        assert_eq!(
+            poll_clipboard(poll, reading, 33, t0(), FAST, || Ok("recovered".into())).await,
+            text("recovered")
+        );
     }
 
     #[tokio::test]

@@ -42,7 +42,7 @@ test('a failing cloud request keeps the local publish and reports a partial erro
   const { log, sinks: s } = sinks()
   const result = await runSkillsLoad({ local: async () => ['a'], unmanaged: async () => ['u'], owned: async () => { throw new Error('Load failed') } }, s)
   assert.deepEqual(await result.cloud, { ownedFailed: true })
-  assert.deepEqual(log, ['local:["a"]/["u"]', 'owned-failed:Load failed', 'error:部分数据暂不可用：Load failed'])
+  assert.deepEqual(log, ['local:["a"]/["u"]', 'owned-failed:Load failed', 'error:Some data is temporarily unavailable: Load failed'])
   const guest = sinks()
   const signedOut = await runSkillsLoad({ local: async () => ['a'], unmanaged: async () => ['u'], owned: null }, guest.sinks)
   assert.equal(signedOut.cloud, null)
@@ -52,10 +52,10 @@ test('a failing cloud request keeps the local publish and reports a partial erro
 test('source failures are kept apart: one native source failing never empties the other', async () => {
   const { log, sinks: s } = sinks()
   await runSkillsLoad({ local: async () => { throw new Error('disk') }, unmanaged: async () => ['u'], owned: null }, s)
-  assert.deepEqual(log, ['local:null/["u"]', 'error:部分数据暂不可用：disk'])
+  assert.deepEqual(log, ['local:null/["u"]', 'error:Some data is temporarily unavailable: disk'])
   const both = sinks()
   await runSkillsLoad({ local: async () => { throw new Error('disk') }, unmanaged: async () => { throw new Error('scan') }, owned: null }, both.sinks)
-  assert.deepEqual(both.log, ['local:null/null', 'error:无法读取本机 Skill：disk；scan'])
+  assert.deepEqual(both.log, ['local:null/null', 'error:Could not read local Skills: disk; scan'])
 })
 
 test('a second native refresh starts and publishes while the first cloud answer is still pending; the stale answer is dropped', async () => {

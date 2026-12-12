@@ -4,23 +4,25 @@
   display: inline-flex;
   align-items: center;
 }
+.ui-tip-portal { z-index: var(--z-popover); max-width: min(320px, calc(100vw - 16px)); }
 .ui-tip {
-  position: absolute;
-  z-index: 60;
+  position: relative;
+  display: block;
+  z-index: var(--z-popover);
   min-width: 160px;
-  max-width: 320px;
+  max-width: min(320px, calc(100vw - 16px));
   padding: 10px var(--space-3);
   border: 1px solid var(--color-line);
   border-radius: var(--radius-md);
   background: var(--color-popover);
   color: var(--color-ink);
   box-shadow: var(--shadow-card);
-  font: var(--font-weight-description) var(--font-size-caption) / var(--line-height-caption) var(--font-sans);
+  font: var(--font-weight-body) var(--font-size-micro) / var(--line-height-micro) var(--font-sans);
   text-align: left;
   opacity: 0;
   visibility: hidden;
   transform: translateY(-4px);
-  transition: opacity var(--motion-fast) var(--ease-standard), transform var(--motion-fast) var(--ease-standard), visibility 0s linear var(--motion-fast);
+  transition: opacity var(--dur-fast) var(--ease-out), transform var(--dur-fast) var(--ease-out), visibility 0s linear var(--dur-fast);
   pointer-events: none;
 }
 .ui-tip-open {
@@ -41,7 +43,7 @@
 
 /* Title + body + action row layout used by list warnings. */
 .ui-tip-title { display: flex; align-items: center; gap: 6px; font-weight: var(--font-weight-label); }
-.ui-tip-body { display: block; margin-top: 6px; color: var(--color-muted); white-space: pre-line; }
+.ui-tip-body { display: block; margin-top: 6px; color: var(--color-ink-secondary); white-space: pre-line; }
 .ui-tip-actions { display: flex; gap: var(--space-2); margin-top: var(--space-2); }
 
 @media (prefers-reduced-motion: reduce) {

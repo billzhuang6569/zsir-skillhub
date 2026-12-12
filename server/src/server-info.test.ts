@@ -28,6 +28,14 @@ const originalConfig = {
 afterEach(() => { Object.assign(config, originalConfig) })
 
 describe('public server information', () => {
+  it('advertises device exchange only on an enabled official instance with explicit clients', () => {
+    Object.assign(config, { SKILLHUB_PROFILE: 'yitan-official', AUTH_MODE: 'yitan', YITAN_OIDC_DEVICE_ALLOWED_AZP: [] })
+    expect(publicServiceInfo('ready').auth.yitanDeviceFlow).toBe(false)
+    config.YITAN_OIDC_DEVICE_ALLOWED_AZP = ['skillhub-cli']
+    expect(publicServiceInfo('ready').auth.yitanDeviceFlow).toBe(true)
+    config.SKILLHUB_PROFILE = 'selfhost'
+    expect(publicServiceInfo('ready').auth.yitanDeviceFlow).toBe(false)
+  })
   it.each(['selfhost', 'yitan-official'] as const)('%s public health and readiness never publish instance bases', (profile) => {
     Object.assign(config, {
       SKILLHUB_PROFILE: profile,
@@ -124,15 +132,15 @@ describe('public server information', () => {
   it('uses the checked-in server package version in public status payloads', () => {
     const now = new Date('2026-08-03T00:00:00.000Z')
 
-    expect(SERVER_VERSION).toBe('0.35.1')
+    expect(SERVER_VERSION).toBe('0.36.0')
     expect(publicServiceInfo('ready', now, releaseMetadata)).toEqual({
       profile: 'yitan-official',
-      auth: { password: true, yitanOidc: false, registration: 'open' },
+      auth: { password: true, yitanOidc: false, yitanDeviceFlow: false, registration: 'open' },
       media: { allowedImageHosts: ['picem-media.whatonearth.work'] },
       features: { marketplace: true, ai: false, avatars: false },
       minClientVersion: null,
       status: 'ready',
-      version: '0.35.1',
+      version: '0.36.0',
       buildId: releaseMetadata.buildId,
       migrationMarker: releaseMetadata.migrationMarker,
       capabilities: [
@@ -145,6 +153,7 @@ describe('public server information', () => {
         'skills.packages.v1',
         'skills.source-url.v1',
         'skills.version-mutation-digest.v1',
+        'skills.change-proposals.v1',
         'runtime.env.v1',
         'keys.unified.v1',
         'marketplace.public.v1',
@@ -160,7 +169,9 @@ describe('public server information', () => {
         'skills.library-sync.v1',
         'library.author-asset-inherit.v1',
         'skills.library-organizer.v1',
+        'skills.scoped-taxonomy.v1',
         'skills.version-policy.v1',
+        'skills.auto-revision.v1',
         'app-updates.manifest.v1',
       ],
       timestamp: now.toISOString(),
@@ -175,8 +186,8 @@ describe('public server information', () => {
     expect(SERVER_CAPABILITIES).not.toContain('credentials.native-consent.v1')
   })
 
-  it('uses the unified keys migration as the current readiness marker', () => {
-    expect(SERVER_MIGRATION_MARKER).toBe('20261031120000_unified_keys')
+  it('uses the avatar recovery migration as the current readiness marker', () => {
+    expect(SERVER_MIGRATION_MARKER).toBe('20261212010000_avatar_antistale_recovery')
   })
 
   it('rejects malformed or unrelated package manifests', () => {

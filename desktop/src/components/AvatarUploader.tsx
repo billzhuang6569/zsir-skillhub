@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { userMessage } from '../lib/user-message.js'
 import { useEffect, useState } from 'react'
 import { pickAndUploadAvatar } from '../lib/tauri.js'
@@ -18,11 +19,12 @@ export type AvatarUploaderProps = {
   className?: string
   onPersist: (url: string | null) => Promise<void>
   onError?: (message: string) => void
+  onBusyChange?: (busy: boolean) => void
 }
 
 function messageOf(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
-  return message.trim() || '头像上传失败，请稍后重试'
+  return message.trim() || t("Avatar upload failed. Please try again.")
 }
 
 function fallbackInitial(value: string): string {
@@ -41,13 +43,16 @@ export default function AvatarUploader({
   className = '',
   onPersist,
   onError,
+  onBusyChange,
 }: AvatarUploaderProps) {
+  useI18n()
   const [busy, setBusy] = useState(false)
   const [imageFailed, setImageFailed] = useState(false)
   const [status, setStatus] = useState('')
   const displayUrl = useMediaUrl(avatarUrl)
 
   useEffect(() => setImageFailed(false), [displayUrl])
+  useEffect(() => { onBusyChange?.(busy) }, [busy, onBusyChange])
 
   const reportError = (error: unknown): void => {
     const message = messageOf(error)
@@ -62,12 +67,12 @@ export default function AvatarUploader({
     try {
       const space = readAuthSpace()
       const userId = useStore.getState().currentUser?.id
-      if (!space || !userId) throw new Error('请登录后上传头像')
+      if (!space || !userId) throw new Error(t("Sign in to upload an avatar"))
       const uploaded = await pickAndUploadAvatar(userId)
       if (!uploaded) return
-      if (readAuthSpace() !== space) throw new Error('账号已切换，请重新上传')
+      if (readAuthSpace() !== space) throw new Error(t("Account changed. Please upload again."))
       await onPersist(uploaded.url)
-      setStatus('头像已更新')
+      setStatus(t("Avatar updated"))
     } catch (error: unknown) {
       reportError(error)
     } finally {
@@ -81,7 +86,7 @@ export default function AvatarUploader({
     setStatus('')
     try {
       await onPersist(null)
-      setStatus('头像已移除')
+      setStatus(t("Avatar removed"))
     } catch (error: unknown) {
       reportError(error)
     } finally {
@@ -101,8 +106,8 @@ export default function AvatarUploader({
       type="button"
       className="avatar-uploader-picker"
       disabled={disabled || busy}
-      aria-label={busy ? `正在上传${label}` : `选择${label}`}
-      title={`点击选择${label}`}
+      aria-label={busy ? t("Uploading {label}", { label: label }) : t("Choose {label}", { label: label })}
+      title={t("Choose {label}", { label: label })}
       style={fallbackColor ? { backgroundColor: fallbackColor, color: '#fff' } : undefined}
       onClick={() => void chooseAvatar()}
     >
@@ -117,8 +122,8 @@ export default function AvatarUploader({
       type="button"
       className="avatar-uploader-remove"
       disabled={disabled || busy}
-      aria-label={`移除${label}`}
-      title={`移除${label}`}
+      aria-label={t("Remove {label}", { label: label })}
+      title={t("Remove {label}", { label: label })}
       onClick={() => void removeAvatar()}
     ><Icon name="x" size={11} /></button>}
     <span className="avatar-uploader-status" aria-live="polite">{status}</span>

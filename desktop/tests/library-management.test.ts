@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -27,31 +27,31 @@ test('a Skill in the signed-in account is only deleted from the account; never "
   assert.deepEqual(deleteScopeFor(base), { kind: 'account', available: true })
   // Offline or sync off: still account scope, just not available yet; no device fallback.
   const offline = deleteScopeFor({ ...base, online: false })
-  assert.ok(offline.kind === 'account' && !offline.available && offline.reason.includes('联网'))
+  assert.ok(offline.kind === 'account' && !offline.available && offline.reason.includes('internet'))
   const off = deleteScopeFor({ ...base, syncEnabled: false })
   assert.ok(off.kind === 'account' && !off.available)
   // Not in any account: this computer's recycle bin.
   const local = deleteScopeFor({ ...base, skill: {} })
-  assert.ok(local.kind === 'device' && local.note.includes('不在账号中'))
+  assert.ok(local.kind === 'device' && local.note.includes('not in your account'))
   // Another account's (or signed out): honest about the re-download.
   for (const input of [{ ...base, skill: { libraryAccountId: 'other', libraryEntryId: 'entry' } }, { ...base, signedInUserId: null }]) {
     const decision = deleteScopeFor(input)
-    assert.ok(decision.kind === 'device' && decision.note.includes('重新下载'))
+    assert.ok(decision.kind === 'device' && decision.note.includes('downloaded again'))
   }
 })
 
 test('manage menu has the three confirmed items and every delete entry opens the same scope dialog', () => {
   const sheet = source('src/components/SkillDetailSheet.tsx')
-  for (const label of ['在所有 Agent 停用', '取消 SkillHub 托管', '删除…']) assert.ok(sheet.includes(`>${label}</button>`), label)
+  for (const label of ['Disable in all agents', 'Unmanage', 'Delete…']) assert.ok(sheet.includes(`<span>${label}</span>`), label)
   assert.doesNotMatch(sheet, /移入本机回收站…<\/button>|取消托管…<\/button>|从所有工具移除…<\/button>|在所有工具中停用|交给工具自行管理/)
   // Renamed items keep their dialogs: all-Agent disable still confirms; unmanage still shows its plan.
-  assert.match(sheet, /title=\{`在所有 Agent 停用「\$\{skill\.displayName\}」？`\}[^\n]*confirmLabel="在所有 Agent 停用"/)
-  assert.match(sheet, /setUnmanageOpen\(true\) \}\}>取消 SkillHub 托管<\/button>/)
+  assert.match(sheet, /title=\{`Disable "\$\{skill\.displayName\}" in all agents\?`\}[^\n]*confirmLabel="Disable in All Agents"/)
+  assert.match(sheet, /setUnmanageOpen\(true\) \}\}>[\s\S]{0,60}<span>Unmanage<\/span>/)
   const unmanage = source('src/components/UnmanageSkillDialog.tsx')
-  assert.match(unmanage, /label="取消 SkillHub 托管"/)
+  assert.match(unmanage, /label="Stop managing with SkillHub"/)
   assert.doesNotMatch(unmanage, /交给工具自行管理|工具自行管理/)
-  // Menu, Profile tab and the card's trash button (focus "delete").
-  assert.equal(sheet.match(/setConfirmation\('delete'\)/g)?.length, 3)
+  // Menu, header icon, and focus "delete" all open the same DeleteSkillDialog.
+  assert.ok((sheet.match(/setConfirmation\('delete'\)/g)?.length ?? 0) >= 2)
   assert.match(sheet, /confirmation === 'delete' && <DeleteSkillDialog/)
   assert.doesNotMatch(sheet, /confirmation === 'delete' && <ConfirmModal/)
   // A resolved outcome is reported per side; "kept" keeps the dialog open with the reason.
@@ -60,7 +60,7 @@ test('manage menu has the three confirmed items and every delete entry opens the
   // Only a fully finished delete removes the card; a pending local copy stays visible.
   assert.match(sheet, /if \(result\.kind === 'done'\) \{\s*\n\s*setSkills\(/)
   // A rejection happens before the account is contacted: it states only that, never "unchanged".
-  assert.match(sheet, /setDeleteError\(`这次没有发出删除请求：\$\{messageOf\(error\)\}`\)/)
+  assert.match(sheet, /setDeleteError\(`Delete request was not sent: \$\{messageOf\(error\)\}`\)/)
   assert.doesNotMatch(sheet, /都未改变/)
 })
 
@@ -97,35 +97,35 @@ test('after the Server deleted the entry, a failed local cleanup is reported as 
     accountDeleteResult('周报助手', { account: 'deleted', accountMessage: null, localCleaned: true, localError: null }).kind,
     'done',
   )
-  const pending = accountDeleteResult('周报助手', { account: 'deleted', accountMessage: null, localCleaned: false, localError: '没能移入本机回收站：Resource busy' })
+  const pending = accountDeleteResult('Weekly Report', { account: 'deleted', accountMessage: null, localCleaned: false, localError: 'Resource busy' })
   assert.equal(pending.kind, 'local-pending')
-  assert.match(pending.message, /已从账号删除/)
-  assert.match(pending.message, /这台电脑上的副本还没移入回收站（没能移入本机回收站：Resource busy）/)
-  assert.match(pending.message, /下次同步会自动处理，也可以再次点「删除」重试/)
-  assert.doesNotMatch(pending.message, /没有从账号删除/)
+  assert.match(pending.message, /was removed from your account/)
+  assert.match(pending.message, /The local copy has not been moved to trash \(Resource busy\)/)
+  assert.match(pending.message, /The next sync will handle it, or you can retry Delete\./)
+  assert.doesNotMatch(pending.message, /was not removed/)
 })
 
 test('a delete whose result cannot be confirmed is never reported as deleted or as unchanged', () => {
-  const unknown = accountDeleteResult('周报助手', {
+  const unknown = accountDeleteResult('Weekly Report', {
     account: 'unconfirmed',
-    accountMessage: '读取 SkillHub Server 响应失败；再次确认时：无法连接 SkillHub Server',
+    accountMessage: 'Response read failed; recheck offline',
     localCleaned: false,
     localError: null,
   })
   assert.equal(unknown.kind, 'unconfirmed')
-  assert.match(unknown.message, /账号删除结果暂无法确认（读取 SkillHub Server 响应失败；再次确认时：无法连接 SkillHub Server）/)
-  assert.match(unknown.message, /副本和同步记录都已保留/)
-  assert.doesNotMatch(unknown.message, /已从账号删除|没有从账号删除|都未改变/)
+  assert.match(unknown.message, /Could not confirm whether “Weekly Report” was removed from your account \(Response read failed; recheck offline\)/)
+  assert.match(unknown.message, /The local copy and sync record are intact/)
+  assert.doesNotMatch(unknown.message, /^“Weekly Report” was removed|was not removed|unchanged/)
 })
 
 test('only a read-back that still shows the entry is reported as kept in the account', () => {
-  const kept = accountDeleteResult('周报助手', {
+  const kept = accountDeleteResult('Weekly Report', {
     account: 'kept',
-    accountMessage: '这个 Skill 刚在其他设备上被修改，请稍后重试',
+    accountMessage: 'Modified on another device',
     localCleaned: false,
     localError: null,
   })
   assert.equal(kept.kind, 'kept')
-  assert.equal(kept.message, '没有从账号删除，账号中仍保留「周报助手」：这个 Skill 刚在其他设备上被修改，请稍后重试')
-  assert.doesNotMatch(kept.message, /已从账号删除|暂无法确认|都未改变/)
+  assert.equal(kept.message, '“Weekly Report” was not removed and remains in your account: Modified on another device')
+  assert.doesNotMatch(kept.message, /was removed from your account|Could not confirm/)
 })

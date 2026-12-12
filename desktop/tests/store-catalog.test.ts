@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -15,7 +15,7 @@ const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const read = (path: string): string => readFileSync(resolve(desktopRoot, path), 'utf8')
 const page = read('src/pages/MarketplacePage.tsx')
 const feed = read('src/components/store/StoreFeed.tsx')
-const css = read('src/components/store/StoreUI.css')
+const css = read('src/components/store/StoreBoard.css')
 
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void; reject: (error: unknown) => void }
 function deferred<T>(): Deferred<T> {
@@ -77,7 +77,7 @@ test('pages load one at a time, de-duplicate rows, and stop auto-loading after f
   controller.loadNext()
   await flush()
   assert.deepEqual(requested, [1, 2, 3, 4, 5, 6])
-  assert.match(feed, /\{snapshot\.status === 'idle' && !auto && <div className="tsh-feed-end tsh-feed-more"><button[\s\S]*?>加载更多<\/button>/)
+  assert.match(feed, /\{snapshot\.status === 'idle' && !auto && <div className="sb-feed-note"><button[\s\S]*?>Load More<\/button>/)
 })
 
 test('a failed page keeps the loaded rows and 重试 fetches the same page again', async () => {
@@ -99,7 +99,7 @@ test('a failed page keeps the loaded rows and 重试 fetches the same page again
   await flush()
   assert.deepEqual(pages, [1, 2, 2])
   assert.deepEqual(last().items, ['row1', 'row2'])
-  assert.match(feed, /\{snapshot\.status === 'error' && <div className="tsh-feed-error" role="alert">\{LOAD_FAILED_TITLE\}<button/)
+  assert.match(feed, /\{snapshot\.status === 'error' && <div className="sb-feed-note is-error" role="alert">\{LOAD_FAILED_TITLE\}<button/)
 })
 
 test('the end of the list says how many results were shown; disposing drops late responses', async () => {
@@ -110,7 +110,7 @@ test('the end of the list says how many results were shown; disposing drops late
   controller.loadNext()
   await flush()
   assert.equal(last().pagesLoaded, 1)
-  assert.match(feed, /已显示全部 <span className="tsh-num">\{formatStoreCount\(snapshot\.items\.length\)\}<\/span> 个结果/)
+  assert.match(feed, /Showing all <span className="tabular">\{formatStoreCount\(snapshot\.items\.length\)\}<\/span> results/)
 
   const late = deferred<FeedPage<string>>()
   const second = harness()
@@ -142,9 +142,9 @@ test('rejected rising / apiKey parameters are hidden for the session and the cri
   assert.deepEqual(readCapabilities(store), FULL_CAPABILITIES)
   const reduced = disableFeatures(FULL_CAPABILITIES, ['rising'], store)
   assert.deepEqual(readCapabilities(store), { rising: false, apiKey: true })
-  assert.deepEqual(visibleSorts(reduced).map((sort) => sort.label), ['推荐', '下载量', '最多在用', '最近上新'])
+  assert.deepEqual(visibleSorts(reduced).map((sort) => sort.label), ['Recommended', 'Downloads', 'Most used', 'Recently added'])
   assert.deepEqual(applyCapabilities(rising, { rising: false, apiKey: false }), { ...rising, sort: 'latest', apiKey: '' })
-  assert.deepEqual(visibleSorts(FULL_CAPABILITIES).map((sort) => sort.label), ['推荐', '近期飙升', '下载量', '最多在用', '最近上新'])
+  assert.deepEqual(visibleSorts(FULL_CAPABILITIES).map((sort) => sort.label), ['Recommended', 'Trending', 'Downloads', 'Most used', 'Recently added'])
 
   // An older server that silently ignores apiKey is caught by contradicting rows.
   // 「需配置 API Key」 = some required key (#251): optional-only rows count as「无需」.
@@ -179,26 +179,30 @@ test('「查看全部」 presets land on the matching 全部技能 criteria', ()
   assert.match(page, /openCatalog\(\{ featured: true, sort: 'popular' \}\)/)
   assert.match(page, /openCatalog\(\{ category: category\.name \}\)/)
   assert.match(page, /const next: CatalogCriteria = \{ \.\.\.DEFAULT_CATALOG_CRITERIA, \.\.\.preset, query: preset\.query\?\.trim\(\) \?\? '' \}/)
-  // 仅看精选 and every other active filter shows as a removable chip.
-  assert.match(page, /catalog\.featured && \{ key: 'featured', text: '仅看精选', clear: \(\) => updateCatalog\(\{ featured: false \}\) \}/)
-  assert.match(page, /aria-label=\{`清除筛选：\$\{chip\.text\}`\}/)
+  // Featured only and every other active filter shows as a removable chip.
+  assert.match(page, /catalog\.featured && \{ key: 'featured', text: 'Featured only', clear: \(\) => updateCatalog\(\{ featured: false \}\) \}/)
+  assert.match(page, /aria-label=\{`Clear filter: \$\{chip\.text\}`\}/)
 })
 
-test('全部技能 layout: titled count, sticky FilterBar, debounced search, accessible lazy feed', () => {
-  assert.match(page, /<h2>\{catalogHeading\}<\/h2>/)
-  assert.match(page, /<nav className="tsh-sticky" aria-label="Skill 商店目录" style=\{\{ top: pageHeadHeight \}\}>/)
+test('All Skills layout: titled count, FilterBar, debounced search, accessible lazy feed', () => {
+  // Sort, filters and the view toggle share the search row; no heading or second filter row.
+  assert.match(page, /<label className="sb-select sb-sort">/)
+  assert.match(page, /<CatalogFilterButton filters=\{catalogFilters\}/)
+  assert.doesNotMatch(page, /catalogHeading|StoreFilterBar/)
+  assert.match(css, /\.store-card\.is-catalog \{[^}]*flex-direction: row;[^}]*align-items: center;/s)
+  assert.match(page, /<div className="sb-page sb-catalog" aria-label="Skill Store Catalog">/)
   assert.equal(CATALOG_SEARCH_DEBOUNCE_MS, 250)
   assert.match(page, /\}, CATALOG_SEARCH_DEBOUNCE_MS\)/)
-  for (const label of ['所有场景分类', '所有 Agent']) assert.match(page, new RegExp(label))
-  assert.match(read('src/lib/store-catalog.ts'), /\{ value: '', label: '不限 API Key' \}/)
+  for (const label of ['All Categories', 'All Agents']) assert.match(page, new RegExp(label))
+  assert.match(read('src/lib/store-catalog.ts'), /\{ value: '', label: 'All API keys' \}/)
   assert.equal(CATALOG_PREFETCH_MARGIN, 600)
   assert.match(feed, /rootMargin: `\$\{CATALOG_PREFETCH_MARGIN\}px 0px`/)
   assert.match(feed, /role="feed" aria-busy=\{loading\}/)
   assert.match(feed, /<StoreSkeleton key=\{`skeleton-\$\{index\}`\}/)
   assert.doesNotMatch(feed, /spin-icon/)
-  assert.match(feed, /onClearFilters && <div className="tsh-empty-actions"><button[^>]*>\{CLEAR_FILTERS_LABEL\}<\/button>/)
-  assert.match(css, /\.tsh-row \{[^}]*content-visibility: auto;/)
-  assert.match(css, /\.tsh-sticky \{ position: sticky;/)
-  // Rows and cards keep the 安装 button wired to joinMySkills.
-  assert.match(page, /renderItem=\{\(skill, view\) => view === 'card' \? <StoreSkillCard \{\.\.\.storeItemProps\(skill\)\} \/> : <StoreSkillRow \{\.\.\.storeItemProps\(skill\)\} \/>\}/)
+  assert.match(feed, /onClearFilters && <div className="sb-empty-actions"><button[^>]*>\{CLEAR_FILTERS_LABEL\}<\/button>/)
+  assert.match(css, /\.sb-row\s*\{/)
+  assert.match(css, /\.sb-filters\s*\{/)
+  // Rows and cards keep the Get button wired to joinMySkills.
+  assert.match(page, /renderItem=\{\(skill, view\) => view === 'card' \? <CatalogCard \{\.\.\.storeItemProps\(skill\)\} \/> : <StoreRow \{\.\.\.storeItemProps\(skill\)\} \/>\}/)
 })

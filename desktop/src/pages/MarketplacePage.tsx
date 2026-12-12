@@ -1,25 +1,26 @@
+import MotionPresence from '../components/MotionPresence.js'
+import MotionList from '../components/MotionList.js'
+import MotionPanel from '../components/MotionPanel.js'
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
+import { useShallow } from 'zustand/react/shallow'
 import { useCatalogOffline } from '../lib/use-catalog-offline.js'
 import { catalogOfflineAt, catalogOfflineMessage, CATALOG_INSTALL_OFFLINE } from '../lib/catalog-cache.js'
 import { marketplaceAction } from '../lib/marketplace-state.js'
 import { userMessage } from '../lib/user-message.js'
-import {
-  useCallback, useEffect, useMemo, useRef, useState,
-} from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../components/Icon.js'
+import { SegmentedControl } from '../components/SegmentedControl.js'
 import { BlankDragSpacer } from '../components/WindowDragRegion.js'
 import { PageHeading } from '../components/PageHeading.js'
-import { EditorialLabels } from '../components/EditorialLabels.js'
-import SkillCard, { CategoryIcon, MarketplaceBadges } from '../components/SkillCard.js'
 import ConfirmModal from '../components/ConfirmModal.js'
 import FocusTrapDialog from '../components/FocusTrapDialog.js'
 import { toast } from '../components/Toast.js'
 import { EmptyState, LoadError, SkeletonBlock } from '../components/StateViews.js'
 import { EMPTY_COPY, LOADING_COPY, RETRY_LABEL, loadFailedMessage } from '../lib/state-copy.js'
 import {
-  SectionHead, StatTile, StoreCarousel, StoreSearchBar, StoreSkeleton, StoreSkillCard, StoreSkillRow,
-  StoreIcon, TopicCard, TrendingList,
-} from '../components/store/StoreUI.js'
-import { StoreFeed, StoreFilterBar, type StoreFilterDef } from '../components/store/StoreFeed.js'
+  BoardStatTile, CatalogCard, CatalogFilterButton, CatalogSearch, RisingPanel, SectionTitle, StoreCard, StoreRow, StoreSkeleton, TopicCard,
+} from '../components/store/StoreBoard.js'
+import { StoreFeed, type StoreFilterDef } from '../components/store/StoreFeed.js'
 import {
   API_KEY_OPTIONS, CATALOG_SEARCH_DEBOUNCE_MS, CATALOG_SORTS, DEFAULT_CATALOG_CRITERIA, DEFAULT_CATALOG_SORT,
   applyCapabilities, catalogQuery, catalogResetKey, disableFeatures, guardApiKeyFilter, pageHasMore, rankingPresetSort,
@@ -57,8 +58,8 @@ import {
 } from '../lib/api.js'
 import { mergeMarketplaceSkill } from '../lib/skills.js'
 import {
-  editorialLabelsBesideBadges, formatStoreCount, formatStoreDate, loadRanking, loadStoreStats, searchSuggestions, statTiles,
-  storeTabs, topicTone, type Ranking, type RankingRange, type StoreTab,
+  formatAgo, formatStoreCount, heroTiles, loadRanking, loadStoreStats, shortHash, storeTabs, topicCover,
+  type Ranking, type RankingRange, type StoreTab,
 } from '../lib/store-home.js'
 import { acquireMarketplaceSkill } from '../lib/marketplace-acquisition.js'
 import { offerKeyInstallGuide } from '../lib/skill-keys.js'
@@ -79,16 +80,8 @@ import './MarketplacePage.css'
 type MarketplaceMode = StoreTab
 type CatalogPreset = Partial<CatalogCriteria>
 
-const FEATURED_HOME_SIZE = 6
-const LATEST_HOME_SIZE = 5
-const RANKING_RANGES = [{ id: 'day', label: '今日' }, { id: 'week', label: '本周' }]
-
-/** The most common category among a topic's Skills, used as the TopicCard kicker. */
-function topicKicker(topic: ApiMarketplaceTopic): string | undefined {
-  const counts = new Map<string, number>()
-  for (const item of topic.items) if (item.category) counts.set(item.category, (counts.get(item.category) ?? 0) + 1)
-  return [...counts.entries()].sort((left, right) => right[1] - left[1])[0]?.[0]
-}
+const FEATURED_HOME_SIZE = 4
+const HOME_TOPIC_LIMIT = 4
 
 async function readLocalSkills(): Promise<LocalSkill[]> {
   try { return await getLocalSkills() }
@@ -116,22 +109,34 @@ const REVIEW_STATUSES: MarketplaceSubmissionStatus[] = [
 ]
 
 const MARKETPLACE_DIRECTORIES = [
-  { value: '全部', label: '全部' },
-  { value: '协作与办公', label: '办公' },
-  { value: '开发与工程', label: '编程' },
-  { value: '内容与创作', label: '创作' },
-  { value: '自动化与集成', label: '自动化' },
-  { value: '搜索与研究', label: '研究' },
-  { value: '数据与分析', label: '数据' },
-  { value: '其他', label: '其他' },
+  { value: '\u5168\u90e8', get label() { return t("All") } },
+  { value: '\u534f\u4f5c\u4e0e\u529e\u516c', get label() { return t("Work") } },
+  { value: '\u5f00\u53d1\u4e0e\u5de5\u7a0b', get label() { return t("Development") } },
+  { value: '\u5185\u5bb9\u4e0e\u521b\u4f5c', get label() { return t("Creative") } },
+  { value: '\u81ea\u52a8\u5316\u4e0e\u96c6\u6210', get label() { return t("Automation") } },
+  { value: '\u641c\u7d22\u4e0e\u7814\u7a76', get label() { return t("Research") } },
+  { value: '\u6570\u636e\u4e0e\u5206\u6790', get label() { return t("Data") } },
+  { value: '\u5176\u4ed6', get label() { return t("Other") } },
 ] as const
 
+function categoryLabel(value: string): string {
+  return MARKETPLACE_DIRECTORIES.find((directory) => directory.value === value)?.label ?? value
+}
+
 const STATUS_LABELS: Record<MarketplaceSubmissionStatus, string> = {
-  submitted: '待审核',
-  under_review: '审核中',
-  approved: '已通过',
-  rejected: '未通过',
-  withdrawn: '已撤回',
+  get submitted() { return t("Submitted") },
+  get under_review() { return t("In Review") },
+  get approved() { return t("Approved") },
+  get rejected() { return t("Changes Requested") },
+  get withdrawn() { return t("Withdrawn") },
+}
+
+const MINE_STATUS_LABELS: Record<MarketplaceSubmissionStatus, string> = {
+  get submitted() { return t("Review") },
+  get under_review() { return t("Review") },
+  get approved() { return t("Approved") },
+  get rejected() { return t("Changes Requested") },
+  get withdrawn() { return t("Withdrawn") },
 }
 
 function messageOf(error: unknown): string {
@@ -139,16 +144,16 @@ function messageOf(error: unknown): string {
 }
 
 function formatDate(value: string | null | undefined): string {
-  if (!value) return '时间未知'
+  if (!value) return t("Unknown date")
   const date = new Date(value)
-  return Number.isNaN(date.getTime()) ? '时间未知' : date.toLocaleString('zh-CN')
+  return Number.isNaN(date.getTime()) ? t("Unknown date") : date.toLocaleString('en-US')
 }
 
 function formatBytes(value: number): string {
-  if (!Number.isFinite(value) || value < 0) return '未知'
-  if (value < 1024) return `${value} B`
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`
+  if (!Number.isFinite(value) || value < 0) return 'Unknown'
+  if (value < 1024) return t("{value} B", { value: value })
+  if (value < 1024 * 1024) return t("{value} KB", { value: (value / 1024).toFixed(1) })
+  return t("{value} MB", { value: (value / (1024 * 1024)).toFixed(1) })
 }
 
 function statusTone(status: MarketplaceSubmissionStatus): string {
@@ -159,43 +164,12 @@ function statusTone(status: MarketplaceSubmissionStatus): string {
 }
 
 function SubmissionStatus({ status }: { status: MarketplaceSubmissionStatus }) {
+  useI18n()
   return <span className={`chip marketplace-status ${statusTone(status)}`}>{STATUS_LABELS[status]}</span>
 }
 
-function MarketplaceSkillRow({
-  skill,
-  dimmed,
-  onOpen,
-  onInstall,
-  onShare,
-}: {
-  skill: LocalSkill
-  dimmed: boolean
-  onOpen: () => void
-  onInstall: () => void
-  onShare: () => void
-}) {
-  const skillTitlePreference = useStore((state) => state.skillTitlePreference)
-  const title = skillListText(skill, skillTitlePreference)
-  const action = marketplaceAction(skill)
-  return <article className={`marketplace-skill-row${dimmed ? ' dimmed' : ''}`}>
-    <button type="button" className="marketplace-skill-row-main" disabled={dimmed} aria-label={`查看 ${title.primary} 详情`} onClick={onOpen}>
-      <CategoryIcon avatarUrl={skill.avatarUrl} />
-      {/* Line 1: primary name with NEW/HOT, 精选 and editorial labels; line 2: the other name. */}
-      <span className="marketplace-skill-row-name">
-        <span className="marketplace-skill-row-title"><strong className={skillTitlePreference === 'skill-name' ? 'skill-primary-name' : undefined} title={title.primary}>{title.primary}</strong><MarketplaceBadges badges={skill.marketplaceBadges} /><EditorialLabels labels={editorialLabelsBesideBadges(skill.marketplaceEditorialLabels, skill.marketplaceBadges)} limit={2}/></span>
-        {title.secondary && <small className={skillTitlePreference === 'ai-title' ? 'mono' : undefined} title={title.secondary}>{title.secondary}</small>}
-      </span>
-    </button>
-    <div className="marketplace-skill-row-metrics" aria-label="Skill 数据">
-      <span title={`${skill.installCount.toLocaleString()} 次安装`}><Icon name="import" size={13} />{skill.installCount.toLocaleString()}</span>
-      <span title={`${(skill.marketplaceUserCount ?? 0).toLocaleString()} 位用户在用`}><Icon name="user" size={13} />{(skill.marketplaceUserCount ?? 0).toLocaleString()}</span>
-    </div>
-    <div className="marketplace-row-actions"><button type="button" className="btn btn-ghost btn-sm" aria-label={`分享 ${skill.displayName}`} onClick={onShare}><Icon name="share" size={13} /></button><button type="button" className={`btn btn-ghost btn-sm marketplace-skill-row-install${action.update ? ' marketplace-update' : ''}`} title={catalogOfflineAt() ? CATALOG_INSTALL_OFFLINE : undefined} disabled={Boolean(catalogOfflineAt()) || dimmed || (action.joined && !action.update)} onClick={onInstall}>{action.label}</button></div>
-  </article>
-}
-
-export default function MarketplacePage() {
+function MarketplacePage() {
+  useI18n()
   const offlineAt = useCatalogOffline()
   const spaceCaps = useSpaceCapabilities()
   const {
@@ -203,7 +177,7 @@ export default function MarketplacePage() {
     setMarketplaceSkills, openSkillSheet, setView,
     pendingMarketplaceIntent, setPendingMarketplaceIntent,
     skillTitlePreference,
-  } = useStore()
+  } = useStore(useShallow(state => ({ currentUser: state.currentUser, marketplaceSkills: state.marketplaceSkills, agentCapabilities: state.agentCapabilities, setMarketplaceSkills: state.setMarketplaceSkills, openSkillSheet: state.openSkillSheet, setView: state.setView, pendingMarketplaceIntent: state.pendingMarketplaceIntent, setPendingMarketplaceIntent: state.setPendingMarketplaceIntent, skillTitlePreference: state.skillTitlePreference })))
   const currentUser = spaceCaps.profile === 'official' && spaceCaps.marketplace ? businessUser : null
   const [mode, setMode] = useState<MarketplaceMode>('home')
   const [catalogView, setCatalogView] = useState<MarketplaceView>(() => {
@@ -217,7 +191,6 @@ export default function MarketplacePage() {
   const catalog = useMemo(() => applyCapabilities(catalogRequest, capabilities), [catalogRequest, capabilities])
   const catalogKey = catalogResetKey(catalog)
   const [catalogRefresh, setCatalogRefresh] = useState(0)
-  const [total, setTotal] = useState<number | null>(null)
   const [catalogCategories, setCatalogCategories] = useState<string[]>([])
   const [knownCategories, setKnownCategories] = useState<string[]>([])
   const [selectedTopic, setSelectedTopic] = useState<ApiMarketplaceTopic | null>(null)
@@ -225,7 +198,6 @@ export default function MarketplacePage() {
   const [topicInstall, setTopicInstall] = useState<{ running: boolean; results: Record<string, InstallAllResult> }>({ running: false, results: {} })
   // 首页: every panel loads on its own and hides itself when its source is unavailable.
   const [home, setHome] = useState<ApiMarketplaceHome | null>(null)
-  const [homeLatest, setHomeLatest] = useState<LocalSkill[]>([])
   const [homeError, setHomeError] = useState<string | null>(null)
   const [homeFeatured, setHomeFeatured] = useState<LocalSkill[] | null>(null)
   const [homeFeaturedError, setHomeFeaturedError] = useState(false)
@@ -236,10 +208,7 @@ export default function MarketplacePage() {
   const [rankingFailed, setRankingFailed] = useState(false)
   const trendingAvailable = useRef(true)
   const [categoryCounts, setCategoryCounts] = useState<Record<string, number>>({})
-  const [homeQuery, setHomeQuery] = useState('')
   const homeGenerationRef = useRef(0)
-  const pageHeadRef = useRef<HTMLDivElement>(null)
-  const [pageHeadHeight, setPageHeadHeight] = useState(0)
   const acquisitionBusy = useRef(false)
   const [openingSkillId, setOpeningSkillId] = useState<string | null>(null)
   const [mineItems, setMineItems] = useState<ApiMarketplaceMineItem[]>([])
@@ -281,17 +250,6 @@ export default function MarketplacePage() {
     }, CATALOG_SEARCH_DEBOUNCE_MS)
     return () => window.clearTimeout(timeout)
   }, [searchInput])
-
-  // The FilterBar pins directly under the sticky page head, whatever its height.
-  useEffect(() => {
-    const head = pageHeadRef.current
-    if (!head) return
-    const update = (): void => setPageHeadHeight(head.offsetHeight)
-    update()
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update)
-    observer?.observe(head)
-    return () => observer?.disconnect()
-  }, [])
 
   useEffect(() => {
     // Author and reviewer data must never survive an account or role change.
@@ -364,8 +322,6 @@ export default function MarketplacePage() {
     return () => { active = false }
   }, [mode])
 
-  useEffect(() => { setTotal(null) }, [catalogKey])
-
   /**
    * 首页 data: /marketplace/home (topics, latest, popular, categories), 精选 Skills,
    * /marketplace/stats and per-category counts. Each source fails on its own; stats
@@ -386,7 +342,6 @@ export default function MarketplacePage() {
     if (homeResult.ok) {
       setHome(homeResult.value)
       setHomeError(null)
-      setHomeLatest(mergeCatalogItems(homeResult.value.latest.slice(0, LATEST_HOME_SIZE), localSkills))
       setKnownCategories(homeResult.value.categories.map((category) => category.name))
     } else if (!silent) setHomeError(messageOf(homeResult.error))
     if (featuredResult.ok) { setHomeFeatured(mergeCatalogItems(featuredResult.value.items, localSkills)); setHomeFeaturedError(false) }
@@ -421,8 +376,6 @@ export default function MarketplacePage() {
     }
     return () => { active = false }
   }, [home, mode])
-
-  const homeSuggestions = useMemo(() => home ? searchSuggestions([...home.popular, ...home.latest]) : [], [home])
 
   /** Opens 全部技能 with a preset (search, sort, category or featured-only). */
   const openCatalog = (preset: CatalogPreset): void => {
@@ -466,7 +419,7 @@ export default function MarketplacePage() {
       setTopicLoad('loading')
       if (!keepScroll) scrollPane()?.scrollTo({ top: 0 })
     } catch (error: unknown) {
-      toast(`无法打开专题：${messageOf(error)}`, 'error')
+      toast(t("Could not open topic: {value}", { value: messageOf(error) }), 'error')
       return
     }
     try {
@@ -480,7 +433,7 @@ export default function MarketplacePage() {
       if (generation === topicGeneration.current) setTopicLoad('failed')
     }
   }
-  /** 返回首页: back to where the home page was scrolled. */
+  /** Back to home: back to where the home page was scrolled. */
   const closeTopic = (): void => {
     topicGeneration.current += 1
     setSelectedTopic(null)
@@ -520,8 +473,8 @@ export default function MarketplacePage() {
   const shareMarketplaceSkill = async (skill: LocalSkill): Promise<void> => {
     try {
       await navigator.clipboard.writeText(buildMarketplaceShareUrl(skill.serverId ?? ''))
-      toast('分享链接已复制')
-    } catch (error: unknown) { toast(`分享失败：${messageOf(error)}`, 'error') }
+      toast(t("Share link copied"))
+    } catch (error: unknown) { toast(t("Could not share: {value}", { value: messageOf(error) }), 'error') }
   }
 
   const [updateTarget, setUpdateTarget] = useState<LocalSkill | null>(null)
@@ -535,7 +488,7 @@ export default function MarketplacePage() {
     let receipt = skill.marketplaceInstallIntentId
     try {
       const acquisitionSpace = await currentSpace()
-      if (!skill.serverId) throw new Error('缺少商店 Skill 标识')
+      if (!skill.serverId) throw new Error(t("Missing marketplace Skill ID"))
       const detail = await apiGetMarketplaceSkill(skill.serverId)
       if (!confirmed && !receipt) receipt = await apiCreateMarketplaceInstallIntent(skill.serverId, `app:${crypto.randomUUID()}`, 'app', 'join').then(value => value?.id).catch(() => undefined)
       const local = await acquireMarketplaceSkill(mergeMarketplaceSkill(detail, undefined), {
@@ -551,10 +504,10 @@ export default function MarketplacePage() {
       // "加入即同步": the new or updated Skill joins the account right away.
       requestLibrarySync()
       setUpdateTarget(null)
-      toast(confirmed ? 'Skill 已更新' : '已加入我的 Skills')
+      toast(confirmed ? t("Skill updated") : t("Added to My Skills"))
       if (!confirmed) offerKeyInstallGuide(local)
       return true
-    } catch (error: unknown) { if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'failed').catch(() => undefined); toast(`加入失败：${messageOf(error)}`, 'error'); return false }
+    } catch (error: unknown) { if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'failed').catch(() => undefined); toast(t("Could not add Skill: {value}", { value: messageOf(error) }), 'error'); return false }
     finally { acquisitionBusy.current = false; setOpeningSkillId(null) }
   }
 
@@ -583,10 +536,6 @@ export default function MarketplacePage() {
     const local = catalogLocals(liveLocalSkills).find(item => item.serverId === catalog.serverId && item.localPath)
     return local ? { ...catalog, localPath: local.localPath, marketplaceLocalId: local.id, marketplaceLocalVersion: local.acquisitionVersion ?? local.version, agents: local.agents, installed: local.installed } : catalog
   }
-  const renderCatalogSkills = (skills: LocalSkill[], keyPrefix: string) => catalogView === 'list'
-    ? <div className="marketplace-skill-list">{skills.map(withLiveRuntime).map((skill) => <MarketplaceSkillRow key={`${keyPrefix}:${skill.id}`} skill={skill} dimmed={openingSkillId === skill.id} onOpen={() => void openMarketplaceSkill(skill)} onInstall={() => void joinMySkills(skill)} onShare={() => void shareMarketplaceSkill(skill)} />)}</div>
-    : <div className="skills-grid marketplace-grid">{skills.map(withLiveRuntime).map((skill) => <SkillCard key={`${keyPrefix}:${skill.id}`} skill={skill} context="marketplace" publisherName={skill.authorName} dimmed={openingSkillId === skill.id} onOpen={() => void openMarketplaceSkill(skill)} onInstall={(agentKey) => { if (agentKey) void openMarketplaceSkill(skill, `install:${agentKey}`); else void joinMySkills(skill) }} onShare={() => void shareMarketplaceSkill(skill)} />)}</div>
-
   const loadMine = useCallback(async (): Promise<void> => {
     if (!currentUser) return
     const generation = ++mineGenerationRef.current
@@ -665,7 +614,7 @@ export default function MarketplacePage() {
           && detail.version.packageSize !== undefined
           && detail.version.packageSize !== packageInspection.packageSize)
       ) {
-        throw new Error('固定版本安装包与审核提交不一致')
+        throw new Error(t("The pinned package does not match the review submission"))
       }
       if (generation === reviewDetailGenerationRef.current) {
         setReviewDetail(detail)
@@ -719,7 +668,7 @@ export default function MarketplacePage() {
         : [...current, merged])
       openSkillSheet(merged.id, 'profile', action)
     } catch (error: unknown) {
-      toast(`无法打开这个 Skill：${messageOf(error)}`, 'error')
+      toast(t("Could not open Skill: {value}", { value: messageOf(error) }), 'error')
     } finally {
       setOpeningSkillId(null)
     }
@@ -749,7 +698,7 @@ export default function MarketplacePage() {
         else openSkillSheet(merged.id, 'profile', intent.action)
       })
       .catch((error: unknown) => {
-        if (active) toast(`无法打开这个 Skill：${messageOf(error)}`, 'error')
+        if (active) toast(t("Could not open Skill: {value}", { value: messageOf(error) }), 'error')
       })
       .finally(() => { if (active) setPendingMarketplaceIntent(null) })
     return () => { active = false }
@@ -764,17 +713,17 @@ export default function MarketplacePage() {
       if (action.kind === 'withdraw') {
         await apiWithdrawMarketplaceSubmission(action.submissionId)
         if (accountGeneration !== accountGenerationRef.current) return
-        toast('审核申请已撤回，当前已上架版本不受影响')
+        toast(t("Review submission withdrawn. The published version remains available."))
       } else {
         await apiUnpublishMarketplaceSkill(action.item.skillId)
         if (accountGeneration !== accountGenerationRef.current) return
-        toast('Skill 已从商店下架，本机和资产库内容仍保留')
+        toast(t("Skill unpublished. Local and library content remains available."))
       }
       setMineAction(null)
       await loadMine()
     } catch (error: unknown) {
       if (accountGeneration !== accountGenerationRef.current) return
-      toast(`操作失败：${messageOf(error)}`, 'error')
+      toast(t("Action failed: {value}", { value: messageOf(error) }), 'error')
     } finally {
       if (accountGeneration === accountGenerationRef.current) setMineBusy(false)
     }
@@ -790,7 +739,7 @@ export default function MarketplacePage() {
       || reviewPackage.submissionId !== item.id
       || reviewPackage.versionId !== item.version.id
     )) {
-      toast('请先完整加载并确认当前哈希安装包', 'error')
+      toast(t("Load and confirm the package with the current hash first"), 'error')
       return
     }
     const accountGeneration = accountGenerationRef.current
@@ -799,12 +748,12 @@ export default function MarketplacePage() {
       if (action === 'start') await apiStartMarketplaceReview(item.id)
       else await apiApproveMarketplaceSubmission(item.id)
       if (accountGeneration !== accountGenerationRef.current) return
-      toast(action === 'start' ? '已开始审核' : '审核已通过，商店版本已更新')
+      toast(action === 'start' ? t("Review started") : t("Approved and marketplace version updated"))
       closeReviewDetail()
       await loadReviewQueue()
     } catch (error: unknown) {
       if (accountGeneration !== accountGenerationRef.current) return
-      toast(`审核操作失败：${messageOf(error)}`, 'error')
+      toast(t("Review failed: {value}", { value: messageOf(error) }), 'error')
     } finally {
       if (accountGeneration === accountGenerationRef.current) setReviewBusyId(null)
     }
@@ -819,13 +768,13 @@ export default function MarketplacePage() {
     try {
       await apiRejectMarketplaceSubmission(submission.id, { reason })
       if (accountGeneration !== accountGenerationRef.current) return
-      toast('已退回给作者修改')
+      toast(t("Returned to the author for changes"))
       setRejecting(null)
       setRejectReason('')
       await loadReviewQueue()
     } catch (error: unknown) {
       if (accountGeneration !== accountGenerationRef.current) return
-      toast(`退回失败：${messageOf(error)}`, 'error')
+      toast(t("Could not return submission: {value}", { value: messageOf(error) }), 'error')
     } finally {
       if (accountGeneration === accountGenerationRef.current) setReviewBusyId(null)
     }
@@ -835,71 +784,73 @@ export default function MarketplacePage() {
   // any category seen on home or in results. The selected value always stays selectable.
   const categoryOptions = useMemo(() => {
     const fallback = [
-      ...MARKETPLACE_DIRECTORIES.filter((directory) => directory.value !== '全部').map((directory) => directory.value),
+      ...MARKETPLACE_DIRECTORIES.filter((directory) => directory.value !== '\u5168\u90e8').map((directory) => directory.value),
       ...knownCategories,
     ]
     const names = catalogCategories.length > 0 ? catalogCategories : fallback
     return Array.from(new Set([...names, ...(catalog.category ? [catalog.category] : [])]))
-  }, [catalogCategories, knownCategories, catalog.category])
+  }, [catalogCategories, knownCategories, catalog.category, currentLanguage()])
   // Agents come from AGENT_DEFINITIONS for this platform (agentCapabilities); never a guessed list.
   const marketplaceAgentKeys = useMemo(
     () => Array.from(new Set(agentCapabilities.map((agent) => agent.key))),
-    [agentCapabilities],
+    [agentCapabilities, currentLanguage()],
   )
   const catalogFilters = useMemo<StoreFilterDef[]>(() => {
     const agentKeys = [...marketplaceAgentKeys, ...(catalog.agent && !marketplaceAgentKeys.includes(catalog.agent) ? [catalog.agent] : [])]
     const filters: StoreFilterDef[] = [
-      { id: 'category', label: '场景分类', value: catalog.category, options: [{ value: '', label: '所有场景分类' }, ...categoryOptions.map((name) => ({ value: name, label: name }))] },
-      { id: 'agent', label: 'Agent', value: catalog.agent, options: [{ value: '', label: '所有 Agent' }, ...agentKeys.map((key) => ({ value: key, label: agentDisplayName(key) }))] },
+      { id: 'category', label: t("Category"), value: catalog.category, options: [{ value: '', label: t("All Categories") }, ...categoryOptions.map((name) => ({ value: name, label: categoryLabel(name) }))] },
+      { id: 'agent', label: t("Agent"), value: catalog.agent, options: [{ value: '', label: t("All Agents") }, ...agentKeys.map((key) => ({ value: key, label: agentDisplayName(key) }))] },
     ]
-    if (capabilities.apiKey) filters.push({ id: 'apiKey', label: 'API Key', value: catalog.apiKey, options: API_KEY_OPTIONS })
+    if (capabilities.apiKey) filters.push({ id: 'apiKey', label: t("API Key"), value: catalog.apiKey, options: API_KEY_OPTIONS })
     return filters
-  }, [capabilities.apiKey, catalog.agent, catalog.apiKey, catalog.category, categoryOptions, marketplaceAgentKeys])
+  }, [capabilities.apiKey, catalog.agent, catalog.apiKey, catalog.category, categoryOptions, marketplaceAgentKeys, currentLanguage()])
   const onCatalogFilterChange = (id: string, value: string): void => {
     if (id === 'category') updateCatalog({ category: value })
     else if (id === 'agent') updateCatalog({ agent: value })
     else if (id === 'apiKey') updateCatalog({ apiKey: value === 'none' || value === 'required' ? value : '' })
   }
   const activeCatalogChips = [
-    catalog.featured && { key: 'featured', text: '仅看精选', clear: () => updateCatalog({ featured: false }) },
-    catalog.query && { key: 'query', text: `搜索：${catalog.query}`, clear: () => { setSearchInput(''); updateCatalog({ query: '' }) } },
-    catalog.category && { key: 'category', text: catalog.category, clear: () => updateCatalog({ category: '' }) },
+    catalog.featured && { key: 'featured', text: t("Featured only"), clear: () => updateCatalog({ featured: false }) },
+    catalog.query && { key: 'query', text: t("Search: {query}", { query: catalog.query }), clear: () => { setSearchInput(''); updateCatalog({ query: '' }) } },
+    catalog.category && { key: 'category', text: categoryLabel(catalog.category), clear: () => updateCatalog({ category: '' }) },
     catalog.agent && { key: 'agent', text: agentDisplayName(catalog.agent), clear: () => updateCatalog({ agent: '' }) },
-    catalog.apiKey && { key: 'apiKey', text: API_KEY_OPTIONS.find((option) => option.value === catalog.apiKey)?.label ?? 'API Key', clear: () => updateCatalog({ apiKey: '' }) },
+    catalog.apiKey && { key: 'apiKey', text: API_KEY_OPTIONS.find((option) => option.value === catalog.apiKey)?.label ?? t("API Key"), clear: () => updateCatalog({ apiKey: '' }) },
   ].filter((chip): chip is { key: string; text: string; clear: () => void } => Boolean(chip))
-  const catalogHeading = catalog.featured ? '精选 Skills' : '全部技能'
   const selectedReviewFile = reviewPackage?.files.find(
     (file) => file.path === selectedReviewFilePath,
   ) ?? null
   const visibleReviewCompatibleAgents = reviewDetail?.snapshot.compatibleAgents
     .filter((agent) => marketplaceAgentKeys.includes(agent)) ?? []
 
-  const homeTopics = home?.topics.slice(0, 24) ?? []
+  const homeTopics = home?.topics.slice(0, HOME_TOPIC_LIMIT) ?? []
   const homeCategories = home?.categories ?? []
+  // Without curated topics the Store's real categories (with their Skill counts) fill the topic grid.
+  const categoryCards = homeTopics.length === 0 ? homeCategories.filter((category) => categoryCounts[category.name] !== undefined).slice(0, HOME_TOPIC_LIMIT) : []
   const openStoreSkill = (skill: LocalSkill): void => { void openMarketplaceSkill(skill) }
   const installStoreSkill = (skill: LocalSkill): void => { void joinMySkills(skill) }
   const storeItemProps = (skill: LocalSkill) => {
     const live = withLiveRuntime(skill)
     return { skill: live, busy: openingSkillId === skill.id, onOpen: () => openStoreSkill(live), onInstall: () => installStoreSkill(live) }
   }
-  // Topic detail: hero → article (body + embedded store cards) when the Server sends a body;
-  // the old 简介 + list layout for an old Server, and with a 重试 notice when the body could not be read.
+  // Topic page: back → large topic card → the article (body + embedded store cards) when the Server
+  // sends one; otherwise the Bundle header with Install All and the Skill rows. A 重试 notice when the body could not be read.
   const topicPage = (topic: ApiMarketplaceTopic) => {
     const article = topicArticleOf(topic)
     const skills = topicSkills.map(withLiveRuntime)
-    const updated = formatStoreDate(topic.updatedAt ?? topic.publishedAt)
+    const installable = skills.filter((skill) => installAllPlan(skill) === 'install').length
     const legacy = <>
-      {topic.introContent && <p className="marketplace-topic-intro">{topic.introContent}</p>}
-      <div className="marketplace-section-tools"><span>{topicSkills.length} 个 Skill</span></div>
-      {topicSkills.length > 0 ? renderCatalogSkills(topicSkills, 'topic') : <EmptyState copy={EMPTY_COPY.storeTopicNone} icon="box" compact className="marketplace-empty"><button type="button" className="btn btn-ghost btn-sm" onClick={closeTopic}>返回首页</button></EmptyState>}
+      {topic.introContent && <p className="sb-topic-intro">{topic.introContent}</p>}
+      <div className="sb-bundle-head">
+        <b>{t("Bundle")}</b>
+        <button type="button" className="btn btn-obsidian btn-sm" title={offlineAt ? CATALOG_INSTALL_OFFLINE : undefined} disabled={Boolean(offlineAt) || topicInstall.running || installable === 0} onClick={() => void installTopicSkills(skills)}>
+          <Icon name="download" size={12} strokeWidth={1.75} />{topicInstall.running ? t("Installing…") : installable === 0 && skills.length > 0 ? t("All added") : t("Install All")}
+        </button>
+      </div>
+      {skills.length > 0 ? <MotionList className="list-stack">{skills.map((skill) => <StoreRow key={skill.id} {...storeItemProps(skill)} />)}</MotionList> : <EmptyState copy={EMPTY_COPY.storeTopicNone} icon="box" compact className="marketplace-empty"><button type="button" className="btn btn-ghost btn-sm" onClick={closeTopic}>{t("Back to Discover")}</button></EmptyState>}
     </>
-    return <section className="marketplace-topic-page" aria-label={`${topic.title}专题`} data-topic-layout={article ? 'article' : topicLoad === 'loading' ? 'loading' : 'legacy'}>
-      <button type="button" className="btn btn-ghost btn-sm marketplace-topic-back" onClick={closeTopic}><Icon name="left" size={12} />返回首页</button>
-      <div className="marketplace-topic-hero"><span className="marketplace-topic-art" aria-hidden="true" /><div className="marketplace-topic-hero-content">
-        <span className="marketplace-topic-kicker">精选专题</span>
-        <h2>{topic.title}</h2>{topic.description && <p className="marketplace-topic-lead">{topic.description}</p>}
-        <span className="marketplace-topic-count">{topicSkills.length} 个 Skill{updated && ` · 更新于 ${updated}`}</span>
-      </div></div>
+    return <section className="sb-page sb-topic-page" aria-label={t("{title} topic", { title: topic.title })} data-topic-layout={article ? 'article' : topicLoad === 'loading' ? 'loading' : 'legacy'}>
+      <div><button type="button" className="btn btn-white btn-sm" onClick={closeTopic}><Icon name="arrow-left" size={12} strokeWidth={1.75} />{t("Discover")}</button></div>
+      <TopicCard large title={topic.title} body={topic.description} count={topicSkills.length} cover="dark-cover" />
       {article
         ? <TopicArticleBody article={article} skills={topicSkillMap(skills)} busyId={openingSkillId}
           onOpen={(skill) => void openMarketplaceSkill(skill)} onInstall={(skill) => void joinMySkills(skill)} onLink={openTopicLink}
@@ -907,7 +858,7 @@ export default function MarketplacePage() {
         : topicLoad === 'loading'
           ? <SkeletonBlock layout="text" className="tsh-article-loading" label={LOADING_COPY.topicArticle} />
           : <>
-            {topicLoad === 'failed' && <p className="tsh-article-error" role="alert">{loadFailedMessage('专题正文')}，先显示 Skill 列表。<button type="button" className="tsh-btn tsh-btn-sm" onClick={() => void openTopic(topic, true)}>{RETRY_LABEL}</button></p>}
+            {topicLoad === 'failed' && <p className="tsh-article-error" role="alert">{loadFailedMessage(t("Topic content"))}{t(". Showing the Skill list instead.")}<button type="button" className="tsh-btn tsh-btn-sm" onClick={() => void openTopic(topic, true)}>{RETRY_LABEL}</button></p>}
             {legacy}
           </>}
     </section>
@@ -917,155 +868,180 @@ export default function MarketplacePage() {
     topicGeneration.current += 1
     setSelectedTopic(null)
     setTopicSkills([])
-    // The 全部技能 tab itself never carries the 精选 preset; other filters are kept.
+    // The All Skills tab itself never carries the Featured preset; other filters are kept.
     if (next === 'catalog') updateCatalog({ featured: false })
     setMode(next)
   }
 
-  // 首页 sections, in order: search → 商店动态 → 精选专题 → 精选 Skills + 飙升榜 → 按场景浏览 → 最近上新.
-  // No download-client banner on desktop.
-  const storeHome = <div className="tsh-home" aria-label="Skill 商店首页">
-    <section className={storeStats ? 'tsh-hero' : 'tsh-hero is-single'} data-store-section="search" aria-label="搜索 Skill">
+  const tiles = heroTiles(storeStats, marketplaceAgentKeys.length)
+  const risingTitle = ranking?.mode === 'popular' ? t("Popular") : t("Rising")
+  const openRising = (): void => openCatalog({ sort: rankingPresetSort(ranking?.mode, capabilities) })
+  // Discover: Hero (Verified Agent Skills + stat tiles) → topics → Featured grid + Rising.
+  const storeHome = <div className="sb-page" aria-label={t("Skill Store Discover")}>
+    <section className={tiles.length > 0 ? 'store-hero' : 'store-hero is-single'} data-store-section="hero" aria-label={t("Verified Agent Skills")}>
       <div>
-        <h2>找到会干活的 <em>AI Skill</em></h2>
-        <p>{storeStats ? `${formatStoreCount(storeStats.totalSkills)} 个经过审核的 Skill，` : '经过审核的专家 Skill，'}一键安装到你常用的 Agent，让 AI 从通用走向专用。</p>
-        <StoreSearchBar value={homeQuery} onChange={setHomeQuery} onSubmit={(value) => openCatalog({ query: value })} suggestions={homeSuggestions} />
+        <h2>{t("Verified Agent Skills.")}</h2>
+        <div className="store-hero-actions">
+          <button type="button" className="btn btn-obsidian btn-sm" onClick={() => openCatalog({})}>{t("Browse All")}</button>
+          <button type="button" className="btn btn-white btn-sm" onClick={openRising}>{t("Rising")}</button>
+        </div>
       </div>
-      {storeStats && <aside className="tsh-panel" data-store-section="stats" aria-label="商店动态">
-        <div className="tsh-panel-head"><h3 className="tsh-panel-title">商店动态</h3></div>
-        <div className="tsh-stats">{statTiles(storeStats).map((tile) => <StatTile key={tile.label} {...tile} />)}</div>
-      </aside>}
-    </section>
-
-    {homeError && <section className="tsh-section tsh-home-error" role="alert">{loadFailedMessage('商店首页', homeError)}<button type="button" className="tsh-chip" onClick={() => void loadHome()}>{RETRY_LABEL}</button></section>}
-
-    {homeTopics.length > 0 && <section className="tsh-section" data-store-section="topics" aria-labelledby="store-home-topics">
-      <StoreCarousel label="精选专题列表" head={<h2 className="tsh-section-title" id="store-home-topics">精选专题<span className="tsh-section-sub">编辑挑选的 Skill 组合</span></h2>}>
-        {homeTopics.map((topic, index) => <TopicCard key={topic.id || topic.slug} topic={topic} tone={topicTone(index)} kicker={index === 0 ? '编辑推荐' : topicKicker(topic)} onOpen={() => void openTopic(topic)} />)}
-      </StoreCarousel>
-    </section>}
-
-    <section className={rankingFailed ? 'tsh-section' : 'tsh-section tsh-split'} data-store-section="featured">
-      <div>
-        <SectionHead title="精选 Skills" more="查看全部" onMore={() => openCatalog({ featured: true, sort: 'popular' })} />
-        {homeFeaturedError
-          ? <p className="tsh-home-error" role="alert">{loadFailedMessage('精选 Skills ')}<button type="button" className="tsh-chip" onClick={() => void loadHome()}>{RETRY_LABEL}</button></p>
-          : <div className="tsh-grid" aria-busy={homeFeatured === null}>{homeFeatured === null
-            ? Array.from({ length: FEATURED_HOME_SIZE }, (_, index) => <StoreSkeleton key={index} variant="card" />)
-            : homeFeatured.map((skill) => <StoreSkillCard key={skill.id} {...storeItemProps(skill)} />)}</div>}
-        {homeFeatured !== null && homeFeatured.length === 0 && !homeFeaturedError && <p className="tsh-muted">暂时没有精选 Skill，可以去全部技能看看。</p>}
-      </div>
-      {!rankingFailed && <div data-store-section="ranking">
-        <SectionHead title={ranking?.mode === 'popular' ? '大家在装' : '热门趋势'} more="查看全部" onMore={() => openCatalog({ sort: rankingPresetSort(ranking?.mode, capabilities) })} />
-        <TrendingList title={ranking?.mode === 'popular' ? '热门榜' : '飙升榜'} items={ranking?.items.map((item) => ({ ...item, skill: withLiveRuntime(item.skill) })) ?? []} loading={rankingLoading}
-          ranges={ranking?.mode === 'trending' ? RANKING_RANGES : undefined} range={rankingRange} onRangeChange={(id) => setRankingRange(id === 'week' ? 'week' : 'day')} onOpen={openStoreSkill} />
+      {tiles.length > 0 && <div className="stat-grid" data-store-section="stats" aria-label={t("Store metrics")}>
+        {tiles.map((tile) => <BoardStatTile key={tile.label} tile={tile} />)}
       </div>}
     </section>
 
-    {homeCategories.length > 0 && <section className="tsh-section" data-store-section="categories" aria-labelledby="store-home-categories">
-      <SectionHead id="store-home-categories" title="按场景浏览" more="全部技能" onMore={() => openCatalog({})} />
-      <div className="tsh-cats">{homeCategories.map((category) => <button key={category.id || category.name} type="button" className="tsh-cat" onClick={() => openCatalog({ category: category.name })}>
-        {category.name}{categoryCounts[category.name] !== undefined && <small className="tsh-num">{formatStoreCount(categoryCounts[category.name])}</small>}
-      </button>)}</div>
+    {homeError && <p className="sb-error" role="alert">{loadFailedMessage(t("Store Discover"), homeError)}<button type="button" className="btn btn-white btn-sm" onClick={() => void loadHome()}>{RETRY_LABEL}</button></p>}
+
+    {(homeTopics.length > 0 || categoryCards.length > 0) && <section data-store-section="topics" aria-label={t("Curated topics")}>
+      <MotionList className="topic-grid">
+        {homeTopics.map((topic, index) => <TopicCard key={topic.id || topic.slug} title={topic.title} body={topic.description} count={topic.items.length} cover={topicCover(index)} onOpen={() => void openTopic(topic)} />)}
+        {categoryCards.map((category, index) => <TopicCard key={category.id || category.name} title={categoryLabel(category.name)} body={t("Browse {value} Skills in the Store.", { value: categoryLabel(category.name) })} count={categoryCounts[category.name] ?? 0} cover={topicCover(index)} onOpen={() => openCatalog({ category: category.name })} />)}
+      </MotionList>
     </section>}
 
-    {(homeLatest.length > 0 || (!home && !homeError)) && <section className="tsh-section" data-store-section="latest" aria-labelledby="store-home-latest">
-      <SectionHead id="store-home-latest" title="最近上新" more="更多" onMore={() => openCatalog({ sort: 'latest' })} />
-      <div className="tsh-list" aria-busy={!home}>{home
-        ? homeLatest.map((skill) => <StoreSkillRow key={skill.id} {...storeItemProps(skill)} />)
-        : Array.from({ length: 3 }, (_, index) => <StoreSkeleton key={index} variant="row" />)}</div>
-    </section>}
+    <section className={rankingFailed ? 'sb-page' : 'store-split'} data-store-section="featured">
+      <div>
+        <SectionTitle action={<button type="button" className="btn btn-ghost btn-sm sb-ghost" onClick={() => openCatalog({ featured: true, sort: 'popular' })}>{t("All")}<Icon name="arrow-right" size={12} strokeWidth={1.75} /></button>}>{t("Featured")}</SectionTitle>
+        {homeFeaturedError
+          ? <p className="sb-error" role="alert">{loadFailedMessage(t("Featured Skills"))}<button type="button" className="btn btn-white btn-sm" onClick={() => void loadHome()}>{RETRY_LABEL}</button></p>
+          : <MotionList className="store-grid-2" aria-busy={homeFeatured === null}>{homeFeatured === null
+            ? Array.from({ length: FEATURED_HOME_SIZE }, (_, index) => <StoreSkeleton key={index} variant="card" />)
+            : homeFeatured.slice(0, FEATURED_HOME_SIZE).map((skill) => <StoreCard key={skill.id} {...storeItemProps(skill)} />)}</MotionList>}
+        {homeFeatured !== null && homeFeatured.length === 0 && !homeFeaturedError && <p className="sb-muted">{t("No featured skills yet. Browse All Skills to explore.")}</p>}
+      </div>
+      {!rankingFailed && <div data-store-section="ranking">
+        <RisingPanel title={risingTitle} items={ranking?.items.slice(0, 5).map((item) => ({ ...item, skill: withLiveRuntime(item.skill) })) ?? []} loading={rankingLoading}
+          showRange={ranking?.mode === 'trending'} range={rankingRange} onRangeChange={setRankingRange} onOpen={openStoreSkill} onMore={openRising} />
+      </div>}
+    </section>
   </div>
 
-  return <>
-    {updateTarget && <ConfirmModal title={`更新「${updateTarget.displayName}」？`} description={`从 ${updateTarget.marketplaceLocalVersion} 更新到 ${updateTarget.version}。现有内容会完整备份，可在设置回收站恢复。已有 Agent 安装与配置保留。`} confirmLabel="备份并更新" busy={Boolean(openingSkillId)} onCancel={() => setUpdateTarget(null)} onConfirm={() => void joinMySkills(updateTarget, true)} />}
+  return <div className="v2-page">
+    <MotionPresence>{updateTarget && <ConfirmModal title={t("Update \"{displayName}\"?", { displayName: updateTarget.displayName })} description={t("Update from {marketplaceLocalVersion} to {version}. Your current files are backed up to Trash and agent installations remain intact.", { marketplaceLocalVersion: updateTarget.marketplaceLocalVersion ?? "?", version: updateTarget.version })} confirmLabel={t("Backup & Update")} busy={Boolean(openingSkillId)} onCancel={() => setUpdateTarget(null)} onConfirm={() => void joinMySkills(updateTarget, true)} />}</MotionPresence>
     <PageHeading
-      title="Skill 商店"
-      subtitle="发现并安装公开发布的 Agent Skill"
+      title={t("Store")}
       className="marketplace-title-row"
-      headRef={pageHeadRef}
       actions={<>
         <BlankDragSpacer />
-        <div className="seg-ctrl marketplace-mode-tabs" role="tablist" aria-label="Skill 商店视图">
-          {storeTabs({ signedIn: Boolean(currentUser), admin: isMarketplaceAdmin }).map((tab) => <button key={tab.id} type="button" role="tab" aria-selected={mode === tab.id} className={mode === tab.id ? 'active' : ''} onClick={() => switchTab(tab.id)}>{tab.label}</button>)}
+        <div className="head-actions">
+          <SegmentedControl
+            size="sm"
+            aria-label={t("Store view")}
+            value={mode}
+            onChange={(next) => switchTab(next as MarketplaceMode)}
+            options={storeTabs({ signedIn: Boolean(currentUser), admin: isMarketplaceAdmin }).map((tab) => ({
+              value: tab.id,
+              label: tab.label,
+              icon: tab.icon,
+            }))}
+          />
         </div>
       </>}
     />
 
-    <div className="page-body marketplace-page-body marketplace-page">
-      {offlineAt && <div className="banner" role="status">{catalogOfflineMessage(offlineAt)}；{CATALOG_INSTALL_OFFLINE}</div>}
+    <MotionPanel className="list-scroll marketplace-page" index={storeTabs({ signedIn: Boolean(currentUser), admin: isMarketplaceAdmin }).findIndex(tab => tab.id === mode)}>
+      {offlineAt && <div className="banner" role="status" style={{ margin: '0 18px 10px' }}>{catalogOfflineMessage(offlineAt)} · {CATALOG_INSTALL_OFFLINE}</div>}
       {mode === 'home' && (selectedTopic ? topicPage(selectedTopic) : storeHome)}
 
-      {mode === 'catalog' && <>
-        <div className="tsh-home tsh-catalog">
-          <div className="tsh-listhead">
-            <h2>{catalogHeading}</h2>
-            <p aria-live="polite">按场景、Agent 与热度找到合适的 Skill{total !== null && <> · 共 <span className="tsh-num">{formatStoreCount(total)}</span> 个</>}</p>
-          </div>
-          <nav className="tsh-sticky" aria-label="Skill 商店目录" style={{ top: pageHeadHeight }}>
-            <StoreFilterBar sorts={visibleSorts(capabilities)} sort={catalog.sort} onSortChange={(id) => updateCatalog({ sort: CATALOG_SORTS.find((sort) => sort.id === id)?.id ?? DEFAULT_CATALOG_SORT })}
-              filters={catalogFilters} onFilterChange={onCatalogFilterChange} view={catalogView} onViewChange={changeCatalogView} />
-            <label className="tsh-search tsh-searchrow"><StoreIcon name="search" size={18} /><input type="search" aria-label="搜索 Skill 商店" placeholder="搜索技能名称、描述或关键词…" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} />{searchInput && <button type="button" className="tsh-iconbtn tsh-search-clear" aria-label="清空搜索" onClick={() => setSearchInput('')}><StoreIcon name="x" size={16} /></button>}</label>
-          </nav>
-          {activeCatalogChips.length > 0 && <div className="tsh-active-filters">
-            {activeCatalogChips.map((chip) => <button key={chip.key} type="button" className="tsh-chip" aria-label={`清除筛选：${chip.text}`} onClick={chip.clear}>{chip.text}<StoreIcon name="x" size={13} /></button>)}
-          </div>}
-          <StoreFeed<LocalSkill> key={`${catalogKey}:${catalogRefresh}`} resetKey={`${catalogKey}:${catalogRefresh}`} fetchPage={fetchCatalogPage} keyOf={(skill) => skill.id} view={catalogView}
-            renderItem={(skill, view) => view === 'card' ? <StoreSkillCard {...storeItemProps(skill)} /> : <StoreSkillRow {...storeItemProps(skill)} />}
-            onSnapshot={(snapshot) => { if (snapshot.total !== null) setTotal(snapshot.total) }}
-            onClearFilters={activeCatalogChips.length > 0 ? clearCatalogFilters : undefined} />
+      {mode === 'catalog' && <div className="sb-page sb-catalog" aria-label={t("Skill Store Catalog")}>
+        <div className="sb-tools">
+          <CatalogSearch value={searchInput} onChange={setSearchInput} />
+          <label className="sb-select sb-sort">
+            <span className="sb-sr">{t("Sort")}</span>
+            <select aria-label={t("Sort Skill Store")} value={catalog.sort} onChange={(event) => updateCatalog({ sort: CATALOG_SORTS.find((sort) => sort.id === event.target.value)?.id ?? DEFAULT_CATALOG_SORT })}>
+              {visibleSorts(capabilities).map((sort) => <option key={sort.id} value={sort.id}>{sort.label}</option>)}
+            </select>
+            <Icon name="chev" size={14} strokeWidth={1.75} />
+          </label>
+          <CatalogFilterButton filters={catalogFilters} onChange={onCatalogFilterChange} activeCount={catalogFilters.filter((filter) => filter.value).length} />
+          <SegmentedControl size="sm" mode="radiogroup" aria-label={t("Skill display")} value={catalogView} onChange={changeCatalogView}
+            options={[
+              { value: 'card', label: <span className="sb-sr">{t("Card view")}</span>, icon: 'layout-grid' },
+              { value: 'list', label: <span className="sb-sr">{t("List view")}</span>, icon: 'list' },
+            ]} />
         </div>
-      </>}
+        {activeCatalogChips.length > 0 && <div className="sb-filters">
+          {activeCatalogChips.map((chip) => <button key={chip.key} type="button" className="chip chip-iris sb-chip-clear" aria-label={t("Clear filter: {text}", { text: chip.text })} onClick={chip.clear}>{chip.text}<Icon name="x" size={10} strokeWidth={1.75} /></button>)}
+        </div>}
+        <StoreFeed<LocalSkill> key={`${catalogKey}:${catalogRefresh}`} resetKey={`${catalogKey}:${catalogRefresh}`} fetchPage={fetchCatalogPage} keyOf={(skill) => skill.id} view={catalogView}
+          renderItem={(skill, view) => view === 'card' ? <CatalogCard {...storeItemProps(skill)} /> : <StoreRow {...storeItemProps(skill)} />}
+          onClearFilters={activeCatalogChips.length > 0 ? clearCatalogFilters : undefined} />
+      </div>}
 
-      {mode === 'mine' && privilegedStateIsCurrent && currentUser && <section className="marketplace-account-panel" aria-label="我的 Marketplace 提交">
-        <div className="section-head marketplace-results-head"><div><h2>我的提交</h2><p>审核申请与当前上架版本会分别显示，互不覆盖</p></div><button type="button" className="btn btn-ghost btn-sm" disabled={mineLoading} onClick={() => void loadMine()}><Icon name="refresh" size={12} />刷新</button></div>
-        {mineError && <LoadError message={loadFailedMessage('我的提交', mineError)} retrying={mineLoading} onRetry={() => void loadMine()} />}
-        {mineLoading && mineItems.length === 0 ? <SkeletonBlock layout="rows" count={3} label={LOADING_COPY.storeMine} /> : mineItems.length === 0 ? <EmptyState copy={EMPTY_COPY.storeMineNone} icon="send" className="marketplace-empty"><button type="button" className="btn btn-primary" onClick={() => setView('skills')}>前往我的 Skills</button></EmptyState> : <div className="marketplace-submission-list">{mineItems.map((item) => {
+      {mode === 'mine' && privilegedStateIsCurrent && currentUser && <section className="sb-page marketplace-account-panel" aria-label={t("My Store Submissions")}>
+        <div className="sb-head-line"><h2>{t("Submissions")}</h2><button type="button" className="btn btn-white btn-sm" disabled={mineLoading} onClick={() => void loadMine()}><Icon name="refresh" size={12} />{t("Refresh")}</button></div>
+        {mineError && <LoadError message={loadFailedMessage(t("Submissions"), mineError)} retrying={mineLoading} onRetry={() => void loadMine()} />}
+        {mineLoading && mineItems.length === 0 ? <SkeletonBlock layout="rows" count={3} label={LOADING_COPY.storeMine} /> : mineItems.length === 0 ? <EmptyState copy={EMPTY_COPY.storeMineNone} icon="send" className="marketplace-empty"><button type="button" className="btn btn-obsidian btn-sm" onClick={() => setView('skills')}>{t("Go to My Skills")}</button></EmptyState> : <MotionList className="list-stack">{mineItems.map((item) => {
           const submission = item.latestSubmission
           const canWithdraw = submission?.status === 'submitted' || submission?.status === 'under_review'
           const unpublished = !item.listing && submission?.status === 'approved'
           const title = skillListText(item.skill, skillTitlePreference)
-          return <article className="marketplace-submission-row" key={item.skillId}><div className="marketplace-submission-main">{title.secondary && <span className={`marketplace-submission-kicker${skillTitlePreference === 'ai-title' ? ' mono' : ''}`}>{title.secondary}</span>}<h3 className={skillTitlePreference === 'skill-name' ? 'skill-primary-name' : undefined}>{title.primary}</h3><div className="marketplace-submission-states">{item.listing ? <span className="chip chip-ok">已上架 {item.listing.version}</span> : <span className="chip">{unpublished ? '已下架' : '未上架'}</span>}{submission && <SubmissionStatus status={submission.status} />}</div>{submission?.reviewNote && <p className={submission.status === 'rejected' ? 'review-note rejected' : 'review-note'}>{submission.reviewNote}</p>}</div><div className="marketplace-submission-meta"><span>当前版本 <b className="mono">{item.skill.currentVersion}</b></span>{submission && <span>提交于 {formatDate(submission.submittedAt)}</span>}{item.listing && <span>{item.listing.downloadCount.toLocaleString()} 次下载</span>}</div><div className="marketplace-submission-actions">{canWithdraw && submission && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMineAction({ kind: 'withdraw', item, submissionId: submission.id })}>撤回申请</button>}{item.listing && <button type="button" className="btn btn-danger-soft btn-sm" onClick={() => setMineAction({ kind: 'unpublish', item })}>下架</button>}</div></article>
-        })}</div>}
+          const when = formatAgo(submission?.submittedAt ?? item.listing?.publishedAt)
+          const meta = [item.listing && t("{value} downloads", { value: item.listing.downloadCount.toLocaleString('en-US') }), when].filter(Boolean).join(' · ')
+          return <article className="sb-row is-static" key={item.skillId}>
+            <div className="sb-row-main">
+              <div className="sb-row-top">
+                <b className={`sb-name${skillTitlePreference === 'skill-name' ? ' mono' : ''}`} title={title.primary}>{title.primary}</b>
+                {item.listing ? <span className="chip chip-ok mono">{t("Published")} {item.listing.version}</span> : <span className="chip">{unpublished ? t("Unpublished") : t("Draft")}</span>}
+                {submission && submission.status !== 'approved' && <span className={`chip mono marketplace-status ${statusTone(submission.status)}`}>{MINE_STATUS_LABELS[submission.status]} {submission.version.version}</span>}
+              </div>
+              {meta && <div className="sb-row-sub tabular">{meta}</div>}
+              {submission?.reviewNote && <p className={submission.status === 'rejected' ? 'sb-row-note is-rejected' : 'sb-row-note'}>{submission.reviewNote}</p>}
+            </div>
+            <div className="sb-row-actions">{canWithdraw && submission && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setMineAction({ kind: 'withdraw', item, submissionId: submission.id })}>{t("Withdraw")}</button>}{item.listing && <button type="button" className="btn btn-danger-soft btn-sm" onClick={() => setMineAction({ kind: 'unpublish', item })}>{t("Unpublish")}</button>}</div>
+          </article>
+        })}</MotionList>}
       </section>}
 
-      {mode === 'review' && privilegedStateIsCurrent && isMarketplaceAdmin && <section className="marketplace-account-panel" aria-label="Marketplace 审核队列">
-        <div className="section-head marketplace-results-head"><div><h2>审核队列</h2><p>审核固定版本快照，通过后才会切换商店中的公开版本</p></div><span className="count">{reviewTotal}</span><button type="button" className="btn btn-ghost btn-sm" disabled={reviewLoading} onClick={() => void loadReviewQueue()}><Icon name="refresh" size={12} />刷新</button></div>
-        <div className="category-scroll marketplace-review-filters" role="tablist" aria-label="审核状态">{REVIEW_STATUSES.map((status) => <button type="button" role="tab" aria-selected={reviewStatus === status} key={status} className={`filter-btn${reviewStatus === status ? ' active' : ''}`} onClick={() => { setReviewPage(1); setReviewStatus(status) }}>{STATUS_LABELS[status]}</button>)}</div>
-        {reviewError && <LoadError message={loadFailedMessage('审核队列', reviewError)} retrying={reviewLoading} onRetry={() => void loadReviewQueue()} />}
-        {reviewLoading && reviewItems.length === 0 ? <SkeletonBlock layout="rows" count={3} label={LOADING_COPY.storeReview} /> : reviewItems.length === 0 ? <EmptyState copy={EMPTY_COPY.storeReviewNone} icon="check" compact className="marketplace-empty" /> : <div className="marketplace-review-list">{reviewItems.map((item) => {
+      {mode === 'review' && privilegedStateIsCurrent && isMarketplaceAdmin && <section className="sb-page marketplace-account-panel" aria-label={t("Store Review Queue")}>
+        <div className="sb-head-line"><h2>{t("Review Queue ·")} <span className="tabular">{reviewTotal}</span></h2><button type="button" className="btn btn-white btn-sm" disabled={reviewLoading} onClick={() => void loadReviewQueue()}><Icon name="refresh" size={12} />{t("Refresh")}</button></div>
+        <div className="sb-statuses" role="tablist" aria-label={t("Review status")}>{REVIEW_STATUSES.map((status) => <button type="button" role="tab" aria-selected={reviewStatus === status} key={status} className="chip chip-button sb-status-btn" onClick={() => { setReviewPage(1); setReviewStatus(status) }}>{STATUS_LABELS[status]}</button>)}</div>
+        {reviewError && <LoadError message={loadFailedMessage(t("Review Queue"), reviewError)} retrying={reviewLoading} onRetry={() => void loadReviewQueue()} />}
+        {reviewLoading && reviewItems.length === 0 ? <SkeletonBlock layout="rows" count={3} label={LOADING_COPY.storeReview} /> : reviewItems.length === 0 ? <EmptyState copy={EMPTY_COPY.storeReviewNone} icon="check" compact className="marketplace-empty" /> : <MotionList className="list-stack">{reviewItems.map((item) => {
           const title = skillListText(item.skill, skillTitlePreference)
-          return <article className="marketplace-review-row" key={item.id}><div className="marketplace-review-copy"><div><SubmissionStatus status={item.status} /><span className="mono">{item.version.version}</span></div><h3 className={skillTitlePreference === 'skill-name' ? 'skill-primary-name' : undefined}>{title.primary}</h3><p>{title.secondary ?? item.skill.description}</p><span>作者 {item.author.displayName} · 提交于 {formatDate(item.submittedAt)}</span>{item.reviewNote && <p className="review-note">{item.reviewNote}</p>}</div><div className="marketplace-review-actions"><button type="button" className="btn btn-primary btn-sm" disabled={reviewDetailLoading && reviewDetailId === item.id} onClick={() => void openReviewDetail(item.id)}><Icon name="doc" size={12} />{reviewDetailLoading && reviewDetailId === item.id ? '读取中…' : '查看内容'}</button></div></article>
-        })}</div>}
-        {reviewTotalPages > 1 && <nav className="marketplace-pagination" aria-label="审核队列分页"><button type="button" className="btn btn-ghost btn-sm" disabled={reviewPage <= 1 || reviewLoading} onClick={() => setReviewPage((value) => Math.max(1, value - 1))}><Icon name="left" size={12} />上一页</button><span>第 {reviewPage} / {reviewTotalPages} 页</span><button type="button" className="btn btn-ghost btn-sm" disabled={reviewPage >= reviewTotalPages || reviewLoading} onClick={() => setReviewPage((value) => Math.min(reviewTotalPages, value + 1))}>下一页<Icon name="left" size={12} className="marketplace-next-icon" /></button></nav>}
+          const loadingThis = reviewDetailLoading && reviewDetailId === item.id
+          const hash = shortHash(item.version.packageSha256)
+          return <article className="sb-row is-static" key={item.id}>
+            <div className="sb-row-main">
+              <div className="sb-row-top"><SubmissionStatus status={item.status} /><b className={`sb-name${skillTitlePreference === 'skill-name' ? ' mono' : ''}`} title={title.primary}>{title.primary}</b><span className="chip mono">{item.version.version}</span></div>
+              <div className="sb-row-sub">{[t("Author {displayName}", { displayName: item.author.displayName }), hash && t("SHA-256 {hash}", { hash: hash }), formatAgo(item.submittedAt)].filter(Boolean).join(' · ')}</div>
+              {item.reviewNote && <p className="sb-row-note">{item.reviewNote}</p>}
+            </div>
+            <div className="sb-row-actions"><button type="button" className="btn btn-obsidian btn-sm" disabled={loadingThis} onClick={() => void openReviewDetail(item.id)}><Icon name="shield-check" size={12} strokeWidth={1.75} />{loadingThis ? t("Loading…") : t("Audit Package")}</button></div>
+          </article>
+        })}</MotionList>}
+        {reviewTotalPages > 1 && <nav className="marketplace-pagination" aria-label={t("Review pagination")}><button type="button" className="btn btn-white btn-sm" disabled={reviewPage <= 1 || reviewLoading} onClick={() => setReviewPage((value) => Math.max(1, value - 1))}><Icon name="left" size={12} />{t("Prev")}</button><span>{t("Page")} {reviewPage} / {reviewTotalPages}</span><button type="button" className="btn btn-white btn-sm" disabled={reviewPage >= reviewTotalPages || reviewLoading} onClick={() => setReviewPage((value) => Math.min(reviewTotalPages, value + 1))}>{t("Next")}<Icon name="left" size={12} className="marketplace-next-icon" /></button></nav>}
       </section>}
-    </div>
+    </MotionPanel>
 
-    {mineAction && privilegedStateIsCurrent && currentUser && <ConfirmModal eyebrow={mineAction.kind === 'withdraw' ? '撤回审核申请' : '下架 Skill'} title={mineAction.kind === 'withdraw' ? `撤回「${mineAction.item.skill.displayName}」的审核申请？` : `将「${mineAction.item.skill.displayName}」从商店下架？`} description={mineAction.kind === 'withdraw' ? '只撤回最新审核申请。若已有旧版本上架，它会继续公开并可下载。' : '商店将停止公开下载，本机资产、版本历史和团队共享都不会被删除。'} confirmLabel={mineAction.kind === 'withdraw' ? '确认撤回' : '确认下架'} destructive={mineAction.kind === 'unpublish'} busy={mineBusy} onCancel={() => setMineAction(null)} onConfirm={() => void executeMineAction()} />}
+    <MotionPresence>{mineAction && privilegedStateIsCurrent && currentUser && <ConfirmModal eyebrow={mineAction.kind === 'withdraw' ? t("Withdraw submission") : t("Unpublish Skill")} title={mineAction.kind === 'withdraw' ? t("Withdraw the submission for {displayName}?", { displayName: mineAction.item.skill.displayName }) : t("Unpublish {displayName}?", { displayName: mineAction.item.skill.displayName })} description={mineAction.kind === 'withdraw' ? t("Only the latest submission will be withdrawn. Any published version remains available.") : t("Public downloads will stop. Local assets, version history, and team shares will be kept.")} confirmLabel={mineAction.kind === 'withdraw' ? t("Withdraw") : t("Unpublish")} destructive={mineAction.kind === 'unpublish'} busy={mineBusy} onCancel={() => setMineAction(null)} onConfirm={() => void executeMineAction()} />}</MotionPresence>
 
-    {reviewDetailId && privilegedStateIsCurrent && isMarketplaceAdmin && <FocusTrapDialog className="modal-layer" label="查看 Marketplace 固定版本" onEscape={() => !reviewBusyId && closeReviewDetail()} escapeDisabled={Boolean(reviewBusyId)}><div className="modal-card marketplace-review-detail"><div className="modal-head"><div><span className="eyebrow">Marketplace 固定版本审核</span><h2>{reviewDetail?.snapshot.displayName ?? '正在读取提交内容'}</h2></div><button type="button" className="ico-btn" disabled={Boolean(reviewBusyId)} aria-label="关闭审核内容" onClick={closeReviewDetail}><Icon name="x" size={16} /></button></div>
+    <MotionPresence>{reviewDetailId && privilegedStateIsCurrent && isMarketplaceAdmin && <FocusTrapDialog className="modal-layer" label={t("View pinned marketplace version")} onEscape={() => !reviewBusyId && closeReviewDetail()} escapeDisabled={Boolean(reviewBusyId)}><div className="modal-card marketplace-review-detail"><div className="modal-head"><div><span className="eyebrow">{t("Marketplace package review")}</span><h2>{reviewDetail?.snapshot.displayName ?? t("Loading submission")}</h2></div><button type="button" className="ico-btn" disabled={Boolean(reviewBusyId)} aria-label={t("Close review")} onClick={closeReviewDetail}><Icon name="x" size={16} /></button></div>
       {reviewDetailLoading && <SkeletonBlock layout="detail" label={LOADING_COPY.storeReviewDetail} />}
-      {reviewDetailError && <LoadError message={loadFailedMessage('审核内容', reviewDetailError)} retrying={reviewDetailLoading} onRetry={() => void openReviewDetail(reviewDetailId)} />}
+      {reviewDetailError && <LoadError message={loadFailedMessage(t("Review content"), reviewDetailError)} retrying={reviewDetailLoading} onRetry={() => void openReviewDetail(reviewDetailId)} />}
       {reviewDetail && reviewPackage && <div className="marketplace-review-detail-body">
-        <div className="marketplace-review-detail-meta"><SubmissionStatus status={reviewDetail.status} /><span className="mono">{reviewDetail.version.version}</span><span><Icon name="user" size={12} />{reviewDetail.author.displayName}</span><span>提交于 {formatDate(reviewDetail.submittedAt)}</span></div>
-        <section className="marketplace-review-note"><h3>作者备注</h3><p>{reviewDetail.submitterNote || '作者未填写提交备注。'}</p></section>
-        <section className="marketplace-review-profile"><div className="marketplace-review-section-head"><div><h3>公开 Profile</h3><p>审核通过后，以下固定内容会显示在 Skill 商店。</p></div><span className="chip">{reviewDetail.snapshot.category || '其他'}</span></div><p className="marketplace-review-description">{reviewDetail.snapshot.description || '未填写简介'}</p><dl><div><dt>名称</dt><dd>{reviewDetail.snapshot.name}</dd></div><div><dt>标签</dt><dd>{reviewDetail.snapshot.labels.length > 0 ? reviewDetail.snapshot.labels.join('、') : '无'}</dd></div><div><dt>什么时候会用</dt><dd>{reviewDetail.snapshot.triggerScenarios.length > 0 ? reviewDetail.snapshot.triggerScenarios.join('；') : '未填写'}</dd></div><div><dt>兼容 Agent</dt><dd>{visibleReviewCompatibleAgents.length > 0 ? visibleReviewCompatibleAgents.map(agentDisplayName).join('、') : '未声明'}</dd></div></dl></section>
-        <section className="marketplace-review-env"><div className="marketplace-review-section-head"><div><h3>Skill 配置名</h3><p>只审核变量名和用途，不展示任何凭据值。</p></div><span className="count">{reviewDetail.snapshot.envDependencies.length}</span></div>{reviewDetail.snapshot.envDependencies.length === 0 ? <p className="marketplace-review-muted">这个版本不声明Skill 配置。</p> : <ul>{reviewDetail.snapshot.envDependencies.map((dependency) => <li key={dependency.key}><code>{dependency.key}</code><span>{dependency.description || '未填写用途'}</span><i>{dependency.required ? '必需' : '可选'}</i></li>)}</ul>}</section>
+        <div className="marketplace-review-detail-meta"><SubmissionStatus status={reviewDetail.status} /><span className="mono">{reviewDetail.version.version}</span><span><Icon name="user" size={12} />{reviewDetail.author.displayName}</span><span>{t("Submitted")} {formatDate(reviewDetail.submittedAt)}</span></div>
+        <section className="marketplace-review-note"><h3>{t("Author note")}</h3><p>{reviewDetail.submitterNote || t("No submission note provided.")}</p></section>
+        <section className="marketplace-review-profile"><div className="marketplace-review-section-head"><div><h3>{t("Public profile")}</h3><p>{t("The following pinned content will appear in the marketplace after approval.")}</p></div><span className="chip">{categoryLabel(reviewDetail.snapshot.category || t("Other"))}</span></div><p className="marketplace-review-description">{reviewDetail.snapshot.description || t("No description")}</p><dl><div><dt>{t("Name")}</dt><dd>{reviewDetail.snapshot.name}</dd></div><div><dt>{t("Labels")}</dt><dd>{reviewDetail.snapshot.labels.length > 0 ? reviewDetail.snapshot.labels.join(', ') : t("None")}</dd></div><div><dt>{t("When to use")}</dt><dd>{reviewDetail.snapshot.triggerScenarios.length > 0 ? reviewDetail.snapshot.triggerScenarios.join('; ') : t("Not provided")}</dd></div><div><dt>{t("Compatible agents")}</dt><dd>{visibleReviewCompatibleAgents.length > 0 ? visibleReviewCompatibleAgents.map(agentDisplayName).join(', ') : t("Not specified")}</dd></div></dl></section>
+        <section className="marketplace-review-env"><div className="marketplace-review-section-head"><div><h3>{t("Skill configuration names")}</h3><p>{t("Only variable names and purposes are reviewed. Credential values are not shown.")}</p></div><span className="count">{reviewDetail.snapshot.envDependencies.length}</span></div>{reviewDetail.snapshot.envDependencies.length === 0 ? <p className="marketplace-review-muted">{t("This version declares no Skill configuration.")}</p> : <ul>{reviewDetail.snapshot.envDependencies.map((dependency) => <li key={dependency.key}><code>{dependency.key}</code><span>{dependency.description || t("No purpose provided")}</span><i>{dependency.required ? t("Required") : t("Optional")}</i></li>)}</ul>}</section>
         <section className="marketplace-review-package">
-          <div className="marketplace-review-section-head"><div><h3>固定安装包</h3><p>下列文件来自提交时锁定的版本，二进制只显示路径和大小。</p></div><span className="chip">{reviewPackage.files.length} 个路径</span></div>
-          <dl className="marketplace-review-integrity"><div><dt>版本</dt><dd className="mono">{reviewPackage.version}</dd></div><div><dt>ZIP 大小</dt><dd>{formatBytes(reviewPackage.packageSize)}</dd></div><div className="hash"><dt>SHA-256</dt><dd className="mono">{reviewPackage.packageSha256}</dd></div></dl>
+          <div className="marketplace-review-section-head"><div><h3>{t("Pinned package")}</h3><p>{t("These files are from the submitted version. Binary files show only their path and size.")}</p></div><span className="chip">{reviewPackage.files.length} {t("paths")}</span></div>
+          <dl className="marketplace-review-integrity"><div><dt>{t("Version")}</dt><dd className="mono">{reviewPackage.version}</dd></div><div><dt>{t("ZIP size")}</dt><dd>{formatBytes(reviewPackage.packageSize)}</dd></div><div className="hash"><dt>{t("SHA-256")}</dt><dd className="mono">{reviewPackage.packageSha256}</dd></div></dl>
           <div className="marketplace-review-workbench">
-            <ul className="marketplace-review-file-tree" aria-label="固定安装包文件树">{reviewPackage.files.map((file) => <li key={file.path}><button type="button" className={selectedReviewFilePath === file.path ? 'active' : ''} onClick={() => setSelectedReviewFilePath(file.path)}><Icon name={file.kind === 'directory' ? 'folder' : 'doc'} size={12} /><span>{file.path}</span><i>{file.kind === 'directory' ? '目录' : file.kind === 'binary' ? `二进制 · ${formatBytes(file.size)}` : formatBytes(file.size)}</i></button></li>)}</ul>
-            <div className="marketplace-review-file-preview">{!selectedReviewFile ? <p>选择一个文件查看。</p> : selectedReviewFile.kind === 'text' ? <><div><span className="mono">{selectedReviewFile.path}</span><button type="button" className="link-button" onClick={() => void navigator.clipboard.writeText(selectedReviewFile.content ?? '').then(() => toast('文件内容已复制')).catch((error: unknown) => toast(messageOf(error), 'error'))}>复制</button></div><pre>{selectedReviewFile.content}</pre></> : <div className="marketplace-review-no-preview"><Icon name={selectedReviewFile.kind === 'directory' ? 'folder' : 'doc'} size={18} /><strong>{selectedReviewFile.kind === 'directory' ? '这是一个目录' : '二进制文件不回传内容'}</strong><span>{selectedReviewFile.path}</span></div>}</div>
+            <ul className="marketplace-review-file-tree" aria-label={t("Pinned package file tree")}>{reviewPackage.files.map((file) => <li key={file.path}><button type="button" className={selectedReviewFilePath === file.path ? 'active' : ''} onClick={() => setSelectedReviewFilePath(file.path)}><Icon name={file.kind === 'directory' ? 'folder' : 'doc'} size={12} /><span>{file.path}</span><i>{file.kind === 'directory' ? t("Folder") : file.kind === 'binary' ? t("Binary · {value}", { value: formatBytes(file.size) }) : formatBytes(file.size)}</i></button></li>)}</ul>
+            <div className="marketplace-review-file-preview">{!selectedReviewFile ? <p>{t("Select a file to view.")}</p> : selectedReviewFile.kind === 'text' ? <><div><span className="mono">{selectedReviewFile.path}</span><button type="button" className="link-button" onClick={() => void navigator.clipboard.writeText(selectedReviewFile.content ?? '').then(() => toast(t("File contents copied"))).catch((error: unknown) => toast(messageOf(error), 'error'))}>{t("Copy")}</button></div><pre>{selectedReviewFile.content}</pre></> : <div className="marketplace-review-no-preview"><Icon name={selectedReviewFile.kind === 'directory' ? 'folder' : 'doc'} size={18} /><strong>{selectedReviewFile.kind === 'directory' ? t("This is a folder") : t("Binary file contents are not returned")}</strong><span>{selectedReviewFile.path}</span></div>}</div>
           </div>
         </section>
-        <section className="marketplace-review-source"><div className="marketplace-review-section-head"><div><h3>公开 SKILL.md 快照</h3><p>用于核对商店 Profile 与安装包内容是否一致。</p></div><button type="button" className="btn btn-ghost btn-sm" onClick={() => void navigator.clipboard.writeText(reviewDetail.snapshot.skillMd).then(() => toast('SKILL.md 已复制')).catch((error: unknown) => toast(messageOf(error), 'error'))}><Icon name="doc" size={12} />复制</button></div><pre>{reviewDetail.snapshot.skillMd}</pre></section>
-        {reviewDetail.status === 'under_review' && <label className="marketplace-review-confirm"><input type="checkbox" checked={reviewPackageChecked} onChange={(event) => setReviewPackageChecked(event.target.checked)} /><span>我已检查 SHA-256 为 <b className="mono">{reviewPackage.packageSha256}</b> 的固定安装包及全部可读文件。</span></label>}
+        <section className="marketplace-review-source"><div className="marketplace-review-section-head"><div><h3>{t("Public SKILL.md snapshot")}</h3><p>{t("Check that the marketplace profile matches the package.")}</p></div><button type="button" className="btn btn-ghost btn-sm" onClick={() => void navigator.clipboard.writeText(reviewDetail.snapshot.skillMd).then(() => toast(t("SKILL.md copied"))).catch((error: unknown) => toast(messageOf(error), 'error'))}><Icon name="doc" size={12} />{t("Copy")}</button></div><pre>{reviewDetail.snapshot.skillMd}</pre></section>
+        {reviewDetail.status === 'under_review' && <label className="marketplace-review-confirm"><input type="checkbox" checked={reviewPackageChecked} onChange={(event) => setReviewPackageChecked(event.target.checked)} /><span>{t("I have checked the pinned package with SHA-256")} <b className="mono">{reviewPackage.packageSha256}</b> {t("and all readable files.")}</span></label>}
       </div>}
-      <div className="modal-actions marketplace-review-detail-actions"><button type="button" className="btn btn-ghost" disabled={Boolean(reviewBusyId)} onClick={closeReviewDetail}>关闭</button>{reviewDetail?.status === 'submitted' && <button type="button" className="btn btn-primary" disabled={Boolean(reviewBusyId) || !reviewPackage} onClick={() => void reviewAction(reviewDetail, 'start')}>{reviewBusyId ? '处理中…' : '开始审核'}</button>}{reviewDetail?.status === 'under_review' && <><button type="button" className="btn btn-danger-soft" disabled={Boolean(reviewBusyId)} onClick={() => { setRejecting(reviewDetail); setRejectReason(''); closeReviewDetail() }}>退回修改</button><button type="button" className="btn btn-primary" disabled={Boolean(reviewBusyId) || !reviewPackage || !reviewPackageChecked} onClick={() => void reviewAction(reviewDetail, 'approve')}>{reviewBusyId ? '处理中…' : '通过并上架'}</button></>}</div>
-    </div></FocusTrapDialog>}
+      <div className="modal-actions marketplace-review-detail-actions"><button type="button" className="btn btn-ghost" disabled={Boolean(reviewBusyId)} onClick={closeReviewDetail}>{t("Close")}</button>{reviewDetail?.status === 'submitted' && <button type="button" className="btn btn-primary" disabled={Boolean(reviewBusyId) || !reviewPackage} onClick={() => void reviewAction(reviewDetail, 'start')}>{reviewBusyId ? t("Processing…") : t("Start review")}</button>}{reviewDetail?.status === 'under_review' && <><button type="button" className="btn btn-danger-soft" disabled={Boolean(reviewBusyId)} onClick={() => { setRejecting(reviewDetail); setRejectReason(''); closeReviewDetail() }}>{t("Return for changes")}</button><button type="button" className="btn btn-primary" disabled={Boolean(reviewBusyId) || !reviewPackage || !reviewPackageChecked} onClick={() => void reviewAction(reviewDetail, 'approve')}>{reviewBusyId ? t("Processing…") : t("Approve and publish")}</button></>}</div>
+    </div></FocusTrapDialog>}</MotionPresence>
 
-    {rejecting && privilegedStateIsCurrent && isMarketplaceAdmin && <FocusTrapDialog className="modal-layer" label="退回 Marketplace 提交" onEscape={() => !reviewBusyId && setRejecting(null)} escapeDisabled={Boolean(reviewBusyId)}><div className="modal-card compact"><div className="modal-head"><div><span className="eyebrow">Marketplace 审核</span><h2>退回给作者修改</h2></div><button type="button" className="ico-btn" disabled={Boolean(reviewBusyId)} aria-label="关闭退回对话框" onClick={() => setRejecting(null)}><Icon name="x" size={16} /></button></div><p className="modal-copy">请说明未通过原因。作者会在“我的提交”和 Skill 共享区看到这段内容。</p><div className="form-stack"><label>审核意见<textarea autoFocus rows={4} maxLength={500} value={rejectReason} onChange={(event) => setRejectReason(event.target.value)} placeholder="例如：请补充支持的 Agent 和安装说明" /></label></div><div className="modal-actions"><button type="button" className="btn btn-ghost" disabled={Boolean(reviewBusyId)} onClick={() => setRejecting(null)}>取消</button><button type="button" className="btn btn-danger" disabled={Boolean(reviewBusyId) || !rejectReason.trim()} onClick={() => void rejectSubmission()}>{reviewBusyId ? '正在退回…' : '确认退回'}</button></div></div></FocusTrapDialog>}
-  </>
+    <MotionPresence>{rejecting && privilegedStateIsCurrent && isMarketplaceAdmin && <FocusTrapDialog className="modal-layer" label={t("Request changes")} onEscape={() => !reviewBusyId && setRejecting(null)} escapeDisabled={Boolean(reviewBusyId)}><div className="modal-card compact"><div className="modal-head"><div><span className="eyebrow">{t("Store Review")}</span><h2>{t("Request Changes")}</h2></div><button type="button" className="ico-btn" disabled={Boolean(reviewBusyId)} aria-label={t("Close dialog")} onClick={() => setRejecting(null)}><Icon name="x" size={16} /></button></div><p className="modal-copy">{t("Explain what needs to be updated. The author will see this note under Submissions.")}</p><div className="form-stack"><label>{t("Review note")}<textarea autoFocus rows={4} maxLength={500} value={rejectReason} onChange={(event) => setRejectReason(event.target.value)} placeholder={t("e.g. Please specify compatible agents and setup notes")} /></label></div><div className="modal-actions"><button type="button" className="btn btn-ghost" disabled={Boolean(reviewBusyId)} onClick={() => setRejecting(null)}>{t("Cancel")}</button><button type="button" className="btn btn-danger" disabled={Boolean(reviewBusyId) || !rejectReason.trim()} onClick={() => void rejectSubmission()}>{reviewBusyId ? t("Sending…") : t("Send Feedback")}</button></div></div></FocusTrapDialog>}</MotionPresence>
+  </div>
 }
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
+
+export default memo(MarketplacePage)

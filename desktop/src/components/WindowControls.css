@@ -33,15 +33,19 @@
   border-radius: 0;
   background: transparent;
   box-shadow: none;
-  color: var(--color-muted);
+  color: var(--color-ink-secondary);
   font: 18px/1 "Segoe UI", sans-serif;
   cursor: default;
 }
 
 .window-chrome.windows .window-control.minimize { padding-bottom: 8px; }
 .window-chrome.windows .window-control.maximize { font-size: 14px; }
+@media (hover: hover) and (pointer: fine) {
 .window-chrome.windows .window-control:hover { background: var(--color-hover); color: var(--color-ink); }
-.window-chrome.windows .window-control.close:hover { background: #c42b1c; color: #fff; }
+}
+@media (hover: hover) and (pointer: fine) {
+.window-chrome.windows .window-control.close:hover { background: var(--color-danger); color: var(--color-on-accent); }
+}
 .window-chrome.windows .window-control:active { transform: none; filter: brightness(.94); }
 /* Windows caption glyphs follow the theme ink; Windows' own close red stays. */
 .window-chrome.windows .window-control:focus-visible { outline-offset: -2px; }
@@ -65,12 +69,14 @@
   inset: -7px;
 }
 
-.window-control.close { background: #ff5f57; }
-.window-control.minimize { background: #febc2e; }
-.window-control.maximize { background: #28c840; }
+.window-control.close { background: var(--color-traffic-close); }
+.window-control.minimize { background: var(--color-traffic-minimize); }
+.window-control.maximize { background: var(--color-traffic-maximize); }
+@media (hover: hover) and (pointer: fine) {
 .window-control:hover { filter: saturate(1.08) brightness(.94); }
+}
 .window-control:active { transform: scale(.9); }
-.window-control:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 3px; }
+.window-control:focus-visible { outline: 2px solid var(--color-iris); outline-offset: 3px; }
 
 .window-drag-region {
   align-self: stretch;

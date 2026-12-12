@@ -57,7 +57,7 @@ function inviteLinks(token: string): { deepLink: string; landingPageUrl: string 
 }
 
 async function resolveInvite(token: string, binding: InviteBinding): Promise<{ claims: NonNullable<ReturnType<typeof verifyTeamInviteToken>>; team: InviteTeam } | null> {
-  const claims = verifyTeamInviteToken(token, config.JWT_SECRET, binding, config.SKILLHUB_PROFILE)
+  const claims = verifyTeamInviteToken(token, config.JWT_SECRET, binding)
   if (!claims) return null
   const team = await db.team.findUnique({
     where: { id: claims.teamId },
@@ -106,7 +106,7 @@ export const teamInviteRoutes: FastifyPluginAsync = async (fastify): Promise<voi
     if (!params.success) return invalidInvite(reply)
     const binding = inviteBinding()
     if (!binding) return reply.code(503).send({ error: 'Instance identity is unavailable' })
-    const claims = verifyTeamInviteToken(params.data.token, config.JWT_SECRET, binding, config.SKILLHUB_PROFILE)
+    const claims = verifyTeamInviteToken(params.data.token, config.JWT_SECRET, binding)
     if (!claims) return invalidInvite(reply)
 
     const result = await db.$transaction(async (transaction) => {

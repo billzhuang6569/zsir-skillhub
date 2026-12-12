@@ -24,12 +24,16 @@ function fixture(t, { installed = true, running = true, failure = '', publicPres
   const migrationDir = join(base, 'server/prisma/migrations', migration)
   mkdirSync(migrationDir, { recursive: true })
   writeFileSync(join(migrationDir, 'migration.sql'), '-- fixture')
+  // Actual build inputs for the read-only upgrade/restore precheck. Docker itself
+  // remains mocked below; the deploy tests and Docker drill cover the real recipe.
+  writeFileSync(join(base, 'server/Dockerfile'), 'COPY server/prisma ./prisma\n')
+  writeFileSync(join(base, 'server/Dockerfile.dockerignore'), '')
   const bin = join(base, 'bin'); mkdirSync(bin)
   const trace = join(base, 'trace'); writeFileSync(trace, '')
   const passwordFile = join(base, 'password'); writeFileSync(passwordFile, passphrase + '\n', { mode: 0o600 })
   writeFileSync(join(bin, 'openssl'), `#!/bin/sh\nprintf '%s\\n' '${dataKey}'\n`, { mode: 0o755 })
   writeFileSync(join(bin, 'docker'), `#!${process.execPath}
-import { appendFileSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { appendFileSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 const args = process.argv.slice(2);
@@ -61,7 +65,8 @@ if (args[0] === 'run') {
   if (op < 0) {
     const start = args.indexOf('--input-type=module');
     const result = spawnSync(process.execPath, args.slice(start), {input, env: process.env});
-    process.stdout.write(result.stdout); process.stderr.write(result.stderr); process.exit(result.status ?? 1);
+    // process.exit can truncate pipe writes on macOS (the five-shard manifest).
+    writeFileSync(1, result.stdout); writeFileSync(2, result.stderr); process.exit(result.status ?? 1);
   }
   const command = args[op + 1];
   const field = args[args.indexOf('--field') + 1];
@@ -109,6 +114,21 @@ else if (args[0] !== 'compose') process.exit(2);
   const recoveryPath = () => join(directory, 'backups/recovery', readdirSync(join(directory, 'backups/recovery'))[0])
   return { directory, env, run, calls, passwordFile, backupPath, recoveryPath, trace, logs }
 }
+
+test('upgrade and restore reject unreadable build inputs before Docker, backup or service stop', t => {
+  for (const command of ['upgrade', 'restore']) {
+    const f = fixture(t, { installed: command === 'upgrade' })
+    const input = resolve(f.directory, '../../server/prisma/migrations', migration, 'migration.sql')
+    chmodSync(input, 0o000)
+    try {
+      const result = f.run(command)
+      assert.notEqual(result.status, 0)
+      assert.match(result.stderr, /构建输入预检失败/)
+      assert.deepEqual(f.calls(), [])
+      assert.equal(readdirSync(f.directory).includes('backups'), false)
+    } finally { chmodSync(input, 0o600) }
+  }
+})
 
 test('failures retain private stderr logs and print only the last 30 lines without secrets', t => {
   const source = fixture(t)

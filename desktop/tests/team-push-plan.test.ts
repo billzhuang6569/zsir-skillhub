@@ -29,10 +29,10 @@ test('publish saved 0.1.1 with its receipt instead of incrementing it again', ()
   assert.equal(teamPushPlan([], pack, { ...saved, pending: true }, '0.1.1', 'old', true).version, null)
 })
 
-test('push errors give Chinese recovery instructions without internal codes', () => {
+test('push errors give plain English recovery instructions without internal codes', () => {
   for (const error of ['VERSION_SOURCE_UNAVAILABLE: Formal version is not available', 'VERSION_LABEL_CONFLICT', 'SKILL_VERSION_LIMIT_REACHED', 'fetch failed']) {
     assert.doesNotMatch(teamPushError(new Error(error)), /VERSION_|SKILL_|fetch/)
-    assert.match(teamPushError(error), /请/)
+    assert.ok(teamPushError(error).length > 10)
   }
   assert.equal(teamPushError(new Error('内容已变化，请重新打开推送确认框')), '内容已变化，请重新打开推送确认框')
 })

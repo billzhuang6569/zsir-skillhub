@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type WheelEvent } from 'react'
 import FocusTrapDialog from './FocusTrapDialog.js'
 import { Icon } from './Icon.js'
@@ -38,6 +39,7 @@ export default function AvatarCropDialog({ source, busy, onCancel, onConfirm }: 
   onCancel: () => void
   onConfirm: (image: CustomAvatarImage) => void
 }) {
+  useI18n()
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const drag = useRef<{ x: number; y: number } | null>(null)
   const [bitmap, setBitmap] = useState<ImageBitmap | null>(null)
@@ -53,10 +55,10 @@ export default function AvatarCropDialog({ source, busy, onCancel, onConfirm }: 
     createImageBitmap(blob, { imageOrientation: 'from-image' }).then((image) => {
       decoded = image
       if (!active) { image.close(); return }
-      if (sourceTooSmall(image.width, image.height)) { setError('图片太小，至少 256×256'); return }
+      if (sourceTooSmall(image.width, image.height)) { setError(t("Image is too small. Minimum size is 256×256.")); return }
       setBitmap(image)
       setTransform(coverTransform(image.width, image.height))
-    }, () => { if (active) setError('无法读取这张图片，请换一张试试') })
+    }, () => { if (active) setError(t("Could not read this image. Try another.")) })
     return () => { active = false; decoded?.close() }
   }, [source])
 
@@ -108,28 +110,28 @@ export default function AvatarCropDialog({ source, busy, onCancel, onConfirm }: 
     try {
       const canvas = cropToCanvas(bitmap, bitmap.width, bitmap.height, transform, () => document.createElement('canvas'))
       const encoded = await encodeAvatar(canvas)
-      if (encoded.blob.size > MAX_UPLOAD_BYTES) throw new Error('裁剪后的图片超过 2 MB，请换一张试试')
+      if (encoded.blob.size > MAX_UPLOAD_BYTES) throw new Error(t("Cropped image exceeds 2 MB. Try another."))
       onConfirm({ mimeType: encoded.mimeType, dataBase64: await blobToBase64(encoded.blob) })
     } catch (caught: unknown) {
-      setError(caught instanceof Error ? caught.message : '无法处理图片，请换一张试试')
+      setError(caught instanceof Error ? caught.message : t("Could not process image. Try another."))
     } finally { setEncoding(false) }
   }
   const working = busy || encoding
-  return <FocusTrapDialog className="modal-layer above-sheet" label="更换头像" onEscape={onCancel} escapeDisabled={working}>
+  return <FocusTrapDialog className="modal-layer above-sheet" label={t("Change avatar")} onEscape={onCancel} escapeDisabled={working}>
     <div className="modal-card compact avatar-crop">
-      <div className="modal-head"><div><span className="eyebrow">Skill 头像</span><h2>更换头像</h2></div><button type="button" className="ico-btn" onClick={onCancel} disabled={working} aria-label="关闭更换头像"><Icon name="x" size={16} /></button></div>
+      <div className="modal-head"><div><span className="eyebrow">{t("Skill avatar")}</span><h2>{t("Change avatar")}</h2></div><button type="button" className="ico-btn" onClick={onCancel} disabled={working} aria-label={t("Close avatar dialog")}><Icon name="x" size={16} /></button></div>
       {error ? <p className="banner banner-error" role="alert">{error}</p> : <>
         <div className="avatar-crop-frame" style={{ width: CROP_VIEWPORT, height: CROP_VIEWPORT }}>
           <canvas ref={canvasRef} className="avatar-crop-canvas" style={{ width: CROP_VIEWPORT, height: CROP_VIEWPORT }} tabIndex={0}
-            role="img" aria-label="头像取景框，拖动或用方向键调整位置，滚轮缩放"
+            role="img" aria-label={t("Avatar crop area. Drag or use arrow keys to reposition; scroll to zoom.")}
             onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={() => { drag.current = null }} onPointerCancel={() => { drag.current = null }}
             onWheel={onWheel} onKeyDown={onKeyDown} />
-          {!bitmap && <span className="avatar-crop-loading">正在读取图片…</span>}
+          {!bitmap && <span className="avatar-crop-loading">{t("Loading image…")}</span>}
         </div>
-        <label className="avatar-crop-zoom"><span>缩放</span><input type="range" min={MIN_ZOOM} max={MAX_ZOOM} step={0.01} value={zoom} disabled={!bitmap || working} aria-label="缩放" onChange={(event) => zoomTo(Number(event.target.value))} /></label>
-        <p className="modal-copy avatar-crop-hint">头像会裁剪为正方形并填满，保存为 512×512。</p>
+        <label className="avatar-crop-zoom"><span>{t("Zoom")}</span><input type="range" min={MIN_ZOOM} max={MAX_ZOOM} step={0.01} value={zoom} disabled={!bitmap || working} aria-label={t("Zoom")} onChange={(event) => zoomTo(Number(event.target.value))} /></label>
+        <p className="modal-copy avatar-crop-hint">{t("The avatar will be cropped to a square and saved at 512×512.")}</p>
       </>}
-      <div className="modal-actions"><button type="button" className="btn btn-ghost" onClick={onCancel} disabled={working}>取消</button><button type="button" className="btn btn-primary" onClick={() => void confirm()} disabled={!bitmap || Boolean(error) || working}>{working ? '上传中…' : '使用这张'}</button></div>
+      <div className="modal-actions"><button type="button" className="btn btn-ghost" onClick={onCancel} disabled={working}>{t("Cancel")}</button><button type="button" className="btn btn-primary" onClick={() => void confirm()} disabled={!bitmap || Boolean(error) || working}>{working ? t("Uploading…") : t("Use image")}</button></div>
     </div>
   </FocusTrapDialog>
 }

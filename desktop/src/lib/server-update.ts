@@ -138,5 +138,5 @@ export function upgradeTemplate(version: string): string | null {
   return isStableVersion(version) ? `git status --short\ngit fetch --tags &&\ngit checkout v${version} &&\ncd deploy/selfhost &&\n./skillhub-server upgrade` : null
 }
 export const SERVER_UPDATE_AUTO_KEY = 'skillhub-server-update-auto'
-export const SERVER_UPDATE_MEMBER_HINT = '服务器需要升级，请联系实例管理员。'
+export const SERVER_UPDATE_MEMBER_HINT = 'The server needs an update. Contact your instance administrator.'
 export function shouldAutoRefresh(checkedAt: number | null, enabled: boolean, now = Date.now()): boolean { return enabled && (checkedAt === null || now - checkedAt > 24 * 60 * 60 * 1000) }

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { registerHooks } from 'node:module'
 import { fileURLToPath } from 'node:url'
 import test, { beforeEach, afterEach } from 'node:test'
@@ -45,15 +46,15 @@ test('migration precheck renders counts, conflict defaults and unchecked persona
       }] },
     switching: true, onCancel: () => {}, onConfirm: async () => {},
   }))
-  assert.match(markup, /可迁 0 · 跳过 0 · 冲突 1 · 超额 0 · 待处理增量 1/)
-  assert.match(markup, /头像 3/)
-  assert.match(markup, /目标账号已有同名 Skill/)
+  assert.match(markup, /Ready 0 · skipped 0 · Conflicts 1 · Over quota 0 · Pending changes 1/)
+  assert.match(markup, /Avatars: 3/)
+  assert.match(markup, /A Skill with this name already exists in the destination account/)
   assert.match(markup, /type="radio" name="choice-a" checked=""/)
   assert.match(markup, /type="radio" name="choice-a" disabled=""/)
   assert.doesNotMatch(markup, /type="checkbox"[^>]*checked/)
-  assert.match(markup, /不迁移，只切换/)
-  assert.match(markup, /未删除的 Skill 最多 50 个（含回收站在内总记录最多 1000 条）/)
-  assert.match(markup, /账号内容包总存储上限 100 MiB/)
+  assert.match(markup, /Switch without migrating/)
+  assert.match(markup, /active Skills: 50 \(total records including trash: 1000\)/)
+  assert.match(markup, /Package storage: 100 MiB/)
 })
 
 test('other-server invitation has the standard header; close, cancel and Escape do not connect', () => {
@@ -69,12 +70,12 @@ test('other-server invitation has the standard header; close, cancel and Escape 
   const choices = buttons(dialog)
   assert.equal(choices.length, 3)
   const markup = renderToStaticMarkup(dialog)
-  assert.match(markup, /<span class="eyebrow">团队邀请<\/span><h2>加入其他服务器上的团队<\/h2>/)
-  assert.match(markup, /这个邀请来自 https:\/\/target.test\/base/)
-  assert.equal(choices[0].props['aria-label'], '关闭团队邀请')
+  assert.match(markup, /<span class="eyebrow">Team invitation<\/span><h2>Join a team on another server<\/h2>/)
+  assert.match(markup, /This invitation is from https:\/\/target.test\/base/)
+  assert.equal(choices[0].props['aria-label'], 'Close team invitation')
   assert.equal(choices[0].props.className, 'ico-btn')
-  assert.equal(choices[1].props.children, '暂不加入')
-  assert.equal(choices[2].props.children, '切换并继续')
+  assert.equal(choices[1].props.children, 'Not now')
+  assert.equal(choices[2].props.children, 'Switch and continue')
   choices[0].props.onClick()
   choices[1].props.onClick()
   dialog.props.onEscape()
@@ -137,12 +138,12 @@ afterEach(() => {
 
 test('service cards retain approved order, tags, official default and tutorial destinations', () => {
   const ui = source('components/ServiceSettings.tsx')
-  assert.ok(ui.indexOf("title: '一探官方'") < ui.indexOf("title: '仅本机'"))
-  assert.ok(ui.indexOf("title: '仅本机'") < ui.indexOf("title: '自部署服务器'"))
-  assert.match(ui, /tags: \['省心', '推荐'\]/)
-  assert.match(ui, /tags: \['高级'\]/)
+  assert.ok(ui.indexOf("title: 'Yitan Cloud'") < ui.indexOf("title: 'Local Only'"))
+  assert.ok(ui.indexOf("title: 'Local Only'") < ui.indexOf("title: 'Self-Hosted'"))
+  assert.match(ui, /tags: \['Recommended'\]/)
+  assert.match(ui, /tags: \['Custom'\]/)
   assert.equal(spaceProfile(null), 'official')
-  assert.match(source('pages/SettingsPage.tsx'), /AI 与头像/)
+  assert.match(source('pages/SettingsPage.tsx'), /AI & Avatars/)
   assert.match(source('pages/SettingsPage.tsx'), /serverInfo \? capabilities\.ai/)
   assert.match(source('App.tsx'), /restoreRequested\.current = false; void restorePersistedSession\(false, false\)/)
   assert.equal(SELF_HOST_DOCS, 'https://sk.woe.show/docs/self-host/connect-app/')
@@ -151,12 +152,12 @@ test('service cards retain approved order, tags, official default and tutorial d
 })
 
 test('untested checklist is hidden; testing shows progress and reports show all six checks', () => {
-  assert.deepEqual(CONNECTION_ITEMS.map(item => item[1]), ['连接安全', '版本兼容', '实例状态', '登录方式', 'AI 服务', 'Skill 头像'])
+  assert.deepEqual(CONNECTION_ITEMS.map(item => item[1]), ['Connection security', 'Version compatibility', 'Instance status', 'Sign-in methods', 'AI service', 'Skill avatars'])
   assert.equal(connectionChecks(null).length, 6)
   assert.equal(renderToStaticMarkup(createElement(ConnectionChecklist, { report: null })), '')
   const progress = renderToStaticMarkup(createElement(ConnectionChecklist, { report: null, testing: true }))
   assert.match(progress, /role="status"/)
-  assert.doesNotMatch(progress, /尚未检查|<li /)
+  assert.doesNotMatch(progress, /Not checked|<li /)
   for (const state of ['pass', 'actionRequired', 'blocked', 'unavailable'] as const) {
     const report = { origin: null, checks: [{ item: 'security', state, message: state }], error: null, info: null, deployment: null }
     const checks = connectionChecks(report)
@@ -181,13 +182,13 @@ test('connection dialog shows a neutral caption above login only for a team invi
       target: report.origin, initialReport: report, teamInvite, onClose: () => {},
     }))
     if (teamInvite) {
-      assert.match(markup, /<p class="connection-caption">登录后将继续加入团队。<\/p>/)
-      assert.ok(markup.indexOf('登录后将继续加入团队。') < markup.indexOf('type="email"'))
+      assert.match(markup, /<p class="connection-caption">Sign in to continue joining the team\.<\/p>/)
+      assert.ok(markup.indexOf('Sign in to continue joining the team.') < markup.indexOf('type="email"'))
     } else {
-      assert.doesNotMatch(markup, /登录后将继续加入团队/)
+      assert.doesNotMatch(markup, /Sign in to continue joining the team/)
     }
   }
-  assert.match(source('components/ConnectServerDialog.css'), /\.connection-caption \{ color: var\(--color-muted\)/)
+  assert.match(source('components/ConnectServerDialog.css'), /\.connection-caption \{ color: var\(--color-ink-secondary\)/)
 })
 
 test('migration source login hides registration even when the instance allows it', () => {
@@ -198,7 +199,7 @@ test('migration source login hides registration even when the instance allows it
     const markup = renderToStaticMarkup(createElement(ConnectServerDialog, {
       target: report.origin, initialReport: report, migrationSource, onClose: () => {},
     }))
-    assert.equal(markup.includes('注册账号'), !migrationSource)
+    assert.equal(markup.includes('Create account'), !migrationSource)
   }
   assert.match(source('components/ConnectServerDialog.tsx'), /if \(selfhost && target\.trim\(\) && !initialReport\) void test\(\)/)
 })
@@ -207,10 +208,10 @@ test('rebind confirmation has approved copy, hides credentials and distinguishes
   for (const active of [true, false]) {
     const report = { origin: 'https://new.test/prefix', checks: [], error: null, info: null, deployment: { profile: 'selfhost' as const }, rebind: { previousOrigin: 'https://old.test/prefix', active } }
     const markup = renderToStaticMarkup(createElement(ConnectServerDialog, { target: report.origin, initialReport: report, onClose: () => {} }))
-    assert.match(markup, /这是你之前的实例/)
-    assert.match(markup, /作为新实例/)
-    assert.match(markup, /改用新地址/)
-    assert.match(markup, active ? /数据和登录状态保持不变/ : /需要重新登录/)
+    assert.match(markup, /This is your previous instance/)
+    assert.match(markup, /Treat as a new instance/)
+    assert.match(markup, /Use new address/)
+    assert.match(markup, active ? /Your data and sign-in remain unchanged/ : /must sign in again/)
     assert.doesNotMatch(markup, /type="password"|type="email"/)
   }
   const report = { origin: 'https://new.test', checks: [], error: null, info: null, deployment: { profile: 'selfhost' as const }, rebind: null }
@@ -236,14 +237,14 @@ test('rebind outcomes distinguish retained login, guest, expired login, inactive
   const origin = 'http://127.0.0.1:3003'
   const input = { active: true, beforeUserId: user.id, afterUserId: user.id, origin }
   const cases = [
-    { input: { ...input, verification: 'verified' as const }, action: 'close', message: `已改用新地址 ${origin}，数据和登录状态已保留` },
-    { input: { ...input, beforeUserId: null, afterUserId: null }, action: 'close', message: `已改用新地址 ${origin}，数据已保留` },
-    { input: { ...input, afterUserId: null }, action: 'login', message: '已改用新地址，数据已保留。原登录已失效，请重新登录。' },
-    { input: { ...input, afterUserId: 'different-user' }, action: 'login', message: '已改用新地址，数据已保留。原登录已失效，请重新登录。' },
-    { input: { ...input, verification: 'invalid' as const }, action: 'login', message: '已改用新地址，数据已保留。原登录已失效，请重新登录。' },
-    { input: { ...input, active: false, afterUserId: null }, action: 'login', message: '已改用新地址，数据已保留。请登录此实例。' },
-    { input: { ...input, active: false, beforeUserId: null, afterUserId: null }, action: 'login', message: '已改用新地址，数据已保留。请登录此实例。' },
-    { input: { ...input, verification: 'unavailable' as const }, action: 'close', message: `已改用新地址 ${origin}，数据已保留。暂时无法验证登录状态，稍后会自动重试。` },
+    { input: { ...input, verification: 'verified' as const }, action: 'close', message: `Switched to ${origin}. Your data and session are preserved.` },
+    { input: { ...input, beforeUserId: null, afterUserId: null }, action: 'close', message: `Switched to ${origin}. Your data is preserved` },
+    { input: { ...input, afterUserId: null }, action: 'login', message: 'Switched to the new address. Your data is preserved, but your session expired. Sign in again.' },
+    { input: { ...input, afterUserId: 'different-user' }, action: 'login', message: 'Switched to the new address. Your data is preserved, but your session expired. Sign in again.' },
+    { input: { ...input, verification: 'invalid' as const }, action: 'login', message: 'Switched to the new address. Your data is preserved, but your session expired. Sign in again.' },
+    { input: { ...input, active: false, afterUserId: null }, action: 'login', message: 'Switched to the new address. Your data is preserved. Sign in to this instance.' },
+    { input: { ...input, active: false, beforeUserId: null, afterUserId: null }, action: 'login', message: 'Switched to the new address. Your data is preserved. Sign in to this instance.' },
+    { input: { ...input, verification: 'unavailable' as const }, action: 'close', message: `Switched to ${origin}. Your data is preserved. Unable to verify your session. We will retry automatically.` },
   ]
   for (const { input, action, message } of cases) {
     const outcome = rebindOutcome(input)
@@ -439,10 +440,12 @@ test('restore retry cancellation is wired to manual retry, success, space/sessio
   assert.match(app, /if \(!automatic\) restoreRetry.cancel\(\)/)
   assert.match(app, /onRetryRestore=\{\(\) => void restorePersistedSession\(\)\}/)
   assert.match(app, /restoreRetry.cancel\(\)\s+if \(session\) setAuthSession/)
-  assert.match(app, /state.spacePending === payload.pending\) return\s+restoreRetry.cancel\(\)/)
+  assert.match(app, /state.spacePending === payload.pending\) \{[\s\S]*?state.authStatus === 'restoring'[\s\S]*?restorePersistedSession\(\)[\s\S]*?restoreRetry.cancel\(\)/)
   assert.match(app, /state.authStatus !== previous.authStatus/)
   assert.match(app, /return \(\) => \{ unsubscribe\(\); restored.current = false; restoreRequested.current = false; restoreRetry.cancel\(\) \}/)
-  assert.match(app, /if \(!isCurrent\(\)\) return\s+if \(retrySpace && retryUserId && isRetryableRestoreError/)
+  assert.match(app, /if \(!isCurrent\(\)\) return\s+if \(retry\.space && retry\.userId && \(isRetryableRestoreError/)
+  assert.match(app, /if \(!retry\.userId\) \{[\s\S]*?setAuthGuest\(\)/)
+  assert.match(app, /Promise\.race\(\[work\(\)/)
 })
 
 test('App queued space-change restore revalidates without renewing again', async () => {
@@ -452,6 +455,8 @@ test('App queued space-change restore revalidates without renewing again', async
   const compiled = ts.transpileModule(`
     const restoreInFlight = { current: false }, restoreRequested = { current: false };
     let renewals = 0, validations = 0, accepted = null;
+    const window = { setTimeout, clearTimeout }, RESTORE_DEADLINE_MS = 15000;
+    class ApiError extends Error { constructor(kind, message) { super(message); this.kind = kind } }
     const useCallback = fn => fn;
     const useStore = { setState() {}, getState() { return { authStatus: 'restoring' } } };
     const native = { spaceId: 'test', generation: 1, pending: false, userId: 'user' };
@@ -481,6 +486,35 @@ test('App queued space-change restore revalidates without renewing again', async
   assert.equal(restore.result().accepted.generation, 2)
 })
 
+test('App session restore settles as guest when the native read fails or hangs without a token', async () => {
+  const app = source('App.tsx')
+  const start = app.indexOf('  const restorePersistedSession = useCallback')
+  const restoreCode = app.slice(start, app.indexOf('\n  useEffect(', start))
+  const build = (authState: string, deadline: number) => new Function('restoreRetry', 'warn', ts.transpileModule(`
+    const restoreInFlight = { current: false }, restoreRequested = { current: false };
+    let guests = 0;
+    const window = { setTimeout, clearTimeout }, RESTORE_DEADLINE_MS = ${deadline}, console = { warn };
+    class ApiError extends Error { constructor(kind, message) { super(message); this.kind = kind } }
+    const useCallback = fn => fn;
+    const useStore = { setState() {}, getState() { return { authStatus: 'restoring' } } };
+    const authState = ${authState}, currentSpace = async () => ({ spaceId: 't', generation: 1 });
+    const restoreNativeAuth = async () => null, isRetryableRestoreError = () => false;
+    const sameSpace = () => true;
+    const setRestoreError = () => {}, setAuthSession = () => {}, setAuthGuest = () => { guests++ };
+    const clearAuthSession = () => {}, promptForAuth = () => {}, setView = () => {};
+    const sessionStorage = { getItem() { return null } }, SPACE_SWITCH_VIEW_KEY = 'view';
+    ${restoreCode}
+    return { run: restorePersistedSession, guests: () => guests };
+  `, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } }).outputText) as
+    (retry: ReturnType<typeof retryNativeAuthRestore>, warn: () => void) => { run: () => Promise<void>; guests: () => number }
+  const rejects = build(`async () => { throw new Error('Workspace is busy') }`, 15000)(retryNativeAuthRestore(), () => {})
+  await rejects.run()
+  assert.equal(rejects.guests(), 1)
+  const hangs = build(`() => new Promise(() => {})`, 20)(retryNativeAuthRestore(), () => {})
+  await hangs.run()
+  assert.equal(hangs.guests(), 1)
+})
+
 test('App restore survives StrictMode setup-cleanup-setup and ignores a final unmount', async () => {
   const app = source('App.tsx')
   const restoreStart = app.indexOf('  const restorePersistedSession = useCallback')
@@ -489,6 +523,8 @@ test('App restore survives StrictMode setup-cleanup-setup and ignores a final un
   // Execute the actual App callback and effects with only their external dependencies stubbed.
   const compiled = ts.transpileModule(`
     const restored = { current: false }, restoreInFlight = { current: false }, restoreRequested = { current: false };
+    const window = { setTimeout, clearTimeout }, RESTORE_DEADLINE_MS = 15000;
+    class ApiError extends Error { constructor(kind, message) { super(message); this.kind = kind } }
     const effects = [];
     let guests = 0;
     const useCallback = fn => fn, useEffect = fn => effects.push(fn);
@@ -545,7 +581,7 @@ test('notification multi-step action stops on same-user generation change and pi
     if (Array.isArray(node)) { node.forEach(visit); return }
     if (!node || typeof node !== 'object' || !('props' in node)) return
     const element = node as ReactElement<{ children?: ReactNode; onClick?: () => void }>
-    if (element.type === 'button' && element.props.children === '通过') click = element.props.onClick
+    if (element.type === 'button' && element.props.children === 'Approve') click = element.props.onClick
     visit(element.props.children)
   }
   function Capture(): null { visit(NotificationCenter({ entries: [entry], onClose: () => {} })); return null }
@@ -640,13 +676,13 @@ test('checks skipped after a blocker stay neutral, including absent report rows'
     const skippedRows = markup.match(/<li[^>]*data-state="unavailable"[^>]*>[^]*?<\/li>/g) ?? []
     assert.equal(skippedRows.length, 5)
     for (const row of skippedRows) {
-      assert.match(row, /aria-label="尚未验证"/)
+      assert.match(row, /aria-label="Not verified"/)
       assert.match(row, /lucide-info/)
-      assert.doesNotMatch(row, /需要处理|circle-alert/)
+      assert.doesNotMatch(row, /Action needed|circle-alert/)
     }
   }
   const css = source('components/ConnectServerDialog.css')
-  assert.match(css, /\.connection-check-icon \{[^}]*color: var\(--color-muted\);[^}]*background: var\(--color-surface-sunken\);/)
+  assert.match(css, /\.connection-check-icon \{[^}]*color: var\(--color-ink-secondary\);[^}]*background: var\(--color-surface-sunken\);/)
   assert.match(css, /\[data-state='actionRequired'\] \.connection-check-icon \{[^}]*color: var\(--color-warning\);/)
 })
 
@@ -657,20 +693,20 @@ test('connection actions keep one primary, align right and explain setup and sig
   assert.match(source('components/ConnectServerDialog.css'), /\.connection-address \.btn \{[^}]*height: 40px;/)
   assert.match(service, /const showConnectButton = !currentServer && Boolean\(report\?\.deployment\) && !report\?\.error/)
   assert.match(service, /className=\{`btn \$\{showConnectButton \? 'btn-ghost' : 'btn-primary'\}`\}/)
-  assert.match(service, /\{showConnectButton && \(\s*<div className="settings-row-actions">\s*<button[^\n]*>连接到这台服务器<\/button>/)
+  assert.match(service, /\{showConnectButton && \(\s*<div className="settings-row-actions">\s*<button[^\n]*>Connect to this server<\/button>/)
   assert.match(source('pages/SettingsPage.css'), /\.settings-row-actions \{[^}]*display: flex;[^}]*justify-content: flex-end;/)
-  assert.match(dialog, /<p className="connection-caption">初始化码显示在启动服务器的终端里，30 分钟内有效。重启服务器会换一个新码。<\/p>\s*<DeploymentHelp setup \/>/)
-  assert.match(source('components/AccountSettings.tsx'), /onClick=\{\(\) => void signOut\(\)\}>\{signingOut \? '正在退出所有设备…' : '退出所有设备'\}/)
+  assert.match(dialog, /<p className="connection-caption">The setup code appears in the server terminal and expires after 30 minutes\. Restarting the server generates a new code\.<\/p>\s*<DeploymentHelp setup \/>/)
+  assert.match(source('components/AccountSettings.tsx'), /onClick=\{\(\) => void signOut\(\)\}><Icon name="log-out" size=\{12\} \/>\{signingOut \? 'Signing out…' : 'Sign Out All Devices'\}/)
 })
 
 test('one complete confirmation answers the migration hook and returns to settings once', () => {
   const dialog = source('components/ConnectServerDialog.tsx')
-  assert.match(dialog, /if \(closed.current\) return '取消'/)
-  assert.match(dialog, /if \(rebind\) return '只切换'/)
+  assert.match(dialog, /if \(closed.current\) return '\\u53d6\\u6d88'/)
+  assert.match(dialog, /if \(rebind\) return '\\u53ea\\u5207\\u6362'/)
   assert.match(dialog, /return migration.begin\(from, candidate, migrationSource\)/)
   assert.match(dialog, /className="modal-head"/)
   assert.match(dialog, /className="modal-copy"/)
-  assert.match(dialog, /切换到仅本机？/)
+  assert.match(dialog, /Switch to local only\?/)
   assert.match(dialog, /sessionStorage.setItem\(SPACE_SWITCH_VIEW_KEY, 'settings'\)/)
   const app = source('App.tsx')
   assert.match(app, /sessionStorage.removeItem\(SPACE_SWITCH_VIEW_KEY\)\s*setView\('settings'\)/)
@@ -701,7 +737,7 @@ for (const status of [401, 410, 429]) test(`setup ${status} keeps source and dis
   await assert.rejects(authenticateSelfhost(candidate, 'setup', { email: 'a@b.test', password: 'password', code: 'code' }), error => {
     assert.ok(error instanceof ApiError)
     assert.equal(error.status, status)
-    assert.match(setupErrorMessage(error), status === 401 ? /初始化码不正确/ : status === 410 ? /重启/ : /30 秒/)
+    assert.match(setupErrorMessage(error), status === 401 ? /Incorrect setup code/ : status === 410 ? /Restart the service/ : /30 seconds/)
     return true
   })
   assert.deepEqual(active, original)
@@ -710,7 +746,7 @@ for (const status of [401, 410, 429]) test(`setup ${status} keeps source and dis
 
 test('setup 409 reads status and returns to login without automatically authenticating', async () => {
   response = async request => request.route === 'setup.admin' ? { status: 409, value: {} } : { status: 200, value: { initialized: true } }
-  await assert.rejects(authenticateSelfhost(candidate, 'setup', { email: 'a@b.test', password: 'password' }), /已初始化/)
+  await assert.rejects(authenticateSelfhost(candidate, 'setup', { email: 'a@b.test', password: 'password' }), /already initialized/)
   assert.deepEqual(requests.map(request => request.route), ['setup.admin', 'setup.status'])
 })
 
@@ -736,7 +772,7 @@ test('created administrator is reported even if the subsequent verification fail
 
 test('native security errors have no bypass and HTTP explains the loopback exception', () => {
   const checks = connectionChecks({ origin: null, checks: [{ item: 'security', state: 'blocked', message: '非本机回环地址必须使用 HTTPS，请检查服务器地址' }], error: null, info: null, deployment: null })
-  assert.match(checks[0].message, /需要 HTTPS.*localhost.*127\/8.*::1/)
+  assert.match(checks[0].message, /HTTPS required.*localhost.*127\/8.*::1/)
   for (const message of ['证书不受信任', '证书已过期', '域名不匹配']) {
     const report = { origin: null, checks: [{ item: 'security', state: 'blocked' as const, message }], error: { code: 'certificate_error', message }, info: null, deployment: null }
     assert.ok(renderToStaticMarkup(createElement(ConnectionChecklist, { report })).includes(message))
@@ -790,7 +826,7 @@ for (const choice of ['迁移并切换', '只切换', '取消'] as const) test(`
 
 test('candidate response arriving after a generation change is dropped', async () => {
   response = async () => { active = { ...original, generation: 8 }; return { status: 200, value: { user } } }
-  await assert.rejects(apiCandidate(candidate, '/auth/me'), /空间已切换/)
+  await assert.rejects(apiCandidate(candidate, '/auth/me'), /Space changed/)
 })
 
 test('capability matrix fails closed, honors explicit official features and separates upload from generation', () => {
@@ -827,6 +863,6 @@ test('same UUID in another space resets account state and generation events requ
   assert.match(app, /!activeSpace \|\| spacePending \|\| \(capabilities.profile !== 'local' && !serverInfo\)/)
   assert.match(app, /KeyConsentDialog key=\{`consent:\$\{spaceKey\}`\}/)
   assert.match(source('components/KeyConsentDialog.tsx'), /grantKeyAccess\(skillId, key, once, account, variant, space\)/)
-  const native = readFileSync(new URL('../src-tauri/src/runtime_env.rs', import.meta.url), 'utf8')
+  const native = readFileSync(new URL('../src-tauri/crates/skillhub-core/src/runtime_env.rs', import.meta.url), 'utf8')
   assert.match(native, /if let \(true, Some\(server_skill_id\), Some\(current_auth_token\)\) = \(\s+include_team_sources.unwrap_or\(true\)/)
 })

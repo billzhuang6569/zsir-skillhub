@@ -12,6 +12,7 @@ bash deploy/selfhost/install.sh
 - [本机部署](../../docs/guide/self-host/local-deployment.md)
 - [备份、恢复与升级](../../docs/guide/self-host/backup-restore-upgrade.md)
 - [已有网关](../../docs/guide/self-host/existing-gateway.md)
+- [迁移失败与严格源码权限排查](../../docs/guide/self-host/troubleshooting.md#database-migration-failed)
 
 手动构建必须使用仓库根上下文：
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { createRequire } from 'node:module'
 import test from 'node:test'
 import ts from 'typescript'
@@ -36,44 +36,29 @@ function loadComponent(name: string, mocks: Record<string, unknown>): Record<str
   return exports
 }
 
-test('local card resolves exact managed identity, refreshes avatars and preserves both title preferences', () => {
-  const state = { skills: [{ id: 'managed-id', name: 'same-name', avatarUrl: 'https://images.test/old.jpg' }], skillTitlePreference: 'skill-name' }
-  const selectors: Array<(value: typeof state) => unknown> = []
-  const Avatar = (): null => null
+test('compact unmanaged rows show the source Agent, raw name, full path and import action', () => {
+  const Agent = (): null => null
   const { default: Card } = loadComponent('UnmanagedSkillCard', {
-    '../store/index.js': { useStore: (selector: (value: typeof state) => unknown) => { selectors.push(selector); return selector(state) } },
-    '../lib/skills.js': { findLocalSkillByManagedId },
-    '../lib/skill-title.js': { skillListText },
-    './SkillAvatarIcon.js': { SkillAvatarIcon: Avatar },
-    './Icon.js': { Icon: () => null }, './SkillCard.css': {}, './SkillListName.js': { default: () => null },
+    react: { useRef: () => ({ current: null }), useLayoutEffect: () => undefined },
+    './AgentBrandIcon.js': { default: Agent }, './Taxonomy.css': {},
   })
-  const skill = { id: 'agent-entry', managedSkillId: 'managed-id', name: 'same-name', displayName: 'AI 标题', version: '1.0.0', localPath: '/test/skill', sources: [] }
-  const keptCard = Card({ skill: { ...skill, joinLocalId: 'local-id' }, alreadyManaged: true, previewed: true }) as Element
-  const keptState = (keptCard.props.children as Element[])[2].props.children as Element
-  assert.equal(keptState.props.children, '待加入')
-  function render(managedSkillId: string | undefined = 'managed-id', alreadyManaged = true): Element[] {
-    return (Card({ skill: { ...skill, managedSkillId }, alreadyManaged, previewed: true }) as Element).props.children as Element[]
-  }
-  assert.equal(render()[0].type, Avatar)
-  assert.deepEqual(render()[0].props, { avatarUrl: state.skills[0].avatarUrl, size: 44 })
-  const avatarSelector = selectors[1]
-  state.skills = [{ ...state.skills[0], avatarUrl: 'https://images.test/new.jpg' }]
-  assert.equal(avatarSelector(state), state.skills[0].avatarUrl)
-  assert.equal(render()[0].props.avatarUrl, state.skills[0].avatarUrl)
-  assert.equal(render('missing-id')[0].props.avatarUrl, undefined)
-  assert.equal(render('same-name')[0].props.avatarUrl, undefined)
-  assert.equal(render('')[0].props.avatarUrl, undefined)
-  assert.equal(render('', false)[0].props.avatarUrl, undefined)
-  state.skills = [{ ...state.skills[0], avatarUrl: '' }]
-  assert.equal(render()[0].props.avatarUrl, '')
-  for (const preference of ['skill-name', 'ai-title']) {
-    state.skillTitlePreference = preference
-    const copy = render()[1].props.children as Element[]
-    const nameRow = copy[0].props.children as Element[]
-    assert.equal(nameRow[0].props.name, preference === 'skill-name' ? skill.name : skill.displayName)
-  }
+  const skill = { id: 'agent-entry', managedSkillId: 'managed-id', name: 'same-name', displayName: 'AI 标题', version: '1.0.0', localPath: '/test/group/skill', sources: [{ agentKey: 'claude', agentName: 'Claude Code' }] }
+  let imported = 0, stopped = 0
+  const tree = Card({ skill, alreadyManaged: false, previewed: true, onImport: () => imported++ }) as Element
+  const children = tree.props.children as Element[]
+  assert.equal(children[0].type, Agent)
+  assert.deepEqual(children[0].props.agent, { key: 'claude', name: 'Claude Code' })
+  assert.equal(children[0].props.size, 20)
+  assert.equal(children[1].props.children, skill.name)
+  assert.equal(children[2].props.title, skill.localPath)
+  assert.equal((children[2].props.children as Element).props.children, skill.localPath)
+  ;(children[3].props.onClick as Function)({ stopPropagation: () => stopped++ })
+  assert.equal(imported, 1); assert.equal(stopped, 1)
+  const managed = Card({ skill, alreadyManaged: true, previewed: false }) as Element
+  assert.equal((managed.props.children as Element[])[3].props.disabled, true)
+  const kept = Card({ skill: { ...skill, joinLocalId: 'kept' }, alreadyManaged: true, previewed: false }) as Element
+  assert.equal((kept.props.children as Element[])[3].props.disabled, false)
 })
-
 test('shared avatar falls back on missing or failed images and retries a changed URL', () => {
   let failed: string | null = null
   const { SkillAvatarIcon } = loadComponent('SkillAvatarIcon', {
@@ -83,7 +68,7 @@ test('shared avatar falls back on missing or failed images and retries a changed
   const render = (avatarUrl?: string): Element => SkillAvatarIcon({ avatarUrl, size: 44 }) as Element
   assert.equal(render().props['data-skill-avatar'], 'placeholder')
   assert.equal(render('old').props['data-skill-avatar'], 'image')
-  const image = render('old').props.children as Element
+  const image = (render('old').props.children as Element[])[0]
   ;(image.props.onError as () => void)()
   assert.equal(render('old').props['data-skill-avatar'], 'placeholder')
   assert.equal(render('new').props['data-skill-avatar'], 'image')

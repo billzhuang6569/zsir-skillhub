@@ -58,9 +58,9 @@ test('a failed team collection stays unavailable instead of becoming a real empt
   })
 })
 
-test('common team API errors are presented as actionable Chinese messages', () => {
-  assert.equal(teamErrorMessage(new Error('Already a team member')), '当前账号已经是这个团队的成员')
-  assert.equal(teamErrorMessage(new Error('Active team member not found')), '该成员已经不在这个团队中')
+test('common team API errors are presented as actionable English messages', () => {
+  assert.equal(teamErrorMessage(new Error('Already a team member')), 'Your account is already a team member')
+  assert.equal(teamErrorMessage(new Error('Active team member not found')), 'This person is no longer a team member')
   assert.equal(teamErrorMessage(new Error('network unavailable')), 'network unavailable')
 })
 
@@ -177,14 +177,14 @@ test('new version suggestions advance and skip existing versions', () => {
   assert.equal(skillVersionExists('0.1.1', ['0.1.1 · arbitrary message']), false)
   for (const invalid of ['v0.1.0', '0.1.0-personal.3', '1.56.1', '01.1.0', '1.0', '0.1.1 ', '-1.0.0']) {
     assert.equal(skillVersionOrdinal(invalid), null)
-    assert.match(skillVersionInputError(invalid, -1) ?? '', /三段/)
+    assert.match(skillVersionInputError(invalid, -1) ?? '', /three single digits/)
   }
   assert.equal(skillVersionInputError('0.0.0', -1), null)
   assert.equal(skillVersionInputError('9.9.9', 30), null)
   assert.equal(skillVersionInputError('1.0.0', 12), null)
-  assert.match(skillVersionInputError('0.1.1', 12) ?? '', /历史/)
-  assert.match(skillVersionInputError('0.2.0', 12, ['0.2.0']) ?? '', /保留/)
-  assert.match(skillVersionInputError('9.9.9', 999) ?? '', /用尽/)
+  assert.match(skillVersionInputError('0.1.1', 12) ?? '', /previous versions/)
+  assert.match(skillVersionInputError('0.2.0', 12, ['0.2.0']) ?? '', /unused/)
+  assert.match(skillVersionInputError('9.9.9', 999) ?? '', /exhausted/)
 })
 
 test('snapshot defaults remain automatic while an edited number is manual', () => {
@@ -195,9 +195,9 @@ test('snapshot defaults remain automatic while an edited number is manual', () =
   // Another device's save can advance the fresh state after the dialog opens.
   // The original default still asks native code to allocate automatically.
   assert.equal(skillSnapshotInputError('0.1.1', 12, skillSnapshotAllocation('0.1.1', '0.1.1')), null)
-  assert.match(skillSnapshotInputError('0.1.1', 12, 'manual') ?? '', /历史/)
+  assert.match(skillSnapshotInputError('0.1.1', 12, 'manual') ?? '', /previous versions/)
   assert.equal(skillSnapshotInputError('0.2.0', 12, 'manual'), null)
-  assert.match(skillSnapshotInputError('v0.2.0', 12, 'auto') ?? '', /三段/)
+  assert.match(skillSnapshotInputError('v0.2.0', 12, 'auto') ?? '', /three single digits/)
 })
 
 test('pending save dialogs show the actual candidate while keeping default auto and edited manual retry behavior', () => {
@@ -215,16 +215,16 @@ test('pending save dialogs show the actual candidate while keeping default auto 
 test('version display keeps real saved labels and reports maintenance failures without inventing a number', () => {
   assert.deepEqual(skillVersionDisplay({ version: '0.2.3', localPath: '/managed/dirty' }), { label: '0.2.3', problem: null })
   assert.deepEqual(skillVersionDisplay({ version: 'v2.0.1', localPath: '/managed/system' }), { label: 'v2.0.1', problem: null })
-  const reason = '历史含不安全的符号链接，请核对后再保存'
-  assert.deepEqual(skillVersionDisplay({ version: '', localPath: '/managed/problem', versionProblem: reason }), { label: '版本待核对', problem: reason })
-  assert.deepEqual(skillVersionDisplay({ version: '9.9.9', localPath: '/managed/exhausted', versionProblem: '版本范围已用尽' }), { label: '9.9.9', problem: '版本范围已用尽' })
-  assert.match(skillVersionDisplay({ version: '', localPath: '/managed/missing' }).problem ?? '', /版本信息尚未确认/)
+  const reason = 'Unsafe symlink in history'
+  assert.deepEqual(skillVersionDisplay({ version: '', localPath: '/managed/problem', versionProblem: reason }), { label: 'Unverified', problem: reason })
+  assert.deepEqual(skillVersionDisplay({ version: '9.9.9', localPath: '/managed/exhausted', versionProblem: 'Version range exhausted (9.9.9).' }), { label: '9.9.9', problem: 'Version range exhausted (9.9.9).' })
+  assert.match(skillVersionDisplay({ version: '', localPath: '/managed/missing' }).problem ?? '', /not been verified yet/)
 })
 
 test('automatic pending retries can keep the last number without allocating beyond capacity', () => {
   assert.equal(skillSnapshotInputError('9.9.9', 999, 'auto', '9.9.9'), null)
-  assert.match(skillSnapshotInputError('9.9.9', 999, 'auto') ?? '', /用尽/)
-  assert.match(skillSnapshotInputError('9.9.9', 999, 'manual', '9.9.9') ?? '', /用尽/)
+  assert.match(skillSnapshotInputError('9.9.9', 999, 'auto') ?? '', /exhausted/)
+  assert.match(skillSnapshotInputError('9.9.9', 999, 'manual', '9.9.9') ?? '', /exhausted/)
 })
 
 test('version history joins stable formal IDs, never matching labels or remote Git hashes', () => {
@@ -268,7 +268,7 @@ test('version notes parse categories and preserve legacy text', () => {
   assert.deepEqual(parseVersionNote('改进体验\n新功能：支持搜索\n修复：修正错误\n\nSkillHub-Version: 0.1.2'), {
     title: '改进体验', changes: { feature: ['支持搜索'], improve: [], fix: ['修正错误'] },
   })
-  assert.deepEqual(parseVersionNote('Agent 自动保存改进\n\nSkillHub-Version: 0.1.1'), { title: 'Agent 修改' })
+  assert.deepEqual(parseVersionNote('Agent 自动保存改进\n\nSkillHub-Version: 0.1.1'), { title: 'Agent edit' })
   assert.deepEqual(parseVersionNote('旧说明\n其他内容'), { title: '旧说明\n其他内容' })
   assert.deepEqual(parseVersionNote('正文含 SkillHub-Version: 字样'), { title: '正文含 SkillHub-Version: 字样' })
   assert.deepEqual(parseVersionNote('旧说明\n第二行\n\nSkillHub-Version: 0.1.1'), { title: '旧说明\n第二行' })

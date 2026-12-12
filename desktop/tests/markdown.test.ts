@@ -14,8 +14,8 @@ test('Skill Markdown renders structure but never raw HTML or scripts', () => {
 test('Skill Markdown never loads images, remote or local', () => {
   const html = renderSkillMarkdown('![架构图](https://tracker.example/pixel.png) ![本地](./diagram.png)')
   assert.doesNotMatch(html, /<img/)
-  assert.match(html, /图片：架构图/)
-  assert.match(html, /图片：本地/)
+  assert.match(html, /Image: 架构图/)
+  assert.match(html, /Image: 本地/)
 })
 
 test('Unsafe link targets are not rendered as links', () => {

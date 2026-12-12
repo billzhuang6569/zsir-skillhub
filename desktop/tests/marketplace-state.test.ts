@@ -9,11 +9,11 @@ test('version ordering handles prefixes, numeric segments and prereleases withou
 })
 test('card and details agree on membership and upgrade state', () => {
   const local = { marketplaceLocalId: 'local', localPath: '/local', marketplaceLocalVersion: '1.0.0', version: '1.0.0' } as LocalSkill
-  assert.equal(marketplaceAction({ ...local, marketplaceLocalVersion: '1.0.0-personal.1' }).label, '已加入我的 Skills')
-  assert.equal(marketplaceAction(local).label, '已加入我的 Skills')
-  assert.equal(marketplaceAction({ ...local, version: '1.1.0' }).label, '更新')
+  assert.equal(marketplaceAction({ ...local, marketplaceLocalVersion: '1.0.0-personal.1' }).label, 'Added to My Skills')
+  assert.equal(marketplaceAction(local).label, 'Added to My Skills')
+  assert.equal(marketplaceAction({ ...local, version: '1.1.0' }).label, 'Update')
   assert.equal(marketplaceAction({ ...local, version: '0.9.0' }).update, false)
-  assert.equal(marketplaceAction({ ...local, localPath: '', marketplaceLocalId: undefined }).label, '加入我的 Skills')
+  assert.equal(marketplaceAction({ ...local, localPath: '', marketplaceLocalId: undefined }).label, 'Add to My Skills')
 })
 test('explicit update uses stable local folder and approved package, repeated update does not download', async () => {
   const skill = { id:'market:id', serverId:'id',serverOwnerId:'author',marketplaceStatus:'approved',marketplacePackageSha256:'a'.repeat(64),version:'2.0.0',name:'skill',labels:[],envDeps:[] } as unknown as LocalSkill

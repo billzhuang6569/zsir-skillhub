@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import { invoke } from '@tauri-apps/api/core'
 import { flushOrganizerSave, useStore } from '../store/index.js'
 import { authState, type SpaceHandle } from './tauri.js'
@@ -33,15 +34,15 @@ export function rebindOutcome(input: {
   origin: string
   verification?: RebindLoginStatus
 }): { action: 'close' | 'login'; message: string } {
-  if (!input.active) return { action: 'login', message: '已改用新地址，数据已保留。请登录此实例。' }
-  const message = `已改用新地址 ${input.origin}，数据已保留`
+  if (!input.active) return { action: 'login', message: t("Switched to the new address. Your data is preserved. Sign in to this instance.") }
+  const message = t("Switched to {origin}. Your data is preserved", { origin: input.origin })
   if (!input.beforeUserId) return { action: 'close', message }
   if (input.afterUserId !== input.beforeUserId || input.verification === 'invalid') {
-    return { action: 'login', message: '已改用新地址，数据已保留。原登录已失效，请重新登录。' }
+    return { action: 'login', message: t("Switched to the new address. Your data is preserved, but your session expired. Sign in again.") }
   }
   return { action: 'close', message: input.verification === 'verified'
-    ? `已改用新地址 ${input.origin}，数据和登录状态已保留`
-    : `${message}。暂时无法验证登录状态，稍后会自动重试。` }
+    ? t("Switched to {origin}. Your data and session are preserved.", { origin: input.origin })
+    : `${message}. Unable to verify your session. We will retry automatically.` }
 }
 
 export async function verifyReboundLogin(space: SpaceHandle, userId: string): Promise<RebindLoginStatus> {
@@ -67,28 +68,28 @@ export async function verifyReboundLogin(space: SpaceHandle, userId: string): Pr
 export const SELF_HOST_DOCS = DOC_LINKS.connect
 export const SETUP_CODE_DOCS = DOC_LINKS.setup
 export const CONNECTION_ITEMS = [
-  ['security', '连接安全'], ['version', '版本兼容'], ['instance', '实例状态'],
-  ['auth', '登录方式'], ['ai', 'AI 服务'], ['avatars', 'Skill 头像'],
+  ['security', 'Connection security'], ['version', 'Version compatibility'], ['instance', 'Instance status'],
+  ['auth', 'Sign-in methods'], ['ai', 'AI service'], ['avatars', 'Skill avatars'],
 ] as const
 
 export function connectionChecks(report: ConnectionReport | null): ConnectionReport['checks'] {
   return CONNECTION_ITEMS.map(([item]) => {
     const check = report?.checks.find(check => check.item === item)
-      ?? { item, state: 'unavailable' as const, message: '尚未检查' }
-    if (check.message === '非本机回环地址必须使用 HTTPS，请检查服务器地址') return { ...check, message: '需要 HTTPS：只有 localhost、127/8、::1 等本机回环地址允许 HTTP。其他地址请配置 HTTPS。' }
-    if ((item === 'ai' || item === 'avatars') && check.state === 'pass' && (report?.info?.features?.[item] === false || check.message === '未配置')) {
-      return { ...check, state: 'actionRequired', message: '未配置' }
+      ?? { item, state: 'unavailable' as const, message: t("Not checked") }
+    if (check.message === '\u975e\u672c\u673a\u56de\u73af\u5730\u5740\u5fc5\u987b\u4f7f\u7528 HTTPS，\u8bf7\u68c0\u67e5\u670d\u52a1\u5668\u5730\u5740') return { ...check, message: t("HTTPS required. HTTP is allowed only for loopback addresses such as localhost, 127/8, and ::1. Configure HTTPS for other addresses.") }
+    if ((item === 'ai' || item === 'avatars') && check.state === 'pass' && (report?.info?.features?.[item] === false || check.message === '\u672a\u914d\u7f6e')) {
+      return { ...check, state: 'actionRequired', message: t("Not configured") }
     }
-    if (item === 'avatars' && check.state === 'pass' && report?.info?.features?.avatars) return { ...check, message: '已启用' }
+    if (item === 'avatars' && check.state === 'pass' && report?.info?.features?.avatars) return { ...check, message: t("Enabled") }
     return check
   })
 }
 
 export function setupErrorMessage(error: unknown): string {
   if (error instanceof ApiError) {
-    if (error.status === 401) return '初始化码不正确，请检查后重试'
-    if (error.status === 410) return '初始化码已过期或失效，请到服务器终端重启服务获取新码'
-    if (error.status === 429) return error.retryAfterSeconds ? `请求过于频繁，请 ${error.retryAfterSeconds} 秒后重试` : '请求过于频繁，请稍后重试'
+    if (error.status === 401) return t("Incorrect setup code. Check it and try again.")
+    if (error.status === 410) return t("Setup code expired or is invalid. Restart the service in the server terminal to get a new code.")
+    if (error.status === 429) return error.retryAfterSeconds ? t("Too many requests. Try again in {retryAfterSeconds} seconds.", { retryAfterSeconds: error.retryAfterSeconds }) : t("Too many requests. Try again later.")
   }
   return error instanceof Error ? error.message : String(error)
 }
@@ -105,12 +106,12 @@ export async function authenticateSelfhost(space: SpaceHandle, mode: 'setup' | '
     const status = await apiCandidate<{ initialized: boolean }>(space, '/setup/status')
     if (!status.initialized) throw error
     onInitialized()
-    if (error instanceof ApiError && error.status === 409) throw new ApiError('http', '实例已初始化，请使用管理员账号登录', { status: 409 })
+    if (error instanceof ApiError && error.status === 409) throw new ApiError('http', t("This instance is already initialized. Sign in with an administrator account."), { status: 409 })
     // A lost create response is reconciled once; never repeat setup.admin.
     await apiCandidate(space, '/auth/login', { email: fields.email, password: fields.password })
     initialized = true
   }
-  if (mode === 'setup' && !(await apiCandidate<{ initialized: boolean }>(space, '/setup/status')).initialized) throw new Error('尚未确认实例初始化状态，请重新测试')
+  if (mode === 'setup' && !(await apiCandidate<{ initialized: boolean }>(space, '/setup/status')).initialized) throw new Error(t("Instance initialization status is unconfirmed. Test again."))
   const { user } = await apiCandidate<{ user: ApiAuthUser }>(space, '/auth/me')
   return { user, initialized }
 }
@@ -119,7 +120,7 @@ export async function testSpaceConnection(target: string): Promise<ConnectionRep
   return invoke('test_space_connection', { target })
 }
 
-export type SpaceCommitChoice = '迁移并切换' | '只切换' | '取消'
+export type SpaceCommitChoice = '\u8fc1\u79fb\u5e76\u5207\u6362' | '\u53ea\u5207\u6362' | '\u53d6\u6d88'
 export type BeforeSpaceCommit = (source: SpaceHandle, target: SpaceHandle) => Promise<SpaceCommitChoice>
 
 export async function switchSpace(
@@ -136,7 +137,7 @@ export async function switchSpace(
     await flushOrganizerSave(true)
     candidate = await invoke<SpaceHandle>('begin_space_switch', { space: { spaceId: source.spaceId, generation: source.generation }, target, rebind })
     if (target !== 'local' && !rebind) await authenticate(candidate)
-    if (await beforeCommit(source, candidate) === '取消') return null
+    if (await beforeCommit(source, candidate) === '\u53d6\u6d88') return null
     const result = await invoke<SpaceHandle>('commit_space_switch', { space: candidate })
     committed = true
     return result

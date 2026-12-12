@@ -123,6 +123,7 @@ NODE_ENV=production
 HOST=0.0.0.0
 PORT=3001
 SKILLHUB_PROFILE=selfhost
+LIBRARY_MAX_REVISIONS_PER_ENTRY=2000
 MEDIA_STORAGE_DIR=/var/lib/skillhub/media
 SKILL_CARD_STORAGE_DIR=/var/lib/skillhub/cards
 EOF
@@ -275,6 +276,8 @@ main() {
     [[ $overwrite == true ]] || { fail '.env already exists; use --overwrite-env explicitly to reconfigure, or docker compose up -d to resume.'; return 1; }
   fi
   check_prerequisites
+  source "$INSTALL_DIR/build-preflight.sh"
+  check_build_inputs "$INSTALL_DIR/../.."
   if [[ $PRESET == public ]]; then
     printf 'Open inbound TCP 80/443 in your firewall/security group. Local checks cannot prove Internet reachability.\n'
     printf 'If ports 80/443 cannot be opened, consider DNS-01 (custom Caddy DNS plugin). Mainland China hosting may require ICP filing. https://sk.woe.show/docs/self-host/\n'

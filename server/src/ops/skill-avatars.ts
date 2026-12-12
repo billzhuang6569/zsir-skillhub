@@ -8,13 +8,13 @@ import { loadServerSettings } from '../lib/server-settings.js'
 import { config } from '../config.js'
 import { db } from '../db.js'
 import { AvatarError, avatarQuotaToday, avatarStage, ensureSkillAvatar, retryFailedAvatar, retryTarget, runAvatarWorkerOnce } from '../lib/skill-avatars.js'
-import { findSubmittedFalAvatar, FalError } from '../lib/fal.js'
-import { mirrorSkillAvatar } from '../lib/avatar-model.js'
+import { FalError } from '../lib/fal.js'
+import { reconcileAvatar } from '../lib/avatar-reconciliation.js'
+import { avatarRecoveryHealth } from '../lib/avatar-recovery.js'
 import { verifyAvatarModel } from '../lib/avatar-model-verification.js'
 import { variantsMode } from '../lib/avatar-selection.js'
-import { mirrorAvatarJob, retryAvatarJob } from '../lib/avatar-jobs.js'
-import { lockUserMutation } from '../lib/mutation-lock.js'
-import type { Prisma, AvatarGenerationJob } from '@prisma/client'
+import { retryAvatarJob } from '../lib/avatar-jobs.js'
+import type { AvatarGenerationJob } from '@prisma/client'
 
 type Operation = { mode: 'report' | 'backfill' | 'reconcile' | 'work' | 'inspect' | 'retry' | 'verify-model'; apply: boolean;
   limit: number; task?: string; imageMicroUsd: number | null; budgetMicroUsd: number | null
@@ -126,53 +126,7 @@ async function readJob(id: string): Promise<(AvatarGenerationJob & { isCurrent: 
   return job ? { ...job, isCurrent: job.anchor.currentJobId === job.id, skillId: job.anchor.skillId, localSkillId: job.anchor.localSkillId, source: job.anchor.selection?.source ?? 'generated' } : null
 }
 
-export async function reconcileAvatar(taskId: string, apply: boolean): Promise<string> {
-  if (variantsMode()) return reconcileJob(taskId, apply)
-  const task = await db.skillAvatar.findUnique({ where: { id: taskId } })
-  if (!task || task.status !== 'needs_review' || task.requestId || !task.prompt || !task.submittedAt) return 'not_reconcilable'
-  const submittedAt = task.submittedAt
-  const requestId = await findSubmittedFalAvatar(task.prompt, submittedAt)
-  if (!requestId) return 'unresolved'
-  return db.$transaction(async (transaction): Promise<string> => {
-    if (apply) await transaction.$queryRaw`SELECT pg_advisory_xact_lock(71382655)::text`
-    const overlap = await transaction.skillAvatar.count({ where: { id: { not: taskId }, prompt: task.prompt,
-      status: { in: ['submitting', 'needs_review'] }, submittedAt: {
-        gte: new Date(submittedAt.getTime() - 150_000), lte: new Date(submittedAt.getTime() + 150_000),
-      } } })
-    if (overlap || await transaction.skillAvatar.findUnique({ where: { requestId } })) return 'ambiguous_or_claimed'
-    if (!apply) return 'unique_provider_request'
-    const changed = await transaction.skillAvatar.updateMany({ where: {
-      id: taskId, status: 'needs_review', requestId: null, leaseToken: null,
-    }, data: { requestId, status: 'awaiting', errorCode: null, attempts: 0, nextAttemptAt: new Date() } })
-    if (changed.count !== 1) return 'state_changed'
-    await mirrorSkillAvatar(transaction, taskId)
-    if (task.skillId) await transaction.skill.updateMany({ where: { id: task.skillId, deletedAt: null }, data: { avatarStatus: 'pending' } })
-    return 'reconciled'
-  })
-}
-
-async function reconcileJob(taskId: string, apply: boolean): Promise<string> {
-  const task = await db.avatarGenerationJob.findUnique({ where: { id: taskId } })
-  if (!task || task.status !== 'needs_review' || task.requestId || !task.prompt || !task.submittedAt) return 'not_reconcilable'
-  const submittedAt = task.submittedAt
-  const requestId = await findSubmittedFalAvatar(task.prompt, submittedAt, { model: task.falModel, parameters: task.falParameters as Record<string, Prisma.JsonValue> })
-  if (!requestId) return 'unresolved'
-  return db.$transaction(async tx => {
-    if (apply) {
-      await lockUserMutation(tx, task.ownerId)
-      await tx.$queryRaw`SELECT pg_advisory_xact_lock(71382655)::text`
-    }
-    const overlap = await tx.avatarGenerationJob.count({ where: { id: { not: taskId }, prompt: task.prompt,
-      falModel: task.falModel, submittedAt: { gte: new Date(submittedAt.getTime() - 150_000), lte: new Date(submittedAt.getTime() + 150_000) } } })
-    if (overlap || await tx.avatarGenerationJob.findUnique({ where: { requestId } })) return 'ambiguous_or_claimed'
-    if (!apply) return 'unique_provider_request'
-    const changed = await tx.avatarGenerationJob.updateMany({ where: { id: taskId, status: 'needs_review', requestId: null, leaseToken: null },
-      data: { requestId, status: 'awaiting', attempts: 0, errorCode: null, nextAttemptAt: new Date() } })
-    if (changed.count !== 1) return 'state_changed'
-    await mirrorAvatarJob(tx, task.logicalSkillId)
-    return 'reconciled'
-  })
-}
+export { reconcileAvatar } from '../lib/avatar-reconciliation.js'
 
 export type RetryOutcome = 'would_retry' | 'retried' | 'unchanged' | 'not_found' | 'not_failed' | 'needs_review' | 'custom_active' | 'quota_full'
 export type RetryRow = { task: string; status: string | null; target: 'queued' | 'awaiting' | 'transferring' | null; chargesAttempt: boolean; outcome: RetryOutcome }
@@ -232,7 +186,8 @@ export async function runAvatarOperation(operation: Operation): Promise<Record<s
   if (operation.mode === 'verify-model') return verifyAvatarModel({ images: operation.images, reportPath: operation.reportPath })
   if (operation.mode === 'retry') return retryAvatars(operation)
   const coverage = await avatarCoverage()
-  if (operation.mode === 'report') return { ...coverage, dryRun: true, generationEnabled: avatarGenerationEnabled() }
+  if (operation.mode === 'report') return { ...coverage, dryRun: true, generationEnabled: avatarGenerationEnabled(),
+    recovery: await avatarRecoveryHealth() }
   if (operation.mode === 'inspect') return { dryRun: true, task: await inspectAvatar(operation.task!) }
   if (operation.mode === 'reconcile') return { ...coverage, dryRun: !operation.apply,
     reconciliation: await reconcileAvatar(operation.task!, operation.apply), additionalImageCostUsd: 0 }

@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify'
+import { ensurePersonalClassification } from '../lib/scoped-taxonomy.js'
 import { Prisma, type LibraryEntry, type SkillCard } from '@prisma/client'
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
@@ -32,7 +33,7 @@ import { authMiddleware } from '../middleware/auth.js'
 import { pruneQuickAccessAfterEntryDelete } from './library-organizer.js'
 import {
   acceptVersionIntent, allocateVersion, entryHighWater, entryVersionMetadata, entryVersionMetadataBatch, type EntryVersionMetadata, lockEntryVersionSkills, sameCardContent,
-  receiptDto, receiptInclude, replayReceipt, requireVersion, VersionIntentSchema, VersionPolicyError,
+  receiptDto, receiptInclude, replayReceipt, requireReceiptCapacity, requireVersion, VersionIntentSchema, VersionPolicyError,
   type Receipt,
 } from '../lib/version-policy.js'
 import {
@@ -589,8 +590,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
       const result = await db.$transaction(async (tx) => {
         const entry = await tx.libraryEntry.findFirst({ where: { id: request.params.id, userId: request.user.id } })
         if (!entry) throw new LibraryRequestError(404, 'Library entry not found')
-        const receipts = await tx.libraryEntryVersion.findMany({ where: { entryId: entry.id }, include: receiptInclude, orderBy: [{ label: 'asc' }, { id: 'asc' }], take: 1001 })
-        if (receipts.length > 1000) throw new VersionPolicyError('VERSION_INTEGRITY_ERROR', 'Version receipt capacity exceeded', 500)
+        const receipts = await tx.libraryEntryVersion.findMany({ where: { entryId: entry.id }, include: receiptInclude, orderBy: [{ label: 'asc' }, { id: 'asc' }] })
         const { version: _current, ...metadata } = await entryVersionMetadata(tx, entry)
         return { entryId: entry.id, entryRevision: entry.revision, ...metadata, receipts: receipts.map(receiptDto) }
       }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
@@ -791,6 +791,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
             ...(formal ? { profile: { ...body.data.profile, sourceUrl: formal.sourceUrl } } : {}),
           }, include: { card: true } })
         }
+        await ensurePersonalClassification(transaction, entry)
         return { status: 201, entry, receipt }
       })
       return reply.code(result.status).send(await entryResponse(result.entry, 'receipt' in result ? result.receipt : null))
@@ -812,7 +813,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
       const candidate = await db.libraryEntry.findUnique({ where: { id: request.params.id } })
       if (!candidate || candidate.userId !== userId) return reply.notFound('Library entry not found')
       requireCatalogIdentity(candidate, body.data.source)
-      if (body.data.versionIntent?.kind === 'save') {
+      if (body.data.versionIntent?.kind === 'save' || body.data.versionIntent?.kind === 'revision') {
         const replay = await db.$transaction(async (tx) => {
           const entry = await lockedOwnedEntry(tx, userId, request.params.id)
           requireCatalogIdentity(entry, body.data.source)
@@ -899,6 +900,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
           },
           include: { card: true },
         })
+        await ensurePersonalClassification(transaction, entry)
         return { entry, receipt: body.data.versionIntent ? receipt : null }
       })
       return reply.send(await entryResponse(result.entry, result.receipt))
@@ -959,7 +961,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
           if (await activeEntryLimitReached(transaction, userId)) {
             throw new LibraryRequestError(409, 'Library entry limit reached')
           }
-          return transaction.libraryEntry.update({
+          const restored = await transaction.libraryEntry.update({
             where: { id: current.id },
             data: {
               deletedAt: null,
@@ -968,6 +970,8 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
             },
             include: { card: true },
           })
+          await ensurePersonalClassification(transaction, restored, true)
+          return restored
         })
         return reply.send(await entryDto(entry))
       } catch (error: unknown) {
@@ -1093,6 +1097,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
           })
           await inheritAuthorAsset(transaction, userId, skill.id, body.data.inheritFrom?.serverSkillId)
           const formalVersionId = skill.versions[0]!.id
+          if (!currentReceipt) await requireReceiptCapacity(transaction, current.id)
           const receipt = currentReceipt
             ? await transaction.libraryEntryVersion.update({ where: { id: currentReceipt.id }, data: { formalVersionId } })
             : await transaction.libraryEntryVersion.create({ data: { entryId: current.id, label: version, cardSha256: current.cardSha256, formalVersionId } })

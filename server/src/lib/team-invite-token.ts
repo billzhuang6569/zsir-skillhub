@@ -1,5 +1,4 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
-import type { Config } from '../config.js'
 
 const TOKEN_PREFIX = 'shti1'
 const PAYLOAD_BYTES = 40
@@ -56,7 +55,6 @@ export function verifyTeamInviteToken(
   token: string,
   secret: string,
   binding: InviteBinding,
-  profile: Config['SKILLHUB_PROFILE'],
   now = Date.now()
 ): TeamInviteClaims | null {
   if (!token || token.length > 100) return null
@@ -72,15 +70,7 @@ export function verifyTeamInviteToken(
   if (actualSignature.toString('base64url') !== encodedSignature) return null
   const expectedSignature = signatureFor(payload, secret, binding)
   if (actualSignature.length !== expectedSignature.length) return null
-  if (!timingSafeEqual(actualSignature, expectedSignature)) {
-    if (profile !== 'yitan-official') return null
-    // v0.32.0 release transition: legacy invites expire within 7 days; remove this fallback after the transition.
-    const legacySignature = createHmac('sha256', secret)
-      .update(`${TOKEN_PREFIX}.${payload}`)
-      .digest()
-      .subarray(0, SIGNATURE_BYTES)
-    if (!timingSafeEqual(actualSignature, legacySignature)) return null
-  }
+  if (!timingSafeEqual(actualSignature, expectedSignature)) return null
 
   let payloadBytes: Buffer
   try {

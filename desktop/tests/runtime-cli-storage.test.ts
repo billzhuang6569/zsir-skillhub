@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { createRequire } from 'node:module'
 import test from 'node:test'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -8,7 +8,9 @@ import { formatBytes } from '../src/lib/env-backups.ts'
 
 const require = createRequire(import.meta.url)
 const source = readFileSync(new URL('../src/pages/SettingsPage.tsx', import.meta.url), 'utf8')
-const card = source.slice(source.indexOf('<div className="agent-runtime-notice cli-storage-notice"'), source.indexOf('</div></div>', source.indexOf('<div className="agent-runtime-notice cli-storage-notice"')) + '</div>'.length)
+const start = source.indexOf('<div className="settings-row cli-storage-row"')
+const card = source.slice(start, source.indexOf('        <div className="settings-row"><div className="settings-row-info"><b>Documentation', start)).trim()
+
 function render(overrides: Record<string, unknown> = {}): string {
   const values = {
     cliStorage: { currentBytes: 2048, reclaimableCount: 2, reclaimableBytes: 1024, warnings: [] },
@@ -26,18 +28,17 @@ function render(overrides: Record<string, unknown> = {}): string {
 }
 
 test('CLI storage card shows bytes/count, hides cleanup for empty or Dev, and disables busy actions', () => {
-  assert.match(render(), /当前副本 2 KB · 可清理旧副本 2 个（1 KB）/)
-  assert.match(render(), /清理旧副本/)
-  assert.doesNotMatch(render({ cliStorage: { currentBytes: 2048, reclaimableCount: 0, reclaimableBytes: 0, warnings: [] } }), /清理旧副本<\/button>/)
+  assert.match(render(), /Active 2 KB · Reclaimable 1 KB/)
+  assert.match(render(), /Clean Old Copies/)
+  assert.doesNotMatch(render({ cliStorage: { currentBytes: 2048, reclaimableCount: 0, reclaimableBytes: 0, warnings: [] } }), /Clean Old Copies<\/button>/)
   const dev = render({ runtimeCliUnmanaged: true, runtimeCliStatus: { managed: false } })
-  assert.match(dev, /请在正式版中清理旧副本/)
   assert.equal((dev.match(/<button/g) ?? []).length, 1)
-  assert.match(render({ cliStorageBusy: true }), /disabled=""[^>]*>正在清理/)
+  assert.match(render({ cliStorageBusy: true }), /disabled=""[^>]*>Cleaning…/)
 })
 
 test('CLI storage card displays loading, read failures and each retained-file reason', () => {
-  assert.match(render({ cliStorage: null }), /正在统计占用/)
-  assert.match(render({ cliStorage: null, cliStorageError: 'permission denied' }), /无法读取占用：permission denied/)
+  assert.match(render({ cliStorage: null }), /Calculating…/)
+  assert.match(render({ cliStorage: null, cliStorageError: 'permission denied' }), /Could not read storage: permission denied/)
   const warnings = ['copy-a：permission denied', 'copy-b：changed residue']
   const html = render({ cliCleanupWarnings: warnings, cliStorage: { currentBytes: 0, reclaimableCount: 0, reclaimableBytes: 0, warnings } })
   assert.equal((html.match(/role="alert"/g) ?? []).length, 2)
@@ -69,7 +70,7 @@ test('cleanup refreshes counts, reports released bytes and partial failures, and
   assert.equal(refreshed, 1)
   assert.equal(busy, false)
   assert.deepEqual(warnings, ['copy：denied'])
-  assert.deepEqual(notifications, [['已清理 2 个旧副本，释放 1 KB', 'warn']])
+  assert.deepEqual(notifications, [['Cleaned 2 old copies, freed 1 KB', 'warn']])
 })
 
 test('cleanup invocation failure stays visible, refreshes storage and releases busy state', async () => {

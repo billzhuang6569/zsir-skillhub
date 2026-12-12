@@ -1,3 +1,6 @@
+import MotionPresence, { MotionSurface } from './MotionPresence.js'
+import { createPortal } from 'react-dom'
+import { t, useI18n } from '../lib/i18n.js'
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { listen } from '@tauri-apps/api/event'
 import { migrationCancel, migrationList, migrationReport, migrationRun, migrationSetChoices, type MigrationStatus } from '../lib/tauri.js'
@@ -16,10 +19,11 @@ type Activity = {
 const MigrationContext = createContext<Activity | null>(null)
 export function useMigrationActivity(): Activity {
   const value = useContext(MigrationContext)
-  if (!value) throw new Error('MigrationProvider missing')
+  if (!value) throw new Error(t("MigrationProvider missing"))
   return value
 }
 export function MigrationProvider({ children }: { children: ReactNode }) {
+  useI18n()
   const space = useStore(state => state.activeSpace)
   const pending = useStore(state => state.spacePending)
   const userId = useStore(state => state.currentUser?.id)
@@ -39,7 +43,7 @@ export function MigrationProvider({ children }: { children: ReactNode }) {
     try {
       const list = await migrationList()
       if (identityRef.current === identity) { setRecords(list); setError(null) }
-    } catch { if (identityRef.current === identity) setError('未能读取迁移记录，请重试') }
+    } catch { if (identityRef.current === identity) setError(t("Could not load migration history. Please try again")) }
   }, [identity, space, userId, pending])
   useEffect(() => {
     setRecords([]); setReport(null); setPrecheck(null); setDismissed(false); setError(null)
@@ -55,12 +59,12 @@ export function MigrationProvider({ children }: { children: ReactNode }) {
         window.dispatchEvent(new Event(LIBRARY_ENTRIES_CHANGED_EVENT))
         void migrationReport(event.localMigrationId).then(value => {
           if (!disposed && identityRef.current === identity) setReport(value)
-        }).catch(() => { if (!disposed) setError('未能读取迁移报告，可在同步与迁移中重试') })
+        }).catch(() => { if (!disposed) setError(t("Could not load the migration report. Try again in Sync & Migration")) })
       }
     }
     void listen<MigrationProgress>('migration-progress', event => receive(event.payload)).then(stop => {
       if (disposed) stop(); else unlisten = stop
-    }).catch(() => { if (!disposed) setError('进度通知暂不可用，可刷新迁移记录') })
+    }).catch(() => { if (!disposed) setError(t("Progress notifications are unavailable. Refresh migration history")) })
     void refresh()
     const changed = (): void => { void refresh() }
     window.addEventListener('skillhub-migration-refresh', changed)
@@ -72,7 +76,7 @@ export function MigrationProvider({ children }: { children: ReactNode }) {
     if (actionBusy.current) return
     actionBusy.current = true; setBusy(true); setError(null)
     try { await work(); await refresh() }
-    catch { if (identityRef.current === identity) setError('未能完成操作，请重试；已成功的内容会保留') }
+    catch { if (identityRef.current === identity) setError(t("Could not complete the action. Please try again; completed items will be kept")) }
     finally { actionBusy.current = false; setBusy(false) }
   }
   const run = async (status: MigrationStatus): Promise<void> => {
@@ -93,33 +97,33 @@ export function MigrationProvider({ children }: { children: ReactNode }) {
   const current = records.find(item => item.state === 'running') ?? records.find(unfinishedMigration)
   return <MigrationContext.Provider value={activity}>
     {children}
-    {!pending && current && !dismissed && <aside className="migration-notice" aria-label="迁移通知">
+    <MotionPresence>{!pending && current && !dismissed && createPortal(<MotionSurface><aside className="migration-notice" aria-label={t("Migration notification")}>
       <MigrationStatusRow status={current} />
-      <button className="btn btn-ghost btn-sm" onClick={() => setDismissed(true)}>收起提示</button>
-    </aside>}
-    {report && <FocusTrapDialog className="modal-layer" label="迁移报告" onEscape={() => setReport(null)}>
+      <button className="btn btn-ghost btn-sm" onClick={() => setDismissed(true)}>{t("Dismiss")}</button>
+    </aside></MotionSurface>, document.body)}</MotionPresence>
+    <MotionPresence>{report && <FocusTrapDialog className="modal-layer" label={t("Migration report")} onEscape={() => setReport(null)}>
       <div className="modal-card migration-dialog">
-        <div className="modal-head"><h2>迁移报告</h2></div>
+        <div className="modal-head"><h2>{t("Migration report")}</h2></div>
         <p className="inline-status">{migrationState(report.state)} · {migrationSummary(report)}{report.lastError && ` · ${migrationReason(report.lastError)}`}</p>
-        <p className="connection-caption">待处理增量 {migrationCounts(report).pendingDelta}：快照之后原账号中的修改未迁移</p>
+        <p className="connection-caption">{t("Pending changes")} {migrationCounts(report).pendingDelta}{t(": Changes made to the original account after the snapshot were not migrated")}</p>
         <div className="migration-scroll">
           {report.items.map(item => <div className="migration-report-item" key={item.id}>
             <b>{item.name}</b> · {migrationState(item.state)}
             {migrationResultReason(item) && <p className="connection-caption">{migrationResultReason(item)}</p>}
             {item.pendingDelta && <p className="connection-caption">{migrationReason('PENDING_DELTA')}</p>}
-            {item.warnings.some(code => code === 'AVATAR_SKIPPED') && <p className="connection-caption">头像跳过：{migrationReason('AVATAR_SKIPPED')}（{item.warnings.filter(code => code === 'AVATAR_SKIPPED').length}）</p>}
-            {item.avatars.filter(avatar => avatar.status === 'skipped').map(avatar => <p className="connection-caption" key={avatar.id}>头像跳过：{migrationReason(avatar.code ?? 'AVATAR_STYLE_UNAVAILABLE')}</p>)}
+            {item.warnings.some(code => code === 'AVATAR_SKIPPED') && <p className="connection-caption">{t("Avatar skipped:")} {migrationReason('AVATAR_SKIPPED')} ({item.warnings.filter(code => code === 'AVATAR_SKIPPED').length})</p>}
+            {item.avatars.filter(avatar => avatar.status === 'skipped').map(avatar => <p className="connection-caption" key={avatar.id}>{t("Avatar skipped:")} {migrationReason(avatar.code ?? 'AVATAR_STYLE_UNAVAILABLE')}</p>)}
           </div>)}
-          <div className="migration-report-item"><b>个人钥匙</b>
-            {!report.keys.length ? <p className="connection-caption">未选择复制</p> : report.keys.map(key => <p className="connection-caption" key={key.name}>
-              {key.name} · {!report.keysDone ? '尚未完成' : report.keyResults.find(result => result.name === key.name)?.status === 'copied' ? '已复制' : report.keyResults.find(result => result.name === key.name)?.status === 'skipped' ? '已跳过（目标同名）' : '已处理'}
-              {key.conflict.action === 'rename' && ` · 目标名称：${key.conflict.name}`}
+          <div className="migration-report-item"><b>{t("Personal keys")}</b>
+            {!report.keys.length ? <p className="connection-caption">{t("Not selected for copying")}</p> : report.keys.map(key => <p className="connection-caption" key={key.name}>
+              {key.name} · {!report.keysDone ? t("Incomplete") : report.keyResults.find(result => result.name === key.name)?.status === 'copied' ? t("Copied") : report.keyResults.find(result => result.name === key.name)?.status === 'skipped' ? t("Skipped (name already exists)") : t("Processed")}
+              {key.conflict.action === 'rename' && t(" · New name: {name}", { name: key.conflict.name })}
             </p>)}
           </div>
         </div>
-        <div className="modal-actions"><button className="btn btn-primary" onClick={() => setReport(null)}>关闭</button></div>
+        <div className="modal-actions"><button className="btn btn-primary" onClick={() => setReport(null)}>{t("Close")}</button></div>
       </div>
-    </FocusTrapDialog>}
+    </FocusTrapDialog>}</MotionPresence>
     {precheck && <MigrationPrecheck status={precheck} switching={false} onCancel={() => setPrecheck(null)} onConfirm={async (items, keys) => {
       await migrationSetChoices(precheck.localMigrationId, { items, keys })
       await migrationRun(precheck.localMigrationId)
@@ -129,26 +133,28 @@ export function MigrationProvider({ children }: { children: ReactNode }) {
 }
 
 export function MigrationStatusRow({ status }: { status: MigrationStatus }) {
+  useI18n()
   const { run, cancel, showReport, error, busy } = useMigrationActivity()
   const count = migrationCounts(status)
   const running = status.state === 'running'
   const next = status.items.find(item => item.state === 'submitting') ?? status.items.find(item => item.state === 'pending')
   return <div>
-    <div className="settings-row-info"><b>{running ? '正在迁移 Skill' : unfinishedMigration(status) ? '有未完成的迁移' : migrationState(status.state)}</b>
-      <span role="status">{running ? `${count.done}/${status.items.length} · ${next?.name ?? '正在整理数据'}` : migrationSummary(status)}</span>
+    <div className="settings-row-info"><b>{running ? t("Migrating Skills") : unfinishedMigration(status) ? t("Migration incomplete") : migrationState(status.state)}</b>
+      <span role="status">{running ? `${count.done}/${status.items.length} · ${next?.name ?? t("Preparing data")}` : migrationSummary(status)}</span>
       {!running && status.lastError && <span>{migrationReason(status.lastError)}</span>}
     </div>
-    {running && <progress className="migration-progress" max={Math.max(status.items.length, 1)} value={count.done} aria-label="迁移进度" />}
+    {running && <progress className="migration-progress" max={Math.max(status.items.length, 1)} value={count.done} aria-label={t("Migration progress")} />}
     <div className="migration-actions">
-      {!running && unfinishedMigration(status) && <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void run(status)}>继续</button>}
-      <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => showReport(status)}>查看报告</button>
-      {(running || unfinishedMigration(status)) && <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void cancel(status)}>{running ? '取消' : '放弃'}</button>}
+      {!running && unfinishedMigration(status) && <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void run(status)}>{t("Continue")}</button>}
+      <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => showReport(status)}>{t("View report")}</button>
+      {(running || unfinishedMigration(status)) && <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void cancel(status)}>{running ? t("Cancel") : t("Abandon")}</button>}
     </div>
     {error && <p className="inline-status" role="alert">{error}</p>}
   </div>
 }
 
 export default function MigrationSettings() {
+  useI18n()
   const space = useStore(state => state.activeSpace)
   const userId = useStore(state => state.currentUser?.id)
   const pending = useStore(state => state.spacePending)
@@ -160,26 +166,26 @@ export default function MigrationSettings() {
   const unfinished = records.filter(item => unfinishedMigration(item) && item.localMigrationId !== latest?.localMigrationId)
   return <>
     <div className="settings-row"><div className="settings-row-info">
-      <b>从其他服务器迁移 Skill</b><span>{space?.spaceId === 'local' ? '从本机迁移到服务器请先连接服务器' : '复制 Skill，保留原账号的数据。'}</span>
-    </div>{space?.spaceId !== 'local' && <button className="btn btn-ghost btn-sm" disabled={!userId || pending} onClick={() => setChoosing(true)}>选择来源</button>}</div>
+      <b>{t("Migrate Skills from another server")}</b><span>{space?.spaceId === 'local' ? t("Connect to a server to migrate local Skills") : t("Copy Skills while keeping the original account’s data.")}</span>
+    </div>{space?.spaceId !== 'local' && <button className="btn btn-ghost btn-sm" disabled={!userId || pending} onClick={() => setChoosing(true)}>{t("Choose source")}</button>}</div>
     {latest && <div className="settings-row"><MigrationStatusRow status={latest} /></div>}
     {unfinished.map(item => <div className="settings-row" key={item.localMigrationId}><MigrationStatusRow status={item} /></div>)}
-    {!latest && error && <div className="settings-row"><span className="inline-status" role="alert">{error}</span><button className="btn btn-ghost btn-sm" onClick={() => void refresh()}>重试</button></div>}
-    {choosing && <FocusTrapDialog className="modal-layer" label="选择迁移来源" onEscape={() => setChoosing(false)}>
+    {!latest && error && <div className="settings-row"><span className="inline-status" role="alert">{error}</span><button className="btn btn-ghost btn-sm" onClick={() => void refresh()}>{t("Retry")}</button></div>}
+    <MotionPresence>{choosing && <FocusTrapDialog className="modal-layer" label={t("Choose migration source")} onEscape={() => setChoosing(false)}>
       <div className="modal-card migration-dialog">
-        <div className="modal-head"><h2>选择迁移来源</h2></div>
-        <label><input type="radio" name="migration-source" checked={source === 'official'} onChange={() => setSource('official')} />一探官方</label>
-        <label><input type="radio" name="migration-source" checked={source === 'selfhost'} onChange={() => setSource('selfhost')} />其他自部署服务器</label>
-        {source === 'selfhost' && <input className="form-input" aria-label="来源服务器地址" placeholder="http://127.0.0.1:3001" value={address} onChange={event => setAddress(event.target.value)} />}
-        <label><input type="radio" name="migration-source" checked={source === 'local'} onChange={() => setSource('local')} />这台电脑的本机 Skill</label>
+        <div className="modal-head"><h2>{t("Choose migration source")}</h2></div>
+        <label><input type="radio" name="migration-source" checked={source === 'official'} onChange={() => setSource('official')} />{t("Official YiTan server")}</label>
+        <label><input type="radio" name="migration-source" checked={source === 'selfhost'} onChange={() => setSource('selfhost')} />{t("Another self-hosted server")}</label>
+        {source === 'selfhost' && <input className="form-input" aria-label={t("Source server address")} placeholder="http://127.0.0.1:3001" value={address} onChange={event => setAddress(event.target.value)} />}
+        <label><input type="radio" name="migration-source" checked={source === 'local'} onChange={() => setSource('local')} />{t("Skills on this computer")}</label>
         <div className="modal-actions">
-          <button className="btn btn-ghost" onClick={() => setChoosing(false)}>取消</button>
+          <button className="btn btn-ghost" onClick={() => setChoosing(false)}>{t("Cancel")}</button>
           <button className="btn btn-primary" disabled={source === 'selfhost' && !address.trim()} onClick={() => {
             setChoosing(false)
             window.dispatchEvent(new CustomEvent('skillhub-connect-server', { detail: { target: source === 'selfhost' ? address.trim() : source, report: null, migrationSource: true } }))
-          }}>继续</button>
+          }}>{t("Continue")}</button>
         </div>
       </div>
-    </FocusTrapDialog>}
+    </FocusTrapDialog>}</MotionPresence>
   </>
 }

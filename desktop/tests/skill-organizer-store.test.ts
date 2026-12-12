@@ -47,7 +47,7 @@ test('organizer loads per account, resets strictly on switch and never shows ano
   useStore.getState().setAuthSession(USER_A as never, fixtureSpace('token-a'))
   assert.equal(useStore.getState().organizerAccount, null)
   assert.deepEqual(useStore.getState().organizer.tags, {})
-  assert.match(tag('too early') ?? '', /尚未加载/)
+  assert.match(tag('too early') ?? '', /still loading/)
   await flushOrganizerSave()
   assert.deepEqual(tagsForSkill(files.get('guest')!, 'local:s1'), ['游客标签'])
 
@@ -209,7 +209,7 @@ test('revealSkill opens the Skill on 我的 Skills · 云端 with search and cat
   assert.equal(state.view, 'skills')
   assert.equal(state.skillTab, 'skillhub')
   assert.equal(state.searchQuery, '')
-  assert.equal(state.categoryFilter, '全部')
+  assert.equal(state.categoryFilter, 'All')
   assert.deepEqual(state.sheet, { kind: 'skill', skillId: 's42', tab: 'profile' })
   const nonce = state.skillReveal!.nonce
   useStore.getState().clearSkillReveal(nonce)

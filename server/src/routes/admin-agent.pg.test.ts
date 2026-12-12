@@ -56,10 +56,19 @@ describePostgres('Admin Agent API with real PostgreSQL', () => {
     const replay = await app.inject({ method: 'POST', url: '/api/marketplace/admin/agent-keys', headers: adminHeaders, payload })
     expect(replay.json()).not.toHaveProperty('secret')
     const headers = { authorization: `Bearer ${agentKey}` }
+    const { recordAvatarHeartbeat } = await import('../lib/avatar-recovery-state.js')
+    await Promise.all([recordAvatarHeartbeat('lastScanAt'), recordAvatarHeartbeat('lastSuccessAt')])
     for (const name of ['capabilities', 'overview', 'releases', 'migrations', 'jobs', 'storage']) {
       const result = await app.inject({ url: `/api/admin/v1/${name}`, headers })
       expect(result.statusCode, name).toBe(200)
       expect(result.json().requestId).toEqual(expect.any(String))
+      if (name === 'jobs') expect(result.json().data).toMatchObject({
+        taxonomy: { status: 'ok', backlog: expect.any(Number), stale: expect.any(Number),
+          waiting_dependency: expect.any(Number), parked: expect.any(Number) },
+        avatars: { status: 'ok', recovery: { missingAnchor: expect.any(Number), unknownSubmissions: expect.any(Number),
+          dependencyWaiting: expect.any(Number), quota: { used: expect.any(Number), remaining: expect.any(Number) } } },
+        workerHeartbeat: { status: 'ok', lastCompletedScanAt: expect.any(String), lastSuccessfulProcessAt: expect.any(String), sampledAt: expect.any(String) },
+      })
     }
     await prisma.user.update({ where: { id: adminId }, data: { marketplaceRole: 'user' } })
     expect((await app.inject({ url: '/api/admin/v1/capabilities', headers })).statusCode).toBe(401)

@@ -54,6 +54,10 @@ describePostgres('avatar model expand/backfill and legacy transactions (PostgreS
     if (upgrade) applyLaterMigrations()
   }
   const historicalJobs = (): Promise<unknown[]> => prisma.$queryRaw`SELECT * FROM avatar_generation_jobs ORDER BY id`
+  // These assertions deliberately run before later expand migrations. Do not let the
+  // current generated client select/default columns absent from this historical schema.
+  const historicalAvatars = (): Promise<Array<{ currentJobId: string | null; [key: string]: unknown }>> =>
+    prisma.$queryRaw`SELECT * FROM skill_avatars ORDER BY id`
   beforeEach(async (): Promise<void> => {
     vi.resetModules(); ids.clear(); upgraded = false; draft.mockReset(); submit.mockClear()
     admin = new PrismaClient({ datasources: { db: { url: postgresUrl } } })
@@ -131,11 +135,11 @@ describePostgres('avatar model expand/backfill and legacy transactions (PostgreS
   })
 
   it('backfills every fixture without changing old columns, aliases, ledger or listing display; re-run is a no-op', async () => {
-    const before = await prisma.skillAvatar.findMany({ orderBy: { id: 'asc' } })
+    const before = await historicalAvatars()
     const ledger = await prisma.skillAvatarGenerationAttempt.findMany({ orderBy: { id: 'asc' } })
     const aliases = await prisma.skillAvatarAlias.findMany(), listings = await prisma.marketplaceListing.findMany()
     runBackfill(false)
-    const after = await prisma.skillAvatar.findMany({ orderBy: { id: 'asc' } })
+    const after = await historicalAvatars()
     expect(after.map(({ currentJobId: _id, ...row }) => row)).toEqual(before.map(({ currentJobId: _id, ...row }) => row))
     expect(await prisma.avatarGenerationJob.count()).toBe(before.length)
     expect(await prisma.avatarSelection.count()).toBe(before.length)
@@ -158,7 +162,10 @@ describePostgres('avatar model expand/backfill and legacy transactions (PostgreS
 
   it('rejects ambiguous queued attempts and rolls back the entire backfill', async () => {
     runBackfill(false)
-    const row = await prisma.skillAvatar.create({ data: { ownerId, localSkillId: 'ambiguous', input, inputFingerprint: 'fp', promptVersion: 'v1', queuedAt: now } })
+    const row = { id: randomUUID() }
+    await prisma.$executeRaw`INSERT INTO skill_avatars
+      (id,"ownerId","localSkillId",input,"inputFingerprint","promptVersion","queuedAt","updatedAt")
+      VALUES (${row.id},${ownerId},'ambiguous',${JSON.stringify(input)}::jsonb,'fp','v1',${now},${now})`
     await prisma.skillAvatarGenerationAttempt.createMany({ data: ['create','retry'].map(kind => ({ avatarId: row.id, day: now, kind, createdAt: now })) })
     await prisma.serverSetting.delete({ where: { key: 'avatar.model.backfilled' } })
     const before = await prisma.avatarGenerationJob.count()
@@ -170,9 +177,9 @@ describePostgres('avatar model expand/backfill and legacy transactions (PostgreS
     expect(await prisma.$queryRaw`SELECT table_name FROM information_schema.tables
       WHERE table_schema = ${schema} AND table_name = 'local_ai_leases'`).toEqual([])
     expect(await prisma.avatarGenerationJob.count()).toBe(before)
-    expect((await prisma.skillAvatar.findUniqueOrThrow({ where: { id: row.id } })).currentJobId).toBeNull()
+    expect((await prisma.skillAvatar.findUniqueOrThrow({ where: { id: row.id }, select: { currentJobId: true } })).currentJobId).toBeNull()
     expect(await prisma.serverSetting.findUnique({ where: { key: 'avatar.model.backfilled' } })).toBeNull()
-    await prisma.skillAvatar.delete({ where: { id: row.id } })
+    await prisma.skillAvatar.deleteMany({ where: { id: row.id } })
     runBackfill()
     expect((await verifier.verifyAvatarModel()).counts.mismatches).toBe(0)
   }, 20_000)

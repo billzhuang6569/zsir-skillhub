@@ -1,15 +1,21 @@
+import MotionPresence from '../components/MotionPresence.js'
+import MotionPanel from '../components/MotionPanel.js'
+import MotionList from '../components/MotionList.js'
+import TaxonomyBar from '../components/TaxonomyBar.js'
+import { useTaxonomy } from '../lib/use-taxonomy.js'
+import { taxonomyLabel } from '../lib/taxonomy.js'
+import { ignoredUnmanagedKey, matchesUnmanaged, readIgnoredPaths } from '../lib/unmanaged.js'
+import { browserCacheStorage } from '../lib/team-shared-cache.js'
+import UnmanagedMenu from '../components/UnmanagedMenu.js'
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import type { SpaceHandle } from '../lib/tauri.js'
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
 import { spaceCapabilities } from '../lib/space-capabilities.js'
 import { userMessage } from '../lib/user-message.js'
 import { refreshAgentCapabilities } from '../lib/agent-detection.js'
-import {
-  useCallback, useEffect, useId, useMemo, useRef, useState,
-  type KeyboardEvent as ReactKeyboardEvent,
-  type MouseEvent as ReactMouseEvent,
-  type PointerEvent as ReactPointerEvent,
-  type RefObject,
-} from 'react'
+import { refreshDeployments } from '../lib/deployments.js'
+import { matchesDeploymentAgents } from '../lib/deployment-skills.js'
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
 import { open } from '@tauri-apps/plugin-dialog'
 import { useStore } from '../store/index.js'
 import { useShallow } from 'zustand/react/shallow'
@@ -56,7 +62,7 @@ import {
 import { ApiError, apiGetMySkills, apiImportSkill, apiGetTeams, apiGetTeamSkills, sameSpace } from '../lib/api.js'
 import { mergeSkillSources } from '../lib/skills.js'
 import {
-  isTeamSharedSkill, sameEnvKeySummary, summarizeRequiredEnvRows, type EnvKeySummary, locallyManagedSkillNames, unmanagedLocalSkills, isGenericLocalSkill, mapSettledWithConcurrency, matchesAgentInstallation, orderSkills, orderSkillsByName, reconcileAgentFilter, type SkillSortPreference,
+  isTeamSharedSkill, sameEnvKeySummary, summarizeRequiredEnvRows, type EnvKeySummary, locallyManagedSkillNames, unmanagedLocalSkills, isGenericLocalSkill, mapSettledWithConcurrency, orderSkills, orderSkillsByName, reconcileAgentFilter, type SkillSortPreference,
   selectedVisibleLocalSkills,
 } from '../lib/skill-library.js'
 import { nextRovingIndex } from '../lib/ui-helpers.js'
@@ -116,7 +122,7 @@ async function importRealSkill(
     planDigest: plan.planDigest,
   })
   let local: LocalSkill = imported
-  const importWarning = imported.importWarnings.join('；') || undefined
+  const importWarning = imported.importWarnings.join('; ') || undefined
   await onLocalReady?.()
   try {
     // Same rule as `skillhub skill import apply`: declared / high / medium are kept, low is a hint only.
@@ -130,7 +136,7 @@ async function importRealSkill(
     return {
       displayName: local.displayName,
       analysisStatus: 'local',
-      syncError: [importWarning, `Skill 配置检查稍后可重试：${messageOf(error)}`].filter(Boolean).join('；'),
+      syncError: [importWarning, t("Key check can be retried later: {value}", { value: messageOf(error) })].filter(Boolean).join('; '),
     }
   }
   const state = useStore.getState()
@@ -142,7 +148,7 @@ async function importRealSkill(
     && readAuthSpace() === accountSpace
   )
   if (!sessionStillMatches()) {
-    return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, '登录账号已切换，未上传 AI 标签'].filter(Boolean).join('；') }
+    return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, t("Account switched; AI tags were not uploaded")].filter(Boolean).join('; ') }
   }
   try {
     const [skillMd, skillPackage, deviceAvatarId] = await Promise.all([
@@ -153,7 +159,7 @@ async function importRealSkill(
     // Stable account identity + device alias from the first registration (#149).
     const avatarIdentity = avatarIdentityFor(local, accountUserId, deviceAvatarId)
     if (!sessionStillMatches()) {
-      return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, '登录账号已切换，未上传 AI 标签'].filter(Boolean).join('；') }
+      return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, t("Account switched; AI tags were not uploaded")].filter(Boolean).join('; ') }
     }
     const currentCapabilities = useStore.getState().agentCapabilities
     const platformAgents = currentCapabilities.length > 0
@@ -172,7 +178,7 @@ async function importRealSkill(
       packageSha256: skillPackage.sha256,
     }, accountSpace)
     if (!sessionStillMatches()) {
-      return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, '登录账号已切换，AI 标签可在原账号中重新同步'].filter(Boolean).join('；') }
+      return { displayName: local.displayName, analysisStatus: 'local', syncError: [importWarning, t("Account switched; AI tags can be re-synced in the previous account")].filter(Boolean).join('; ') }
     }
     await updateSkillProfile(local.id, {
       serverId: result.skill.id,
@@ -190,7 +196,7 @@ async function importRealSkill(
     return {
       displayName: local.displayName,
       analysisStatus: 'local',
-      syncError: [importWarning, `AI 标签可在详情中重试：${messageOf(error)}`].filter(Boolean).join('；'),
+      syncError: [importWarning, t("AI tags can be retried in details: {value}", { value: messageOf(error) })].filter(Boolean).join('; '),
     }
   }
 }
@@ -199,7 +205,8 @@ function messageOf(error: unknown): string {
   return userMessage(error)
 }
 
-export default function SkillsPage() {
+function SkillsPage() {
+  useI18n()
   const capabilities = useSpaceCapabilities()
   const {
     skills, setSkills, skillTab, setSkillTab, setView,
@@ -223,6 +230,22 @@ export default function SkillsPage() {
   const setLoadError = useStore(state => state.setSkillsListError)
   // The cloud phase of a load has its own indicator: local tabs never wait for it.
   const [cloudLoading, setCloudLoading] = useState(false)
+  const [batchBarTarget, setBatchBarTarget] = useState<HTMLDivElement | null>(null)
+  const [batchCount, setBatchCount] = useState(0)
+  const taxonomy = useTaxonomy()
+  const ignoredKey = ignoredUnmanagedKey(activeSpace?.spaceId ?? 'local', currentUser?.id ?? null)
+  const [ignoredState, setIgnoredState] = useState(() => ({ key: ignoredKey, paths: readIgnoredPaths(browserCacheStorage(), ignoredKey) }))
+  const ignoredPaths = ignoredState.key === ignoredKey ? ignoredState.paths : readIgnoredPaths(browserCacheStorage(), ignoredKey)
+  const [ignoredOpen, setIgnoredOpen] = useState(false)
+  const [localContext, setLocalContext] = useState<{ skill: UnmanagedSkill; x: number; y: number } | null>(null)
+  const [leavingPath, setLeavingPath] = useState<string | null>(null)
+  const ignoreTimer = useRef<ReturnType<typeof setTimeout>>()
+  const writeIgnored = (paths: string[]): void => {
+    try { browserCacheStorage()?.setItem(ignoredKey, JSON.stringify(paths)) } catch { toast(t('Could not save. Your draft is kept; try again.'), 'error'); return }
+    setIgnoredState({ key: ignoredKey, paths })
+  }
+  useEffect(() => { setLocalContext(null); setIgnoredOpen(false); setLeavingPath(null); clearTimeout(ignoreTimer.current); return () => clearTimeout(ignoreTimer.current) }, [ignoredKey, skillTab])
+  useEffect(() => { setBatchCount(0) }, [skillTab, currentUser?.id, activeSpace?.generation])
   const skillSortPreference = useStore((state) => state.skillSortPreference)
   const setSkillSortPreference = useStore((state) => state.setSkillSortPreference)
   const loadGenerationRef = useRef(0)
@@ -241,7 +264,10 @@ export default function SkillsPage() {
   const [selectedLocalIds, setSelectedLocalIds] = useState<Set<string>>(() => new Set())
   const [managedScope, setManagedScope] = useState<ManagedScope>('all')
   const [cloudBatch, setCloudBatch] = useState<{ skills: LocalSkill[]; action: 'share' | 'delete' } | null>(null)
-  const [agentFilter, setAgentFilter] = useState('')
+  // Stable identity: an inline arrow here defeated memo(SkillLibraryList) on every page render.
+  const startCloudBatch = useCallback((batch: LocalSkill[], action: 'share' | 'delete'): void => setCloudBatch(current => current ?? { skills: batch, action }), [])
+  const [agentFilter, setAgentFilter] = useState<string[]>([])
+  const deployments = useStore(state => state.deployments)
   const [lassoBox, setLassoBox] = useState<LassoBox | null>(null)
   const [envKeysBySkill, setEnvKeysBySkill] = useState<Record<string, EnvKeySummary>>({})
   const [envPolicyErrorBySkill, setEnvPolicyErrorBySkill] = useState<Record<string, true>>({})
@@ -265,15 +291,15 @@ export default function SkillsPage() {
   }, [])
 
   useEffect(() => {
-    setAgentFilter((selectedKey) => reconcileAgentFilter(
+    setAgentFilter((selected) => selected.filter(selectedKey => reconcileAgentFilter(
       selectedKey,
       agentDetectionStatus === 'success',
       new Set(detectedAgents.map((agent) => agent.key)),
-    ))
+    )))
   }, [agentDetectionStatus, detectedAgents])
 
   useEffect(() => {
-    setAgentFilter('')
+    setAgentFilter([])
   }, [currentUser?.id])
 
   // One native read at a time for this account: overlapping asks (mount,
@@ -324,7 +350,7 @@ export default function SkillsPage() {
     let sourcesError: string | null = null
     const report = (): void => {
       if (!current()) return
-      if (inventoryError || sourcesError || teamRefreshFailed) setLoadError('未能刷新 Skill 数据，请重试')
+      if (inventoryError || sourcesError || teamRefreshFailed) setLoadError(t("Could not refresh skills. Try again."))
       else if (inventoryDone && sourcesDone) setLoadError(null)
     }
     try {
@@ -346,7 +372,13 @@ export default function SkillsPage() {
       if (ownedRequest) setCloudLoading(true)
       const load = await runSkillsLoad(
         {
-          local: getLocalSkills,
+          local: async (): Promise<LocalSkill[]> => {
+            const local = await getLocalSkills()
+            // Re-read the authoritative ledger after scanning files; a failed
+            // refresh keeps the last known snapshot instead of inventing errors.
+            void refreshDeployments().catch(() => undefined)
+            return local
+          },
           unmanaged: getUnmanagedAgentSkills,
           owned: ownedRequest,
         },
@@ -396,7 +428,7 @@ export default function SkillsPage() {
       else if (current()) setCloudLoading(false)
     } catch (reason: unknown) {
       if (current()) {
-        setLoadError(loadFailedMessage('Skill 数据', messageOf(reason)))
+        setLoadError(loadFailedMessage(t("Skills"), messageOf(reason)))
       }
     } finally {
       if (current() && !silent) setLoadingSkills(false)
@@ -407,6 +439,9 @@ export default function SkillsPage() {
   const loadSkills = useCallback((silent = false): Promise<void> => loadCoalescer.request(silent), [loadCoalescer])
 
   useEffect(() => {
+    // The unmanaged inventory belongs to this mounted page, unlike managed Skills in the store.
+    // A recent refresh timestamp cannot stand in for that missing local snapshot after remount.
+    loadCoalescer.invalidate()
     void loadSkills(useStore.getState().skills.length > 0)
     const refresh = (event: Event): void => {
       const detail: unknown = event instanceof CustomEvent ? event.detail : null
@@ -438,14 +473,13 @@ export default function SkillsPage() {
       joinLocalId: !skill.libraryAccountId ? keptLocal.find(item => item.skillId === skill.id)?.localId : undefined,
     }))
     return unmanagedLocalSkills([...managedLocal, ...agentLocalSkills], new Set(rawManagedSkills.map(skill => skill.localPath)))
-  }, [rawManagedSkills, currentUser?.id, keptLocal, agentLocalSkills])
+  }, [rawManagedSkills, currentUser?.id, keptLocal, agentLocalSkills, currentLanguage()])
   const [localAgentFilter, setLocalAgentFilter] = useState('')
   const hasGenericSkills = unmanagedSkills.some(isGenericLocalSkill)
   useEffect(() => {
     if (localAgentFilter === 'generic' ? !hasGenericSkills : localAgentFilter && !detectedAgents.some(agent => agent.key === localAgentFilter)) setLocalAgentFilter('')
   }, [detectedAgents, hasGenericSkills, localAgentFilter])
-  const personalManagedSkillCount = managedSkills.length
-  const teamIds = useMemo(() => new Set(teams.map((team) => team.id)), [teams])
+  const teamIds = useMemo(() => new Set(teams.map((team) => team.id)), [teams, currentLanguage()])
 
   // Environment readiness: each read may call the Server, so results are
   // cached per account by input signature and only stale Skills are read
@@ -454,7 +488,7 @@ export default function SkillsPage() {
   const envCandidates = useMemo(() => managedSkills.filter(needsEnvReadinessCheck), [managedSkills])
   const envCandidatesSignature = useMemo(
     () => envCandidates.map(envReadinessSignature).sort().join('\n'),
-    [envCandidates],
+    [envCandidates, currentLanguage()],
   )
   const envCandidatesRef = useRef(envCandidates)
   envCandidatesRef.current = envCandidates
@@ -554,7 +588,7 @@ export default function SkillsPage() {
   // records are read with the library, on readiness edits, on focus and
   // every LAST_RUN_POLL_MS while this page is visible.
   const setLastRunFailures = useStore(state => state.setLastRunFailures)
-  const lastRunSkillIds = useMemo(() => skills.map(skill => skill.id).sort().join('\n'), [skills])
+  const lastRunSkillIds = useMemo(() => skills.map(skill => skill.id).sort().join('\n'), [skills, currentLanguage()])
   useEffect(() => {
     if (authStatus === 'restoring') return
     let active = true
@@ -625,6 +659,7 @@ export default function SkillsPage() {
   }, [])
 
   const categories = useMemo(() => {
+    if (taxonomy.supported && skillTab !== 'local') return ['All', ...(taxonomy.taxonomy?.categories.map(item => item.id) ?? [])]
     const values = skillTab === 'local'
       ? new Set(unmanagedSkills.flatMap((skill) => skill.sources.map((source) => source.agentName)))
       : new Set(managedSkills.flatMap((skill) => (
@@ -632,31 +667,34 @@ export default function SkillsPage() {
             ? skill.labels.map((label) => label.trim()).filter(Boolean)
             : skill.category?.trim() ? [skill.category.trim()] : []
         )))
-    return ['全部', ...Array.from(values).sort((left, right) => left.localeCompare(right, 'zh-CN'))]
-  }, [skillTab, managedSkills, unmanagedSkills])
+    return ['All', ...Array.from(values).sort((left, right) => left.localeCompare(right, 'en'))]
+  }, [skillTab, managedSkills, unmanagedSkills, currentLanguage(), taxonomy.supported, taxonomy.taxonomy])
 
   useEffect(() => {
-    if (!categories.includes(categoryFilter)) setCategoryFilter('全部')
+    if (!categories.includes(categoryFilter)) setCategoryFilter('All')
   }, [categories, categoryFilter, setCategoryFilter])
 
   const filtered = useMemo(() => {
     const query = searchQuery.trim().toLowerCase()
     return orderSkills(managedSkills.filter((skill) =>
-      (!query || skill.displayName.toLowerCase().includes(query) || skill.name.toLowerCase().includes(query)) &&
-      (categoryFilter === '全部' || skill.labels.includes(categoryFilter) || (skill.labels.length === 0 && skill.category === categoryFilter)) &&
-      (!agentFilter || matchesAgentInstallation(skill, agentFilter)) &&
+      (!query || skill.displayName.toLowerCase().includes(query) || skill.name.toLowerCase().includes(query) || taxonomy.supported && (taxonomy.items[skill.libraryEntryId ?? '']?.tags.some(tag => (tag.name.toLowerCase().includes(query) || taxonomyLabel(tag, 'en').toLowerCase().includes(query))) ?? false)) &&
+      (skillTab === 'tags' || categoryFilter === 'All' || (taxonomy.supported ? taxonomy.items[skill.libraryEntryId ?? '']?.category?.id === categoryFilter : skill.labels.includes(categoryFilter) || (skill.labels.length === 0 && skill.category === categoryFilter))) &&
+      matchesDeploymentAgents(skill, agentFilter, deployments) &&
       (managedScope === 'all' || isTeamSharedSkill(skill, currentUser?.id ?? null, teamIds))
     ), skillSortPreference)
-  }, [agentFilter, categoryFilter, currentUser?.id, managedScope, managedSkills, searchQuery, skillSortPreference, teamIds])
+  }, [agentFilter, deployments, categoryFilter, currentUser?.id, managedScope, managedSkills, searchQuery, skillSortPreference, teamIds, taxonomy.supported, taxonomy.items, skillTab])
 
-  const managedFiltering = Boolean(searchQuery.trim()) || categoryFilter !== '全部' || Boolean(agentFilter) || managedScope !== 'all'
+  const personalManagedSkillCount = filtered.length
+  const agentHasSkills = managedSkills.some(skill => matchesDeploymentAgents(skill, agentFilter, deployments))
+
+  const managedFiltering = Boolean(searchQuery.trim()) || skillTab === 'skillhub' && categoryFilter !== 'All' || agentFilter.length > 0 || managedScope !== 'all'
   const tagCount = useStore((state) => allTags(state.organizer, new Set(managedSkills.map(skill => skillOrganizerKey(skill, state.currentUser?.id ?? null)))).length)
 
   const clearManagedFilters = useCallback((): void => {
-    setAgentFilter('')
+    setAgentFilter([])
     setManagedScope('all')
     setSearchQuery('')
-    setCategoryFilter('全部')
+    setCategoryFilter('All')
   }, [setCategoryFilter, setSearchQuery])
 
   // Sidebar quick access (#325) reveals a Skill: drop the page's own filters so it stays visible.
@@ -664,11 +702,12 @@ export default function SkillsPage() {
   const clearSkillReveal = useStore((state) => state.clearSkillReveal)
   useEffect(() => {
     if (!skillReveal) return
-    setAgentFilter('')
+    setAgentFilter([])
     setManagedScope('all')
     clearSkillReveal(skillReveal.nonce)
   }, [clearSkillReveal, skillReveal])
 
+  const initialSkillSelected = useRef(false)
   useEffect(() => {
     // Wait until a pending reveal has cleared the filters, or the revealed Skill would be replaced.
     if (skillReveal) return
@@ -682,19 +721,20 @@ export default function SkillsPage() {
       return
     }
     if (sheet?.kind === 'team') return
+    const firstSelection = !initialSkillSelected.current
+    initialSkillSelected.current = true
+    if (!firstSelection && sheet?.kind !== 'skill') return
     if (sheet?.kind !== 'skill' || !filtered.some((skill) => skill.id === sheet.skillId)) {
       const firstSkill = filtered[0]
       if (firstSkill) openSkillSheet(firstSkill.id)
     }
   }, [closeSheet, filtered, openSkillSheet, sheet, skillReveal, skillTab, isLoadingSkills, cloudLoading])
   const filteredUnmanaged = useMemo(() => {
-    const query = searchQuery.trim().toLowerCase()
     // 本地 Skills carry no timestamps, so 排序 (#361) applies to the account list only.
     return orderSkillsByName(unmanagedSkills.filter((skill) =>
-      (!query || skill.displayName.toLowerCase().includes(query) || skill.name.toLowerCase().includes(query)) &&
-      (!localAgentFilter || (localAgentFilter === 'generic' ? isGenericLocalSkill(skill) : skill.sources.some(source => source.agentKey === localAgentFilter)))
+      !ignoredPaths.includes(skill.localPath) && matchesUnmanaged(skill, searchQuery, localAgentFilter)
     ))
-  }, [localAgentFilter, searchQuery, unmanagedSkills])
+  }, [localAgentFilter, searchQuery, unmanagedSkills, ignoredPaths])
   const visibleLocalIds = useMemo(
     () => filteredUnmanaged.map((skill) => skill.id),
     [filteredUnmanaged],
@@ -853,7 +893,7 @@ export default function SkillsPage() {
     setLassoBox(null)
   }
 
-  const startImport = (): void => {
+  const startImport = useCallback((): void => {
     preflightGenerationRef.current += 1
     setShowImport(true)
     setImportStep('select')
@@ -861,7 +901,13 @@ export default function SkillsPage() {
     setBatchQueue([])
     setPreparedImports([])
     setPreflightLoading(false)
-  }
+  }, [])
+
+  useEffect(() => {
+    const onOpenImport = (): void => startImport()
+    window.addEventListener('skillhub:open-import-modal', onOpenImport)
+    return () => window.removeEventListener('skillhub:open-import-modal', onOpenImport)
+  }, [startImport])
 
   const closeImport = (): void => {
     preflightGenerationRef.current += 1
@@ -883,7 +929,7 @@ export default function SkillsPage() {
     if (generation !== preflightGenerationRef.current) return
     const failed = settled.find((result): result is PromiseRejectedResult => result.status === 'rejected')
     if (failed) {
-      setImportError(`无法检查所选 Skill：${messageOf(failed.reason)}`)
+      setImportError(t("Could not inspect selected skill: {value}", { value: messageOf(failed.reason) }))
       setPreflightLoading(false)
       return
     }
@@ -921,13 +967,13 @@ export default function SkillsPage() {
 
   const chooseFolder = async (): Promise<void> => {
     try {
-      const selected = await open({ directory: true, multiple: false, title: '选择 Skill 所在的文件夹' })
+      const selected = await open({ directory: true, multiple: false, title: t("Choose skill folder") })
       if (typeof selected === 'string') {
         setBatchQueue([])
-        void prepareImports([{ path: selected, skillId: null, displayName: '所选 Skill' }])
+        void prepareImports([{ path: selected, skillId: null, displayName: 'Selected Skill' }])
       }
     } catch (error: unknown) {
-      setImportError(`无法打开文件选择器：${messageOf(error)}`)
+      setImportError(t("Could not open file picker: {value}", { value: messageOf(error) }))
     }
   }
 
@@ -936,15 +982,15 @@ export default function SkillsPage() {
       const selected = await open({
         directory: false,
         multiple: false,
-        title: '选择 Skill 压缩包（.zip）',
+        title: t("Choose skill archive (.zip)"),
         filters: [{ name: 'Skill ZIP', extensions: ['zip'] }],
       })
       if (typeof selected === 'string') {
         setBatchQueue([])
-        void prepareImports([{ path: selected, skillId: null, displayName: '所选 Skill' }])
+        void prepareImports([{ path: selected, skillId: null, displayName: 'Selected Skill' }])
       }
     } catch (error: unknown) {
-      setImportError(`无法打开文件选择器：${messageOf(error)}`)
+      setImportError(t("Could not open file picker: {value}", { value: messageOf(error) }))
     }
   }
 
@@ -954,7 +1000,7 @@ export default function SkillsPage() {
     const accountUserId = currentUser?.id ?? null
     const accountSpace = currentUser ? readAuthSpace() : null
     closeImport()
-    toast(queuedImports.length > 1 ? `已开始导入 ${queuedImports.length} 个 Skill` : '已开始导入，可继续使用 SkillHub')
+    toast(queuedImports.length > 1 ? t("Importing {length} skills", { length: queuedImports.length }) : t("Import started — you can keep using SkillHub"))
     void (async (): Promise<void> => {
     if (queuedImports.length > 1) {
       const settled = await mapSettledWithConcurrency(queuedImports, 2, async (job) => (
@@ -966,14 +1012,14 @@ export default function SkillsPage() {
           : []
       )))
       const pendingSync = settled.filter((result) => result.status === 'fulfilled' && result.value.syncError).length
-      const notices = settled.flatMap((result) => result.status === 'fulfilled' && result.value.syncError ? [`${result.value.displayName}：${result.value.syncError}`] : [])
+      const notices = settled.flatMap((result) => result.status === 'fulfilled' && result.value.syncError ? [`${result.value.displayName}: ${result.value.syncError}`] : [])
       setSelectedLocalIds(failedIds)
       await loadSkills()
       const succeeded = settled.length - failedIds.size
-      if (failedIds.size === 0 && pendingSync === 0) toast(`${succeeded} 个 Skill 已加入 SkillHub`)
-      else if (failedIds.size === 0) toast(`${succeeded} 个 Skill 已加入，${pendingSync} 个有提示：${notices.join('；')}`, 'warn')
-      else if (succeeded > 0) toast(`${succeeded} 个导入成功，${failedIds.size} 个需要处理${notices.length > 0 ? `；${notices.join('；')}` : ''}`, 'error')
-      else toast(`导入失败：${settled.find((result) => result.status === 'rejected')?.reason ? messageOf(settled.find((result) => result.status === 'rejected')?.reason) : '请稍后重试'}`, 'error')
+      if (failedIds.size === 0 && pendingSync === 0) toast(t("{succeeded} skills added to SkillHub", { succeeded: succeeded }))
+      else if (failedIds.size === 0) toast(t("{succeeded} skills added ({pendingSync} notices): {value3}", { succeeded: succeeded, pendingSync: pendingSync, value3: notices.join('; ') }), 'warn')
+      else if (succeeded > 0) toast(t("{succeeded} imported, {size} failed{value3}", { succeeded: succeeded, size: failedIds.size, value3: notices.length > 0 ? `; ${notices.join('; ')}` : '' }), 'error')
+      else toast(t("Import failed: {value}", { value: settled.find((result) => result.status === 'rejected')?.reason ? messageOf(settled.find((result) => result.status === 'rejected')?.reason) : 'Try again later' }), 'error')
       return
     }
     try {
@@ -990,13 +1036,13 @@ export default function SkillsPage() {
       await loadSkills()
       toast(
         result.syncError
-          ? `「${result.displayName}」已加入 SkillHub；${result.syncError}`
-          : `「${result.displayName}」已加入 SkillHub`,
+          ? t("\"{displayName}\" added to SkillHub; {syncError}", { displayName: result.displayName, syncError: result.syncError })
+          : t("\"{displayName}\" added to SkillHub", { displayName: result.displayName }),
         result.syncError ? 'warn' : 'default',
       )
     } catch (error: unknown) {
       await loadSkills()
-      toast(`导入失败：${messageOf(error)}`, 'error')
+      toast(t("Import failed: {value}", { value: messageOf(error) }), 'error')
     }
     })()
   }
@@ -1013,62 +1059,103 @@ export default function SkillsPage() {
   const skillsRefreshing = isLoadingSkills || cloudLoading
 
   const importTitle = importStep === 'select'
-    ? '你的 Skill 在哪里？'
-    : '确认导入'
+    ? t("Import Skill")
+    : t("Confirm Import")
+
+  const sortIsName = skillSortPreference === 'name' || skillSortPreference === 'name-desc'
 
   return (
-    <>
+    <div className="v2-page">
       <PageHeading
-        title="我的 Skills"
-        subtitle="在左侧选择 Skill，在右侧持续查看和管理"
+        title={t("My Skills")}
         className="skills-title-row"
         actions={<>
-          <SegmentedControl
-            className="skills-source-tabs"
-            aria-label="Skill 来源"
-            value={skillTab}
-            onChange={setSkillTab}
-            options={[
-              { value: 'skillhub', label: capabilities.library ? 'SkillHub 云端' : '已托管', icon: capabilities.library ? 'cloud' : 'skills', count: personalManagedSkillCount },
-              { value: 'tags', label: '目录', icon: 'tag', count: tagCount },
-              { value: 'local', label: '本地', icon: 'laptop', count: unmanagedSkills.length },
-            ]}
-          />
           <BlankDragSpacer />
-          <button
-            type="button"
-            className={`ico-btn header-refresh${skillsRefreshing ? ' refreshing' : ''}`}
-            onClick={() => void loadSkills()}
-            aria-busy={skillsRefreshing}
-            title={skillsRefreshing ? '正在刷新…' : '刷新'}
-            aria-label={skillsRefreshing ? '正在刷新…' : '刷新'}
-          ><Icon name="refresh" size={15} /></button>
-          <button className="btn btn-primary" onClick={startImport}><Icon name="plus" size={14} />导入 Skill</button>
-          <button className="btn btn-ghost marketplace-shortcut" aria-label="Skill 商店" title="Skill 商店" onClick={() => setView('marketplace')}><Icon name="market" size={16} /><span className="marketplace-shortcut-label">Skill 商店</span></button>
+          <div className="head-actions">
+            <SegmentedControl
+              className="skills-source-tabs"
+              aria-label={t("Skill source")}
+              value={skillTab}
+              onChange={setSkillTab}
+              options={[
+                { value: 'skillhub', label: <>{capabilities.library ? t("Library") : t("Managed")} {managedSkills.length}{agentFilter.length > 0 && <span className="seg-filter"> · {detectedAgents.filter(agent => agentFilter.includes(agent.key)).map(agent => agent.name).join(', ')} {personalManagedSkillCount}</span>}</>, icon: capabilities.library ? 'cloud' : 'layers' },
+                { value: 'tags', label: t("Collections"), icon: 'folder', count: tagCount },
+                { value: 'local', label: t("Unmanaged"), icon: 'hard-drive', count: unmanagedSkills.length },
+              ]}
+            />
+            <button
+              type="button"
+              className={`ico-btn header-refresh${skillsRefreshing ? ' refreshing' : ''}`}
+              onClick={() => void loadSkills()}
+              aria-busy={skillsRefreshing}
+              title={skillsRefreshing ? t("Refreshing…") : t("Refresh & Sync")}
+              aria-label={skillsRefreshing ? t("Refreshing…") : t("Refresh")}
+            ><Icon name="refresh-cw" size={14} /></button>
+            <button type="button" className="btn btn-obsidian btn-sm" onClick={startImport}>
+              <Icon name="plus" size={13} />{t("Import")}
+            </button>
+          </div>
         </>}
-      >
-        <div className="toolbar skills-filter-row" {...blankDragRegion()}>
-          <label className="search-bar"><Icon name="search" size={14} /><input placeholder="告诉 SkillHub 你想找什么" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} /></label>
-          {skillTab === 'local' ? <div className="local-agent-filters" aria-label="Agent 工具">
-            {detectedAgents.map(agent => <button type="button" key={agent.key} aria-label={agent.name} title={agent.name} aria-pressed={localAgentFilter === agent.key} onClick={() => setLocalAgentFilter(current => current === agent.key ? '' : agent.key)}><AgentBrandIcon agent={agent} size={20} /></button>)}
-            {hasGenericSkills && <button type="button" aria-label="通用" title="通用" aria-pressed={localAgentFilter === 'generic'} onClick={() => setLocalAgentFilter(current => current === 'generic' ? '' : 'generic')}><Icon name="skills" size={20} /></button>}
-          </div> : <div className="category-scroll" aria-label="Skill 分类">
-            {categories.map((category) => (
-              <button key={category} className={`filter-btn${categoryFilter === category ? ' active' : ''}`} onClick={() => setCategoryFilter(category)}>{category}</button>
+      />
+
+      {skillTab === 'local' && (
+        <div className="unm-toolbar">
+          <div className="unm-top-row"><div className="unm-search-box"><Icon name="search" size={13} /><input aria-label={t('Search unmanaged skills, path, or Agent')} placeholder={t('Search unmanaged skills, path, or Agent')} value={searchQuery} onChange={event => setSearchQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') setSearchQuery('') }} /><span className="unm-count-chip">{filteredUnmanaged.length}</span></div>
+            {ignoredPaths.length > 0 && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setIgnoredOpen(true)}>{t('Ignored {count} items', { count: ignoredPaths.length })}</button>}
+            {selectedLocalSkills.length > 0 && <button type="button" className="btn btn-obsidian btn-sm" onClick={startBatchImport}><Icon name="import" size={12} />{t('Import selected {count}', { count: selectedLocalSkills.length })}</button>}
+          </div>
+          <div className="cmd-bar" style={{ flexShrink: 0 }}>
+          <div className="cmd-filters" aria-label={t("Agents")}>
+            {detectedAgents.map((agent) => (
+              <button
+                type="button"
+                key={agent.key}
+                className={`flt-pill${localAgentFilter === agent.key ? ' active' : ''}`}
+                aria-pressed={localAgentFilter === agent.key}
+                onClick={() => setLocalAgentFilter((current) => current === agent.key ? '' : agent.key)}
+              >
+                <AgentBrandIcon agent={agent} size={13} />
+                <span>{agent.name}</span>
+              </button>
             ))}
-          </div>}
-          {skillTab === 'local' && selectedLocalSkills.length > 0 && (
+            {hasGenericSkills && (
+              <button
+                type="button"
+                className={`flt-pill${localAgentFilter === 'generic' ? ' active' : ''}`}
+                aria-pressed={localAgentFilter === 'generic'}
+                onClick={() => setLocalAgentFilter((current) => current === 'generic' ? '' : 'generic')}
+              >
+                <Icon name="layers" size={12} />
+                <span>{t("Universal")}</span>
+              </button>
+            )}
+          </div>
+          <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedLocalIds(current => selectableLocalIds.every(id => current.has(id)) ? new Set() : new Set(selectableLocalIds))}>{t('Select current results ({count})', { count: selectableLocalIds.length })}</button>
+          {selectedLocalSkills.length > 0 && (
             <div className="local-selection-toolbar" aria-live="polite">
-              <span>已选 {selectedLocalSkills.length} 个</span>
-              <button className="btn btn-primary btn-sm" onClick={startBatchImport}><Icon name="plus" size={13} />加入 SkillHub</button>
-              <button className="btn btn-ghost btn-sm" onClick={() => { setSelectedLocalIds(new Set()); lastSelectedLocalIdRef.current = null }}>取消选择</button>
+              <span>{selectedLocalSkills.length} {t("selected")}</span>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setSelectedLocalIds(new Set()); lastSelectedLocalIdRef.current = null }}>
+                {t("Clear")}
+              </button>
             </div>
           )}
+          </div>
         </div>
-      </PageHeading>
+      )}
 
-      <div className="page-body skills-page-body" id={`skill-source-panel-${skillTab}`} role="tabpanel" aria-label={skillTab === 'local' ? '本地 Skill' : skillTab === 'tags' ? '按目录分组的 Skill' : 'SkillHub 云端 Skill'}>
+      {/* The toolbar shares selection state with its list, but never its scrollport. */}
+      <div className="skills-batch-slot" ref={setBatchBarTarget} data-taxonomy={skillTab === 'skillhub' && taxonomy.supported || undefined} data-batch={batchCount >= 2 || undefined}>
+        {skillTab === 'skillhub' && taxonomy.supported && <TaxonomyBar model={taxonomy} selected={categoryFilter} onSelect={setCategoryFilter} batch={batchCount >= 2} counts={Object.values(taxonomy.items).reduce<Record<string, number>>((counts, item) => { if (item.category?.id) counts[item.category.id] = (counts[item.category.id] ?? 0) + 1; return counts }, {})} />}
+      </div>
+      <MotionPanel className="list-scroll" id={`skill-source-panel-${skillTab}`} role="tabpanel" aria-label={skillTab === 'local' ? t("Local unmanaged skills") : skillTab === 'tags' ? t("Skill collections") : t("Managed skills")} index={['skillhub', 'tags', 'local'].indexOf(skillTab)}>
         {loadError && <LoadError message={loadError} onRetry={() => void loadSkills()} />}
+        {agentDetectionStatus === 'error' && (
+          <div className="banner banner-warn" role="status" style={{ marginBottom: 8 }}>
+            <Icon name="warn" size={13} />
+            <span>{agentCapabilities.length > 0 ? t("Agent detection failed — using cached results.") : t("Agent detection unavailable.")}</span>
+            <button type="button" className="link-button" onClick={() => void retryAgentDetection()}>{t("Retry")}</button>
+          </div>
+        )}
         {isLoadingSkills && !(skillTab !== 'local' && managedSkills.length > 0) ? (
           <SkeletonBlock layout="rows" label={LOADING_COPY.skills} />
         ) : skillTab === 'local' ? (
@@ -1080,15 +1167,15 @@ export default function SkillsPage() {
                 id="local-skills-surface"
                 className="local-skill-surface list"
                 role="listbox"
-                aria-label="本地 Skill"
+                aria-label={t("Local unmanaged skills")}
                 aria-describedby="local-skills-selection-help"
                 onPointerDown={onSelectionPointerDown}
                 onPointerMove={onSelectionPointerMove}
                 onPointerUp={finishSelectionPointer}
                 onPointerCancel={finishSelectionPointer}
               >
-                <span id="local-skills-selection-help" className="sr-only">点击 Skill 可在右侧预览；使用复选框选择一个或多个 Skill 加入 SkillHub，按住 Shift 可连续选择。</span>
-                <div className="local-skills-list local-skills-layout">
+                <span id="local-skills-selection-help" className="sr-only">{t("Click a skill to preview. Use checkboxes or Shift-click to select multiple skills to import.")}</span>
+                <MotionList className="local-skills-list local-skills-layout" resetKey={JSON.stringify([searchQuery, agentFilter, skillSortPreference])}>
                   {filteredUnmanaged.map((skill) => {
                     const alreadyManaged = managedNames.has(skill.name)
                     const selected = selectedLocalIds.has(skill.id)
@@ -1098,7 +1185,7 @@ export default function SkillsPage() {
                       <div
                         ref={(element) => { if (element) localOptionRefs.current.set(skill.id, element); else localOptionRefs.current.delete(skill.id) }}
                         key={skill.id}
-                        className={`unmanaged-select-item${selected ? ' selected' : ''}${previewed ? ' previewed' : ''}${alreadyManaged ? ' ineligible' : ''}`}
+                        className={`unmanaged-select-item unm-row${selected ? ' selected is-checked' : ''}${previewed ? ' previewed' : ''}${alreadyManaged ? ' ineligible' : ''}${leavingPath === skill.localPath ? ' is-leaving' : ''}`}
                         data-skill-id={skill.id}
                         data-selectable={!alreadyManaged}
                         role="option"
@@ -1106,50 +1193,130 @@ export default function SkillsPage() {
                         tabIndex={focusedLocalId === skill.id ? 0 : -1}
                         onFocus={(event) => { if (event.target === event.currentTarget) setFocusedLocalId(skill.id) }}
                         onClick={() => setLocalSkillPreview({ ...skill, alreadyManaged })}
-                        onKeyDown={(event) => onLocalOptionKeyDown(event, skill, visibleIndex)}
+                        onContextMenu={event => { event.preventDefault(); setLocalContext({ skill, x: event.clientX, y: event.clientY }) }}
+                        onKeyDown={(event) => { if (event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) { event.preventDefault(); const rect = event.currentTarget.getBoundingClientRect(); setLocalContext({ skill, x: rect.left + 24, y: rect.bottom }); return } onLocalOptionKeyDown(event, skill, visibleIndex) }}
                       >
                         {!alreadyManaged && <button
                           type="button"
                           className="local-selection-indicator"
                           role="checkbox"
                           aria-checked={selected}
-                          aria-label={`${selected ? '取消选择' : '选择'} ${skill.displayName}`}
+                          aria-label={`${selected ? t("Deselect") : t("Select")} ${skill.displayName}`}
                           onClick={(event) => { event.stopPropagation(); toggleLocalSkillSelection(skill, event) }}
                         ><Icon name="check" size={11} /></button>}
                         <UnmanagedSkillCard
                           skill={skill}
                           alreadyManaged={alreadyManaged}
                           previewed={previewed}
+                          onImport={() => startImportForSkill(skill)}
                         />
                       </div>
                     )
                   })}
-                </div>
+                </MotionList>
                 {lassoBox && <span className="local-lasso" style={lassoBox} aria-hidden="true" />}
               </div>
             )
-        ) : <>
-          {managedSkills.length === 0
+        ) : (
+          managedSkills.length === 0 && agentFilter.length === 0
             ? loadError ? null : cloudLoading && !libraryEntries ? <SkeletonBlock layout="rows" label={LOADING_COPY.skills} /> : <EmptyManagedSkills onImport={startImport} />
-            : <SkillSection selectionResetKey={JSON.stringify([searchQuery, categoryFilter, managedScope, agentFilter])} layout={skillTab === 'tags' ? 'tags' : 'list'} allSkills={managedSkills} filtering={managedFiltering} onBatch={(skills, action) => setCloudBatch(current => current ?? { skills, action })} skills={filtered} sortPreference={skillSortPreference} onSortChange={setSkillSortPreference} managedScope={managedScope} onScopeChange={setManagedScope} agents={detectedAgents} agentFilter={agentFilter} onAgentFilterChange={setAgentFilter} agentDetectionStatus={agentDetectionStatus} onRetryAgentDetection={() => void retryAgentDetection()} onClearFilters={clearManagedFilters} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />}
-        </>}
-      </div>
+            : filtered.length > 0 || (skillTab === 'tags' && !managedFiltering)
+              ? skillTab === 'tags'
+                ? <SkillTagGroups allSkills={managedSkills} skills={filtered} filtering={managedFiltering} batchBarTarget={batchBarTarget} selectionResetKey={JSON.stringify([searchQuery, categoryFilter, managedScope, agentFilter, skillSortPreference])} onBatch={startCloudBatch} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />
+                : <SkillLibraryList skills={filtered} batchBarTarget={batchBarTarget} onSelectionChange={setBatchCount} selectionResetKey={JSON.stringify([searchQuery, categoryFilter, managedScope, agentFilter, skillSortPreference])} onBatch={startCloudBatch} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />
+              : <EmptyState copy={agentFilter.length > 0 && !agentHasSkills ? EMPTY_COPY.skillsAgentScope : managedScope === 'team' && agentFilter.length === 0 ? EMPTY_COPY.skillsTeamScope : EMPTY_COPY.skillsNoMatch}><button type="button" className="btn btn-white btn-sm" onClick={clearManagedFilters}><Icon name="rotate-ccw" size={12} />{CLEAR_FILTERS_LABEL}</button></EmptyState>
+        )}
+      </MotionPanel>
 
-      {cloudBatch && <SkillBatchDialog skills={cloudBatch.skills} action={cloudBatch.action} onClose={() => setCloudBatch(null)} />}
-      {showImport && (
-        <FocusTrapDialog className="modal-layer" label="导入 Skill" onEscape={closeImport}>
+      <MotionPresence>{localContext && <UnmanagedMenu {...localContext} count={selectedLocalSkills.length} onClose={() => setLocalContext(null)} onImport={() => selectedLocalSkills.length > 1 ? startBatchImport() : startImportForSkill(localContext.skill)} onIgnore={() => { const path = localContext.skill.localPath; setLeavingPath(path); ignoreTimer.current = setTimeout(() => { writeIgnored([...new Set([...ignoredPaths, path])]); setLeavingPath(null); if (localSkillPreview?.localPath === path) setLocalSkillPreview(null) }, 180) }} />}</MotionPresence>
+      <MotionPresence>{ignoredOpen && <FocusTrapDialog className="modal-layer above-sheet" label={t('Ignored items')} onEscape={() => setIgnoredOpen(false)}><div className="modal-card taxonomy-modal"><div className="modal-head"><h2>{t('Ignored items')}</h2><button className="ico-btn" aria-label={t('Close')} onClick={() => setIgnoredOpen(false)}><Icon name="x" size={16} /></button></div><div className="ignored-paths">{ignoredPaths.length ? ignoredPaths.map(path => <div key={path}><span className="mono" title={path}>{path}</span><button className="btn btn-white btn-sm" onClick={() => writeIgnored(ignoredPaths.filter(value => value !== path))}>{t('Restore item')}</button></div>) : <p>{t('No ignored items')}</p>}</div></div></FocusTrapDialog>}</MotionPresence>
+
+      {skillTab !== 'local' && (
+        <div className="cmd-dock">
+          <div className="cmd-row">
+            <Icon name="search" size={14} />
+            <input
+              type="text"
+              value={searchQuery}
+              placeholder={t("Search skills or tags… (↑↓ navigate · ⌘-click batch · ⌘K jump)")}
+              aria-label={t("Search skills")}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              onKeyDown={(event) => { if (event.key === 'Escape' && searchQuery) { event.stopPropagation(); setSearchQuery('') } }}
+            />
+            {searchQuery && (
+              <button type="button" className="cmd-clear-btn" aria-label={t("Clear search")} onClick={() => setSearchQuery('')}>
+                <Icon name="x" size={10} />
+              </button>
+            )}
+          </div>
+          <div className="cmd-bar">
+            <div className="cmd-filters">
+              {detectedAgents.slice(0, 4).map((agent) => (
+                <button
+                  type="button"
+                  key={agent.key}
+                  className={`flt-pill${agentFilter.includes(agent.key) ? ' active' : ''}`}
+                  title={agent.name}
+                  aria-label={t("Filter by {name}", { name: agent.name })}
+                  aria-pressed={agentFilter.includes(agent.key)}
+                  onClick={() => setAgentFilter((current) => current.includes(agent.key) ? current.filter(key => key !== agent.key) : [...current, agent.key])}
+                >
+                  <AgentBrandIcon agent={agent} size={13} />
+                  {agentFilter.includes(agent.key) && <span>{agent.name}</span>}
+                  {agent.key === 'workbuddy-ai' && <span className="flt-pill-badge">{t("AI")}</span>}
+                </button>
+              ))}
+              {agentFilter.length > 0 && <button type="button" className="flt-pill flt-clear" onClick={() => setAgentFilter([])}><Icon name="x" size={11} />{t("Clear filter")}</button>}
+              {capabilities.teams && (
+                <button
+                  type="button"
+                  className={`flt-pill${managedScope === 'team' ? ' active' : ''}`}
+                  aria-pressed={managedScope === 'team'}
+                  onClick={() => setManagedScope((current) => current === 'team' ? 'all' : 'team')}
+                >
+                  <Icon name="users" size={11} />
+                  <span>{t("Shared")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="flt-pill"
+                onClick={() => setSkillSortPreference(sortIsName ? 'time' : 'name')}
+                title={t("Toggle sort order")}
+              >
+                <Icon name="arrow-up-down" size={11} />
+                <span>{sortIsName ? 'A–Z' : t("Latest")}</span>
+              </button>
+            </div>
+            <button type="button" className="cmd-plus" title={t("Import Skill")} aria-label={t("Import Skill")} onClick={startImport}>
+              <Icon name="plus" size={14} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <MotionPresence>{cloudBatch && <SkillBatchDialog skills={cloudBatch.skills} action={cloudBatch.action} onClose={() => setCloudBatch(null)} />}</MotionPresence>
+      <MotionPresence>{showImport && (
+        <FocusTrapDialog className="modal-layer" label={t("Import Skill")} onEscape={closeImport}>
           <div className="modal-card">
             <div className="modal-head">
-              <div><span className="eyebrow">导入 Skill · {importStep === 'select' ? '1/2' : '2/2'}</span><h2>{importTitle}</h2></div>
-              <button className="ico-btn" onClick={closeImport} aria-label="关闭导入"><Icon name="x" size={16} /></button>
+              <div><span className="eyebrow">{t("Import · Step")} {importStep === 'select' ? '1 / 2' : '2 / 2'}</span><h2>{importTitle}</h2></div>
+              <button type="button" className="ico-btn sm" onClick={closeImport} aria-label={t("Close import")}><Icon name="x" size={14} /></button>
             </div>
             {importStep === 'select' && (
               <>
-                <p className="modal-copy">一个 Skill 通常是一个文件夹，里面有一份 <span className="mono">SKILL.md</span> 说明文件。别人发给你的也可能是一个压缩包。</p>
                 {importError && <div className="banner banner-error"><Icon name="warn" size={14} />{importError}</div>}
                 <div className="import-source-options">
-                  <button className="import-source-card" onClick={() => void chooseFolder()}><span><Icon name="folder" size={20} /></span><b>从文件夹导入</b><small>Skill 已经在电脑上，选中它所在的文件夹</small></button>
-                  <button className="import-source-card" onClick={() => void chooseZip()}><span><Icon name="box" size={20} /></span><b>从压缩包导入</b><small>别人发给你的 .zip 文件，不用先解压</small></button>
+                  <button type="button" className="import-source-card" onClick={() => void chooseFolder()}>
+                    <span><Icon name="folder" size={18} /></span>
+                    <b>{t("From Folder")}</b>
+                    <small>{t("Pick a local directory containing SKILL.md")}</small>
+                  </button>
+                  <button type="button" className="import-source-card" onClick={() => void chooseZip()}>
+                    <span><Icon name="package" size={18} /></span>
+                    <b>{t("From .zip Archive")}</b>
+                    <small>{t("Import a packaged skill archive directly")}</small>
+                  </button>
                 </div>
               </>
             )}
@@ -1157,26 +1324,25 @@ export default function SkillsPage() {
               <>
                 {batchQueue.length > 0 ? (
                   <div className="batch-confirm-box">
-                    <b>已选择 {batchQueue.length} 个本地 Skill</b>
+                    <b>{batchQueue.length} {t("local skills selected")}</b>
                     <div>{batchQueue.map((skill) => <span key={skill.id}>{skill.displayName}</span>)}</div>
                   </div>
                 ) : (
-                  <div className="selection-box compact"><b>已选择</b><span>{preparedImports[0]?.plan.skillId ?? '所选 Skill'}</span></div>
+                  <div className="selection-box compact"><b>{t("Skill")}</b><span className="mono">{preparedImports[0]?.plan.skillId ?? t("Selected Skill")}</span></div>
                 )}
-                <div className="import-ai-note"><span><Icon name="spark" size={16} /></span><div><b>{capabilities.ai && currentUser ? 'AI 会分析您的 Skill，给到您适合的标签。' : 'SkillHub 会先把您的 Skill 加入本机管理。'}</b>{capabilities.ai && !currentUser && <small>登录后可使用 AI 生成适合的标签。</small>}</div></div>
-                {preflightLoading && <div className="import-preflight-status"><span className="spin-icon" />正在检查本机 Skill…</div>}
+                {preflightLoading && <div className="import-preflight-status"><span className="spin-icon" />{t("Validating SKILL.md & conflicts…")}</div>}
                 {hasImportConflicts && (
                   <div className="banner banner-warn import-conflict-note">
                     <Icon name="warn" size={15} />
                     <div>
-                      <b>发现同名但内容不同的 Skill</b>
-                      <span>{conflictingAgents.length > 0 ? `${conflictingAgents.join('、')} 中的其他版本` : '其他 Agent 中的版本'}会移入回收站，并以您当前选择的版本为准。之后可随时恢复。</span>
+                      <b>{t("Name conflict detected")}</b>
+                      <span>{t("Existing copies in")} {conflictingAgents.length > 0 ? conflictingAgents.join(', ') : t("other agents")} {t("will be backed up to Trash.")}</span>
                     </div>
                   </div>
                 )}
                 {importError && <div className="banner banner-error import-error"><Icon name="warn" size={14} />{importError}</div>}
                 <div className="modal-actions">
-                  <button className="btn btn-ghost" onClick={() => {
+                  <button type="button" className="btn btn-ghost" onClick={() => {
                     if (batchQueue.length > 0 || hasImportConflicts) closeImport()
                     else {
                       preflightGenerationRef.current += 1
@@ -1184,138 +1350,41 @@ export default function SkillsPage() {
                       setPreflightLoading(false)
                       setImportStep('select')
                     }
-                  }}>{hasImportConflicts ? '保留现状' : batchQueue.length > 0 ? '取消' : '重新选择'}</button>
-                  <button className="btn btn-primary" disabled={preflightLoading || preparedImports.length === 0} onClick={executeImport}>{preflightLoading ? '正在检查…' : hasImportConflicts ? '使用当前版本' : batchQueue.length > 0 ? `导入 ${batchQueue.length} 个 Skill` : '导入'}</button>
+                  }}>{hasImportConflicts ? t("Cancel") : batchQueue.length > 0 ? t("Cancel") : t("Back")}</button>
+                  <button type="button" className="btn btn-obsidian" disabled={preflightLoading || preparedImports.length === 0} onClick={executeImport}>
+                    {preflightLoading ? t("Validating…") : hasImportConflicts ? t("Replace & Import") : batchQueue.length > 0 ? t("Import {length}", { length: batchQueue.length }) : t("Import")}
+                  </button>
                 </div>
               </>
             )}
           </div>
         </FocusTrapDialog>
-      )}
-    </>
+      )}</MotionPresence>
+    </div>
   )
 }
 
-function SkillSection({ layout, allSkills, filtering, skills, sortPreference, onSortChange, managedScope, onScopeChange, agents, agentFilter, onAgentFilterChange, agentDetectionStatus, onRetryAgentDetection, onClearFilters, selectionResetKey, onBatch, envKeysBySkill, envPolicyErrorBySkill }: { layout: 'list' | 'tags'; allSkills: LocalSkill[]; filtering: boolean; skills: LocalSkill[]; sortPreference: SkillSortPreference; onSortChange: (preference: SkillSortPreference) => void; managedScope: ManagedScope; onScopeChange: (scope: ManagedScope) => void; agents: AgentInfo[]; agentFilter: string; onAgentFilterChange: (key: string) => void; agentDetectionStatus: AgentDetectionStatus; onRetryAgentDetection: () => void; onClearFilters: () => void; selectionResetKey: string; onBatch: (skills: LocalSkill[], action: 'share' | 'delete') => void; envKeysBySkill: Record<string, EnvKeySummary>; envPolicyErrorBySkill: Record<string, true> }) {
-  return <><div className="skills-filter-bar">
-    <SkillSortControl value={sortPreference} onChange={onSortChange} />
-    <div className="skills-filter-controls">
-    <AgentFilterControl agents={agents} selectedKey={agentFilter} onSelect={onAgentFilterChange} />
-    <ScopeFilterControl scope={managedScope} onSelect={onScopeChange} />
-  </div></div>
-    {agentDetectionStatus === 'error' && <div className="agent-filter-status" role="status"><span>{agents.length > 0 ? 'Agent 检测失败，已保留本次会话最近一次成功结果。' : 'Agent 检测失败，当前仅显示默认筛选。'}</span><button type="button" className="link-button" onClick={onRetryAgentDetection}>重试检测</button></div>}
-    {agentDetectionStatus === 'checking' && <div className="agent-filter-status" role="status">正在检测本机 Agent…</div>}
-    {skills.length > 0 || (layout === 'tags' && !filtering)
-      ? layout === 'tags'
-        // 标签 (#324): the same filters, grouped by the account's private tags.
-        ? <SkillTagGroups allSkills={allSkills} skills={skills} filtering={filtering} selectionResetKey={selectionResetKey} onBatch={onBatch} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />
-        : <SkillLibraryList skills={skills} selectionResetKey={selectionResetKey} onBatch={onBatch} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />
-      : <EmptyState copy={managedScope === 'team' && !agentFilter ? EMPTY_COPY.skillsTeamScope : EMPTY_COPY.skillsNoMatch}><button type="button" className="btn btn-ghost btn-sm" onClick={onClearFilters}>{CLEAR_FILTERS_LABEL}</button></EmptyState>}
-  </>
-}
-
-/**
- * Popover shared by the Agent and 共享范围 filters (#318). Open state lives in
- * React instead of a native `<details>` so WKWebView/WebView2 cannot drop or
- * re-toggle it; outside pointer, focus leave and Escape close it.
- */
-function useFilterMenu(): { open: boolean; toggle: () => void; close: () => void; menuId: string; rootRef: RefObject<HTMLDivElement>; triggerRef: RefObject<HTMLButtonElement> } {
-  const [open, setOpen] = useState(false)
-  const menuId = useId()
-  const rootRef = useRef<HTMLDivElement>(null)
-  const triggerRef = useRef<HTMLButtonElement>(null)
-  useEffect(() => {
-    if (!open) return
-    const closeOnOutside = (event: Event): void => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false)
-    }
-    const closeOnEscape = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
-      event.preventDefault()
-      event.stopPropagation()
-      setOpen(false)
-      triggerRef.current?.focus()
-    }
-    document.addEventListener('pointerdown', closeOnOutside)
-    document.addEventListener('focusin', closeOnOutside)
-    // Capture phase: Escape closes only this menu, never the list selection's own Escape handler.
-    document.addEventListener('keydown', closeOnEscape, true)
-    return () => {
-      document.removeEventListener('pointerdown', closeOnOutside)
-      document.removeEventListener('focusin', closeOnOutside)
-      document.removeEventListener('keydown', closeOnEscape, true)
-    }
-  }, [open])
-  const close = (): void => {
-    setOpen(false)
-    triggerRef.current?.focus()
-  }
-  return { open, toggle: () => setOpen((current) => !current), close, menuId, rootRef, triggerRef }
-}
-
-const SCOPE_OPTIONS: ReadonlyArray<{ value: ManagedScope; label: string }> = [
-  { value: 'all', label: '所有' },
-  { value: 'team', label: '团队共享' },
-]
-
-function ScopeFilterControl({ scope, onSelect }: { scope: ManagedScope; onSelect: (scope: ManagedScope) => void }) {
-  const capabilities = useSpaceCapabilities()
-  const { open, toggle, close, menuId, rootRef, triggerRef } = useFilterMenu()
-  if (!capabilities.teams) return null
-  const current = SCOPE_OPTIONS.find((option) => option.value === scope) ?? SCOPE_OPTIONS[0]
-  return <div className={`agent-filter skills-filter-dropdown scope-filter${open ? ' open' : ''}`} ref={rootRef}>
-    <button type="button" className="agent-filter-trigger" ref={triggerRef} aria-expanded={open} aria-controls={menuId} aria-label={`共享范围：${current?.label ?? '所有'}`} title={`共享范围：${current?.label ?? '所有'}`} data-active={scope !== 'all' || undefined} onClick={toggle}>
-      <span className="agent-filter-default-icon"><Icon name="team" size={15} /></span>
-      <span className="agent-filter-trigger-label">{scope === 'all' ? '共享范围' : current?.label}</span><Icon name="chev" size={13} />
-    </button>
-    {open && <div id={menuId} className="agent-filter-menu" role="group" aria-label="按共享范围筛选">
-      {SCOPE_OPTIONS.map((option) => <button type="button" key={option.value} aria-pressed={scope === option.value} onClick={() => { onSelect(option.value); close() }}><span className="agent-filter-default-icon"><Icon name={option.value === 'team' ? 'team' : 'box'} size={15} /></span><span>{option.label}</span>{scope === option.value && <Icon name="check" size={14} />}</button>)}
-    </div>}
-  </div>
-}
-
-function AgentFilterControl({ agents, selectedKey, onSelect }: { agents: AgentInfo[]; selectedKey: string; onSelect: (key: string) => void }) {
-  const { open, toggle, close, menuId, rootRef, triggerRef } = useFilterMenu()
-  const selectedAgent = agents.find((agent) => agent.key === selectedKey)
-  const select = (key: string): void => {
-    onSelect(key)
-    close()
-  }
-  return <div className={`agent-filter skills-filter-dropdown${open ? ' open' : ''}`} ref={rootRef}>
-    <button type="button" className="agent-filter-trigger" ref={triggerRef} aria-expanded={open} aria-controls={menuId} aria-label={`Agent 筛选：${selectedAgent?.name ?? '所有 Agent'}`} title={`Agent 筛选：${selectedAgent?.name ?? '所有 Agent'}`} data-active={Boolean(selectedKey) || undefined} onClick={toggle}>
-      {selectedAgent ? <AgentBrandIcon agent={selectedAgent} size={18} /> : <span className="agent-filter-default-icon"><Icon name="spark" size={15} /></span>}
-      <span className="agent-filter-trigger-label">{selectedAgent?.name ?? 'Agent'}</span><Icon name="chev" size={13} />
-    </button>
-    {open && <div id={menuId} className="agent-filter-menu" role="group" aria-label="按已安装 Agent 筛选">
-      <button type="button" aria-pressed={!selectedKey} onClick={() => select('')}><span className="agent-filter-default-icon"><Icon name="spark" size={15} /></span><span>所有 Agent</span>{!selectedKey && <Icon name="check" size={14} />}</button>
-      {agents.map((agent) => <button type="button" key={agent.key} aria-pressed={selectedKey === agent.key} onClick={() => select(agent.key)}><AgentBrandIcon agent={agent} size={18} /><span>{agent.name}</span>{selectedKey === agent.key && <Icon name="check" size={14} />}</button>)}
-    </div>}
-  </div>
-}
-
-const SORT_OPTIONS: { value: SkillSortPreference; reverse: SkillSortPreference; label: string; icon: 'clock' | 'type'; defaultText: string; reverseText: string; defaultArrow: string; reverseArrow: string }[] = [
-  { value: 'time', reverse: 'time-asc', label: '按时间', icon: 'clock', defaultText: '最新在前', reverseText: '最早在前', defaultArrow: '↓', reverseArrow: '↑' },
-  { value: 'name', reverse: 'name-desc', label: '按名称', icon: 'type', defaultText: 'A→Z', reverseText: 'Z→A', defaultArrow: '↑', reverseArrow: '↓' },
-]
-
-/** 排序 (#361): the choice persists on this computer. */
-function SkillSortControl({ value, onChange }: { value: SkillSortPreference; onChange: (preference: SkillSortPreference) => void }) {
-  return <div className="skills-sort-control" role="group" aria-label="排序">
-    {SORT_OPTIONS.map((option) => {
-      const selected = value === option.value || value === option.reverse
-      const reversed = value === option.reverse
-      const description = selected
-        ? `${option.label}：${reversed ? option.reverseText : option.defaultText}，再次点击切换为${reversed ? option.defaultText : option.reverseText}`
-        : `${option.label}：点击切换为${option.defaultText}`
-      return <button key={option.value} type="button" className="skills-sort-button" aria-pressed={selected} aria-label={description} title={description} onClick={() => onChange(selected && !reversed ? option.reverse : option.value)}><Icon name={option.icon} size={15} /><span>{option.label}</span>{selected && <span aria-hidden="true">{reversed ? option.reverseArrow : option.defaultArrow}</span>}</button>
-    })}
-  </div>
-}
-
 function EmptyManagedSkills({ onImport }: { onImport: () => void }) {
-  return <EmptyState copy={EMPTY_COPY.skillsLibrary} icon="box">{emptyStateActions({ teams: false }, 'skills').map(action => <button key={action} className={`btn ${action === 'import' ? 'btn-primary' : 'btn-ghost'}`} onClick={() => action === 'import' ? onImport() : useStore.getState().setView('marketplace')}>{action === 'import' ? '导入已有 Skill' : '去商店看看'}</button>)}</EmptyState>
+  useI18n()
+  return (
+    <EmptyState copy={EMPTY_COPY.skillsLibrary} icon="package">
+      {emptyStateActions({ teams: false }, 'skills').map((action) => (
+        <button
+          type="button"
+          key={action}
+          className={`btn ${action === 'import' ? 'btn-obsidian' : 'btn-white'} btn-sm`}
+          onClick={() => action === 'import' ? onImport() : useStore.getState().setView('marketplace')}
+        >
+          {action === 'import' ? t("Import Skill") : t("Browse Store")}
+        </button>
+      ))}
+    </EmptyState>
+  )
 }
 
 function EmptyLocalSkills({ query }: { query: string }) {
+  useI18n()
   return <EmptyState copy={query ? EMPTY_COPY.localNoMatch : EMPTY_COPY.localNone} icon={query ? 'search' : 'check'} />
 }
+
+export default memo(SkillsPage)

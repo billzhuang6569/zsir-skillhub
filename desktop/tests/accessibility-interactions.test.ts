@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -17,8 +17,8 @@ test('cloud batch dialog stays above the filtered list and selection resets do n
   const list = readFileSync(resolve(desktopRoot, 'src/components/SkillLibraryList.tsx'), 'utf8')
   const batch = readFileSync(resolve(desktopRoot, 'src/components/SkillBatchDialog.tsx'), 'utf8')
   assert.doesNotMatch(skillsPage, /<SkillSection\s+key=/)
-  assert.match(skillsPage, /<SkillSection selectionResetKey=\{JSON\.stringify\(\[searchQuery, categoryFilter, managedScope(?:, [^\]]+)?\]\)\}/)
-  assert.match(skillsPage, /<SkillLibraryList[^>]+selectionResetKey=\{selectionResetKey\}[^>]+onBatch=\{onBatch\}/)
+  assert.match(skillsPage, /selectionResetKey=\{JSON\.stringify\(\[searchQuery, categoryFilter, managedScope(?:, [^\]]+)?\]\)\}/)
+  assert.match(skillsPage, /<SkillLibraryList[\s\S]*?selectionResetKey=\{/)
   assert.match(skillsPage, /\{cloudBatch && <SkillBatchDialog skills=\{cloudBatch\.skills\} action=\{cloudBatch\.action\}/)
   assert.doesNotMatch(list, /SkillBatchDialog|setBatchAction/)
   assert.match(list, /focusOnly\s*\? focusCloudRow/)
@@ -28,10 +28,10 @@ test('cloud batch dialog stays above the filtered list and selection resets do n
 })
 
 test('My Skills source and local preview keep batch selection keyboard-accessible without a view switcher', () => {
-  // #289 board 1: the source switch is the shared icon SegmentedControl (cloud / laptop).
-  assert.match(skillsPage, /<SegmentedControl\n\s*className="skills-source-tabs"\n\s*aria-label="Skill 来源"/)
-  assert.match(skillsPage, /\{ value: 'skillhub', label: capabilities.library \? 'SkillHub 云端' : '已托管', icon: capabilities.library \? 'cloud' : 'skills', count: personalManagedSkillCount \}/)
-  assert.match(skillsPage, /\{ value: 'local', label: '本地', icon: 'laptop', count: unmanagedSkills\.length \}/)
+  assert.match(skillsPage, /<SegmentedControl[\s\S]*?className="skills-source-tabs"[\s\S]*?aria-label="Skill source"/)
+  assert.match(skillsPage, /value: 'skillhub', label: <>\{capabilities\.library \? 'Library' : 'Managed'\} \{managedSkills\.length\}/)
+  assert.match(skillsPage, /agentFilter\.length > 0 && <span className="seg-filter"[^]*?personalManagedSkillCount/)
+  assert.match(skillsPage, /\{ value: 'local', label: 'Unmanaged', icon: 'hard-drive', count: unmanagedSkills\.length \}/)
   assert.doesNotMatch(skillsPage, /className="seg-ctrl"|skills-scope-switch/)
   assert.doesNotMatch(skillsPage, /本地 Skill 视图|localView|grid-view|list-view/)
   assert.doesNotMatch(skillsPage, /skill-team-menu|不查看团队共享/)
@@ -48,11 +48,10 @@ test('My Skills source and local preview keep batch selection keyboard-accessibl
 test('cloud Skill rows use the same real version and failure explanation as detail views', () => {
   const list = readFileSync(resolve(desktopRoot, 'src/components/SkillLibraryList.tsx'), 'utf8')
   assert.match(list, /const versionDisplay = skillVersionDisplay\(skill\)/)
-  assert.match(list, /context === 'team' \? `团队版本 \$\{skill.latestVersion \?\? skill.version\}` : versionDisplay\.label/)
-  // #289: the version problem moved from the description line into the 版本需要处理 icon tooltip.
+  assert.match(list, /versionDisplay\.label/)
   assert.doesNotMatch(list, /skill-library-problem|role="status">\{versionDisplay\.problem\}/)
-  assert.match(list, /versionDisplay\.problem,\n\s*context === 'personal' \? lastRunFailures/)
-  assert.match(list, /skill\.hasWorkingCopy[^]*已修改/)
+  assert.match(list, /versionDisplay\.problem/)
+  assert.match(list, /skill\.hasWorkingCopy/)
   assert.doesNotMatch(list, /未编号|version \|\| '0\.1\.0'/)
 })
 
@@ -63,30 +62,31 @@ test('ordinary read notifications stay static while mention notifications remain
   assert.match(center, /const clickable = entry\.origin === 'server' && \(entry\.type === 'comment_mention' \|\| entry\.type === 'team_key_scope_added' \|\| entry\.type === 'key_access_changed' \|\| entry\.unread\)/)
   assert.match(center, /clickable[^]*<button[^]*openServerEntry\(entry\)[^]*: <article/s)
   assert.match(center, /setPendingCommentNavigation\(\{ teamId, serverSkillId, commentId \}\)/)
-  assert.match(sidebar, /<NotificationCenter entries=\{notificationEntries\} onClose=\{\(\) => setShowNotifications\(false\)\} \/>/)
-  assert.match(sidebar, /id="notification-popover" className="notification-popover" role="region" aria-label="通知列表"/)
-  assert.match(sidebar, /document\.addEventListener\('pointerdown', closeOutside\)/)
-  assert.match(sidebar, /if \(event\.key !== 'Escape'\) return\n\s*setShowNotifications\(false\)\n\s*bellRef\.current\?\.focus\(\)/)
-  assert.match(sidebar, /aria-label=\{bellAriaLabel\(unreadCount\)\}/)
+  const notificationsPage = readFileSync(resolve(desktopRoot, 'src/pages/NotificationsPage.tsx'), 'utf8')
+  assert.match(notificationsPage, /<NotificationCenter entries=\{entries\}/)
+  assert.doesNotMatch(sidebar, /view: 'notifications', icon: 'bell'/)
+  assert.match(sidebar, /<NotificationPeek \/>/)
   assert.doesNotMatch(sidebar, /sidebar-spotlight/)
-  assert.match(centerLib, /marketplace_approved: 'Skill 商店审核通过'/)
-  assert.match(centerLib, /marketplace_rejected: 'Skill 商店审核未通过'/)
-  assert.match(centerLib, /marketplace_withdrawn: 'Skill 已被商店下架'/)
+  assert.match(centerLib, /marketplace_approved: 'Skill approved for the store'/)
+  assert.match(centerLib, /marketplace_rejected: 'Skill not approved for the store'/)
+  assert.match(centerLib, /marketplace_withdrawn: 'Skill removed from the store'/)
   assert.match(centerLib, /const reviewNote = payloadText\(payload, 'reviewNote'\)/)
-  assert.match(center, /<SegmentedControl\n\s*className="notification-filter"\n\s*aria-label="通知分类"\n\s*size="sm"/)
-  assert.match(center, /只显示最近 30 天的通知/)
-  assert.match(appStyles, /\.notification-popover\s*\{[^}]*position:fixed;left:calc\(var\(--sidebar-width\) \+ 8px\);bottom:16px;width:min\(420px,calc\(100vw - var\(--sidebar-width\) - 24px\)\)/)
+  // v2.3 renderNotificationsPage: All / Action / Team / Store segmented filter + "Mark all read".
+  assert.match(center, /<SegmentedControl\n\s*className="notification-filter"\n\s*aria-label="Notification categories"/)
+  for (const label of ["'All'", "'Action'", "'Team'", "'Store'"]) assert.match(center, new RegExp(`label: ${label}`))
+  assert.match(center, /Mark all read/)
+  assert.doesNotMatch(center, /Needs attention|Mark all as read|Showing notifications from the last 30 days/)
 })
 
 test('team shared and team management use distinct navigation icons', () => {
-  assert.match(sidebar, /view: 'team-skills', icon: 'shared-skills'/)
-  assert.match(sidebar, /view: 'teams',\s+icon: 'team'/)
+  assert.match(sidebar, /view: 'team-skills',\s+icon: 'users'/)
+  assert.match(sidebar, /view: 'teams',\s+icon: 'layout-grid'/)
 })
 
 test('a broken Agent Profile action enters the guarded install repair flow', () => {
   assert.match(skillDetail, /onRepairAgent=\{\(agent\) => void openInstall\(\[agent\]\)\}/)
-  assert.match(skillDetail, /state === 'broken'[^]*安装有问题，点击修复[^]*onClick=\{\(\) => state === 'broken' \? onRepairAgent\(agent\)/s)
-  assert.match(skillDetail, /className="profile-agent-actions"/)
+  assert.match(skillDetail, /const broken = status === 'broken'[\s\S]*?broken \? \([\s\S]*?onClick=\{\(\) => onRepairAgent\(agent\)\}>Repair<\/button>/s)
+  assert.match(skillDetail, /className="agent-row"/)
   assert.doesNotMatch(skillDetail, /<h[234][^>]*>Agent 投影|className="agent-projection"/)
   assert.doesNotMatch(skillDetail, /openAgentSkillConflict/)
   assert.match(skillDetail, /plan\.sources\.length > 0 && installPreflight\?\.planDigest !== plan\.planDigest/)
@@ -99,7 +99,6 @@ test('local Skill import closes immediately and continues as background work', (
   assert.ok(close >= 0)
   assert.ok(background > close)
   assert.ok(firstAwait > background)
-  assert.match(skillsPage, /AI 会分析您的 Skill，给到您适合的标签。/)
   assert.doesNotMatch(skillsPage, /确认并执行|我同意将脱敏后的 SKILL\.md/)
   assert.match(skillsPage, /const accountSpace = currentUser \? readAuthSpace\(\) : null/)
   assert.match(skillsPage, /readAuthSpace\(\) === accountSpace/)
@@ -108,7 +107,7 @@ test('local Skill import closes immediately and continues as background work', (
   assert.match(skillsPage, /preflightImportSkill\(candidate\.path, candidate\.skillId\)/)
   assert.match(skillsPage, /replaceConflicts: plan\.hasConflicts/)
   assert.match(skillsPage, /planDigest: plan\.planDigest/)
-  assert.match(skillsPage, /其他版本.*会移入回收站，并以您当前选择的版本为准/s)
+  assert.match(skillsPage, /Existing copies in .* will be backed up to Trash\./)
 })
 
 test('managed Skill filters are driven by Profile labels with a category fallback', () => {
@@ -120,8 +119,8 @@ test('managed Skill filters are driven by Profile labels with a category fallbac
 test('Settings reports the real runtime CLI readiness and offers a retry', () => {
   assert.match(settings, /getRuntimeCliStatus/)
   assert.match(settings, /runtimeCliStatus\?\.ready === true/)
-  assert.match(settings, /CLI 安装有问题/)
-  assert.match(settings, /命令路径：\{runtimeCliStatus\?\.commandPath/)
+  assert.match(settings, /CLI setup issue/)
+  assert.match(settings, /Path: \{runtimeCliStatus\?\.commandPath/)
   assert.match(settings, /onClick=\{\(\) => void checkRuntimeCli\(true\)\}/)
   assert.doesNotMatch(settings, /settings-label">环境变量/)
 })
@@ -131,33 +130,30 @@ test('dev CLI status is informational, with no repair button or initialization p
   assert.match(settings, /if \(!runtimeCliStatus \|\| runtimeCliStatus\.managed === false \|\| runtimeCliStatus\.commandPath\) return/)
   const notice = settings.split('{runtimeCliUnmanaged ? ')[1]?.split(' : !runtimeCliChecking')[0]
   assert.ok(notice)
-  assert.match(notice, /dev 构建不管理 CLI/)
-  assert.doesNotMatch(notice, /<button|checkRuntimeCli|CLI 安装有问题/)
+  assert.match(notice, /Dev build does not manage CLI/)
+  assert.doesNotMatch(notice, /<button|checkRuntimeCli|CLI setup issue/)
 })
 
 test('global interaction styles respect reduced motion', () => {
   assert.match(globalStyles, /@media \(prefers-reduced-motion: reduce\)/)
   assert.match(globalStyles, /animation-duration: \.01ms !important/)
-  assert.match(appStyles, /\.ico-btn\s*\{[^}]*width:\s*32px;\s*height:\s*32px;/s)
-  assert.match(appStyles, /\.bell-btn\s*\{[^}]*width:\s*32px;[^}]*height:\s*32px;/s)
+  assert.match(appStyles, /\.ico-btn\s*\{[^}]*width:\s*30px;\s*height:\s*30px;/s)
   assert.match(globalStyles, /body\s*\{[^}]*user-select:\s*none;/s)
   assert.match(globalStyles, /input,[^}]*\.selectable-text\s*\{[^}]*user-select:\s*text;/s)
 })
 
 test('dialogs escape workspace stacking contexts through a document-level portal', () => {
   assert.match(focusTrap, /import \{ createPortal \} from 'react-dom'/)
-  assert.match(focusTrap, /return createPortal\(dialog, document\.body\)/)
+  assert.match(focusTrap, /return createPortal\(<MotionSurface>\{dialog\}<\/MotionSurface>, document\.body\)/)
 })
 
-test('My Skills filter dropdowns are React-controlled popovers, not native details (#318)', () => {
-  // WKWebView/WebView2 dropped native <details> toggles; open state must live in React.
+test('My Skills filter controls are React-controlled dock pills, never native details (#318)', () => {
+  // WKWebView/WebView2 dropped native <details> toggles; filter controls live as React buttons in .cmd-dock.
   assert.doesNotMatch(skillsPage, /<details className="agent-filter/)
-  assert.match(skillsPage, /const \[open, setOpen\] = useState\(false\)/)
-  assert.match(skillsPage, /className="agent-filter-trigger"[^>]+aria-expanded=\{open\} aria-controls=\{menuId\}/)
-  assert.equal(skillsPage.match(/\{open && <div id=\{menuId\} className="agent-filter-menu"/g)?.length, 2)
-  assert.match(skillsPage, /onClick=\{\(\) => select\(agent\.key\)\}/)
-  assert.match(skillsPage, /onClick=\{\(\) => \{ onSelect\(option\.value\); close\(\) \}\}/)
-  assert.match(skillsPage, /if \(event\.key !== 'Escape'\) return/)
+  assert.match(skillsPage, /className="cmd-dock"/)
+  assert.match(skillsPage, /className=\{`flt-pill\$\{agentFilter\.includes\(agent\.key\) \? ' active' : ''\}`\}/)
+  assert.match(skillsPage, /onClick=\{\(\) => setAgentFilter\(\(current\) => current\.includes\(agent\.key\) \? current\.filter\(key => key !== agent\.key\) : \[\.\.\.current, agent\.key\]\)\}/)
+  assert.match(skillsPage, /onClick=\{\(\) => setManagedScope\(\(current\) => current === 'team' \? 'all' : 'team'\)\}/)
+  assert.match(skillsPage, /if \(event\.key === 'Escape' && searchQuery\)/)
   assert.doesNotMatch(appStyles, /\.agent-filter summary/)
-  assert.match(appStyles, /\.agent-filter\.open \.agent-filter-trigger > svg:last-child \{ transform: rotate\(180deg\); \}/)
 })

@@ -21,6 +21,19 @@ const productionEnvironment = {
 }
 
 describe('server config schema', () => {
+  it('requires an explicit dedicated device-client allowlist and never permits desktop/web exemptions', () => {
+    expect(configSchema.parse(productionEnvironment).YITAN_OIDC_DEVICE_ALLOWED_AZP).toEqual([])
+    expect(configSchema.parse({ ...productionEnvironment, YITAN_OIDC_DEVICE_ALLOWED_AZP: 'skillhub-cli' }).YITAN_OIDC_DEVICE_ALLOWED_AZP).toEqual(['skillhub-cli'])
+    for (const value of ['skillhub-desktop', 'skillhub-web', 'skillhub-cli,skillhub-cli', 'invalid client']) {
+      expect(configSchema.safeParse({ ...productionEnvironment, YITAN_OIDC_DEVICE_ALLOWED_AZP: value }).success).toBe(false)
+    }
+  })
+  it.each(['selfhost', 'yitan-official'])('defaults and bounds revision capacity (%s)', (SKILLHUB_PROFILE) => {
+    const env = { ...baseEnvironment, SKILLHUB_PROFILE }
+    expect(configSchema.parse(env).LIBRARY_MAX_REVISIONS_PER_ENTRY).toBe(2000)
+    for (const value of ['1', '100000']) expect(configSchema.parse({ ...env, LIBRARY_MAX_REVISIONS_PER_ENTRY: value }).LIBRARY_MAX_REVISIONS_PER_ENTRY).toBe(Number(value))
+    for (const value of ['0', '-1', '100001', '1.5', 'invalid', '']) expect(configSchema.safeParse({ ...env, LIBRARY_MAX_REVISIONS_PER_ENTRY: value }).success).toBe(false)
+  })
   it('defaults and bounds catalog token lifetime', () => {
     expect(configSchema.parse(baseEnvironment).CATALOG_TOKEN_TTL_DAYS).toBe(30)
     for (const value of ['1', '90']) expect(configSchema.parse({ ...baseEnvironment, CATALOG_TOKEN_TTL_DAYS: value }).CATALOG_TOKEN_TTL_DAYS).toBe(Number(value))

@@ -37,6 +37,14 @@ const CANONICAL_LICENSE_DONORS = Object.freeze({
   Zlib: { ecosystem: 'cargo', name: 'foldhash', file: /^LICENSE$/i },
 })
 
+// Standalone CLI omits the GUI crates that supply these Desktop license texts.
+const CLI_LICENSE_DONORS = Object.freeze({
+  ...CANONICAL_LICENSE_DONORS,
+  'BSD-3-Clause': { ecosystem: 'cargo', name: 'subtle', file: /^LICENSE$/i },
+  'MPL-2.0': { ecosystem: 'cargo', name: 'option-ext', file: /^LICENSE.txt$/i },
+  Zlib: { ecosystem: 'cargo', name: 'lru-slab', file: /^LICENSE-ZLIB$/i },
+})
+
 function sha256(value) {
   return createHash('sha256').update(value).digest('hex')
 }
@@ -203,16 +211,19 @@ export function reachableCargoPackageIds(metadata) {
   }
 
   seen.delete(metadata.resolve.root)
+  // First-party workspace crates share the application license. Continue
+  // traversing their dependency edges, but exclude them from third-party text.
+  for (const id of metadata.workspace_members ?? []) seen.delete(id)
   return [...seen]
 }
 
-function cargoMetadata(cargoRoot, target) {
+function cargoMetadata(cargoRoot, target, cli = false) {
   const result = spawnSync(
     'cargo',
     [
       'metadata',
       '--manifest-path',
-      resolve(cargoRoot, 'Cargo.toml'),
+      resolve(cargoRoot, cli ? 'crates/skillhub-cli/Cargo.toml' : 'Cargo.toml'),
       '--locked',
       '--filter-platform',
       target,
@@ -241,8 +252,8 @@ function cargoMetadata(cargoRoot, target) {
   }
 }
 
-function collectCargoPackages(cargoRoot, target) {
-  const metadata = cargoMetadata(cargoRoot, target)
+function collectCargoPackages(cargoRoot, target, cli = false) {
+  const metadata = cargoMetadata(cargoRoot, target, cli)
   const packagesById = new Map(metadata.packages.map((entry) => [entry.id, entry]))
 
   return reachableCargoPackageIds(metadata)
@@ -306,7 +317,7 @@ function collectTexts(packages) {
   return sections
 }
 
-function resolveCanonicalLicenses(packages, sections) {
+function resolveCanonicalLicenses(packages, sections, canonicalDonors = CANONICAL_LICENSE_DONORS) {
   const donors = new Map()
   const requiredLicenseIds = new Set()
 
@@ -321,7 +332,7 @@ function resolveCanonicalLicenses(packages, sections) {
     for (const licenseId of ids) requiredLicenseIds.add(licenseId)
   }
 
-  for (const [licenseId, donor] of Object.entries(CANONICAL_LICENSE_DONORS)) {
+  for (const [licenseId, donor] of Object.entries(canonicalDonors)) {
     // Dependency cleanup can remove the package that supplied a canonical
     // text for a license no longer present in the production graph. Do not
     // keep that removed package artificially required just for notice output.
@@ -441,7 +452,7 @@ export function renderThirdPartyNotices({ packages, sections, target, npmLockHas
   return `${header}\n${inventory}\n\nLICENSE AND NOTICE TEXTS\n========================\n\n${texts}\n`
 }
 
-export function generateThirdPartyNotices({ rootDir = DEFAULT_ROOT, target = DEFAULT_TARGET } = {}) {
+export function generateThirdPartyNotices({ rootDir = DEFAULT_ROOT, target = DEFAULT_TARGET, cli = false } = {}) {
   const desktopRoot = resolve(rootDir, 'desktop')
   const cargoRoot = resolve(desktopRoot, 'src-tauri')
   const npmLockPath = resolve(desktopRoot, 'package-lock.json')
@@ -450,17 +461,17 @@ export function generateThirdPartyNotices({ rootDir = DEFAULT_ROOT, target = DEF
   assertRegularFile(cargoLockPath, 'Desktop Cargo lockfile')
 
   const packages = [
-    ...collectNpmPackages(desktopRoot),
-    ...collectCargoPackages(cargoRoot, target),
+    ...(cli ? [] : collectNpmPackages(desktopRoot)),
+    ...collectCargoPackages(cargoRoot, target, cli),
   ].sort(comparePackages)
   const sections = collectTexts(packages)
-  resolveCanonicalLicenses(packages, sections)
+  resolveCanonicalLicenses(packages, sections, cli ? CLI_LICENSE_DONORS : CANONICAL_LICENSE_DONORS)
 
   return renderThirdPartyNotices({
     packages,
     sections,
     target,
-    npmLockHash: sha256(readFileSync(npmLockPath)),
+    npmLockHash: cli ? 'not bundled (standalone CLI)' : sha256(readFileSync(npmLockPath)),
     cargoLockHash: sha256(readFileSync(cargoLockPath)),
   })
 }
@@ -471,6 +482,12 @@ function parseArguments(argv) {
     const argument = argv[index]
     if (argument === '--check') {
       options.check = true
+    } else if (argument === '--cli') {
+      options.cli = true
+    } else if (argument === '--output') {
+      const value = argv[++index]
+      if (!value) throw new Error('--output requires a file')
+      options.output = resolve(value)
     } else if (argument === '--root') {
       const value = argv[index + 1]
       if (!value) throw new Error('--root requires a directory')
@@ -490,7 +507,9 @@ function parseArguments(argv) {
 
 function main() {
   const options = parseArguments(process.argv.slice(2))
-  const outputPath = resolve(options.rootDir, 'desktop', 'THIRD_PARTY_NOTICES.txt')
+  if (options.cli && !options.output) throw new Error('--cli requires --output (never overwrites Desktop notices)')
+  const outputPath = options.output ?? resolve(options.rootDir, 'desktop', 'THIRD_PARTY_NOTICES.txt')
+  if (options.cli && outputPath === resolve(options.rootDir, 'desktop', 'THIRD_PARTY_NOTICES.txt')) throw new Error('CLI notices cannot overwrite Desktop notices')
   const generated = generateThirdPartyNotices(options)
 
   if (options.check) {

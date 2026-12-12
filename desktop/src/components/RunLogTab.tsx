@@ -1,3 +1,5 @@
+import MotionPresence from './MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useRef, useState } from 'react'
 import { clearRunHistory, listRunHistory, type RunHistoryRecord } from '../lib/tauri.js'
 import { findRunAt } from '../lib/run-log.js'
@@ -8,19 +10,22 @@ import { LOADING_COPY } from '../lib/state-copy.js'
 import './RunLogTab.css'
 
 export default function RunLogTab({ skillId, accountUserId, focus, onFillKeys }: { skillId: string; accountUserId: string | null; focus?: number; onFillKeys: () => void }) {
+  useI18n()
   const [records, setRecords] = useState<RunHistoryRecord[] | null>(null)
   const [error, setError] = useState('')
   const [expanded, setExpanded] = useState<number | null>(null)
   const [confirm, setConfirm] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [reload, setReload] = useState(0)
   const target = useRef<HTMLLIElement>(null)
   const section = useRef<HTMLElement>(null)
   const handledFocus = useRef<number | undefined>(undefined)
   useEffect(() => {
     let active = true
-    void listRunHistory(skillId, accountUserId).then((items) => { if (active) setRecords(items) }).catch(() => { if (active) setError('运行记录暂时无法读取') })
+    setRecords(null); setError('')
+    void listRunHistory(skillId, accountUserId).then((items) => { if (active) setRecords(items) }).catch(() => { if (active) setError(t("Could not load run history")) })
     return () => { active = false }
-  }, [skillId, accountUserId])
+  }, [skillId, accountUserId, reload])
   const focused = findRunAt(records ?? [], focus)
   useEffect(() => {
     if (focus === undefined) { handledFocus.current = undefined; return }
@@ -31,21 +36,22 @@ export default function RunLogTab({ skillId, accountUserId, focus, onFillKeys }:
   }, [focused, focus, records])
   const clear = async (): Promise<void> => {
     setBusy(true)
-    try { await clearRunHistory(skillId, accountUserId); setRecords([]); setError(''); setConfirm(false); toast('已清除运行记录') }
-    catch { setError('清除失败，请重试') }
+    try { await clearRunHistory(skillId, accountUserId); setRecords([]); setError(''); setConfirm(false); toast(t("Run history cleared")) }
+    catch { setError(t("Could not clear run history. Try again.")) }
     finally { setBusy(false) }
   }
   if (!records && !error) return <SkeletonBlock layout="text" compact label={LOADING_COPY.runLog} />
   return <section ref={section} className="run-log">
-    {confirm && <ConfirmModal title="清除运行记录？" description="清除后无法查看这些运行记录。" confirmLabel="清除记录" destructive busy={busy} onCancel={() => setConfirm(false)} onConfirm={() => void clear()} />}
+    <MotionPresence>{confirm && <ConfirmModal title={t("Clear run history?")} description={t("Removed run logs cannot be recovered.")} confirmLabel={t("Clear")} destructive busy={busy} onCancel={() => setConfirm(false)} onConfirm={() => void clear()} />}</MotionPresence>
     {error && <div className="banner banner-error" role="alert">{error}</div>}
-    {error && !records && <button className="btn btn-ghost btn-sm" onClick={() => setConfirm(true)}>清除记录</button>}
-    {records && (records.length === 0 ? <><EmptyState copy={{ title: '暂无运行记录', hint: '运行 Skill 后可在这里查看记录。' }} /><button className="btn btn-ghost btn-sm" onClick={() => setConfirm(true)}>清除记录</button></> : <>
-      <div className="run-log-summary"><span>最近 {records.length} 次 · 失败 {records.filter((item) => item.outcome === 'failed').length} 次 · 最近一次 {new Date(records[0].at).toLocaleString()}</span><button className="btn btn-ghost btn-sm" onClick={() => setConfirm(true)}>清除记录</button></div>
+    {error && <button type="button" className="btn btn-ghost btn-sm" onClick={() => setReload(value => value + 1)}>{t("Retry")}</button>}
+    {error && !records && <button className="btn btn-ghost btn-sm" onClick={() => setConfirm(true)}>{t("Clear")}</button>}
+    {records && (records.length === 0 ? <EmptyState copy={{ title: t("No runs yet"), hint: t("Skill executions will appear here.") }} /> : <>
+      <div className="run-log-summary"><span>{records.length} {t("runs ·")} {records.filter((item) => item.outcome === 'failed').length} {t("failed · Latest")} {new Date(records[0].at).toLocaleString()}</span><button className="btn btn-ghost btn-sm" onClick={() => setConfirm(true)}>{t("Clear")}</button></div>
       <ol className="run-log-list">{records.map((item, index) => <li key={`${item.at}-${index}`} ref={item === focused ? target : undefined}>
-        <div className="run-log-head"><strong className={`run-log-outcome${item.outcome === 'ok' ? '' : ' failed'}`}>{item.outcome === 'ok' ? '运行成功' : '运行失败'}</strong><span className="run-log-meta">{new Date(item.startedAt).toLocaleString()} · {item.agent ?? '未知 Agent'} · {item.durationMs} 毫秒</span></div>
-        {item.outcome === 'failed' && <div className="run-log-reason">{item.message ?? (item.exitCode === null ? '运行未完成' : `程序退出码 ${item.exitCode}`)}{item.keys.length > 0 && <> · {item.keys.join('、')} <button className="btn btn-soft btn-sm" onClick={onFillKeys}>去填写</button></>}</div>}
-        {item.stderrTail && <><button className="btn btn-soft btn-sm" aria-expanded={expanded === item.at} onClick={() => setExpanded(expanded === item.at ? null : item.at)}>{expanded === item.at ? '收起错误摘要' : '查看错误摘要'}</button>{expanded === item.at && <><pre className="run-log-stderr">{item.stderrTail}</pre><button className="btn btn-ghost btn-sm" onClick={() => void navigator.clipboard.writeText(item.stderrTail ?? '').then(() => toast('已复制错误摘要')).catch(() => toast('复制失败', 'error'))}>复制错误摘要</button></>}</>}
+        <div className="run-log-head"><strong className={`run-log-outcome${item.outcome === 'ok' ? '' : ' failed'}`}>{item.outcome === 'ok' ? t("Succeeded") : t("Failed")}</strong><span className="run-log-meta">{new Date(item.startedAt).toLocaleString()} · {item.agent ?? t("Unknown agent")} · {item.durationMs} {t("ms")}</span></div>
+        {item.outcome === 'failed' && <div className="run-log-reason">{item.message ?? (item.exitCode === null ? t("Run did not finish") : t("Exit code {exitCode}", { exitCode: item.exitCode }))}{item.keys.length > 0 && <> · {item.keys.join(', ')} <button className="btn btn-soft btn-sm" onClick={onFillKeys}>{t("Configure")}</button></>}</div>}
+        {item.stderrTail && <><button className="btn btn-soft btn-sm" aria-expanded={expanded === item.at} onClick={() => setExpanded(expanded === item.at ? null : item.at)}>{expanded === item.at ? t("Hide stderr") : t("View stderr")}</button>{expanded === item.at && <><pre className="run-log-stderr">{item.stderrTail}</pre><button className="btn btn-ghost btn-sm" onClick={() => void navigator.clipboard.writeText(item.stderrTail ?? '').then(() => toast(t("Error log copied"))).catch(() => toast(t("Copy failed"), 'error'))}>{t("Copy log")}</button></>}</>}
       </li>)}</ol>
     </>)}
   </section>

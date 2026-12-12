@@ -54,11 +54,20 @@ export function cloudLibrarySkills(
     (skill.libraryAccountId === userId && Boolean(skill.libraryEntryId))
     || (!skill.libraryAccountId && skill.addedByAccountId === userId)))
   if (list?.userId !== userId) return own
+  // Index once: the previous per-entry `find` scans made this O(entries x skills) on every store update.
+  const ownByEntry = new Map<string, LocalSkill>()
+  for (const skill of own) if (skill.libraryEntryId && !ownByEntry.has(skill.libraryEntryId)) ownByEntry.set(skill.libraryEntryId, skill)
+  const validatedByServerId = new Map<string, LocalSkill>()
+  const byId = new Map<string, LocalSkill>()
+  for (const skill of skills) {
+    if (skill.serverId && skill.serverAccessValidatedForUserId === userId && !validatedByServerId.has(skill.serverId)) validatedByServerId.set(skill.serverId, skill)
+    if (skill.libraryAccountId === userId && !byId.has(skill.id)) byId.set(skill.id, skill)
+  }
   const result = list.entries.filter(entry => !entry.deleted).map(entry => {
-    const local = own.find(skill => skill.libraryEntryId === entry.entryId)
+    const local = ownByEntry.get(entry.entryId)
     if (local) return local
-    const remote = skills.find(skill => entry.serverSkillId && skill.serverId === entry.serverSkillId && skill.serverAccessValidatedForUserId === userId)
-    const previous = remote ?? skills.find(skill => skill.id === `library:${entry.entryId}` && skill.libraryAccountId === userId)
+    const remote = entry.serverSkillId ? validatedByServerId.get(entry.serverSkillId) : undefined
+    const previous = remote ?? byId.get(`library:${entry.entryId}`)
     const sameRevision = previous?.cloudDownload?.revision === entry.revision
     const transfer = transfers[entry.entryId]
     return {
@@ -85,8 +94,9 @@ export function cloudLibrarySkills(
         ? transfer : { userId, entryId: entry.entryId, revision: entry.revision, received: 0, total: null, phase: 'downloading' as const, error: null },
     } satisfies LocalSkill
   })
+  const listedEntryIds = new Set(list.entries.map(entry => entry.entryId))
   // An import may already be bound locally while its Server list refresh is in flight.
-  return reconcileSkillList(skills, [...result, ...own.filter(skill => !list.entries.some(entry => entry.entryId === skill.libraryEntryId))])
+  return reconcileSkillList(skills, [...result, ...own.filter(skill => !listedEntryIds.has(skill.libraryEntryId ?? ''))])
 }
 
 export function managedOutsideAccount(skills: readonly LocalSkill[], userId: string | null): LocalSkill[] {

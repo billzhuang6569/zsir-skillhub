@@ -36,6 +36,7 @@ const KID = 'test-rsa-key'
 let privateKey: CryptoKey
 let verify: ReturnType<typeof createYitanOidcVerifier>
 let verifyLogout: ReturnType<typeof createYitanBackchannelLogoutVerifier>
+let verifyDevice: ReturnType<typeof createYitanOidcVerifier>
 
 beforeAll(async () => {
   const keyPair = await generateKeyPair('RS256')
@@ -56,6 +57,12 @@ beforeAll(async () => {
     audiences: [CLIENT_ID, 'skillhub-web'],
     clockToleranceSeconds: 0,
     maxTokenAgeSeconds: 120,
+  }, localKeys)
+  verifyDevice = createYitanOidcVerifier({
+    issuer: ISSUER, jwksUrl: 'https://unused.example.test/jwks', audience: AUDIENCE,
+    allowedAuthorizedParties: [CLIENT_ID, 'skillhub-web'],
+    deviceAuthorizedParties: ['skillhub-cli', CLIENT_ID],
+    clockToleranceSeconds: 0, maxTokenAgeSeconds: 600,
   }, localKeys)
 })
 
@@ -103,6 +110,33 @@ async function pair(input: {
 }
 
 describe('Yitan OIDC token verification', () => {
+  it('permits nonce-less exchange only with explicit device grant and dedicated approved client', async () => {
+    const tokens = await pair({ access: { azp: 'skillhub-cli' }, id: { aud: 'skillhub-cli', nonce: undefined } })
+    await expect(verifyDevice({ accessToken: tokens.accessToken, idToken: tokens.idToken, grantType: 'device_code' }))
+      .resolves.toMatchObject({ subject: 'central-user-001', authorizedParty: 'skillhub-cli' })
+    await expect(verifyDevice(tokens)).rejects.toBeInstanceOf(YitanOidcVerificationError)
+    await expect(verify({ ...tokens, grantType: 'device_code' })).rejects.toBeInstanceOf(YitanOidcVerificationError)
+  })
+
+  it.each(['skillhub-desktop', 'skillhub-web', 'unapproved-cli'])('never exempts %s from nonce verification', async client => {
+    const tokens = await pair({ access: { azp: client }, id: { aud: client, nonce: undefined } })
+    await expect(verifyDevice({ accessToken: tokens.accessToken, idToken: tokens.idToken, grantType: 'device_code' }))
+      .rejects.toBeInstanceOf(YitanOidcVerificationError)
+    await expect(verifyDevice({ accessToken: tokens.accessToken, idToken: tokens.idToken }))
+      .rejects.toBeInstanceOf(YitanOidcVerificationError)
+  })
+
+  it.each([
+    { access: { iss: 'https://evil.test' } }, { access: { aud: 'other-api' } },
+    { id: { sub: 'different-user' } }, { id: { azp: 'skillhub-desktop' } },
+    { access: { client_id: 'other-client' } }, { id: { aud: 'skillhub-desktop' } },
+    { access: { iat: Math.floor(Date.now() / 1000) - 700 } },
+    { access: { exp: Math.floor(Date.now() / 1000) - 10 } },
+  ])('retains every device signature/identity/time constraint: %j', async override => {
+    const tokens = await pair({ access: { azp: 'skillhub-cli', ...override.access }, id: { aud: 'skillhub-cli', nonce: undefined, ...override.id } })
+    await expect(verifyDevice({ ...tokens, grantType: 'device_code' })).rejects.toBeInstanceOf(YitanOidcVerificationError)
+  })
+
   it('verifies the signed token pair and returns only normalized identity claims', async () => {
     await expect(verify(await pair())).resolves.toEqual({
       issuer: ISSUER,

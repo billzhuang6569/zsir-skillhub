@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import type { KeyResolution, UnifiedKey } from './tauri.ts'
 import type { LocalSkill } from '../store/index.ts'
 import { keyErrorCode, matchesKeyFilter, type KeySkillRef } from './unified-keys.ts'
@@ -11,7 +12,7 @@ export function graphPurpose(envName: string, targets: readonly KeyGraphTarget[]
   const declaring = targets.filter(target => target.envNames.includes(envName))
   const descriptions = declaring.map(target => ({ name: target.skill.name, text: target.skill.envDeps.find(dep => dep.key === envName)?.description?.trim() ?? '' }))
   const text = descriptions.find(item => item.text)?.text ?? ''
-  return { text, others: descriptions.filter(item => item.text !== text).map(item => `${item.name}：${item.text || '未填写'}`).join('\n'), declaring }
+  return { text, others: descriptions.filter(item => item.text !== text).map(item => `${item.name}: ${item.text || t("Not provided")}`).join('\n'), declaring }
 }
 export const graphSkillId = (skill: LocalSkill): string => skill.marketplaceLocalId ?? skill.id
 export function declaredGraphVariables(skill: LocalSkill): string[] {
@@ -33,7 +34,7 @@ export function emptyKeyRelationError(error: unknown): boolean {
   const text = (error instanceof Error ? error.message : String(error)).replace(/^Error:\s*/, '').trim()
   // require_profile currently returns this explanation without an error code.
   return ['ENV_UNDECLARED', 'ENV_DECLARATION_INVALID'].includes(keyErrorCode(error) ?? '')
-    || text === '此 Skill 属于其他空间或账号，请创建本机副本后再操作'
+    || text === '\u6b64 Skill \u5c5e\u4e8e\u5176\u4ed6\u7a7a\u95f4\u6216\u8d26\u53f7\uff0c\u8bf7\u521b\u5efa\u672c\u673a\u526f\u672c\u540e\u518d\u64cd\u4f5c'
 }
 export function groupKeyValues(keys: readonly UnifiedKey[], declarations: readonly string[], search = '', source = 'all'): Array<{ envName: string; values: UnifiedKey[] }> {
   const names = [...new Set([...keys.map(key => key.envName), ...declarations])]
@@ -106,6 +107,25 @@ export function existingKeyChoices(keys: readonly Pick<UnifiedKey, 'keyId' | 'en
     .filter(envName => !declared.includes(envName) && envName.toLocaleLowerCase().includes(search))
     .sort((a, b) => a.localeCompare(b))
 }
+// #663: Owned, locally-ready keys whose value can be copied natively into a brand-new key for a missing Skill variable.
+// Excludes team-shared read-only keys, unready keys, and legacy team keys; searches across env names, tags, notes, and masks.
+export function copyableExistingKeyChoices(keys: readonly UnifiedKey[], query = ''): UnifiedKey[] {
+  const search = query.trim().toLocaleLowerCase()
+  return keys
+    .filter(key => key.isOwner && key.valueReady !== false && !key.keyId.startsWith('legacy-team:'))
+    .filter(key => {
+      if (!search) return true
+      const haystack = [key.envName, key.note, ...(key.tags ?? []), key.maskedValue ?? ''].join(' ').toLocaleLowerCase()
+      return haystack.includes(search)
+    })
+    .sort((a, b) => (
+      a.envName.localeCompare(b.envName)
+      || (a.tags ?? []).join(',').localeCompare((b.tags ?? []).join(','))
+      || a.note.localeCompare(b.note)
+      || (a.maskedValue ?? '').localeCompare(b.maskedValue ?? '')
+      || a.keyId.localeCompare(b.keyId)
+    ))
+}
 export function graphConnections(targets: readonly KeyGraphTarget[], keys: readonly UnifiedKey[]): KeyGraphConnection[] {
   return targets.flatMap(target => target.error ? [] : target.envNames.map(envName => {
     const row = target.rows.find(row => row.envName === envName)
@@ -140,9 +160,9 @@ export function graphKeys(keys: readonly UnifiedKey[], rows: readonly KeyResolut
   const result = new Map(keys.map(key => [key.keyId, key]))
   for (const row of rows) for (const candidate of row.availableCandidates ?? (row.state === 'needs_choice' ? row.candidates : [])) {
     if (!candidate.keyId.startsWith('legacy-team:') || result.has(candidate.keyId)) continue
-    const owner = { id: candidate.keyId, displayName: candidate.providerName || '原提供者' }
+    const owner = { id: candidate.keyId, displayName: candidate.providerName || t("Original provider") }
     result.set(candidate.keyId, { keyId: candidate.keyId, envName: candidate.envName, note: '', revision: candidate.revision, owner, isOwner: false, grants: [], syncState: 'synced', valueReady: candidate.valueReady,
-      sources: [{ kind: 'team', teamId: candidate.teamId ?? '', teamName: candidate.teamName || '原团队', sharedBy: owner }] })
+      sources: [{ kind: 'team', teamId: candidate.teamId ?? '', teamName: candidate.teamName || t("Original team"), sharedBy: owner }] })
   }
   return [...result.values()]
 }

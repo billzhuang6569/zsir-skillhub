@@ -30,8 +30,15 @@ function withTempDir(callback) {
 }
 
 for (const theme of ['light', 'dark']) {
-  test(`${theme}: ink on surface and muted on bg/surface reach 4.5:1`, () => {
-    const pairs = [['ink', 'surface'], ['ink', 'bg'], ['ink', 'surface-sunken'], ['muted', 'bg'], ['muted', 'surface']]
+  test(`${theme}: ink and ink-secondary on shell/surface/surface-sunken reach WCAG AA 4.5:1`, () => {
+    const pairs = [
+      ['ink', 'surface'],
+      ['ink', 'shell'],
+      ['ink', 'surface-sunken'],
+      ['ink-secondary', 'shell'],
+      ['ink-secondary', 'surface'],
+      ['on-obsidian', 'obsidian'],
+    ]
     for (const [foreground, background] of pairs) {
       const ratio = contrastRatio(colorValue(tokens, foreground, theme), colorValue(tokens, background, theme))
       assert.ok(ratio >= 4.5, `${foreground} on ${background} (${theme}) is ${ratio.toFixed(2)}:1`)
@@ -44,31 +51,41 @@ test('contrast helper matches the WCAG reference values', () => {
   assert.equal(contrastRatio('#ffffff', '#ffffff').toFixed(2), '1.00')
 })
 
-test('identity pastels and on-pastel keep one value in both themes', () => {
-  for (const name of ['logo-mint', 'logo-lilac', 'logo-blush', 'on-pastel']) {
+test('harmonized aura stops and on-pastel keep one value in both themes', () => {
+  for (const name of ['aura-lilac', 'aura-quartz', 'aura-mint', 'on-pastel']) {
     assert.equal(colorValue(tokens, name, 'light'), colorValue(tokens, name, 'dark'), name)
   }
 })
 
-// Every name the pre-#258 CSS used. V6 (#263) deleted them; none may be generated again.
-const REMOVED_LEGACY_NAMES = ['bg', 'bg2', 'surface', 'surface2', 'surface3', 'ink', 'ink2', 'ink3', 'line', 'line2',
+// Retired pre-v1 aliases AND retired v1 blue tokens must never be re-emitted.
+const REMOVED_LEGACY_NAMES = [
+  'bg', 'bg2', 'surface', 'surface2', 'surface3', 'ink', 'ink2', 'ink3', 'line', 'line2',
   'accent', 'accent-ink', 'accent-soft', 'accent-line', 'violet', 'violet-soft', 'ok', 'ok-soft', 'warn', 'warn-soft',
   'warn-line', 'danger', 'danger-soft', 'danger-line', 'sh1', 'sh2', 'sh3', 'r1', 'r2', 'r3', 'font', 'mono',
-  'cat-collab-bg', 'cat-collab-fg', 'cat-auto-bg', 'cat-auto-fg', 'cat-research-bg', 'cat-research-fg',
-  'cat-content-bg', 'cat-content-fg', 'cat-dev-bg', 'cat-dev-fg', 'cat-data-bg', 'cat-data-fg']
+  'color-bg', 'color-brand', 'color-brand-strong', 'color-brand-tint', 'color-muted', 'motion-base', 'ease-standard',
+]
 
-test('generated CSS covers the canonical names, motion tokens and both dark selectors, and no legacy alias', () => {
+test('generated CSS covers canonical Pearl & Obsidian v2 names, motion tokens and both dark selectors', () => {
   const css = renderCss(tokens)
   for (const name of [
-    'color-bg', 'color-surface', 'color-surface-sunken', 'color-line', 'color-ink', 'color-muted', 'color-brand',
-    'color-brand-strong', 'color-brand-tint', 'color-on-brand', 'color-success', 'color-success-tint', 'color-warning',
-    'color-warning-tint', 'color-danger', 'color-logo-night', 'color-logo-mint', 'color-logo-lilac', 'color-logo-blush',
-    'color-on-pastel', 'radius-sm', 'radius-md', 'radius-lg', 'radius-xl', 'radius-pill', 'space-1', 'space-8',
-    'shadow-sm', 'shadow-card', 'font-sans', 'font-code',
-    'color-line-strong', 'color-brand-line', 'color-warning-line', 'color-danger-tint', 'color-danger-line', 'shadow-sheet',
-    'motion-fast', 'motion-base', 'ease-standard',
+    'color-shell', 'color-surface', 'color-surface-sunken', 'color-surface-frosted',
+    'color-ink', 'color-ink-secondary', 'color-ink-muted',
+    'color-obsidian', 'color-obsidian-hover', 'color-on-obsidian',
+    'color-iris', 'color-iris-tint', 'color-iris-line',
+    'color-line-whisper', 'color-line', 'color-line-strong', 'color-hover',
+    'aura-lilac', 'aura-quartz', 'aura-mint', 'aura-gradient',
+    'color-success', 'color-success-tint', 'color-warning', 'color-warning-tint', 'color-warning-line',
+    'color-danger', 'color-danger-tint', 'color-danger-line',
+    'radius-window', 'radius-panel', 'radius-card', 'radius-control', 'radius-pill',
+    'space-1', 'space-7', 'shadow-window', 'shadow-panel', 'shadow-card', 'shadow-obsidian',
+    'font-sans', 'font-mono',
+    'ease-out', 'ease-drawer', 'dur-fast', 'dur-glider', 'dur-ui', 'dur-drawer',
+    'scale-press', 'scale-enter', 'aura-cycle',
   ]) assert.match(css, new RegExp(`^  --${name}: `, 'm'), name)
-  assert.match(css, /^  --motion-base: 200ms;$/m)
+  assert.match(css, /^  --dur-ui: 190ms;$/m)
+  assert.match(css, /^  --dur-drawer: 220ms;$/m)
+  assert.match(css, /^  --ease-out: cubic-bezier\(0\.23, 1, 0\.32, 1\);$/m)
+  assert.match(css, /^  --ease-drawer: cubic-bezier\(0\.32, 0\.72, 0, 1\);$/m)
   for (const legacy of REMOVED_LEGACY_NAMES) {
     assert.doesNotMatch(css, new RegExp(`--${legacy}:`), legacy)
   }
@@ -76,7 +93,7 @@ test('generated CSS covers the canonical names, motion tokens and both dark sele
   assert.equal(tokens.legacy, undefined)
   assert.match(css, /@media \(prefers-color-scheme: dark\) \{\n {2}:root:not\(\[data-theme="light"\]\) \{\n {4}color-scheme: dark;/)
   assert.match(css, /^:root\[data-theme="dark"\] \{\n {2}color-scheme: dark;/m)
-  assert.doesNotMatch(css, /Manrope|#3574f0|--tsh-/)
+  assert.doesNotMatch(css, /Manrope|#3574f0|#1859e6|--tsh-/i)
   assert.doesNotMatch(css, /[ \t]+$/m)
 })
 
@@ -99,7 +116,7 @@ test('--check fails when tokens.json drifts from the CSS, and writing fixes it',
     assert.equal(readFileSync(output, 'utf8'), first)
 
     const drifted = structuredClone(tokens)
-    drifted.color.tokens.find((token) => token.name === 'brand').value.light = '#000000'
+    drifted.color.tokens.find((token) => token.name === 'iris').value.light = '#000000'
     writeFileSync(input, JSON.stringify(drifted))
     const check = runScript(['--check', '--input', input, '--output', output])
     assert.equal(check.status, 1)
@@ -107,8 +124,8 @@ test('--check fails when tokens.json drifts from the CSS, and writing fixes it',
   })
 })
 
-test('a legacy section is rejected so the deleted aliases cannot come back', () => {
+test('a legacy section is rejected so deleted aliases cannot come back', () => {
   const broken = structuredClone(tokens)
-  broken.legacy = { aliases: { accent: 'color-brand' } }
+  broken.legacy = { aliases: { accent: 'color-iris' } }
   assert.throws(() => renderCss(broken), /legacy section was removed/)
 })

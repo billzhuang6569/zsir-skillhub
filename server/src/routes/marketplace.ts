@@ -26,7 +26,7 @@ import { queueCloudAvatar } from '../lib/skill-avatars.js'
 import { variantsMode, listingAvatar, readOwnerSelection, selectionAvatar, selectionDisplaySelect } from '../lib/avatar-selection.js'
 
 const MarketplaceAgentSchema = z.enum([
-  'claude', 'codex', 'agent-skills', 'workbuddy', 'workbuddy-ai', 'doubao', 'opencode', 'openclaw', 'gemini', 'trae',
+  'claude', 'codex', 'agent-skills', 'workbuddy', 'workbuddy-ai', 'doubao', 'cursor', 'opencode', 'openclaw', 'gemini', 'trae',
 ])
 
 export const MARKETPLACE_ABUSE_LIMITS = {
@@ -61,7 +61,7 @@ const AdminPublishBody = z.object({
   name: SkillNameSchema,
   version: z.string().regex(/^[0-9]\.[0-9]\.[0-9]$/).default('0.1.0'),
   profile: SkillProfileSchema.extend({ sourceUrl: SkillSourceUrlSchema }),
-  compatibleAgents: z.array(MarketplaceAgentSchema).max(9),
+  compatibleAgents: z.array(MarketplaceAgentSchema).max(10),
   envDependencies: EnvDependenciesSchema,
   packageBase64: z.string().min(4).max(28_000_000),
   packageSha256: z.string().regex(/^[a-f0-9]{64}$/),

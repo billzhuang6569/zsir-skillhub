@@ -36,6 +36,6 @@ export function parseMarketplaceDeepLink(raw: string): MarketplaceDeepLink | nul
 
 /** Public identity is independent of the Skill name and published version. */
 export function buildMarketplaceShareUrl(listingId: string): string {
-  if (!UUID.test(listingId)) throw new Error('无效的 Skill 标识')
+  if (!UUID.test(listingId)) throw new Error('Invalid Skill ID')
   return `${OFFICIAL_ENDPOINTS.siteOrigin}/marketplace/skills/${listingId.toLowerCase()}`
 }

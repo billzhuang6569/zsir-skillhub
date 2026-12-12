@@ -23,7 +23,7 @@ async function deleteOneFromAccount(original: LocalSkill, accountId: string): Pr
     const result = accountDeleteResult(skill.displayName, outcome)
     return { ...base, kind: result.kind, message: result.message }
   } catch (error: unknown) {
-    return { ...base, kind: 'unconfirmed', message: `账号结果尚未确认：${userMessage(error)}；保留本机副本，先同步核验` }
+    return { ...base, kind: 'unconfirmed', message: `Account deletion could not be confirmed: ${userMessage(error)}. The local copy was kept; sync to verify.` }
   }
 }
 
@@ -52,7 +52,7 @@ export function startAccountDeleteBatch(skills: readonly LocalSkill[]): void {
     const summary = summarizeAccountDelete(results)
     if (summary) toast(summary.message, summary.kind)
   }).catch((error: unknown) => {
-    toast(`从账号删除时出错：${userMessage(error)}`, 'error')
+    toast(`Could not delete from account: ${userMessage(error)}`, 'error')
   }).finally(() => {
     // The list refresh and the sync pass run once the rows have left, so the
     // leave animation is never cut short by an early reload (#360 review).

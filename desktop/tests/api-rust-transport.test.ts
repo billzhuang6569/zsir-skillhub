@@ -4,6 +4,8 @@ import {
   ApiError, apiGetMe, apiLogout, apiHealth, apiGetSkill, apiGetTeams, apiGetMarketplace,
   apiDeleteSkill, apiDownloadSkillPackage, apiDownloadMarketplacePackage, apiLogin, apiChangePassword,
   apiGetSkillAvatars, onApiUnauthorized, apiAnalyzeSkill, apiGetInstanceBaseUrls,
+  apiGetTaxonomy, apiPatchTaxonomy, apiGetClassifications, apiGetClassification,
+  apiPatchClassification, apiRetryClassification, apiManageTeam,
 } from '../src/lib/api.ts'
 import { readFileSync } from 'node:fs'
 import type { ServerRequest, ServerResponse } from '../src/lib/tauri.ts'
@@ -152,10 +154,36 @@ test('caller abort and timeout cancel the same native request; pre-abort never s
 })
 
 test('native error strings mapped by the frontend remain pinned', () => {
-  const rust = readFileSync('src-tauri/src/server_request.rs', 'utf8')
-  const frontend = readFileSync('src/lib/api.ts', 'utf8')
+  const rust = readFileSync('src-tauri/crates/skillhub-core/src/server_request.rs', 'utf8')
+  const frontend = readFileSync('src/lib/api.ts', 'utf8').replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
   for (const text of ['SkillHub 请求超时，请重试', 'SkillHub 请求已取消', 'SkillHub 空间或账号已切换，本次请求结果已丢弃', 'SkillHub APP 正在同步账号，请稍后重试', '请先在 SkillHub APP 登录']) {
     assert.ok(rust.includes(text), text)
     assert.ok(frontend.includes(text), text)
+  }
+})
+
+test('scoped taxonomy uses all frozen routes, exact CAS bodies and no WebView credentials', async () => {
+  const taxonomy = { baseCatalogRevision: 7, mutationId: 'mutation', operations: [{ type: 'setAllowAiNewTags' as const, value: false }] }
+  const classification = { baseManualRevision: 2, baseResultRevision: 3, category: { mode: 'manual' as const, id: 'category' }, tags: { mode: 'manual' as const, ids: ['tag'] } }
+  await apiGetTaxonomy(); await apiGetTaxonomy('team')
+  await apiPatchTaxonomy(taxonomy); await apiGetClassifications('entry /')
+  await apiGetClassification('entry'); await apiGetClassification('skill', 'team')
+  await apiPatchClassification('entry', classification); await apiPatchClassification('skill', classification, 'team')
+  await apiRetryClassification('entry'); await apiRetryClassification('skill', 'team')
+  const management = { baseTeamUpdatedAt: '2026-12-12', profile: { name: 'Team', avatarUrl: null }, taxonomy }
+  await apiManageTeam('team', management)
+  assert.deepEqual(calls.map(call => call.route), ['library.taxonomy.get', 'teams.taxonomy.get', 'library.taxonomy.patch', 'library.classifications.list', 'library.classification.get', 'teams.classification.get', 'library.classification.patch', 'teams.classification.patch', 'library.classification.retry', 'teams.classification.retry', 'teams.management.patch'])
+  assert.deepEqual(calls[3].query, { limit: '200', cursor: 'entry /' })
+  assert.deepEqual(calls[6].body, { kind: 'json', value: classification })
+  assert.deepEqual(calls[7].params, { teamId: 'team', skillId: 'skill' })
+  assert.deepEqual(calls[10].body, { kind: 'json', value: management })
+  assert.ok(calls.every(call => !('bearer' in call) && !('url' in call)))
+})
+
+test('taxonomy and classification 409 retain the server snapshot for review instead of overwriting it', async () => {
+  for (const code of ['TAXONOMY_CONFLICT', 'TAXONOMY_NAME_CONFLICT', 'CLASSIFICATION_CONFLICT', 'LAST_CATEGORY_REQUIRED']) {
+    const payload = { code, taxonomy: { catalogRevision: 9 }, classification: { manualRevision: 8, resultRevision: 4 } }
+    respond = async () => json(code === 'LAST_CATEGORY_REQUIRED' ? 400 : 409, payload)
+    await assert.rejects(apiGetTaxonomy(), (error: unknown) => error instanceof ApiError && error.code === code && JSON.stringify(error.payload) === JSON.stringify(payload))
   }
 })

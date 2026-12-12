@@ -1,8 +1,10 @@
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import { useEffect, useMemo, useState } from 'react'
 import { useStore } from '../store/index.js'
 import { useUnifiedKeys } from '../lib/use-unified-keys.js'
 import { KeyDialog } from './UnifiedKeys.js'
 import FocusTrapDialog from './FocusTrapDialog.js'
+import MotionPresence from './MotionPresence.js'
 import { Icon } from './Icon.js'
 import { toast } from './Toast.js'
 import {
@@ -31,6 +33,7 @@ const CONSENT_POLL_MS = 4_000
  * value-free request; the user answers here, then the Agent retries.
  */
 export default function KeyConsentDialog() {
+  useI18n()
   const unified = useUnifiedKeys()
   const space = useStore(state => state.activeSpace)
   const authStatus = useStore((state) => state.authStatus)
@@ -75,10 +78,11 @@ export default function KeyConsentDialog() {
     }
   }, [accountUserId, authStatus, space, setRequests])
 
-  const queued = useMemo(() => nextConsentRequest(requests, answered), [answered, requests])
+  const queued = useMemo(() => nextConsentRequest(requests, answered), [answered, requests, currentLanguage()])
   const request = requested ?? queued
+  const renderDialog = () => {
   if (!request) return null
-  if (!unified.context || unified.context.enabled) return unified.context ? <KeyDialog title={`允许「${request.skillName}」使用钥匙`} description="请在 Skill 的钥匙页核对具体钥匙和使用范围。不会全局允许其他钥匙，也不会自动重试运行。" busy={false} onClose={() => { setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null) }} actions={<><button type="button" className="btn btn-ghost" onClick={() => { setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null) }}>稍后再说</button><button type="button" className="btn btn-primary" autoFocus onClick={() => { const state = useStore.getState(); const skill = state.skills.find(s => s.id === request.skillId || s.marketplaceLocalId === request.skillId); setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null); if (!skill) { toast('这个 Skill 当前不可用，请刷新列表。', 'error'); return }; state.setView('skills'); state.openSkillSheet(skill.id, 'environment', 'env') }}>核对并允许使用</button></>}><div className="banner banner-info">选择与允许按具体钥匙和 Skill 保存，持续允许当前仅在本机记住。</div></KeyDialog> : null
+  if (!unified.context || unified.context.enabled) return unified.context ? <KeyDialog title={t("Allow {skillName} to use keys", { skillName: request.skillName })} description={t("Review the key and its access scope on the Skill’s keys page. Other keys will not be allowed globally, and the run will not retry automatically.")} busy={false} onClose={() => { setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null) }} actions={<><button type="button" className="btn btn-ghost" onClick={() => { setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null) }}>{t("Not now")}</button><button type="button" className="btn btn-primary" autoFocus onClick={() => { const state = useStore.getState(); const skill = state.skills.find(s => s.id === request.skillId || s.marketplaceLocalId === request.skillId); setAnswered(previous => new Set(previous).add(consentRequestId(request))); setRequested(null); if (!skill) { toast(t("This Skill is unavailable. Refresh the list."), 'error'); return }; state.setView('skills'); state.openSkillSheet(skill.id, 'environment', 'env') }}>{t("Review and allow")}</button></>}><div className="banner banner-info">{t("Selection and permission are saved for each key and Skill. Persistent permission is remembered only on this device.")}</div></KeyDialog> : null
 
   const answer = async (choice: ConsentChoice): Promise<void> => {
     if (!space || useStore.getState().spacePending || useStore.getState().activeSpace !== space) return
@@ -94,7 +98,7 @@ export default function KeyConsentDialog() {
       setRequested(null)
       setRequests(useStore.getState().keyConsentRequests.filter((item) => item.skillId !== request.skillId))
       setDontAskAgain(false)
-      if (choice !== 'deny') toast(`已${choice === 'once' ? '允许这一次' : '允许'}，请让 Agent 重试`)
+      if (choice !== 'deny') toast(`${choice === 'once' ? t("Allowed once") : 'Allowed'}. Ask the Agent to retry`)
     } catch (error: unknown) {
       toast(error instanceof Error ? error.message : String(error), 'error')
     } finally {
@@ -105,14 +109,16 @@ export default function KeyConsentDialog() {
   const title = consentDialogTitle(request, vaultKeys)
   return <FocusTrapDialog className="modal-layer above-sheet" label={title} onEscape={() => void answer('deny')} escapeDisabled={busy}>
     <div className="modal-card compact">
-      <div className="modal-head"><div><span className="eyebrow">钥匙授权</span><h2>{title}</h2></div><button className="ico-btn" onClick={() => void answer('deny')} disabled={busy} aria-label="拒绝并关闭钥匙授权"><Icon name="x" size={16} /></button></div>
-      <p className="modal-copy">「{request.skillName}」来自商店或团队。允许后，它运行时可以使用你钥匙库中的 {consentKeysText(request, vaultKeys)}；值不会显示给 Agent，也不会上传。</p>
-      <label className="secret-input-label"><span><input type="checkbox" checked={dontAskAgain} disabled={busy} onChange={(event) => setDontAskAgain(event.target.checked)} /> 以后不再询问，有能用的就用</span></label>
+      <div className="modal-head"><div><span className="eyebrow">{t("Key permission")}</span><h2>{title}</h2></div><button className="ico-btn" onClick={() => void answer('deny')} disabled={busy} aria-label={t("Deny and close key permission")}><Icon name="x" size={16} /></button></div>
+      <p className="modal-copy">{request.skillName} {t("comes from the store or a team. If allowed, it can use")} {consentKeysText(request, vaultKeys)} {t("from your key vault when it runs. Values are not shown to the Agent or uploaded.")}</p>
+      <label className="secret-input-label"><span><input type="checkbox" checked={dontAskAgain} disabled={busy} onChange={(event) => setDontAskAgain(event.target.checked)} /> {t("Don’t ask again; use available keys")}</span></label>
       <div className="modal-actions">
-        <button className="btn btn-ghost" onClick={() => void answer('deny')} disabled={busy}>拒绝</button>
-        <button className="btn btn-ghost" onClick={() => void answer('once')} disabled={busy}>仅这次</button>
-        <button className="btn btn-primary" onClick={() => void answer('allow')} disabled={busy}>{busy ? '处理中…' : '允许'}</button>
+        <button className="btn btn-ghost" onClick={() => void answer('deny')} disabled={busy}>{t("Deny")}</button>
+        <button className="btn btn-ghost" onClick={() => void answer('once')} disabled={busy}>{t("Just once")}</button>
+        <button className="btn btn-primary" onClick={() => void answer('allow')} disabled={busy}>{busy ? t("Processing…") : t("Allow")}</button>
       </div>
     </div>
   </FocusTrapDialog>
+  }
+  return <MotionPresence>{renderDialog()}</MotionPresence>
 }

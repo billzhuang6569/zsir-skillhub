@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { createRequire } from 'node:module'
 import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
 import ts from 'typescript'
@@ -138,8 +138,8 @@ test('purpose summary picks the first non-empty declaration and exposes conflict
   targets[2] = { ...targets[2], envNames: ['API_KEY'], skill: { ...targets[2].skill, envDeps: [{ key: 'API_KEY', description: 'other purpose' }] as LocalSkill['envDeps'] } }
   const summary = graphPurpose('API_KEY', targets)
   assert.equal(summary.text, 'first purpose')
-  assert.match(summary.others, /other：other purpose/)
-  assert.match(summary.others, /skill：未填写/)
+  assert.match(summary.others, /other: other purpose/)
+  assert.match(summary.others, /skill: Not provided/)
   assert.equal(canManageKeyPurpose(targets[0].skill), true)
   assert.equal(canManageKeyPurpose({ ...targets[0].skill, isOwn: false, acquisitionSource: 'local' }), true)
   assert.equal(canManageKeyPurpose({ ...targets[0].skill, isSystem: true }), false)
@@ -182,6 +182,7 @@ function harness() {
   const require = createRequire(import.meta.url)
   const store = { currentUser: { id: 'owner' }, teams: [], teamSkills: {}, activeSpace: undefined as UnifiedKeyContext['space'] | undefined, unifiedKeys: { context: undefined as UnifiedKeyContext | undefined }, skills: [] as LocalSkill[], setSkills: (skills: LocalSkill[]): void => { store.skills = skills }, replaceSkill: (id: string, skill: LocalSkill): void => { calls.push({ method: 'replaceSkill', args: [id, skill] }); store.skills = store.skills.map(item => item.id === id ? skill : item) }, openSkillSheet: (...args: unknown[]): void => { calls.push({ method: 'openSkillSheet', args }) } }
   const dom = {
+    body: {},
     hasFocus: () => focused,
     contains: (node: unknown) => node instanceof FakeNode,
     activeElement: null as unknown,
@@ -193,6 +194,7 @@ function harness() {
   let observed = 0, disconnected = 0
   class Observer { observe(): void { observed++ } disconnect(): void { disconnected++ } }
   const mocks: Record<string, unknown> = {
+    'react-dom': { createPortal: (children: unknown, container: unknown): unknown => { assert.equal(container, dom.body); return children } },
     react: { Children, isValidElement,
       useCallback: (fn: unknown, deps: unknown[]) => { const i = cursor++; const previous = states[i] as { deps: unknown[]; value: unknown } | undefined; if (!previous || deps.some((value, index) => !Object.is(value, previous.deps[index]))) states[i] = { deps, value: fn }; return (states[i] as { value: unknown }).value },
       useState: (initial: unknown) => { const i = cursor++; if (!(i in states)) states[i] = typeof initial === 'function' ? initial() : initial; return [states[i], (value: unknown) => { states[i] = typeof value === 'function' ? value(states[i]) : value }] },
@@ -205,11 +207,13 @@ function harness() {
     '../lib/key-graph.js': graphHelpers,
     '../lib/unified-keys.js': { ...keyHelpers, keyError: (e: unknown) => String(e), RESOLUTION_LABELS: { missing: '未配置', configured: '已配置', needs_consent: '待允许' } },
     '../lib/env-readiness.js': { notifyEnvReadinessChanged: () => undefined, envReadinessSignature: () => '' },
-    '../store/index.js': { useStore: Object.assign(() => store, { getState: () => store }) },
+    '../store/index.js': { useStore: Object.assign((selector?: (state: typeof store) => unknown) => selector ? selector(store) : store, { getState: () => store }) },
+    'zustand/react/shallow': { useShallow: (selector: unknown) => selector },
     './Icon.js': { Icon: 'icon' }, './SkillAvatarIcon.js': { SkillAvatarIcon: 'skill-avatar' },
+    './FocusTrapDialog.js': { default: ({ children, ...rest }: { children?: unknown }) => ({ type: 'focus-trap-dialog', props: { ...rest, children } }) },
     './Toast.js': { toast: (...args: unknown[]): void => { calls.push({ method: 'toast', args }) } },
     './UnifiedKeys.js': { KeyProvider: 'key-provider', KeyDialog: 'key-dialog', KeySelectionDialog: 'key-selection-dialog', KeyTagsDialog: 'key-tags-dialog', KeyShareDialog: 'key-share-dialog', KeyDeleteDialog: 'key-delete-dialog', KeyValueDialog: 'key-value-dialog', openKeySkill: (ref: unknown): void => { calls.push({ method: 'openKeySkill', args: [ref] }) } },
-    '../lib/tauri.js': Object.fromEntries(['createUnifiedKey', 'updateUnifiedKey', 'selectSkillKey', 'syncUnifiedKeys', 'setUnifiedKeyTags', 'readSkillEnvDeclaration', 'getSkillEnvSourcePolicy', 'detectEnvVarSuggestions', 'declareSkillEnv'].map(method => [method, async (...args: unknown[]): Promise<unknown> => {
+    '../lib/tauri.js': Object.fromEntries(['createUnifiedKey', 'createUnifiedKeyFromExisting', 'updateUnifiedKey', 'selectSkillKey', 'syncUnifiedKeys', 'setUnifiedKeyTags', 'readSkillEnvDeclaration', 'getSkillEnvSourcePolicy', 'detectEnvVarSuggestions', 'declareSkillEnv'].map(method => [method, async (...args: unknown[]): Promise<unknown> => {
       calls.push({ method, args })
       if (method === 'getSkillEnvSourcePolicy') { if (policyError) throw new Error('fake policy failure'); return policyRows.map(resolution => ({ resolution })) }
       if (method === 'selectSkillKey' && failedSelections.has(String(args[2]))) throw new Error('KEY_REVISION_CONFLICT')
@@ -217,6 +221,7 @@ function harness() {
       if (method === 'detectEnvVarSuggestions') return suggestions
       if (method === 'setUnifiedKeyTags') { if (tagsError) throw new Error('fake tag failure'); return }
       if (method === 'createUnifiedKey') { if (createError) throw new Error(createFailure); const request = args[2] as { envName: string; note: string }; return { ...key('created', request.envName), note: request.note } }
+      if (method === 'createUnifiedKeyFromExisting') { if (createError) throw new Error(createFailure); const request = args[2] as { envName: string; note: string }; return { ...key('copied-created', request.envName), note: request.note } }
       if (method === 'syncUnifiedKeys' && syncError) throw new Error('fake sync failure')
       if (method === 'declareSkillEnv') {
         if (rejectDeclare || failedDeclarations.has(String(args[0]))) throw new Error('CONTENT_CONFLICT')
@@ -235,7 +240,7 @@ function harness() {
     const exports: Record<string, Component> = {}
     new Function('require', 'exports', 'document', 'window', 'Node', 'ResizeObserver', 'requestAnimationFrame', 'cancelAnimationFrame', compiled)(
     (id: string): unknown => id in mocks ? mocks[id] : id === 'react/jsx-runtime' ? require(id) : {},
-    exports, dom, { ...dom, matchMedia: () => ({ matches: reduced }), setTimeout: (run: () => void, delay: number) => { timers.set(++timerId, { at: time + delay, run }); return timerId }, clearTimeout: (id: number) => timers.delete(id) }, FakeNode, Observer,
+    exports, dom, { ...dom, innerWidth: 1000, innerHeight: 800, matchMedia: () => ({ matches: reduced }), setTimeout: (run: () => void, delay: number) => { timers.set(++timerId, { at: time + delay, run }); return timerId }, clearTimeout: (id: number) => timers.delete(id) }, FakeNode, Observer,
       (cb: () => void) => { frames.set(++frameId, cb); return frameId }, (id: number) => frames.delete(id))
     return exports
   }
@@ -243,6 +248,7 @@ function harness() {
   const exports = load('components/SkillKeyGraph.tsx')
   const page = load('components/KeysGraph.tsx')
   mocks['../components/KeysGraph.js'] = page
+  mocks['../components/KeysVault.js'] = { KeysVault: function KeysVault(props: Record<string, unknown>) { return { type: 'KeysVault', props } } }
   mocks['../components/UnifiedKeys.js'] = mocks['./UnifiedKeys.js']
   for (const [file, names] of Object.entries({ PageHeading: ['PageHeading'], SegmentedControl: ['SegmentedControl'], StateViews: ['EmptyState', 'LoadError', 'SkeletonBlock'], WindowDragRegion: ['BlankDragSpacer'], Icon: ['Icon'] })) mocks[`../components/${file}.js`] = Object.fromEntries(names.map(name => [name, name]))
   const parent = load('pages/KeysPage.tsx')
@@ -406,7 +412,7 @@ test('page purpose saves each manageable declaration with its own fresh hash, sk
   h.declarationFor('skill', first); h.declarationFor('second-native', second); h.failDeclare('second-native')
   const purpose = named(h.render(h.Page, input), 'KeyPurpose')
   assert.equal(purpose.props.purpose, 'first')
-  assert.match(String(purpose.props.title), /second：second/)
+  assert.match(String(purpose.props.title), /second: second/)
   const leaf = harness(), component = named(leaf.render(leaf.Graph, props()), 'KeyPurpose').type as Component
   leaf.reset()
   let tree = leaf.render(component, purpose.props)
@@ -420,12 +426,12 @@ test('page purpose saves each manageable declaration with its own fresh hash, sk
   input.targets[0].skill = h.store.skills.find(skill => skill.id === 'skill')!
   const retryPurpose = named(h.render(h.Page, input), 'KeyPurpose')
   assert.equal(retryPurpose.props.purpose, 'new purpose')
-  assert.equal(retryPurpose.props.note, '1 个 Skill 由作者维护，未修改')
+  assert.equal(retryPurpose.props.note, '1 Skills are maintained by their authors and were not changed')
   h.failDeclare('second-native', false); h.declarationFor('second-native', { ...second, contentSha256: 'retry-hash' })
   tree = leaf.render(component, retryPurpose.props); invoke(tree.find(node => node.type === 'input')!, 'onKeyDown', enter); await tick()
   tree = leaf.render(component, retryPurpose.props)
   assert.equal(tree.some(node => node.type === 'input'), false)
-  assert.ok(tree.some(node => node.props.children === '1 个 Skill 由作者维护，未修改'))
+  assert.ok(tree.some(node => node.props.children === '1 Skills are maintained by their authors and were not changed'))
   const writes = h.calls.filter(call => call.method === 'declareSkillEnv')
   assert.deepEqual(writes.map(call => [call.args[0], call.args[2]]), [['skill', 'first-hash'], ['second-native', 'second-hash'], ['second-native', 'retry-hash']])
   assert.deepEqual(writes[0].args[1], [{ ...first.entries[0], description: 'new purpose' }, first.entries[1]])
@@ -439,7 +445,7 @@ test('page purposes are read-only for authors and absent for variables without a
   input.targets[0].skill = { ...input.targets[0].skill, isOwn: false, acquisitionSource: 'team', envDeps: [{ key: 'API_KEY', description: 'maintained purpose' }] as LocalSkill['envDeps'] }
   const tree = h.render(h.Page, input), purpose = named(tree, 'KeyPurpose')
   assert.equal(purpose.props.disabled, true)
-  assert.match(String(purpose.props.title), /由作者维护/)
+  assert.match(String(purpose.props.title), /Maintained by the author/)
     const unbound = tree.find(node => typeof node.type === 'function' && node.type.name === 'KeyVariableCard' && node.props.envName === 'OTHER_KEY')!
   assert.ok(elements(unbound).some(node => node.props.className === 'key-purpose key-purpose-readonly' && node.props.title === 'c'))
 })
@@ -451,7 +457,7 @@ test('page purpose stops before writing when its account or space changes during
   const saving = Promise.resolve(invoke(purpose, 'onSave', 'new')).then(() => null, (error: unknown) => error)
   h.store.unifiedKeys.context = { ...context(), accountUserId: 'another' }
   read.resolve({ state: 'declared', contentSha256: 'hash', entries: [{ key: 'API_KEY', required: true }] })
-  assert.match(String(await saving), /账号或空间已切换/)
+  assert.match(String(await saving), /Account or workspace changed/)
   assert.equal(h.calls.some(call => call.method === 'declareSkillEnv'), false)
 })
 test('purpose text and input share the variable header line and truncate before count/actions', () => {
@@ -505,17 +511,17 @@ test('missing-row assignment continues after a failure and retries only failed S
   assert.equal(h.calls.filter(call => call.method === 'selectSkillKey').length, 2)
   assert.ok(tree.some(node => node.props.role === 'alert'))
   h.failSelect('skill', false)
-  invoke(tree.find(node => node.props.children === '重试')!, 'onClick'); await tick()
+  invoke(tree.find(node => node.props.children === 'Retry')!, 'onClick'); await tick()
   assert.deepEqual(h.calls.filter(call => call.method === 'selectSkillKey').map(call => call.args[2]), ['skill', 'second', 'skill'])
   h.failSelect('skill'); await invoke(missing, 'onCreated', key('created'))
-  tree = h.render(h.Page, input); invoke(tree.find(node => node.props.children === '关闭')!, 'onClick')
+  tree = h.render(h.Page, input); invoke(tree.find(node => node.props.children === 'Close')!, 'onClick')
   assert.equal(h.render(h.Page, input).some(node => node.props.role === 'alert'), false)
 })
 test('new value row awaits page assignments once and retains the create operation across retries', async () => {
   const h = harness(); let created = 0, done = 0, fail = true
   const { component, data } = valueComponent(h, { item: undefined, draft: true, skillId: undefined, onCreated: async (): Promise<void> => { created++; if (fail) throw new Error('fake assignment failure') }, onDone: () => { done++ } })
   let tree = h.render(component, data), dom = valueRowDom(h, tree); h.flush()
-  assert.equal(tree.find(node => node.type === 'input')!.props.placeholder, '粘贴值，回车保存')
+  assert.equal(tree.find(node => node.type === 'input')!.props.placeholder, 'Paste a value and press Enter to save')
   invoke(tree.find(node => node.type === 'input')!, 'onChange', { target: { value: 'fake-value' } })
   tree = h.render(component, data); h.emit('pointerdown', { target: dom.outside }); dom.blur(tree); await tick()
   assert.equal(done, 0); assert.equal(h.calls.filter(call => call.method === 'createUnifiedKey').length, 1)
@@ -533,10 +539,10 @@ test('keyboard pick announces and focuses the first eligible stable card; succes
     refOf(tree.find(node => node.props.className === 'key-value-column')!).current = { querySelectorAll: () => [{ dataset: { keyId: 'b' }, focus: () => focused.push('handle') }] }
     ;(named(tree, 'KeySkillColumn').props.column as { current: unknown }).current = { querySelectorAll: () => [{ dataset: { keySkillId: 'skill' }, querySelector: () => ({ focus: () => focused.push('skill') }) }] }
     const value = tree.find(node => typeof node.type === 'function' && node.type.name === 'KeyValueRow' && (node.props.item as UnifiedKey | undefined)?.keyId === 'b')!
-    assert.equal(value.props.handleLabel, '选中这个值，然后选择 Skill')
+    assert.equal(value.props.handleLabel, 'Select this value, then choose a Skill')
     invoke(value, 'onSelect', true); tree = h.render(h.Page, input); h.frames()
     assert.equal(focused.at(-1), 'skill')
-    assert.ok(tree.some(node => node.props['aria-live'] === 'polite' && node.props.children === '已选中值，选择 Skill 完成切换'))
+    assert.ok(tree.some(node => node.props['aria-live'] === 'polite' && node.props.children === 'Value selected. Choose a Skill to finish switching'))
     const card = named(tree, 'KeySkillCard'), component = card.type as Component
     const before = elements(component(card.props)), after = elements(component({ ...card.props, onPick: undefined }))
     assert.equal(before[0].type, after[0].type)
@@ -632,8 +638,8 @@ test('all-page picks keep every Skill, declare on an editable undeclared Skill, 
   const value = tree.find(node => typeof node.type === 'function' && node.type.name === 'KeyValueRow' && (node.props.item as UnifiedKey | undefined)?.keyId === 'b')!
   invoke(value, 'onSelect', true); tree = h.render(h.Page, input)
   assert.equal(named(tree, 'KeySkillColumn').props.showAll, true)
-  assert.equal(card(tree, 'fresh').props.hint, '点击声明 API_KEY 并改用')
-  assert.deepEqual([card(tree, 'team').props.blocked, card(tree, 'team').props.hint, card(tree, 'team').props.onPick], [true, '由作者维护，无法添加钥匙声明', undefined])
+  assert.equal(card(tree, 'fresh').props.hint, 'Click to declare API_KEY and switch to this value')
+  assert.deepEqual([card(tree, 'team').props.blocked, card(tree, 'team').props.hint, card(tree, 'team').props.onPick], [true, 'Maintained by the author; key declaration cannot be added', undefined])
   invoke(card(tree, 'fresh'), 'onPick')
   // The line is drawn before the declaration write and selection finish.
   const pending = named(h.render(h.Page, input), 'KeyLines').props.connections as graphHelpers.KeyGraphConnection[]
@@ -643,7 +649,7 @@ test('all-page picks keep every Skill, declare on an editable undeclared Skill, 
   assert.deepEqual(order.map(call => call.method), ['readSkillEnvDeclaration', 'declareSkillEnv', 'selectSkillKey', 'toast'])
   assert.deepEqual(order[1].args, ['fresh', [{ key: 'API_KEY', required: true }], 'fresh-hash'])
   assert.deepEqual(order[2].args.slice(2), ['fresh', 'API_KEY', 'b'])
-  assert.equal(order[3].args[0], '已在 fresh 的 SKILL.md 声明 API_KEY，并改用这个值')
+  assert.equal(order[3].args[0], 'Declared API_KEY in fresh’s SKILL.md and switched to this value')
 })
 test('a selected line is removed with Delete from the Skill declaration, with undo; author Skills refuse', async () => {
   const h = harness(), input = pageProps()
@@ -661,7 +667,7 @@ test('a selected line is removed with Delete from the Skill declaration, with un
   const write = h.calls.find(call => call.method === 'declareSkillEnv')!
   assert.deepEqual(write.args, ['skill', [{ key: 'KEEP', required: false }], 'own-hash'])
   const toastCall = h.calls.find(call => call.method === 'toast')!
-  assert.equal(toastCall.args[0], '已从 skill 的 SKILL.md 移除 API_KEY')
+  assert.equal(toastCall.args[0], 'Removed API_KEY from skill’s SKILL.md')
   assert.equal(typeof toastCall.args[2], 'function')
   // Author-maintained Skill: nothing is written.
   const before = h.calls.length
@@ -670,7 +676,7 @@ test('a selected line is removed with Delete from the Skill declaration, with un
   h.emit('keydown', { key: 'Backspace', preventDefault: () => undefined }); await tick()
   const later = h.calls.slice(before)
   assert.equal(later.some(call => call.method === 'declareSkillEnv'), false)
-  assert.deepEqual(later.find(call => call.method === 'toast')!.args.slice(0, 2), ['由作者维护，无法移除声明', 'error'])
+  assert.deepEqual(later.find(call => call.method === 'toast')!.args.slice(0, 2), ['Maintained by the author; declaration cannot be removed', 'error'])
 })
 test('all-page drag accepts only matching local targets, including a value unused by any Skill', async () => {
   for (const destination of ['other', 'skill', null]) {
@@ -714,8 +720,8 @@ test('all-page genuine failures remain on their own Skill card with retry and no
   const h = harness(), input = pageProps(); let retried = 0
   Object.assign(input.targets[0], { error: 'fake source failure' }); input.onRetry = () => { retried++ }
   const tree = h.render(h.Page, input)
-  assert.equal(tree.filter(node => node.props.children === '钥匙关系读取失败').length, 1)
-  invoke(tree.find(node => node.props.children === '重试')!, 'onClick')
+  assert.equal(tree.filter(node => node.props.children === 'Failed to load key connections').length, 1)
+  invoke(tree.find(node => node.props.children === 'Retry')!, 'onClick')
   assert.equal(retried, 1)
   assert.equal(tree.some(node => node.props.role === 'alert'), false)
 })
@@ -725,7 +731,7 @@ test('page value actions open the existing confirmation and share dialogs with a
     h.store.skills = [props().skill]
     let tree = h.render(h.Parent, input); h.flush(); await tick()
     tree = h.render(h.Parent, input)
-    invoke(named(tree, 'KeysGraph'), 'onAction', action, key('a'))
+    invoke(named(tree, 'KeysVault'), 'onAction', action, key('a'))
     tree = h.render(h.Parent, input)
     const dialog = tree.find(node => node.type === `key-${action === 'delete' ? 'delete' : action === 'share' ? 'share' : 'tags'}-dialog`)!
     assert.ok(dialog)
@@ -745,7 +751,7 @@ test('team view reports incomplete relations with non-blocking retry and always 
     const input = { context: context(), contextError: null, refresh: () => { if (failure === 'refresh') throw new Error('fake refresh failure') } }
     h.render(h.Parent, input); h.flush(); await tick()
     const tree = h.render(h.Parent, input)
-    const notice = tree.find(node => node.props.role === 'status' && Children.toArray(node.props.children as ReactNode).some(child => typeof child === 'string' && child.includes('使用关系可能不完整')))!
+    const notice = tree.find(node => node.props.role === 'status' && Children.toArray(node.props.children as ReactNode).some(child => typeof child === 'string' && child.includes('Some skill key relations could not be loaded')))!
     assert.ok(notice)
     const retry = elements(notice).find(node => node.type === 'button')!
     assert.equal(retry.props.disabled, false)
@@ -806,25 +812,25 @@ test('choosing an existing key declares it, connects a single value, and leaves 
   invoke(trigger(tree), 'onClick'); tree = h.render(h.Graph, input)
   const items = (): string[] => tree.filter(node => node.props.role === 'menuitem').map(node => String((node.props.children as ReactNode[])[1] && ((node.props.children as ReactElement[])[1].props as { children: string }).children))
   assert.deepEqual(items(), ['MULTI_KEY', 'NEW_KEY'])
-  invoke(tree.find(node => node.props['aria-label'] === '搜索变量名')!, 'onChange', { target: { value: 'new' } }); tree = h.render(h.Graph, input)
+  invoke(tree.find(node => node.props['aria-label'] === 'Search variable names')!, 'onChange', { target: { value: 'new' } }); tree = h.render(h.Graph, input)
   assert.deepEqual(items(), ['NEW_KEY'])
   // Enter in the search box picks the first match.
-  invoke(tree.find(node => node.props['aria-label'] === '搜索变量名')!, 'onKeyDown', { key: 'Enter', nativeEvent: {}, keyCode: 13, preventDefault: () => undefined }); await tick(); await tick()
+  invoke(tree.find(node => node.props['aria-label'] === 'Search variable names')!, 'onKeyDown', { key: 'Enter', nativeEvent: {}, keyCode: 13, preventDefault: () => undefined }); await tick(); await tick()
   const steps = h.calls.filter(call => ['readSkillEnvDeclaration', 'declareSkillEnv', 'selectSkillKey', 'toast'].includes(call.method))
   assert.deepEqual(steps.map(call => call.method), ['readSkillEnvDeclaration', 'declareSkillEnv', 'selectSkillKey', 'toast'])
   assert.deepEqual(steps[1].args, ['skill', [...input.snapshot.entries, { key: 'NEW_KEY', required: true }], 'fresh-hash'])
   assert.deepEqual(steps[2].args.slice(2), ['skill', 'NEW_KEY', 'd'])
-  assert.equal(steps[3].args[0], '已声明 NEW_KEY，并连上唯一的值')
+  assert.equal(steps[3].args[0], 'Declared NEW_KEY and connected the only value')
   h.reset(); tree = h.render(h.Graph, input)
   invoke(trigger(tree), 'onClick'); tree = h.render(h.Graph, input)
   const before = h.calls.length
   invoke(tree.find(node => node.props.role === 'menuitem')!, 'onClick'); await tick(); await tick()
   const later = h.calls.slice(before)
   assert.equal(later.some(call => call.method === 'selectSkillKey'), false)
-  assert.equal(later.find(call => call.method === 'toast')!.args[0], '已声明 MULTI_KEY，有 2 个值，请选一个')
+  assert.equal(later.find(call => call.method === 'toast')!.args[0], 'Declared MULTI_KEY. Choose from 2 values')
   invoke(trigger(h.render(h.Graph, input)), 'onClick'); h.render(h.Graph, input)
   const authored = { ...input, canManage: false }; h.render(h.Graph, authored); h.flush(); tree = h.render(h.Graph, authored)
-  assert.deepEqual([trigger(tree).props.disabled, trigger(tree).props.title, trigger(tree).props['aria-expanded']], [true, '由作者维护', false])
+  assert.deepEqual([trigger(tree).props.disabled, trigger(tree).props.title, trigger(tree).props['aria-expanded']], [true, 'Maintained by the author', false])
 })
 test('two columns retain every candidate, inline missing rows, and the dashed add card', () => {
   const h = harness(), tree = h.render(h.Graph, props())
@@ -833,14 +839,14 @@ test('two columns retain every candidate, inline missing rows, and the dashed ad
   assert.ok(tree.some(node => node.props.className === 'key-skill-card missing'))
   assert.ok(tree.some(node => node.props.className === 'key-add-card'))
   assert.equal(named(tree, 'KeyValueRow').props.active, true)
-  invoke(tree.find(node => node.props['aria-label'] === '给 API_KEY 添加一个值')!, 'onClick')
+  invoke(tree.find(node => node.props['aria-label'] === 'Add a value for API_KEY')!, 'onClick')
   assert.equal(h.render(h.Graph, props()).filter(node => typeof node.type === 'function' && node.type.name === 'KeyValueRow').length, 5)
 })
 test('inactive handle uses a separate dot and routes mouse and keyboard hint positions', () => {
   const h = harness(), hints: unknown[] = []
   const { component, data } = valueComponent(h, { active: false, onHint: (point: unknown) => hints.push(point) })
   const tree = h.render(component, data), handle = tree.find(node => String(node.props.className).startsWith('key-row-handle'))!
-  assert.equal(handle.props['aria-label'], '切换到这个值')
+  assert.equal(handle.props['aria-label'], 'Switch to this value')
   assert.equal(handle.props.title, undefined)
   assert.ok(elements(handle).some(node => node.props.className === 'key-row-dot' && node.props['aria-hidden'] === 'true'))
   invoke(handle, 'onMouseMove', { buttons: 0, clientX: 120, clientY: 80 })
@@ -851,7 +857,7 @@ test('inactive handle uses a separate dot and routes mouse and keyboard hint pos
   invoke(handle, 'onBlur')
   invoke(handle, 'onFocus', { currentTarget: { ...focused, matches: () => false } })
   assert.deepEqual(hints, [{ x: 120, y: 80 }, null, null, { x: 126, y: 78 }, null])
-  assert.notEqual(h.render(component, { ...data, active: true }).find(node => String(node.props.className).startsWith('key-row-handle'))!.props['aria-label'], '切换到这个值')
+  assert.notEqual(h.render(component, { ...data, active: true }).find(node => String(node.props.className).startsWith('key-row-handle'))!.props['aria-label'], 'Switch to this value')
 })
 test('hint follows the cursor with the confirmed offset and hides on leave, active selection, scroll and drag', () => {
   const h = harness(), input = props()
@@ -861,15 +867,16 @@ test('hint follows the cursor with the confirmed offset and hides on leave, acti
   refOf(tree.find(node => node.props.className === 'key-graph-columns')!).current = { getBoundingClientRect: () => ({ left: 10, top: 20 }) }
   invoke(candidate(tree), 'onHint', { x: 100, y: 200 })
   tree = read()
-  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { left: number }).left, 104)
-  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { top: number }).top, 166)
+  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { left: number }).left, 114)
+  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { top: number }).top, 214)
+  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { position: string }).position, 'fixed')
   assert.equal(tree.find(node => node.props.role === 'tooltip')!.type, 'div')
   assert.equal(tree.some(node => node.type === 'foreignObject'), false)
-  assert.equal(tree.find(node => node.props.role === 'tooltip')!.props.children, '切换到这个值')
+  assert.equal(tree.find(node => node.props.role === 'tooltip')!.props.children, 'Switch to this value')
   invoke(candidate(tree), 'onHint', { x: 110, y: 210 })
   tree = read()
-  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { left: number }).left, 114)
-  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { top: number }).top, 176)
+  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { left: number }).left, 124)
+  assert.equal((tree.find(node => node.props.role === 'tooltip')!.props.style as { top: number }).top, 224)
   h.emit('resize', {})
   assert.equal(read().some(node => node.props.role === 'tooltip'), false)
   invoke(candidate(tree), 'onHint', { x: 110, y: 210 })
@@ -916,7 +923,7 @@ test('active handles do not select again; consent chip and active handle open pe
   }
   const h = harness(); let approved = false
   const { component, data } = valueComponent(h, { awaitingConsent: true, onSelect: (keyboard: boolean) => { approved = keyboard } })
-  const chip = h.render(component, data).find(node => node.props['aria-label'] === '允许使用这个值')!
+  const chip = h.render(component, data).find(node => node.props['aria-label'] === 'Allow use of this value')!
   assert.equal(chip.type, 'button')
   invoke(chip, 'onClick', { stopPropagation: () => undefined })
   assert.equal(approved, true)
@@ -987,7 +994,7 @@ test('repeated + focuses the existing draft', () => {
   const tree = graph.render(graph.Graph, input)
   const draftInput = { focus: () => focused++, scrollIntoView: () => undefined }
   refOf(tree.find(node => node.props.className === 'key-value-column')!).current = { querySelectorAll: () => [{ dataset: { newKeyRow: 'API_KEY' }, querySelector: () => draftInput }] }
-  const add = tree.find(node => node.props['aria-label'] === '给 API_KEY 添加一个值')!
+  const add = tree.find(node => node.props['aria-label'] === 'Add a value for API_KEY')!
   invoke(add, 'onClick'); invoke(add, 'onClick')
   assert.equal(focused, 2)
   assert.equal(graph.render(graph.Graph, input).filter(node => typeof node.type === 'function' && node.type.name === 'KeyValueRow').length, 4)
@@ -1029,20 +1036,20 @@ test('an in-flight update cannot be cancelled by blur or outside click; conflict
   const revised = { ...data, item: { ...(data.item as UnifiedKey), revision: 2 } }
   tree = h.render(component, revised)
   assert.equal(tree.find(node => node.type === 'input')!.props.value, 'fake-in-flight')
-  assert.ok(tree.some(node => node.props.children === '已核对新修订，保留输入继续保存'))
+  assert.ok(tree.some(node => node.props.children === 'Use the latest revision and keep my input'))
 })
 test('non-owner mask is neutral text; own values retain all local and upload error signals', () => {
   const h = harness(), { component, data } = valueComponent(h, { item: key('shared', 'API_KEY', false) })
   const tree = h.render(component, data), mask = tree.find(node => node.props.className === 'key-value-mask')!
   assert.equal(mask.type, 'span')
   assert.equal(mask.props.role, 'img')
-  assert.equal(mask.props['aria-label'], 'API_KEY 的遮挡值')
-  assert.equal(tree.some(node => String(node.props['aria-label']).startsWith('编辑')), false)
+  assert.equal(mask.props['aria-label'], 'API_KEY masked value')
+  assert.equal(tree.some(node => String(node.props['aria-label']).startsWith('Edit')), false)
   for (const syncState of ['local_only', 'pending_upload', 'server_upgrade_required', 'synced'] as const) {
     const own = harness(), { component, data } = valueComponent(own, { item: { ...key('a'), syncState, uploadError: 'KEY_REVISION_CONFLICT' } })
     const result = own.render(component, data)
-    assert.equal(result.some(node => node.props.children === '仅本机'), syncState !== 'synced')
-    assert.ok(result.some(node => node.props.children === '上传失败'))
+    assert.equal(result.some(node => node.props.children === 'Local only'), syncState !== 'synced')
+    assert.ok(result.some(node => node.props.children === 'Upload failed'))
   }
 })
 test('purpose failure and disabled early return keep user text and show an error', async () => {
@@ -1153,7 +1160,7 @@ test('purpose titles distinguish author, installation and declaration loading', 
     const h = harness(), input = props()
     const changes = mode === 'author' ? { canManage: false } : mode === 'uninstalled' ? { skill: { ...input.skill, localPath: undefined } } : { snapshot: null }
     const purpose = named(h.render(h.Graph, { ...input, ...changes }), 'KeyPurpose')
-    assert.equal(purpose.props.title, mode === 'author' ? '由作者维护' : mode === 'uninstalled' ? '安装到本机后可编辑' : '正在读取用途…')
+    assert.equal(purpose.props.title, mode === 'author' ? 'Maintained by the author' : mode === 'uninstalled' ? 'Install locally to edit' : 'Loading purpose…')
   }
 })
 test('pending scroll intent does not survive unmount', () => {
@@ -1174,7 +1181,7 @@ test('owner pill single-click edits; Enter preserves conflicted input and revisi
   let tree = h.render(component, data)
   invoke(tree.find(node => String(node.props.className).startsWith('key-value-pill'))!, 'onClick')
   let input = h.render(component, data).find(node => node.type === 'input')!
-  assert.equal(input.props.placeholder, '输入新值替换旧值，放弃输入维持原值')
+  assert.equal(input.props.placeholder, 'Enter a new value to replace the old one, or discard your input to keep it')
   invoke(input, 'onChange', { target: { value: 'fake-new-value' } })
   h.conflict(); input = h.render(component, data).find(node => node.type === 'input')!
   invoke(input, 'onKeyDown', enter); await tick()
@@ -1182,7 +1189,7 @@ test('owner pill single-click edits; Enter preserves conflicted input and revisi
   assert.ok(h.calls.some(call => call.method === 'syncUnifiedKeys'))
   const revised = { ...data, item: { ...(data.item as UnifiedKey), revision: 2 } }
   tree = h.render(component, revised)
-  invoke(tree.find(node => node.props.children === '已核对新修订，保留输入继续保存')!, 'onClick')
+  invoke(tree.find(node => node.props.children === 'Use the latest revision and keep my input')!, 'onClick')
   h.conflict(false); input = h.render(component, revised).find(node => node.type === 'input')!
   invoke(input, 'onKeyDown', enter); await tick()
   assert.deepEqual(h.calls.filter(call => call.method === 'updateUnifiedKey').map(call => call.args[3]), [{ expectedRevision: 1, value: 'fake-new-value' }, { expectedRevision: 2, value: 'fake-new-value' }])
@@ -1213,7 +1220,7 @@ test('shared and legacy rows are read-only, retain provider and consent, and res
     assert.equal(tree.some(node => node.type === 'input'), false)
     assert.ok(tree.some(node => node.props.className === 'key-value-pill team-shared'))
     assert.ok(tree.some(node => node.type === 'key-provider'))
-    assert.ok(tree.some(node => node.props.children === '待允许'))
+    assert.ok(tree.some(node => node.props.children === 'Permission needed'))
     assert.equal(tree.filter(node => node.props.className === 'ico-btn' || node.props.className === 'ico-btn key-row-delete' || node.props.className === 'key-add-tag').length, 0)
     const handle = tree.find(node => String(node.props.className).startsWith('key-row-handle'))!
     assert.equal(handle.type, 'button')
@@ -1224,9 +1231,9 @@ test('own values expose tag/delete and share only in synced account context', ()
   for (const mode of ['local', 'synced', 'pending']) {
     const h = harness(), { component, data } = valueComponent(h, { context: { ...context(), local: mode === 'local' }, item: { ...key('a'), syncState: mode === 'pending' ? 'pending_upload' : 'synced', maskedValue: 'fake••••••••tail' } })
     const tree = h.render(component, data)
-    assert.ok(tree.some(node => node.props.children === '+ 标签'))
-    assert.ok(tree.some(node => node.props.title === '删除这个值'))
-    assert.equal(tree.some(node => node.props.title === '共享这个值'), mode === 'synced')
+    assert.ok(tree.some(node => node.props.children === '+ Tag'))
+    assert.ok(tree.some(node => node.props.title === 'Delete this value'))
+    assert.equal(tree.some(node => node.props.title === 'Share this value'), mode === 'synced')
     assert.ok(tree.some(node => node.props.children === 'fake••••••••tail'))
   }
 })
@@ -1234,20 +1241,20 @@ test('custom tags edit in place, remove on empty Enter, add inline, and never op
   const h = harness(), actions: unknown[] = []
   const { component, data } = valueComponent(h, { item: { ...key('a'), tags: ['old', 'keep'] }, onAction: (...args: unknown[]) => actions.push(args) })
   let tree = h.render(component, data); h.flush()
-  invoke(tree.find(node => node.props['aria-label'] === '编辑标签 old')!, 'onClick', { stopPropagation: () => undefined })
+  invoke(tree.find(node => node.props['aria-label'] === 'Edit tag old')!, 'onClick', { stopPropagation: () => undefined })
   tree = h.render(component, data)
-  let input = tree.find(node => node.props['aria-label'] === '标签')!
+  let input = tree.find(node => node.props['aria-label'] === 'Tags')!
   assert.equal(input.props.maxLength, undefined); assert.equal(input.props.value, 'old')
   invoke(input, 'onChange', { target: { value: 'new' } })
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', enter); await tick()
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', enter); await tick()
   tree = h.render(component, data)
-  assert.ok(tree.some(node => node.props['aria-label'] === '编辑标签 new'))
-  invoke(tree.find(node => node.props['aria-label'] === '编辑标签 keep')!, 'onClick', { stopPropagation: () => undefined })
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onChange', { target: { value: '' } })
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', enter); await tick()
+  assert.ok(tree.some(node => node.props['aria-label'] === 'Edit tag new'))
+  invoke(tree.find(node => node.props['aria-label'] === 'Edit tag keep')!, 'onClick', { stopPropagation: () => undefined })
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onChange', { target: { value: '' } })
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', enter); await tick()
   tree = h.render(component, data); invoke(tree.find(node => node.props.className === 'key-add-tag')!, 'onClick', { stopPropagation: () => undefined })
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onChange', { target: { value: 'added' } })
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', enter); await tick()
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onChange', { target: { value: 'added' } })
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', enter); await tick()
   assert.deepEqual(h.calls.filter(call => call.method === 'setUnifiedKeyTags').map(call => call.args.slice(2)), [['a', ['new', 'keep']], ['a', ['new']], ['a', ['new', 'added']]])
   assert.equal(actions.length, 0)
   assert.equal(h.calls.some(call => call.method === 'updateUnifiedKey'), false)
@@ -1257,27 +1264,27 @@ test('inline tags cancel on Esc/blur, validate duplicates/length/count, and reta
   let tree = h.render(component, data); h.flush()
   assert.equal(tree.find(node => node.props.className === 'key-add-tag')!.props.disabled, true)
   for (const cancel of ['Escape', 'blur']) {
-    tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '编辑标签 one')!, 'onClick', { stopPropagation: () => undefined })
+    tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Edit tag one')!, 'onClick', { stopPropagation: () => undefined })
     tree = h.render(component, data)
-    if (cancel === 'blur') invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onBlur')
-    else invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', { key: 'Escape', stopPropagation: () => undefined })
-    assert.equal(h.render(component, data).some(node => node.props['aria-label'] === '标签'), false)
+    if (cancel === 'blur') invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onBlur')
+    else invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', { key: 'Escape', stopPropagation: () => undefined })
+    assert.equal(h.render(component, data).some(node => node.props['aria-label'] === 'Tags'), false)
   }
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '编辑标签 one')!, 'onClick', { stopPropagation: () => undefined })
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Edit tag one')!, 'onClick', { stopPropagation: () => undefined })
   for (const invalid of ['two']) {
-    tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onChange', { target: { value: invalid } })
-    tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', enter); await tick()
+    tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onChange', { target: { value: invalid } })
+    tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', enter); await tick()
     assert.equal(h.calls.some(call => call.method === 'setUnifiedKeyTags'), false)
   }
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onChange', { target: { value: '😀😃😄😁😆😅😂' } })
-  assert.equal([...String(h.render(component, data).find(node => node.props['aria-label'] === '标签')!.props.value)].length, 7)
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', enter); await tick()
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onChange', { target: { value: '😀😃😄😁😆😅😂' } })
+  assert.equal([...String(h.render(component, data).find(node => node.props['aria-label'] === 'Tags')!.props.value)].length, 7)
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', enter); await tick()
   assert.equal(h.calls.some(call => call.method === 'setUnifiedKeyTags'), false, 'length is validated only when saving')
-  h.failTags(); tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onChange', { target: { value: 'valid' } })
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', enter); await tick()
-  assert.equal(h.render(component, data).find(node => node.props['aria-label'] === '标签')!.props.value, 'valid')
-  h.failTags(false); tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', enter); await tick()
-  assert.equal(h.render(component, data).some(node => node.props['aria-label'] === '标签'), false)
+  h.failTags(); tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onChange', { target: { value: 'valid' } })
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', enter); await tick()
+  assert.equal(h.render(component, data).find(node => node.props['aria-label'] === 'Tags')!.props.value, 'valid')
+  h.failTags(false); tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', enter); await tick()
+  assert.equal(h.render(component, data).some(node => node.props['aria-label'] === 'Tags'), false)
 })
 test('new inline cards centre and focus the name, and empty Esc removes once without saving', () => {
   for (const reduced of [false, true]) {
@@ -1287,12 +1294,12 @@ test('new inline cards centre and focus the name, and empty Esc removes once wit
     const scroll: unknown[] = [], focus: unknown[] = []
     let tree = h.render(component, data)
     refOf(tree.find(node => node.type === 'form')!).current = { scrollIntoView: (options: unknown) => scroll.push(options) }
-    refOf(tree.find(node => node.props['aria-label'] === '变量名')!).current = { focus: (options: unknown) => focus.push(options) }
+    refOf(tree.find(node => node.props['aria-label'] === 'Variable name')!).current = { focus: (options: unknown) => focus.push(options) }
     h.flush()
     assert.deepEqual(scroll, [{ block: 'center', behavior: reduced ? 'auto' : 'smooth' }]); assert.deepEqual(focus, [{ preventScroll: true }])
-    assert.equal(tree.find(node => node.props['aria-label'] === '变量名')!.props.placeholder, '变量名，例如 FAL_API_KEY')
-    assert.equal(tree.find(node => node.props['aria-label'] === '用途')!.props.placeholder, '请填写用途')
-    assert.equal(tree.some(node => node.type === 'button' && ['保存', '取消'].includes(String(node.props.children))), false)
+    assert.equal(tree.find(node => node.props['aria-label'] === 'Variable name')!.props.placeholder, 'Variable name, e.g. FAL_API_KEY')
+    assert.equal(tree.find(node => node.props['aria-label'] === 'Purpose')!.props.placeholder, 'Enter a purpose')
+    assert.equal(tree.some(node => node.type === 'button' && ['Save', 'Cancel'].includes(String(node.props.children))), false)
     invoke(tree.find(node => node.type === 'form')!, 'onKeyDown', { ...enter, key: 'Escape' }); assert.equal(cancelled, 1)
     invoke(tree.find(node => node.type === 'form')!, 'onKeyDown', { ...enter, key: 'Escape' }); assert.equal(cancelled, 1)
     assert.equal(h.calls.some(call => call.method === 'createUnifiedKey'), false)
@@ -1301,27 +1308,28 @@ test('new inline cards centre and focus the name, and empty Esc removes once wit
 test('Keys header and bottom append inline cards; save creates only a key and immediately shows its note as read-only purpose', async () => {
   const parent = harness(), parentProps = { context: context(), refresh: () => undefined, contextError: null }
   let tree = parent.render(parent.Parent, parentProps); parent.flush(); await tick()
-  const heading = tree.find(node => node.type === 'PageHeading')!
+  const vault = named(tree, 'KeysVault')
+  const heading = elements(vault.props.headerSlot as ReactNode).find(node => node.type === 'PageHeading')!
   invoke(elements(heading.props.actions as ReactNode).find(node => node.props.id === 'unified-add-key')!, 'onClick')
   tree = parent.render(parent.Parent, parentProps)
-  let graph = named(tree, 'KeysGraph')
+  let graph = named(tree, 'KeysVault')
   assert.equal((graph.props.newVariables as string[]).length, 1)
   assert.equal(tree.some(node => node.type === 'key-value-dialog'), false)
   const page = harness()
   let pageTree = page.render(page.Page, graph.props)
   invoke(pageTree.find(node => node.props.className === 'key-add-card')!, 'onClick')
-  graph = named(parent.render(parent.Parent, parentProps), 'KeysGraph')
+  graph = named(parent.render(parent.Parent, parentProps), 'KeysVault')
   pageTree = page.render(page.Page, graph.props)
   assert.equal(pageTree.filter(node => typeof node.type === 'function' && node.type.name === 'KeyNewVariableCard').length, 2)
   const card = named(pageTree, 'KeyNewVariableCard'), leaf = harness(), { component } = newCardComponent(leaf, { skill: undefined })
   let form = leaf.render(component, card.props); leaf.flush()
-  invoke(form.find(node => node.props['aria-label'] === '变量名')!, 'onChange', { target: { value: 'NEW_KEY' } })
-  invoke(form.find(node => node.props['aria-label'] === '用途')!, 'onChange', { target: { value: 'saved purpose' } })
-  invoke(form.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-value' } })
-  form = leaf.render(component, card.props); invoke(form.find(node => node.props['aria-label'] === '新钥匙值')!, 'onKeyDown', enter); await tick()
+  invoke(form.find(node => node.props['aria-label'] === 'Variable name')!, 'onChange', { target: { value: 'NEW_KEY' } })
+  invoke(form.find(node => node.props['aria-label'] === 'Purpose')!, 'onChange', { target: { value: 'saved purpose' } })
+  invoke(form.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-value' } })
+  form = leaf.render(component, card.props); invoke(form.find(node => node.props['aria-label'] === 'New key value')!, 'onKeyDown', enter); await tick()
   assert.deepEqual(leaf.calls.filter(call => call.method !== 'openSkillSheet').map(call => call.method), ['createUnifiedKey'])
   assert.equal((leaf.calls[0].args[2] as { note: string }).note, 'saved purpose')
-  graph = named(parent.render(parent.Parent, parentProps), 'KeysGraph')
+  graph = named(parent.render(parent.Parent, parentProps), 'KeysVault')
   assert.equal((graph.props.newVariables as string[]).length, 1)
   pageTree = page.render(page.Page, graph.props)
   assert.ok(pageTree.some(node => node.props.className === 'key-purpose key-purpose-readonly' && node.props.title === 'saved purpose'))
@@ -1334,14 +1342,14 @@ test('inline creation keeps consent separate and stops finishing after a space s
     const { component, data } = newCardComponent(h, { ...(mode === 'switch' ? { skill: undefined } : {}), onDone: () => { done++ } })
     h.render(component, data); h.flush(); await tick()
     let tree = h.render(component, data)
-    invoke(tree.find(node => node.props['aria-label'] === '变量名')!, 'onChange', { target: { value: 'API_KEY' } })
-    invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-secret' } })
-    tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onKeyDown', enter)
+    invoke(tree.find(node => node.props['aria-label'] === 'Variable name')!, 'onChange', { target: { value: 'API_KEY' } })
+    invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-secret' } })
+    tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onKeyDown', enter)
     if (mode === 'switch') h.store.activeSpace = { spaceId: 'another', generation: 2 }
     await tick(); tree = h.render(component, data)
     assert.equal(done, 0)
     if (mode === 'consent') { const dialog = tree.find(node => node.type === 'key-selection-dialog')!; assert.equal(dialog.props.skillId, 'skill'); invoke(dialog, 'onDone'); assert.equal(done, 1) }
-    else { assert.ok(tree.some(node => node.props.role === 'alert')); assert.equal(tree.find(node => node.props['aria-label'] === '新钥匙值')!.props.value, 'fake-secret') }
+    else { assert.ok(tree.some(node => node.props.role === 'alert')); assert.equal(tree.find(node => node.props['aria-label'] === 'New key value')!.props.value, 'fake-secret') }
   }
 })
 test('pill, purpose and name inputs leave room for the caret and edit pills never clip overflow', () => {
@@ -1359,16 +1367,16 @@ test('inline Skill card suggests names, preserves a typed purpose, declares befo
   h.render(component, data); h.flush(); await tick()
   let tree = h.render(component, data)
   invoke(tree.find(node => node.type === 'button' && node.props.children === 'API_KEY')!, 'onClick')
-  assert.equal(h.render(component, data).find(node => node.props['aria-label'] === '用途')!.props.value, 'AI purpose')
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '用途')!, 'onChange', { target: { value: 'typed purpose' } })
+  assert.equal(h.render(component, data).find(node => node.props['aria-label'] === 'Purpose')!.props.value, 'AI purpose')
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'Purpose')!, 'onChange', { target: { value: 'typed purpose' } })
   tree = h.render(component, data); invoke(tree.find(node => node.type === 'button' && node.props.children === 'OTHER_KEY')!, 'onClick')
-  assert.equal(h.render(component, data).find(node => node.props['aria-label'] === '用途')!.props.value, 'typed purpose')
+  assert.equal(h.render(component, data).find(node => node.props['aria-label'] === 'Purpose')!.props.value, 'typed purpose')
   tree = h.render(component, data); invoke(tree.find(node => node.type === 'button' && node.props.children === 'API_KEY')!, 'onClick')
-  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-value' } })
-  h.failCreate(); tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onKeyDown', enter); await tick()
-  tree = h.render(component, data); assert.equal(tree.find(node => node.props['aria-label'] === '新钥匙值')!.props.value, 'fake-value')
-  h.failCreate(false); h.failSelect('skill'); invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onKeyDown', enter); await tick()
-  h.failSelect('skill', false); tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onKeyDown', enter); await tick()
+  tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-value' } })
+  h.failCreate(); tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onKeyDown', enter); await tick()
+  tree = h.render(component, data); assert.equal(tree.find(node => node.props['aria-label'] === 'New key value')!.props.value, 'fake-value')
+  h.failCreate(false); h.failSelect('skill'); invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onKeyDown', enter); await tick()
+  h.failSelect('skill', false); tree = h.render(component, data); invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onKeyDown', enter); await tick()
   assert.equal(done, 1)
   const writes = h.calls.filter(call => ['declareSkillEnv', 'createUnifiedKey', 'selectSkillKey'].includes(call.method))
   assert.deepEqual(writes.map(call => call.method), ['declareSkillEnv', 'createUnifiedKey', 'createUnifiedKey', 'selectSkillKey', 'selectSkillKey'])
@@ -1385,12 +1393,12 @@ test('new-card values for an already-declared name never rewrite declarations or
     const { component, data } = newCardComponent(h, { skill, canManage, onDone: () => { done++ } })
     h.render(component, data); h.flush(); await tick()
     let tree = h.render(component, data)
-    invoke(tree.find(node => node.props['aria-label'] === '变量名')!, 'onChange', { target: { value: 'API_KEY' } })
-    invoke(tree.find(node => node.props['aria-label'] === '用途')!, 'onChange', { target: { value: 'key note only' } })
-    invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-value' } })
+    invoke(tree.find(node => node.props['aria-label'] === 'Variable name')!, 'onChange', { target: { value: 'API_KEY' } })
+    invoke(tree.find(node => node.props['aria-label'] === 'Purpose')!, 'onChange', { target: { value: 'key note only' } })
+    invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-value' } })
     tree = h.render(component, data)
-    assert.equal(tree.some(node => node.props.children === '创建个人副本并保存'), false)
-    invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onKeyDown', enter); await tick()
+    assert.equal(tree.some(node => node.props.children === 'Create personal copy and save'), false)
+    invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onKeyDown', enter); await tick()
     assert.equal(done, 1)
     assert.equal(h.calls.some(call => call.method === 'declareSkillEnv'), false)
     assert.deepEqual(h.calls.find(call => call.method === 'selectSkillKey')!.args.slice(2), ['original-native', 'API_KEY', 'created'])
@@ -1403,7 +1411,7 @@ test('valid cards save once on outside pointer or app focus leave, preserving th
     const h = harness(); let done = 0
     const { component, data } = newCardComponent(h, { skill: undefined, onDone: () => { done++ } })
     let tree = h.render(component, data), dom = newCardDom(h, tree); h.flush()
-    for (const [label, value] of [['变量名', 'VALID_KEY'], ['新钥匙值', 'fake-value']]) invoke(tree.find(node => node.props['aria-label'] === label)!, 'onChange', { target: { value } })
+    for (const [label, value] of [['Variable name', 'VALID_KEY'], ['New key value', 'fake-value']]) invoke(tree.find(node => node.props['aria-label'] === label)!, 'onChange', { target: { value } })
     tree = h.render(component, data)
     dom.blur(tree, dom.inside); h.emit('pointerdown', { target: dom.inside })
     assert.equal(h.calls.length, 0)
@@ -1414,34 +1422,34 @@ test('valid cards save once on outside pointer or app focus leave, preserving th
     dom.blur(tree)
     tree = h.render(component, data)
     assert.equal(tree.find(node => node.type === 'form')!.props['aria-busy'], true)
-    assert.equal(tree.find(node => node.props['aria-label'] === '新钥匙值')!.props.readOnly, true)
+    assert.equal(tree.find(node => node.props['aria-label'] === 'New key value')!.props.readOnly, true)
     invoke(tree.find(node => node.type === 'form')!, 'onKeyDown', { ...enter, key: 'Escape' })
     await tick(); assert.equal(done, 1)
     assert.equal(h.calls.filter(call => call.method === 'createUnifiedKey').length, 1)
     h.reset(); h.emit('pointerdown', { target: dom.outside }); assert.equal(done, 1)
   }
 })
-test('empty leave removes silently; partial drafts only mark invalid fields, Enter uses Chinese native bubbles', async () => {
+test('empty leave removes silently; partial drafts only mark invalid fields, Enter uses English native bubbles', async () => {
   for (const mode of ['empty', 'name', 'purpose', 'value', 'invalid']) {
     const h = harness(); let cancelled = 0
     const { component, data } = newCardComponent(h, { skill: undefined, onCancel: () => { cancelled++ } })
     let tree = h.render(component, data), dom = newCardDom(h, tree); h.flush()
-    if (mode !== 'empty') invoke(tree.find(node => node.props['aria-label'] === (mode === 'purpose' ? '用途' : mode === 'value' ? '新钥匙值' : '变量名'))!, 'onChange', { target: { value: mode === 'invalid' ? 'bad-name' : 'VALID_KEY' } })
-    if (mode === 'invalid') invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-value' } })
+    if (mode !== 'empty') invoke(tree.find(node => node.props['aria-label'] === (mode === 'purpose' ? 'Purpose' : mode === 'value' ? 'New key value' : 'Variable name'))!, 'onChange', { target: { value: mode === 'invalid' ? 'bad-name' : 'VALID_KEY' } })
+    if (mode === 'invalid') invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-value' } })
     tree = h.render(component, data); h.emit('pointerdown', { target: dom.outside }); dom.blur(tree); await tick()
     tree = h.render(component, data)
     assert.equal(cancelled, mode === 'empty' ? 1 : 0)
     assert.equal(h.calls.length, 0); assert.equal(dom.reports(), 0)
     assert.equal(tree.some(node => node.props.role === 'alert'), false)
     if (mode === 'empty') continue
-    const name = tree.find(node => node.props['aria-label'] === '变量名')!, value = tree.find(node => node.props['aria-label'] === '新钥匙值')!
+    const name = tree.find(node => node.props['aria-label'] === 'Variable name')!, value = tree.find(node => node.props['aria-label'] === 'New key value')!
     assert.equal(Boolean(name.props['aria-invalid']), mode !== 'name')
     assert.equal(Boolean(value.props['aria-invalid']), !['value', 'invalid'].includes(mode))
     invoke(value, 'onKeyDown', enter); assert.equal(dom.reports(), 1)
     let message = ''
     const input = { validity: { valueMissing: true }, setCustomValidity: (text: string) => { message = text } }
-    invoke(value, 'onInvalid', { currentTarget: input }); assert.equal(message, '请填写这一项')
-    input.validity.valueMissing = false; invoke(name, 'onInvalid', { currentTarget: input }); assert.match(message, /变量名以大写字母开头/)
+    invoke(value, 'onInvalid', { currentTarget: input }); assert.equal(message, 'Please fill out this field')
+    input.validity.valueMissing = false; invoke(name, 'onInvalid', { currentTarget: input }); assert.match(message, /Start with an uppercase letter/)
     invoke(name, 'onInput', { currentTarget: input }); assert.equal(message, '')
   }
 })
@@ -1449,30 +1457,30 @@ test('Esc blurs a filled new card without saving or removing its draft', async (
   const h = harness(); let done = 0
   const { component, data } = newCardComponent(h, { skill: undefined, onDone: () => { done++ } })
   let tree = h.render(component, data), dom = newCardDom(h, tree); h.flush(); let blurred = 0
-  invoke(tree.find(node => node.props['aria-label'] === '变量名')!, 'onChange', { target: { value: 'VALID_KEY' } })
-  invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-value' } })
+  invoke(tree.find(node => node.props['aria-label'] === 'Variable name')!, 'onChange', { target: { value: 'VALID_KEY' } })
+  invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-value' } })
   tree = h.render(component, data)
   h.active(Object.assign(dom.inside, { blur: () => { blurred++; dom.blur(tree) } }))
   invoke(tree.find(node => node.type === 'form')!, 'onKeyDown', { ...enter, key: 'Escape' }); await tick()
   assert.equal(blurred, 1); assert.equal(done, 0); assert.equal(h.calls.length, 0)
-  assert.equal(h.render(component, data).find(node => node.props['aria-label'] === '新钥匙值')!.props.value, 'fake-value')
+  assert.equal(h.render(component, data).find(node => node.props['aria-label'] === 'New key value')!.props.value, 'fake-value')
   invoke(tree.find(node => node.type === 'form')!, 'onFocusCapture'); dom.blur(h.render(component, data)); await tick(); assert.equal(done, 1)
 })
 test('copy-required outside leave never creates a copy; Enter points to explicit confirmation', async () => {
   const copy = harness(), card = newCardComponent(copy, { canManage: false })
   let tree = copy.render(card.component, card.data), dom = newCardDom(copy, tree); copy.flush(); await tick()
   tree = copy.render(card.component, card.data)
-  invoke(tree.find(node => node.props['aria-label'] === '变量名')!, 'onChange', { target: { value: 'UNDECLARED_KEY' } })
-  invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-value' } })
+  invoke(tree.find(node => node.props['aria-label'] === 'Variable name')!, 'onChange', { target: { value: 'UNDECLARED_KEY' } })
+  invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-value' } })
   tree = copy.render(card.component, card.data); copy.emit('pointerdown', { target: dom.outside }); dom.blur(tree); await tick()
   tree = copy.render(card.component, card.data)
   assert.equal(tree.some(node => node.props.role === 'status'), false)
   assert.equal(copy.calls.some(call => call.method === 'declareSkillEnv' || call.method === 'createUnifiedKey'), false)
-  invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onKeyDown', enter)
+  invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onKeyDown', enter)
   tree = copy.render(card.component, card.data)
-  assert.ok(tree.some(node => node.props.role === 'status' && String(node.props.children).includes('请点击「创建个人副本并保存」')))
+  assert.ok(tree.some(node => node.props.role === 'status' && String(node.props.children).includes('Click “Create personal copy and save”')))
   assert.equal(copy.calls.some(call => call.method === 'declareSkillEnv' || call.method === 'createUnifiedKey'), false)
-  invoke(tree.find(node => node.props.children === '创建个人副本并保存')!, 'onClick'); await tick()
+  invoke(tree.find(node => node.props.children === 'Create personal copy and save')!, 'onClick'); await tick()
   assert.equal(copy.calls.filter(call => call.method === 'declareSkillEnv').length, 1)
 })
 test('IME candidate Enter never saves tags, purposes or any new-card input, including WebKit keyCode 229', async () => {
@@ -1480,10 +1488,10 @@ test('IME candidate Enter never saves tags, purposes or any new-card input, incl
   const tags = harness(), tag = valueComponent(tags)
   let tree = tags.render(tag.component, tag.data); tags.flush()
   invoke(tree.find(node => node.props.className === 'key-add-tag')!, 'onClick', { stopPropagation: () => undefined })
-  tree = tags.render(tag.component, tag.data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onChange', { target: { value: '中文' } })
-  for (const event of imeEvents) invoke(tags.render(tag.component, tag.data).find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', event)
+  tree = tags.render(tag.component, tag.data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onChange', { target: { value: '中文' } })
+  for (const event of imeEvents) invoke(tags.render(tag.component, tag.data).find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', event)
   await tick(); assert.equal(tags.calls.some(call => call.method === 'setUnifiedKeyTags'), false)
-  tree = tags.render(tag.component, tag.data); invoke(tree.find(node => node.props['aria-label'] === '标签')!, 'onKeyDown', enter); await tick()
+  tree = tags.render(tag.component, tag.data); invoke(tree.find(node => node.props['aria-label'] === 'Tags')!, 'onKeyDown', enter); await tick()
   assert.equal(tags.calls.filter(call => call.method === 'setUnifiedKeyTags').length, 1)
   const purpose = harness(), node = named(purpose.render(purpose.Graph, props()), 'KeyPurpose'), purposeComponent = node.type as Component
   purpose.reset(); let saved = 0
@@ -1495,16 +1503,16 @@ test('IME candidate Enter never saves tags, purposes or any new-card input, incl
   invoke(purpose.render(purposeComponent, purposeData)[0], 'onKeyDown', enter); await tick(); assert.equal(saved, 1)
   const card = harness(), fresh = newCardComponent(card, { skill: undefined })
   tree = card.render(fresh.component, fresh.data); card.flush()
-  invoke(tree.find(node => node.props['aria-label'] === '变量名')!, 'onChange', { target: { value: 'API_KEY' } })
-  invoke(tree.find(node => node.props['aria-label'] === '用途')!, 'onChange', { target: { value: '中文用途' } })
-  invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-value' } })
+  invoke(tree.find(node => node.props['aria-label'] === 'Variable name')!, 'onChange', { target: { value: 'API_KEY' } })
+  invoke(tree.find(node => node.props['aria-label'] === 'Purpose')!, 'onChange', { target: { value: '中文用途' } })
+  invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-value' } })
   tree = card.render(fresh.component, fresh.data)
-  for (const label of ['变量名', '用途', '新钥匙值']) for (const event of imeEvents) {
+  for (const label of ['Variable name', 'Purpose', 'New key value']) for (const event of imeEvents) {
     invoke(tree.find(node => node.props['aria-label'] === label)!, 'onKeyDown', event)
     invoke(tree.find(node => node.type === 'form')!, 'onSubmit', { preventDefault: () => undefined })
   }
   await tick(); assert.equal(card.calls.some(call => call.method === 'createUnifiedKey'), false)
-  invoke(tree.find(node => node.props['aria-label'] === '新钥匙值')!, 'onKeyDown', enter); await tick()
+  invoke(tree.find(node => node.props['aria-label'] === 'New key value')!, 'onKeyDown', enter); await tick()
   assert.equal(card.calls.filter(call => call.method === 'createUnifiedKey').length, 1)
 })
 test('Keys page inline errors synchronize only when needed and preserve all typed values even if sync fails', async () => {
@@ -1513,11 +1521,11 @@ test('Keys page inline errors synchronize only when needed and preserve all type
     h.failCreate(true, mode === 'unrelated' ? 'fake create failure' : 'KEY_REVISION_CONFLICT')
     if (mode === 'sync-error') h.failSync()
     let tree = h.render(component, data); h.flush()
-    for (const [label, value] of [['变量名', 'API_KEY'], ['用途', 'typed purpose'], ['新钥匙值', 'fake-value']]) invoke(tree.find(node => node.props['aria-label'] === label)!, 'onChange', { target: { value } })
+    for (const [label, value] of [['Variable name', 'API_KEY'], ['Purpose', 'typed purpose'], ['New key value', 'fake-value']]) invoke(tree.find(node => node.props['aria-label'] === label)!, 'onChange', { target: { value } })
     tree = h.render(component, data); const dom = newCardDom(h, tree); h.emit('pointerdown', { target: dom.outside }); await tick()
     tree = h.render(component, data)
     assert.equal(h.calls.filter(call => call.method === 'syncUnifiedKeys').length, mode === 'unrelated' ? 0 : 1)
-    for (const [label, value] of [['变量名', 'API_KEY'], ['用途', 'typed purpose'], ['新钥匙值', 'fake-value']]) assert.equal(tree.find(node => node.props['aria-label'] === label)!.props.value, value)
+    for (const [label, value] of [['Variable name', 'API_KEY'], ['Purpose', 'typed purpose'], ['New key value', 'fake-value']]) assert.equal(tree.find(node => node.props['aria-label'] === label)!.props.value, value)
     assert.equal(tree.find(node => node.type === 'form')!.props['aria-busy'], false)
     const errors = tree.filter(node => node.props.role === 'alert')
     assert.equal(errors.length, 1); assert.equal(errors[0].props.className, 'key-new-error')
@@ -1528,7 +1536,7 @@ test('new inline value creates once and selects through consent; extra draft add
   const { component, data } = valueComponent(h, { item: undefined, draft: true, missing: false, active: false, onCancel: () => cancelled++ })
   h.requireConsent()
   let tree = h.render(component, data)
-  assert.equal(tree.find(node => node.type === 'input')!.props.placeholder, '粘贴值，回车保存')
+  assert.equal(tree.find(node => node.type === 'input')!.props.placeholder, 'Paste a value and press Enter to save')
   assert.equal(tree.find(node => String(node.props.className).startsWith('key-row-handle'))!.props['data-line-env'], undefined)
   invoke(tree.find(node => node.type === 'input')!, 'onChange', { target: { value: 'fake-new-value' } })
   tree = h.render(component, data); invoke(tree.find(node => node.type === 'input')!, 'onKeyDown', enter); await tick()
@@ -1644,7 +1652,7 @@ test('SVG measures handles, coalesces scroll frames, and cleans up observers', (
 })
 test('highlight motion uses transform and opacity tokens and turns transitions off under reduced motion', () => {
   const css = readFileSync(new URL('../src/components/KeyValuePanel.css', import.meta.url), 'utf8')
-  assert.match(css, /transition: transform var\(--motion-key-reposition\) var\(--ease-key-reposition\), opacity var\(--motion-key-fade\)/)
+  assert.match(css, /transition: transform var\(--dur-drawer\) var\(--ease-out\), opacity var\(--dur-glider\)/)
   assert.match(css, /translateX\(var\(--space-4\)\) scale\(\.96\)/)
   assert.match(css, /\.key-variable-card\.dimmed \{ opacity: \.4;/)
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{ \.key-skill-slot[^}]+transition: none;/)
@@ -1678,10 +1686,10 @@ test('read-only undeclared Skill confirms a copy and stops after account switch'
     h.render(component, dialog.props); h.flush(); await tick()
     tree = h.render(component, dialog.props)
     const inputs = tree.filter(node => node.type === 'input')
-    invoke(inputs.find(node => node.props['aria-label'] === '变量名')!, 'onChange', { target: { value: 'API_KEY' } }); invoke(inputs.find(node => node.props['aria-label'] === '新钥匙值')!, 'onChange', { target: { value: 'fake-copy-secret' } })
+    invoke(inputs.find(node => node.props['aria-label'] === 'Variable name')!, 'onChange', { target: { value: 'API_KEY' } }); invoke(inputs.find(node => node.props['aria-label'] === 'New key value')!, 'onChange', { target: { value: 'fake-copy-secret' } })
     tree = h.render(component, dialog.props); invoke(tree.find(node => node.type === 'form')!, 'onSubmit', { preventDefault: () => undefined }); await tick()
     assert.equal(h.calls.some(call => call.method === 'declareSkillEnv'), false, 'Enter does not implicitly authorize a personal copy')
-    invoke(tree.find(node => node.props.children === '创建个人副本并保存')!, 'onClick'); await tick()
+    invoke(tree.find(node => node.props.children === 'Create personal copy and save')!, 'onClick'); await tick()
     const declaration = h.calls.find(call => call.method === 'declareSkillEnv')!
     assert.equal(declaration.args[3], true)
     assert.equal(JSON.stringify(declaration.args).includes('fake-copy-secret'), false)
@@ -1689,4 +1697,67 @@ test('read-only undeclared Skill confirms a copy and stops after account switch'
     assert.deepEqual(h.calls.find(call => call.method === 'selectSkillKey')!.args.slice(2), ['copy-native', 'API_KEY', 'created'])
     assert.deepEqual(h.calls.find(call => call.method === 'openSkillSheet')!.args, ['copy', 'environment', 'env:API_KEY'])
   }
+})
+
+test('#663 copyableExistingKeyChoices filters owner-ready keys and supports cross-env search & same-name disambiguation', () => {
+  const keys: UnifiedKey[] = [
+    { ...key('k-prod', 'OPENAI_API_KEY'), maskedValue: 'sk-•••1111', tags: ['prod'], note: 'Main OpenAI' },
+    { ...key('k-dev', 'OPENAI_API_KEY'), maskedValue: 'sk-•••2222', tags: ['dev'], note: 'Sandbox OpenAI' },
+    { ...key('k-anthropic', 'ANTHROPIC_API_KEY'), maskedValue: 'sk-ant-•••9999', tags: ['claude'], note: 'Claude key' },
+    { ...key('k-team', 'SHARED_KEY'), isOwner: false, maskedValue: 'sh-•••0000', note: 'Team shared read-only' },
+    { ...key('k-unready', 'PENDING_KEY'), valueReady: false, maskedValue: 'pe-•••0000' },
+    { ...key('legacy-team:t1:OLD_KEY', 'OLD_KEY'), isOwner: true, valueReady: true },
+  ]
+  const all = graphHelpers.copyableExistingKeyChoices(keys)
+  assert.deepEqual(all.map(item => item.keyId), ['k-anthropic', 'k-dev', 'k-prod'])
+  // Search across envName, tag, note, and maskedValue:
+  assert.deepEqual(graphHelpers.copyableExistingKeyChoices(keys, 'anthropic').map(item => item.keyId), ['k-anthropic'])
+  assert.deepEqual(graphHelpers.copyableExistingKeyChoices(keys, 'sandbox').map(item => item.keyId), ['k-dev'])
+  assert.deepEqual(graphHelpers.copyableExistingKeyChoices(keys, '1111').map(item => item.keyId), ['k-prod'])
+  assert.deepEqual(graphHelpers.copyableExistingKeyChoices(keys, 'team'), [])
+})
+
+test('#663 missing key row supports Use Existing Key Value flow without modifying SKILL.md', async () => {
+  const h = harness()
+  const sourceOwned: UnifiedKey = { ...key('src-owned', 'OPENAI_API_KEY'), maskedValue: 'sk-•••4242', tags: ['prod'], note: 'Shared across LLM skills' }
+  const sourceTeam: UnifiedKey = { ...key('src-team', 'TEAM_SECRET'), isOwner: false, maskedValue: 'tm-•••9999' }
+  const ctx = { ...context(), keys: [sourceOwned, sourceTeam] }
+  const doneCalls: number[] = []
+  const { component, data } = valueComponent(h, {
+    context: ctx,
+    item: undefined,
+    envName: 'FAL_API_KEY',
+    missing: true,
+    draft: false,
+    skillId: 'skill-1',
+    onDone: () => { doneCalls.push(1) },
+  })
+  let tree = h.render(component, data)
+  // Manual password input remains available alongside the reuse button.
+  assert.ok(tree.find(node => node.type === 'input' && node.props.type === 'password'))
+  const trigger = tree.find(node => node.type === 'button' && node.props.className === 'key-reuse-trigger')!
+  assert.ok(trigger)
+  invoke(trigger, 'onClick')
+  tree = h.render(component, data)
+  // Only the owned key appears in the picker (team-shared key excluded).
+  const options = tree.filter(node => node.type === 'button' && node.props.className === 'key-reuse-option')
+  assert.deepEqual(options.map(opt => opt.props['data-source-key-id']), ['src-owned'])
+  // Clicking the candidate opens the confirmation dialog instead of copying immediately.
+  invoke(options[0], 'onClick')
+  tree = h.render(component, data)
+  assert.equal(h.calls.some(call => call.method === 'createUnifiedKeyFromExisting'), false)
+  const confirmBtn = tree.find(node => node.type === 'button' && node.props.className === 'btn btn-primary')!
+  assert.ok(confirmBtn)
+  // Confirm invokes native copy + selectSkillKey, never declareSkillEnv.
+  invoke(confirmBtn, 'onClick')
+  await tick()
+  const copyCall = h.calls.find(call => call.method === 'createUnifiedKeyFromExisting')
+  assert.ok(copyCall)
+  assert.equal((copyCall.args[2] as { sourceKeyId: string; envName: string }).sourceKeyId, 'src-owned')
+  assert.equal((copyCall.args[2] as { sourceKeyId: string; envName: string }).envName, 'FAL_API_KEY')
+  const selectCall = h.calls.find(call => call.method === 'selectSkillKey')
+  assert.ok(selectCall)
+  assert.deepEqual(selectCall.args.slice(2), ['skill-1', 'FAL_API_KEY', 'copied-created'])
+  assert.equal(h.calls.some(call => call.method === 'declareSkillEnv'), false, '#663 copy must never modify SKILL.md')
+  assert.equal(doneCalls.length, 1)
 })

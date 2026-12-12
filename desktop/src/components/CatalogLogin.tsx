@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useState } from 'react'
 import { cancelCatalogLogin, catalogLogout, catalogSessionStatus, startCatalogLogin, type CatalogSessionStatus } from '../lib/tauri.js'
 import { catalogSettingsMode } from '../lib/catalog-login.js'
@@ -30,6 +31,7 @@ export function useCatalogSession() {
   return { session, error, busy, login, logout }
 }
 export default function CatalogLogin() {
+  useI18n()
   const caps = useSpaceCapabilities()
   const { session, error, busy, login, logout } = useCatalogSession()
   const mode = catalogSettingsMode(caps.profile, session.signedIn)
@@ -37,14 +39,14 @@ export default function CatalogLogin() {
   return <>
     <div className="settings-row">
       <div className="settings-row-info">
-        <b>一探官方商店</b>
-        <span>{mode === 'official' ? '商店使用当前一探账号，浏览和安装无需登录。' : caps.profile === 'local' ? '浏览和安装无需一探账号；发布需要连接自部署或一探官方服务器。' : '浏览和安装无需一探账号；发布 Skill 需要登录一探账号，这个登录只用于商店。'}</span>
-        {mode === 'signedIn' && session.user && <span>已登录：{session.user.displayName}</span>}
+        <b>{t("Official Skill Store")}</b>
+        <span>{mode === 'official' ? t("The store uses your current Yitan account. Browsing and installing do not require sign-in.") : caps.profile === 'local' ? t("Browsing and installing do not require a Yitan account. Publishing requires a self-hosted or official server.") : t("Browsing and installing do not require a Yitan account. Sign in to publish a Skill; this sign-in is only for the store.")}</span>
+        {mode === 'signedIn' && session.user && <span>{t("Signed in:")} {session.user.displayName}</span>}
       </div>
       <div className="settings-row-actions">
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => useStore.getState().setView('marketplace')}>打开商店</button>
-        {(mode === 'signedIn' || mode === 'signedOut') && <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void (session.signedIn ? logout() : login())}>{busy ? session.signedIn ? '正在退出…' : '等待浏览器登录…' : session.signedIn ? '退出商店登录' : '登录一探账号以发布'}</button>}
-        {busy && !session.signedIn && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void cancelCatalogLogin()}>取消登录</button>}
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => useStore.getState().setView('marketplace')}>{t("Open store")}</button>
+        {(mode === 'signedIn' || mode === 'signedOut') && <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void (session.signedIn ? logout() : login())}>{busy ? session.signedIn ? t("Signing out…") : t("Waiting for browser sign-in…") : session.signedIn ? t("Sign out of store") : t("Sign in to publish")}</button>}
+        {busy && !session.signedIn && <button type="button" className="btn btn-ghost btn-sm" onClick={() => void cancelCatalogLogin()}>{t("Cancel sign-in")}</button>}
       </div>
     </div>
     {error && <p className="auth-dialog-alert" role="alert">{error}</p>}

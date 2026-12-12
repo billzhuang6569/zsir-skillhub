@@ -25,8 +25,10 @@ test('source CSS never hand-writes -webkit-backdrop-filter', () => {
   assert.deepEqual(offenders.map((file) => relative(srcRoot, file)), [])
 })
 
-test('the sticky page head still declares the unprefixed blur', () => {
+test('v2 modal and team menu surfaces declare unprefixed blur', () => {
   const css = readFileSync(join(srcRoot, 'styles', 'app.css'), 'utf8')
-  const rule = css.match(/\.page-head\s*\{[^}]*\}/)?.[0] ?? ''
-  assert.match(rule, /(^|[\s;{])backdrop-filter:\s*blur\(20px\) saturate\(1\.3\)/)
+  for (const selector of ['modal-layer', 'team-menu-popover']) {
+    const rule = css.match(new RegExp(`\\.${selector}\\s*\\{[^}]*\\}`))?.[0] ?? ''
+    assert.match(rule, /(^|[\s;{])backdrop-filter:\s*blur\(\d+px\)/)
+  }
 })

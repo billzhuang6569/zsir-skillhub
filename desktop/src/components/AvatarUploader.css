@@ -17,8 +17,8 @@
   padding: 0;
   overflow: hidden;
   border: 0;
-  background: var(--color-brand-tint);
-  color: var(--color-brand);
+  background: var(--color-iris-tint);
+  color: var(--color-iris);
   cursor: pointer;
   box-shadow: 0 0 0 1px var(--color-line), var(--shadow-sm);
 }
@@ -28,13 +28,16 @@
 .avatar-uploader-small.avatar-uploader-rounded .avatar-uploader-picker { border-radius: var(--radius-md); }
 .avatar-uploader-large.avatar-uploader-rounded .avatar-uploader-picker { border-radius: var(--radius-lg); }
 
+@media (hover: hover) and (pointer: fine) {
+
 .avatar-uploader-picker:hover:not(:disabled) {
-  box-shadow: 0 0 0 1px var(--color-brand), 0 0 0 4px var(--color-brand-tint);
+  box-shadow: 0 0 0 1px var(--color-iris), 0 0 0 4px var(--color-iris-tint);
+}
 }
 
 .avatar-uploader-picker:focus-visible,
 .avatar-uploader-remove:focus-visible {
-  outline: 2px solid var(--color-brand);
+  outline: 2px solid var(--color-iris);
   outline-offset: 2px;
 }
 
@@ -91,7 +94,7 @@
   border: 2px solid var(--color-surface);
   border-radius: 50%;
   background: var(--color-surface-sunken);
-  color: var(--color-muted);
+  color: var(--color-ink-secondary);
   cursor: pointer;
   box-shadow: var(--shadow-sm);
 }

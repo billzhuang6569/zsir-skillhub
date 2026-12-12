@@ -1,34 +1,41 @@
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { Icon, type IconName } from './Icon.js'
+import MotionPresence, { MotionSurface } from './MotionPresence.js'
+import MotionPanel from './MotionPanel.js'
+import MotionList from './MotionList.js'
+import { t, useI18n } from '../lib/i18n.js'
+import { useShallow } from 'zustand/react/shallow'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
+import { computePopoverPosition } from '../lib/popover-position.js'
+import { Icon } from './Icon.js'
 import { useMediaUrl } from '../lib/media.js'
 import { SkillAvatarIcon } from './SkillAvatarIcon.js'
+import { SegmentedControl } from './SegmentedControl.js'
 import { UserChip } from './UserChip.js'
 import { useStore } from '../store/index.js'
 import {
   apiApproveJoinRequest, apiDissolveTeam, apiGetJoinRequests, apiGetNotifications,
   apiGetTeam, apiGetTeamSkills, apiGetTeams, apiKickMember,
-  apiLeaveTeam, apiRejectJoinRequest, apiUnshareSkill, apiUpdateTeam, sameSpace,
+  apiLeaveTeam, apiRejectJoinRequest, apiUnshareSkill, sameSpace,
 } from '../lib/api.js'
 import type {
   ApiJoinRequest, ApiSkill, ApiTeamDetail, ApiUser,
 } from '../lib/api.js'
-import { listTeamKeys, type TeamKey } from '../lib/tauri.js'
+import { listTeamKeys, syncUnifiedKeys, unifiedKeyLeaveImpact, type TeamKey, type UnifiedKey } from '../lib/tauri.js'
 import { readAuthSpace } from '../store/index.js'
 import { toast } from './Toast.js'
-import AvatarUploader from './AvatarUploader.js'
 import ConfirmModal from './ConfirmModal.js'
 import FocusTrapDialog from './FocusTrapDialog.js'
-import { nextRovingIndex, settledCollection, teamErrorMessage } from '../lib/ui-helpers.js'
+import { settledCollection, teamErrorMessage } from '../lib/ui-helpers.js'
 import TeamInviteCreatorDialog from './TeamInviteCreatorDialog.js'
 import TeamActivityFeed from './TeamActivityFeed.js'
 import { skillListText } from '../lib/skill-title.js'
 import { notificationTimeLabel } from '../lib/notification-center.js'
 import { LoadError, SkeletonBlock } from './StateViews.js'
 import { EMPTY_COPY, LOADING_COPY, RETRY_LABEL, loadFailedMessage } from '../lib/state-copy.js'
-import './TeamDetailSheet.css'
-import { syncUnifiedKeys, unifiedKeyLeaveImpact, type UnifiedKey } from '../lib/tauri.js'
 import { LEAVE_KEY_HINT } from '../lib/unified-keys.js'
 import InfoRows from './InfoRows.js'
+import './TeamDetailSheet.css'
+import TeamManagementDialog from './TeamManagementDialog.js'
 
 type TeamConfirmation =
   | { type: 'remove'; userId: string; displayName: string }
@@ -50,7 +57,7 @@ function displayText(value: string | null | undefined, fallback: string): string
 
 function accountIdentityText(email: string | null | undefined, fallback: string): string {
   const text = email?.trim()
-  return text ? `${text} · 邮箱未验证` : fallback
+  return text ? text : fallback
 }
 
 function initialOf(value: string | null | undefined): string {
@@ -58,33 +65,40 @@ function initialOf(value: string | null | undefined): string {
 }
 
 function Avatar({ user, fallbackName, className = '' }: { user?: ApiUser; fallbackName: string; className?: string }) {
+  useI18n()
   const url = useMediaUrl(user?.avatarUrl)
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [url])
   const name = displayText(user?.displayName, fallbackName)
-  return <span className={`team-person-avatar ${className}`} aria-label={`${name}的头像`}>
-    {url && !failed
-      ? <img src={url} alt="" onError={() => setFailed(true)} />
-      : <span aria-hidden="true">{initialOf(name)}</span>}
-  </span>
+  return (
+    <span className={`team-person-avatar ${className}`} aria-label={t("{name} avatar", { name: name })}>
+      {url && !failed
+        ? <img src={url} alt="" onError={() => setFailed(true)} />
+        : <span aria-hidden="true">{initialOf(name)}</span>}
+    </span>
+  )
 }
 
 function TeamAvatar({ name, avatarUrl, color }: { name: string; avatarUrl?: string | null; color?: string }) {
+  useI18n()
   const url = useMediaUrl(avatarUrl)
   const [failed, setFailed] = useState(false)
   useEffect(() => setFailed(false), [url])
-  return <span className="team-detail-avatar" style={{ background: color || 'var(--color-brand)' }} aria-label={`${displayText(name, '团队')}的头像`}>
-    {url && !failed
-      ? <img src={url} alt="" onError={() => setFailed(true)} />
-      : <span aria-hidden="true">{initialOf(name)}</span>}
-  </span>
+  return (
+    <span className="team-detail-avatar" style={{ background: color || 'var(--color-iris)' }} aria-label={t("{value} avatar", { value: displayText(name, t("Team")) })}>
+      {url && !failed
+        ? <img src={url} alt="" onError={() => setFailed(true)} />
+        : <span aria-hidden="true">{initialOf(name)}</span>}
+    </span>
+  )
 }
 
-export default function TeamDetailSheet({ teamId }: { teamId: string }) {
+export default function TeamDetailSheet({ teamId, mode = 'overlay', onClose }: { teamId: string; mode?: 'overlay' | 'workspace'; onClose?: () => void }) {
+  useI18n()
   const {
-    teams, setTeams, setNotifications,
+    teams, setTeams, setNotifications, skills: localLibrarySkills,
     activeTeamId, closeSheet, setView, setActiveTeam, currentUser, skillTitlePreference, setKeysPageIntent,
-  } = useStore()
+  } = useStore(useShallow(state => ({ teams: state.teams, setTeams: state.setTeams, setNotifications: state.setNotifications, skills: state.skills, activeTeamId: state.activeTeamId, closeSheet: state.closeSheet, setView: state.setView, setActiveTeam: state.setActiveTeam, currentUser: state.currentUser, skillTitlePreference: state.skillTitlePreference, setKeysPageIntent: state.setKeysPageIntent })))
   const summary = teams.find((team) => team.id === teamId)
   const isActive = activeTeamId === teamId
   const [detail, setDetail] = useState<ApiTeamDetail | null>(null)
@@ -93,20 +107,21 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
   const [skillsError, setSkillsError] = useState<string | null>(null)
   const [requestsError, setRequestsError] = useState<string | null>(null)
   const [editing, setEditing] = useState(false)
-  const [name, setName] = useState('')
-  const [description, setDescription] = useState('')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [confirmation, setConfirmation] = useState<TeamConfirmation>(null)
   const [inviteOpen, setInviteOpen] = useState(false)
-  const [tab, setTab] = useState<TeamDetailTab>('members')
+  const [tab, setTab] = useState<TeamDetailTab>('skills')
   const [moreOpen, setMoreOpen] = useState(false)
-  // Unknown health is not evidence that leaving has no key impact.
   const keyCapability = useStore(s => !s.serverInfo || Boolean(s.serverInfo.capabilities?.includes('keys.unified.v1')))
   const [leaveKeys, setLeaveKeys] = useState<Array<Pick<UnifiedKey, 'keyId' | 'envName' | 'note'>> | null>(null)
   const [leaveError, setLeaveError] = useState<string | null>(null)
   const [leaveRetry, setLeaveRetry] = useState(0)
+  const [teamKeys, setTeamKeys] = useState<TeamKeysState>({ status: 'idle' })
+  const moreRef = useRef<HTMLDivElement>(null)
+  const moreButtonRef = useRef<HTMLButtonElement>(null)
+
   useEffect(() => {
     if (confirmation?.type !== 'exit') return
     let active = true
@@ -116,10 +131,6 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
     void unifiedKeyLeaveImpact(space, teamId).then(result => { if (active) setLeaveKeys(result.keys) }).catch((e: unknown) => { if (active) setLeaveError(teamErrorMessage(e)) })
     return () => { active = false }
   }, [confirmation, keyCapability, teamId, leaveRetry])
-  const [teamKeys, setTeamKeys] = useState<TeamKeysState>({ status: 'idle' })
-  const moreRef = useRef<HTMLDivElement>(null)
-  const moreButtonRef = useRef<HTMLButtonElement>(null)
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([])
 
   const load = useCallback(async (): Promise<void> => {
     setLoading(true)
@@ -134,8 +145,6 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
       const loadedSkills = settledCollection(skillsResult)
       const loadedRequests = settledCollection(requestsResult)
       setDetail(team)
-      setName(team.name ?? '')
-      setDescription(team.description ?? '')
       setSkills(loadedSkills.items)
       setRequests(loadedRequests.items)
       setSkillsError(loadedSkills.error ? teamErrorMessage(loadedSkills.error) : null)
@@ -153,18 +162,17 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
     setRequests([])
     setSkillsError(null)
     setRequestsError(null)
-    setTab('members')
+    setTab('skills')
     setTeamKeys({ status: 'idle' })
     setMoreOpen(false)
     void load()
   }, [load])
 
-  // 钥匙 tab: names and holders only, read through the native layer (#254); loaded on first open.
   const loadTeamKeys = useCallback(async (): Promise<void> => {
     const space = readAuthSpace()
     const accountUserId = currentUser?.id
     if (!space || !accountUserId) {
-      setTeamKeys({ status: 'error', error: '登录后查看团队钥匙' })
+      setTeamKeys({ status: 'error', error: 'Sign in to view team keys' })
       return
     }
     setTeamKeys({ status: 'loading' })
@@ -181,10 +189,34 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
     if (tab === 'keys' && teamKeys.status === 'idle') void loadTeamKeys()
   }, [loadTeamKeys, tab, teamKeys.status])
 
+  const moreMenuRef = useRef<HTMLDivElement>(null)
+  const [moreCoords, setMoreCoords] = useState<{ left: number; top: number } | null>(null)
+  useLayoutEffect(() => {
+    if (!moreOpen) { setMoreCoords(null); return }
+    const position = (): void => {
+      const trigger = moreButtonRef.current
+      const panel = moreMenuRef.current
+      if (!trigger || !panel) return
+      setMoreCoords(computePopoverPosition(trigger.getBoundingClientRect(), panel.getBoundingClientRect(), {
+        preferredSide: 'bottom',
+        align: 'end',
+        gap: 6,
+        margin: 10,
+      }))
+    }
+    position()
+    window.addEventListener('resize', position)
+    window.addEventListener('scroll', position, true)
+    return () => {
+      window.removeEventListener('resize', position)
+      window.removeEventListener('scroll', position, true)
+    }
+  }, [moreOpen])
   useEffect(() => {
     if (!moreOpen) return
     const closeOutside = (event: PointerEvent): void => {
-      if (!moreRef.current?.contains(event.target as Node)) setMoreOpen(false)
+      const target = event.target as Node
+      if (!moreRef.current?.contains(target) && !moreMenuRef.current?.contains(target)) setMoreOpen(false)
     }
     const closeOnEscape = (event: KeyboardEvent): void => {
       if (event.key !== 'Escape') return
@@ -193,7 +225,7 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
     }
     document.addEventListener('pointerdown', closeOutside)
     window.addEventListener('keydown', closeOnEscape)
-    moreRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
+    moreMenuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
     return () => {
       document.removeEventListener('pointerdown', closeOutside)
       window.removeEventListener('keydown', closeOnEscape)
@@ -212,56 +244,12 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
     await Promise.all([load(), refreshGlobalData()])
   }
 
-  const cancelEditing = (): void => {
-    setName(detail?.name ?? '')
-    setDescription(detail?.description ?? '')
-    setEditing(false)
-  }
-
-  const save = async (): Promise<void> => {
-    const normalizedName = name.trim()
-    if (!normalizedName) return
-    setBusy(true)
-    setError(null)
-    try {
-      await apiUpdateTeam(teamId, {
-        name: normalizedName,
-        description: description.trim(),
-      })
-      await refreshAll()
-      setEditing(false)
-      toast('团队信息已更新')
-    } catch (reason: unknown) {
-      setError(teamErrorMessage(reason))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const persistTeamAvatar = async (avatarUrl: string | null): Promise<void> => {
-    if (!detail || detail.ownerId !== currentUser?.id) {
-      throw new Error('只有团队创建者可以修改团队头像')
-    }
-    setBusy(true)
-    setError(null)
-    try {
-      await apiUpdateTeam(teamId, { avatarUrl })
-      await refreshAll()
-      toast(avatarUrl ? '团队头像已更新' : '团队头像已移除')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   const resolveRequest = async (requestId: string, approve: boolean): Promise<void> => {
-    setBusy(true)
-    setError(null)
+    setBusy(true); setError(null)
     try {
-      await (approve
-        ? apiApproveJoinRequest(teamId, requestId)
-        : apiRejectJoinRequest(teamId, requestId))
+      await (approve ? apiApproveJoinRequest(teamId, requestId) : apiRejectJoinRequest(teamId, requestId))
       await refreshAll()
-      toast(approve ? '申请已批准' : '申请已拒绝')
+      toast(approve ? t("Join request approved") : t("Join request declined"))
     } catch (reason: unknown) {
       setError(teamErrorMessage(reason))
     } finally {
@@ -270,13 +258,12 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
   }
 
   const removeMember = async (userId: string): Promise<void> => {
-    setBusy(true)
-    setError(null)
+    setBusy(true); setError(null)
     try {
       await apiKickMember(teamId, userId)
       await refreshAll()
       setConfirmation(null)
-      toast('成员已移除')
+      toast(t("Member removed"))
     } catch (reason: unknown) {
       setError(teamErrorMessage(reason))
     } finally {
@@ -285,13 +272,12 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
   }
 
   const removeSharedSkill = async (skillId: string): Promise<void> => {
-    setBusy(true)
-    setError(null)
+    setBusy(true); setError(null)
     try {
       await apiUnshareSkill(skillId, teamId)
       await refreshAll()
       setConfirmation(null)
-      toast('Skill 已移出团队')
+      toast(t("Skill removed from team"))
     } catch (reason: unknown) {
       setError(teamErrorMessage(reason))
     } finally {
@@ -302,30 +288,24 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
   const exitTeam = async (): Promise<void> => {
     if (keyCapability && (leaveKeys === null || leaveError)) return
     const space = readAuthSpace()
-    setBusy(true)
-    setError(null)
+    setBusy(true); setError(null)
     try {
       await (isOwner ? apiDissolveTeam(teamId) : apiLeaveTeam(teamId))
       if (!sameSpace(space, readAuthSpace()) || useStore.getState().currentUser?.id !== currentUser?.id) return
       if (keyCapability && space && currentUser) {
         try { await syncUnifiedKeys(space, currentUser.id) }
-        catch { if (useStore.getState().currentUser?.id === currentUser.id) toast('团队变更已完成，钥匙来源尚未同步，请联网后重试同步。', 'error') }
+        catch { if (useStore.getState().currentUser?.id === currentUser.id) toast(t("Team updated; key sync pending reconnection."), 'error') }
       }
       if (!sameSpace(space, readAuthSpace()) || useStore.getState().currentUser?.id !== currentUser?.id) return
       if (isActive) setActiveTeam(null)
       await refreshGlobalData()
       closeSheet()
-      toast(isOwner ? '团队已解散' : '已退出团队')
+      toast(isOwner ? t("Team dissolved") : t("Left team"))
     } catch (reason: unknown) {
       setError(teamErrorMessage(reason))
     } finally {
       setBusy(false)
     }
-  }
-
-  const switchToTeam = (): void => {
-    setActiveTeam(teamId)
-    toast(`已切换到「${displayText(detail?.name ?? summary?.name, '团队')}」`)
   }
 
   const openSharedSkills = (): void => {
@@ -343,182 +323,359 @@ export default function TeamDetailSheet({ teamId }: { teamId: string }) {
   const copyTeamId = async (): Promise<void> => {
     try {
       await navigator.clipboard.writeText(teamId)
-      toast('团队 ID 已复制')
+      toast(t("Team ID copied"))
     } catch (reason: unknown) {
-      toast(`复制失败：${teamErrorMessage(reason)}`, 'error')
+      toast(t("Copy failed: {value}", { value: teamErrorMessage(reason) }), 'error')
     }
   }
 
-  const teamName = displayText(detail?.name ?? summary?.name, '未命名团队')
-  const teamDescription = displayText(detail?.description ?? summary?.description, '暂无团队简介')
-  const teamColor = detail?.color ?? summary?.color ?? 'var(--color-brand)'
+  const teamName = displayText(detail?.name ?? summary?.name, t("Untitled Team"))
+  const teamDescription = displayText(detail?.description ?? summary?.description, t("Shared skills and keys workspace"))
+  const teamColor = detail?.color ?? summary?.color ?? 'var(--color-iris)'
   const teamAvatarUrl = detail?.avatarUrl ?? summary?.avatarUrl
   const isOwner = detail ? detail.ownerId === currentUser?.id : summary?.role === 'owner'
   const keyCount = teamKeys.status === 'ready' ? teamKeys.keys.length : detail?.credentialCount ?? summary?.credentialCount
-  const tabs: { key: TeamDetailTab; label: string; icon: IconName; count?: number }[] = [
-    { key: 'members', label: '成员', icon: 'users-round', count: detail?.members.length },
-    { key: 'skills', label: '共享 Skill', icon: 'shared-skills', count: skillsError ? undefined : skills.length },
-    { key: 'keys', label: '钥匙', icon: 'key-round', count: keyCount },
-    { key: 'activity', label: '动态', icon: 'activity' },
-  ]
-  const moreLabel = isOwner ? '更多：编辑资料、解散团队' : '更多：退出团队'
+  const moreLabel = isOwner ? t("Team Management") : t("More: Leave team")
 
-  const onTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number): void => {
-    const next = nextRovingIndex(index, tabs.length, event.key, 'horizontal')
-    if (next === null) return
-    event.preventDefault()
-    const target = tabs[next]
-    if (!target) return
-    setTab(target.key)
-    tabRefs.current[next]?.focus()
-  }
-
-  return <>
-    <FocusTrapDialog className="detail-sheet team-detail-sheet on pop-in" label={`${teamName} 团队详情`} onEscape={closeSheet} escapeDisabled={moreOpen}>
+  const sheetInner = (
+    <>
       <div className="team-detail-header">
-        <button className="ico-btn sh-close" onClick={closeSheet} aria-label="关闭团队详情"><Icon name="x" size={17} /></button>
         <div className="team-detail-identity">
-          {isOwner
-            ? <AvatarUploader
-                avatarUrl={teamAvatarUrl}
-                fallbackText={teamName}
-                label="团队头像"
-                size="large"
-                fallbackColor={teamColor}
-                className="team-detail-avatar-uploader"
-                disabled={busy || !detail}
-                onPersist={persistTeamAvatar}
-                onError={(message) => { setError(message); toast(`团队头像更新失败：${message}`, 'error') }}
-              />
-            : <TeamAvatar name={teamName} avatarUrl={teamAvatarUrl} color={teamColor} />}
+          {isOwner ? (
+            <button type="button" className="team-avatar-manage" disabled={busy || !detail} aria-label={t('Team avatar')} title={t('Team Management')} onClick={() => setEditing(true)}><TeamAvatar name={teamName} avatarUrl={teamAvatarUrl} color={teamColor} /></button>
+          ) : (
+            <TeamAvatar name={teamName} avatarUrl={teamAvatarUrl} color={teamColor} />
+          )}
+
           <div className="team-detail-title">
-            <h2>{teamName}</h2>
+            <div className="team-detail-name-row">
+              <h2>{teamName}</h2>
+              <span className={`team-role-chip${isOwner ? ' owner' : ''}`}>{isOwner ? t("Owner") : t("Member")}</span>
+            </div>
             <p>{teamDescription}</p>
-            <div className="team-detail-meta">
-              <span className={`chip ${isOwner ? 'chip-accent' : ''}`}>{isOwner ? '我创建的团队' : '已加入团队'}</span>
-              {isActive
-                ? <span className="chip">当前团队</span>
-                : <button type="button" className="chip chip-button" onClick={switchToTeam}>设为当前团队</button>}
-              {!isOwner && detail?.owner && <span className="team-owner-inline">创建者<UserChip name={displayText(detail.owner.displayName, '创建者')} avatarUrl={detail.owner.avatarUrl} /></span>}
-              <button type="button" className="chip chip-button team-id-chip" aria-label={`复制团队 ID ${teamId}`} onClick={() => void copyTeamId()}><span className="mono">ID {teamId.slice(0, 6)}…</span><Icon name="copy" size={12} /></button>
-            </div>
           </div>
+
           <div className="team-detail-actions">
-            {isOwner && <button className="btn btn-primary" type="button" disabled={!detail} onClick={() => setInviteOpen(true)}><Icon name="user-plus" size={14} />邀请成员</button>}
+            {isOwner && (
+              <button className="btn btn-obsidian btn-sm" type="button" disabled={!detail} onClick={() => setInviteOpen(true)}>
+                <Icon name="user-plus" size={13} />{t("Invite")}
+              </button>
+            )}
+            <button className="btn btn-white btn-sm" type="button" onClick={openSharedSkills}>
+              {t("Catalog")}<Icon name="arrow-up-right" size={12} />
+            </button>
+            <button type="button" className="ico-btn" aria-label={t("Copy team ID {teamId}", { teamId: teamId })} title={t("Copy ID ({value}…)", { value: teamId.slice(0, 8) })} onClick={() => void copyTeamId()}>
+              <Icon name="copy" size={13} />
+            </button>
             <div className="team-more" ref={moreRef}>
-              <button ref={moreButtonRef} type="button" className="btn btn-ghost team-more-trigger" aria-label={moreLabel} title={moreLabel} aria-haspopup="menu" aria-expanded={moreOpen} disabled={!detail} onClick={() => setMoreOpen((open) => !open)}><Icon name="more" size={16} /></button>
-              {moreOpen && <div className="team-more-menu" role="menu" aria-label="团队操作">
-                {isOwner
-                  ? <>
-                      <button type="button" role="menuitem" onClick={() => { setMoreOpen(false); setEditing(true) }}><Icon name="pencil" size={14} />{'编辑资料'}</button>
-                      <button type="button" role="menuitem" className="danger" onClick={() => { setMoreOpen(false); setConfirmation({ type: 'exit' }) }}><Icon name="trash" size={14} />解散团队</button>
+              <button
+                ref={moreButtonRef}
+                type="button"
+                className="ico-btn"
+                aria-label={moreLabel}
+                title={moreLabel}
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                disabled={!detail}
+                onClick={() => setMoreOpen((open) => !open)}
+              >
+                <Icon name="more" size={14} />
+              </button>
+              <MotionPresence>{moreOpen && createPortal(
+                <MotionSurface><div
+                  ref={moreMenuRef}
+                  className="team-more-menu"
+                  role="menu"
+                  aria-label={t("Team actions")}
+                  data-nested-popover
+                  style={moreCoords ? { left: moreCoords.left, top: moreCoords.top } : { left: -9999, top: -9999, visibility: 'hidden' }}
+                >
+                  {isOwner ? (
+                    <>
+                      <button type="button" role="menuitem" onClick={() => { setMoreOpen(false); setEditing(true) }}>
+                        <Icon name="settings" size={13} />{t("Team Management")}
+                      </button>
+                      <button type="button" role="menuitem" className="danger" onClick={() => { setMoreOpen(false); setConfirmation({ type: 'exit' }) }}>
+                        <Icon name="trash" size={13} />{t("Dissolve Team")}
+                      </button>
                     </>
-                  : <button type="button" role="menuitem" className="danger" onClick={() => { setMoreOpen(false); setConfirmation({ type: 'exit' }) }}><Icon name="log-out" size={14} />退出团队</button>}
-              </div>}
+                  ) : (
+                    <button type="button" role="menuitem" className="danger" onClick={() => { setMoreOpen(false); setConfirmation({ type: 'exit' }) }}>
+                      <Icon name="log-out" size={13} />{t("Leave Team")}
+                    </button>
+                  )}
+                </div></MotionSurface>,
+                document.body,
+              )}</MotionPresence>
             </div>
+            {(mode === 'overlay' || onClose) && (
+              <button className="ico-btn" onClick={onClose ?? closeSheet} aria-label={t("Close team details")}>
+                <Icon name="x" size={15} />
+              </button>
+            )}
           </div>
         </div>
-        <div className="team-tabs" role="tablist" aria-label="团队详情">
-          {tabs.map((item, index) => <button
-            key={item.key}
-            ref={(element) => { tabRefs.current[index] = element }}
-            type="button"
-            role="tab"
-            id={`team-detail-tab-${item.key}`}
-            aria-selected={tab === item.key}
-            aria-controls={`team-detail-panel-${item.key}`}
-            tabIndex={tab === item.key ? 0 : -1}
-            className={`team-tab${tab === item.key ? ' on' : ''}`}
-            onClick={() => setTab(item.key)}
-            onKeyDown={(event) => onTabKeyDown(event, index)}
-          >
-            <Icon name={item.icon} size={15} />
-            <span>{item.label}</span>
-            {item.count !== undefined && <span className="team-tab-count">{item.count}</span>}
-          </button>)}
+
+        <div className="team-tabs-bar">
+          <SegmentedControl
+            size="sm"
+            aria-label={t("Team sections")}
+            value={tab}
+            onChange={setTab}
+            options={[
+              { value: 'skills', label: t("Skills"), icon: 'shared-skills', count: skillsError ? undefined : skills.length },
+              { value: 'members', label: t("Members"), icon: 'users-round', count: detail?.members.length },
+              { value: 'keys', label: t("Keys"), icon: 'key-round', count: keyCount },
+              { value: 'activity', label: t("Activity"), icon: 'activity' },
+            ]}
+          />
         </div>
       </div>
 
-      <div className="sh-body team-detail-body" id={`team-detail-panel-${tab}`} role="tabpanel" aria-labelledby={`team-detail-tab-${tab}`}>
-        {error && <div className="banner banner-error"><Icon name="warn" size={14} /><div>{error}{!detail && <button className="link-button" onClick={() => void load()}>{RETRY_LABEL}</button>}</div></div>}
-        {loading && !detail ? <SkeletonBlock layout="detail" label={LOADING_COPY.teamDetail} /> : detail && <>
-          {isOwner && editing && <section className="sh-panel team-edit-panel">
-            <div className="panel-title-row"><div><h3>团队资料</h3><p>编辑名称与简介；点击上方团队头像可直接更换图片。</p></div><span className="chip chip-accent">编辑模式</span></div>
-            <div className="team-edit-grid">
-              <label>团队名称<input value={name} maxLength={40} onChange={(event) => setName(event.target.value)} /></label>
-              <label className="team-edit-description">团队简介<textarea rows={3} maxLength={200} value={description} onChange={(event) => setDescription(event.target.value)} /></label>
+      <MotionPanel index={['skills', 'members', 'keys', 'activity'].indexOf(tab)} className="team-detail-body" id={`team-detail-panel-${tab}`} role="tabpanel">
+        {error && (
+          <div className="banner banner-error">
+            <Icon name="warn" size={14} />
+            <div>{error}{!detail && <button className="link-button" onClick={() => void load()}>{RETRY_LABEL}</button>}</div>
+          </div>
+        )}
+
+        {loading && !detail ? (
+          <SkeletonBlock layout="rows" count={4} label={LOADING_COPY.teamDetail} />
+        ) : detail && (
+          <>
+            <MotionPresence>{isOwner && editing && <TeamManagementDialog team={detail} onClose={() => setEditing(false)} onSaved={refreshAll} />}</MotionPresence>
+
+            {tab === 'skills' && (
+              <section>
+                <div className="team-section-bar">
+                  <span>{skillsError ? t("Shared skills unavailable") : t("{length} shared skills", { length: skills.length })}</span>
+                  <button type="button" className="btn btn-white btn-sm" onClick={openSharedSkills}>
+                    <Icon name="arrow-up-right" size={12} />{t("Open Team Shared")}
+                  </button>
+                </div>
+                {skillsError ? (
+                  <LoadError message={loadFailedMessage(t("team skills"), skillsError)} retrying={loading} onRetry={() => void load()} />
+                ) : skills.length === 0 ? (
+                  <div className="team-detail-empty">
+                    <Icon name="skills" size={18} />
+                    <div>
+                      <b>{EMPTY_COPY.teamDetailSkillsNone.title}</b>
+                      <span>{EMPTY_COPY.teamDetailSkillsNone.hint}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <MotionList className="team-skills-table" resetKey={teamId} role="list" aria-label={t("Team shared skills")}>
+                    {skills.map((skill) => {
+                      const title = skillListText(skill, skillTitlePreference)
+                      const sharer = skill.sharedBy ?? skill.author
+                      const installedLocal = localLibrarySkills.some((item) => item.localPath && (item.serverId === skill.id || item.name === skill.name))
+                      return (
+                        <article key={skill.id} className="team-skill-row" role="listitem">
+                          <div className="team-skill-info">
+                            <SkillAvatarIcon className="team-skill-icon" avatarUrl={skill.avatarUrl} size={34} />
+                            <div className="team-skill-text">
+                              <div className="team-skill-line1">
+                                <strong className={skillTitlePreference === 'skill-name' ? 'skill-primary-name' : undefined}>{title.primary}</strong>
+                                {skill.currentVersion && <span className="team-skill-ver">{skill.currentVersion}</span>}
+                              </div>
+                              <div className="team-skill-line2">
+                                {sharer ? t("by {value}", { value: displayText(sharer.displayName, t("Member")) }) : t("Team shared")}
+                                {skill.description ? ` · ${skill.description}` : ''}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="team-skill-agents" title={t("{value} installs", { value: skill.installCount ?? 0 })}>
+                            <Icon name="import" size={12} />
+                            <span>{skill.installCount ?? 0}</span>
+                          </div>
+                          <div className="team-skill-cta">
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${installedLocal ? 'btn-soft' : 'btn-white'}`}
+                              onClick={openSharedSkills}
+                            >
+                              {installedLocal ? t("Installed") : t("Get")}
+                            </button>
+                          </div>
+                          <div className="team-skill-menu-slot">
+                            {isOwner && (
+                              <button
+                                type="button"
+                                className="ico-btn"
+                                disabled={busy}
+                                title={t("Remove from team")}
+                                aria-label={t("Remove {primary} from team", { primary: title.primary })}
+                                onClick={() => setConfirmation({ type: 'unshare', skillId: skill.id, displayName: title.primary })}
+                              >
+                                <Icon name="trash" size={13} />
+                              </button>
+                            )}
+                          </div>
+                        </article>
+                      )
+                    })}
+                  </MotionList>
+                )}
+              </section>
+            )}
+
+            {tab === 'members' && (
+              <>
+                {isOwner && requestsError && <LoadError message={loadFailedMessage(t("join requests"), requestsError)} retrying={loading} onRetry={() => void load()} />}
+                {isOwner && !requestsError && requests.length > 0 && (
+                  <div className="team-request-list">
+                    {requests.map((request) => {
+                      const applicantName = displayText(request.applicant?.displayName, 'Applicant')
+                      return (
+                        <article key={request.id} className="team-request-row">
+                          <Avatar user={request.applicant} fallbackName={applicantName} className="request" />
+                          <div>
+                            <b>{applicantName} {t("requested to join")}</b>
+                            <span>{accountIdentityText(request.applicant?.email, request.applicantId)} · {notificationTimeLabel(Date.parse(request.createdAt))}</span>
+                          </div>
+                          <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void resolveRequest(request.id, false)}>{t("Decline")}</button>
+                          <button className="btn btn-obsidian btn-sm" disabled={busy} onClick={() => void resolveRequest(request.id, true)}>{t("Approve")}</button>
+                        </article>
+                      )
+                    })}
+                  </div>
+                )}
+                <div className="team-member-list">
+                  {detail.members.map((member) => {
+                    const memberName = displayText(member.user?.displayName, t("Member"))
+                    const self = member.userId === currentUser?.id
+                    return (
+                      <div key={member.userId} className="team-member-row">
+                        <Avatar user={member.user} fallbackName={memberName} />
+                        <div className="team-member-copy">
+                          <b>{self ? t("{memberName} (You)", { memberName: memberName }) : memberName}</b>
+                          <span>{accountIdentityText(member.user?.email, member.userId)}</span>
+                        </div>
+                        <span className={`team-role-chip${member.role === 'owner' ? ' owner' : ''}`}>
+                          {member.role === 'owner' ? t("Owner") : t("Member")}
+                        </span>
+                        {isOwner && member.role !== 'owner' && !self && (
+                          <button
+                            className="team-member-remove"
+                            disabled={busy}
+                            aria-label={t("Remove {memberName}", { memberName: memberName })}
+                            onClick={() => setConfirmation({ type: 'remove', userId: member.userId, displayName: memberName })}
+                          >
+                            {t("Remove")}
+                          </button>
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+              </>
+            )}
+
+            {tab === 'keys' && (
+              <section>
+                <div className="team-section-bar">
+                  <span>{teamKeys.status === 'ready' ? t("{length} shared keys", { length: teamKeys.keys.length }) : keyCount !== undefined ? t("{keyCount} shared keys", { keyCount: keyCount }) : t("Team keys")}</span>
+                  <button className="btn btn-white btn-sm" onClick={manageKeys}>
+                    <Icon name="key-round" size={12} />{t("Manage in Keys")}
+                  </button>
+                </div>
+                {teamKeys.status === 'error' ? (
+                  <LoadError message={loadFailedMessage(t("team keys"), teamKeys.error)} retrying={false} onRetry={() => void loadTeamKeys()} />
+                ) : teamKeys.status !== 'ready' ? (
+                  <SkeletonBlock layout="rows" count={2} compact label={t("Loading team keys…")} />
+                ) : teamKeys.keys.length === 0 ? (
+                  <div className="team-detail-empty">
+                    <Icon name="key-round" size={18} />
+                    <div>
+                      <b>{t("No shared team keys")}</b>
+                      <span>{t("Share keys from the Keys vault to make them available to teammates.")}</span>
+                    </div>
+                  </div>
+                ) : (
+                  <ul className="team-key-list">
+                    {teamKeys.keys.map((key) => (
+                      <li key={key.key} className="team-key-row">
+                        <code className="team-key-name">{key.key}</code>
+                        <span className="team-key-holder">
+                          {key.holder ? <>{t("by")} <UserChip name={displayText(key.holder.displayName, 'Member')} me={key.holder.id === currentUser?.id} /></> : null}
+                        </span>
+                        <span className="team-key-usage">
+                          {key.inScopeSkills.length > 0 ? t("{length} linked", { length: key.inScopeSkills.length }) : t("Unused")}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </section>
+            )}
+
+            {tab === 'activity' && <TeamActivityFeed teamId={teamId} />}
+          </>
+        )}
+      </MotionPanel>
+    </>
+  )
+
+  return (
+    <>
+      <MotionPresence duration={220}>{mode === 'workspace' ? (
+        <section className="team-workspace-card" aria-label={t("{teamName} workspace", { teamName: teamName })}>{sheetInner}</section>
+      ) : (
+        <FocusTrapDialog className="team-detail-overlay" label={t("{teamName} details", { teamName: teamName })} onEscape={closeSheet} escapeDisabled={moreOpen}>{sheetInner}</FocusTrapDialog>
+      )}</MotionPresence>
+
+      <MotionPresence>{inviteOpen && <TeamInviteCreatorDialog teamId={teamId} teamName={teamName} onClose={() => setInviteOpen(false)} />}</MotionPresence>
+
+      <MotionPresence>{confirmation?.type === 'remove' && (
+        <ConfirmModal
+          eyebrow={t("Team Member")}
+          title={t("Remove \"{displayName}\"?", { displayName: confirmation.displayName })}
+          description={t("This member will lose access to shared team skills. They can request to rejoin later.")}
+          confirmLabel={t("Remove")}
+          destructive
+          busy={busy}
+          onCancel={() => setConfirmation(null)}
+          onConfirm={() => void removeMember(confirmation.userId)}
+        />
+      )}</MotionPresence>
+      <MotionPresence>{confirmation?.type === 'unshare' && (
+        <ConfirmModal
+          eyebrow={t("Team Skill")}
+          title={t("Remove \"{displayName}\" from team?", { displayName: confirmation.displayName })}
+          description={t("Teammates will no longer be able to install or update this skill from the team.")}
+          confirmLabel={t("Remove")}
+          destructive
+          busy={busy}
+          onCancel={() => setConfirmation(null)}
+          onConfirm={() => void removeSharedSkill(confirmation.skillId)}
+        />
+      )}</MotionPresence>
+      <MotionPresence>{confirmation?.type === 'exit' && (
+        <ConfirmModal
+          eyebrow={t("Team")}
+          title={isOwner ? t("Dissolve this team?") : t("Leave this team?")}
+          description={isOwner ? t("All shared skills will be unshared and members will lose access. This cannot be undone.") : t("You will lose access to skills and keys shared by this team.")}
+          confirmLabel={isOwner ? t("Dissolve Team") : t("Leave Team")}
+          destructive
+          busy={busy}
+          confirmDisabled={keyCapability && (leaveKeys === null || Boolean(leaveError))}
+          onCancel={() => setConfirmation(null)}
+          onConfirm={() => void exitTeam()}
+        >
+          <div className="banner banner-warn">{t(LEAVE_KEY_HINT)}</div>
+          {leaveKeys === null && keyCapability && !leaveError && <div role="status">{t("Checking key impact…")}</div>}
+          {leaveError && (
+            <div className="banner banner-error" role="alert">
+              {t("Could not check key impact:")} {leaveError}.
+              <button type="button" className="btn btn-soft btn-sm" onClick={() => setLeaveRetry(v => v + 1)}>{RETRY_LABEL}</button>
             </div>
-            <div className="modal-actions"><button className="btn btn-ghost" onClick={cancelEditing} disabled={busy}>取消</button><button className="btn btn-primary" disabled={busy || !name.trim()} onClick={() => void save()}>{busy ? '保存中…' : '保存资料'}</button></div>
-          </section>}
-
-          {tab === 'members' && <>
-            {isOwner && requestsError && <LoadError message={loadFailedMessage('加入申请', requestsError)} retrying={loading} onRetry={() => void load()} />}
-            {isOwner && !requestsError && requests.length > 0 && <div className="team-request-list">{requests.map((request) => {
-              const applicantName = displayText(request.applicant?.displayName, '未命名申请人')
-              return <article key={request.id} className="team-request-row">
-                <Avatar user={request.applicant} fallbackName={applicantName} className="request" />
-                <div><b><UserChip name={applicantName} avatarUrl={request.applicant?.avatarUrl} /> 申请加入团队</b><span>{accountIdentityText(request.applicant?.email, request.applicantId)} · {notificationTimeLabel(Date.parse(request.createdAt))}</span></div>
-                <button className="btn btn-ghost btn-sm" disabled={busy} onClick={() => void resolveRequest(request.id, false)}>拒绝</button>
-                <button className="btn btn-primary btn-sm" disabled={busy} onClick={() => void resolveRequest(request.id, true)}>批准</button>
-              </article>
-            })}</div>}
-            <div className="team-member-list">{detail.members.map((member) => {
-              const memberName = displayText(member.user?.displayName, '未命名成员')
-              const self = member.userId === currentUser?.id
-              return <div key={member.userId} className="team-member-row">
-                <Avatar user={member.user} fallbackName={memberName} />
-                <div className="team-member-copy"><b>{self ? <UserChip name={`${memberName}（你）`} className="user-chip-me" /> : <UserChip name={memberName} />}</b><span>{accountIdentityText(member.user?.email, member.userId)}</span></div>
-                <span className={`team-role-chip${member.role === 'owner' ? ' owner' : ''}`}>{member.role === 'owner' ? '创建者' : '成员'}</span>
-                {isOwner && member.role !== 'owner' && !self && <button className="link-button team-member-remove" disabled={busy} aria-label={`移出 ${memberName}`} onClick={() => setConfirmation({ type: 'remove', userId: member.userId, displayName: memberName })}>移出</button>}
-              </div>
-            })}</div>
-          </>}
-
-          {tab === 'skills' && <section className="team-skills-panel">
-            <div className="panel-title-row"><p>{skillsError ? '共享 Skill 数据暂不可用' : `${skills.length} 个可供成员获取的共享 Skill`}</p><button className="btn btn-ghost btn-sm" onClick={openSharedSkills}><Icon name="eye" size={13} />在团队共享中查看</button></div>
-            {skillsError
-              ? <LoadError message={loadFailedMessage('团队 Skills ', skillsError)} retrying={loading} onRetry={() => void load()} />
-              : skills.length === 0
-              ? <div className="team-detail-empty"><Icon name="skills" size={20} /><div><b>{EMPTY_COPY.teamDetailSkillsNone.title}</b><span>{EMPTY_COPY.teamDetailSkillsNone.hint}</span></div></div>
-              : <div className="team-skill-grid">{skills.map((skill) => {
-                const title = skillListText(skill, skillTitlePreference)
-                const sharer = skill.sharedBy ?? skill.author
-                return <article key={skill.id} className="team-skill-card">
-                  <SkillAvatarIcon className="team-skill-icon" avatarUrl={skill.avatarUrl} size={34} />
-                  <div className="team-skill-content"><div className="team-skill-title-row"><h4 className={skillTitlePreference === 'skill-name' ? 'skill-primary-name' : undefined}>{title.primary}</h4><span className="chip mono">{displayText(skill.currentVersion, '未标版本')}</span>{isOwner && <button className="team-skill-remove" disabled={busy} title="移出团队" aria-label={`将 ${title.primary} 移出团队`} onClick={() => setConfirmation({ type: 'unshare', skillId: skill.id, displayName: title.primary })}><Icon name="trash" size={12} /><span>移出</span></button>}</div><p>{title.secondary ?? displayText(skill.description, '暂无 Skill 简介')}</p><footer><span>{sharer ? <><UserChip name={displayText(sharer.displayName, '团队成员')} me={sharer.id === currentUser?.id} avatarUrl={sharer.avatarUrl} />共享</> : '团队成员共享'}</span><span><Icon name="import" size={11} />{skill.installCount ?? 0}</span></footer></div>
-                </article>
-              })}</div>}
-          </section>}
-
-          {tab === 'keys' && <section className="team-keys-panel">
-            <div className="panel-title-row"><p>{teamKeys.status === 'ready' ? `${teamKeys.keys.length} 把团队钥匙` : keyCount !== undefined ? `${keyCount} 把团队钥匙` : '团队钥匙'}</p><button className="btn btn-ghost btn-sm" onClick={manageKeys}><Icon name="key-round" size={13} />在钥匙页管理</button></div>
-            {teamKeys.status === 'error'
-              ? <LoadError message={loadFailedMessage('团队钥匙', teamKeys.error)} retrying={false} onRetry={() => void loadTeamKeys()} />
-              : teamKeys.status !== 'ready'
-              ? <SkeletonBlock layout="rows" count={2} compact label="正在读取团队钥匙…" />
-              : teamKeys.keys.length === 0
-              ? <div className="team-detail-empty"><Icon name="key-round" size={20} /><div><b>还没有团队钥匙</b><span>成员可以在钥匙页把自己的钥匙放进团队，团队 Skill 运行时直接使用。</span></div></div>
-              : <ul className="team-key-list">{teamKeys.keys.map((key) => <li key={key.key} className="team-key-row">
-                <code className="team-key-name">{key.key}</code>
-                <span className="team-key-holder">{key.holder ? <><UserChip name={displayText(key.holder.displayName, '成员')} me={key.holder.id === currentUser?.id} />放的</> : null}</span>
-                <span className="team-key-usage">{key.inScopeSkills.length > 0 ? `${key.inScopeSkills.length} 个 Skill 在用` : '暂无 Skill 使用'}</span>
-              </li>)}</ul>}
-          </section>}
-
-          {tab === 'activity' && <TeamActivityFeed teamId={teamId} />}
-        </>}
-      </div>
-    </FocusTrapDialog>
-
-    {inviteOpen && <TeamInviteCreatorDialog teamId={teamId} teamName={teamName} onClose={() => setInviteOpen(false)} />}
-
-    {confirmation?.type === 'remove' && <ConfirmModal eyebrow="团队成员" title={`移出「${confirmation.displayName}」？`} description="该成员将失去团队共享 Skill 的访问权限，之后仍可重新申请加入。" confirmLabel="确认移出" destructive busy={busy} onCancel={() => setConfirmation(null)} onConfirm={() => void removeMember(confirmation.userId)} />}
-    {confirmation?.type === 'unshare' && <ConfirmModal eyebrow="团队 Skill" title={`移出「${confirmation.displayName}」？`} description="该 Skill 将不再向团队成员提供安装和更新；关联的团队Skill 配置共享也会同步撤销。" confirmLabel="确认移出" destructive busy={busy} onCancel={() => setConfirmation(null)} onConfirm={() => void removeSharedSkill(confirmation.skillId)} />}
-    {confirmation?.type === 'exit' && <ConfirmModal eyebrow="团队管理" title={isOwner ? '解散这个团队？' : '退出这个团队？'} description={isOwner ? '所有 Skill 共享将停止，团队成员会失去访问权限。此操作不可撤销。' : '退出后将无法继续访问这个团队共享的 Skills。'} confirmLabel={isOwner ? '确认解散' : '确认退出'} destructive busy={busy} confirmDisabled={keyCapability && (leaveKeys === null || Boolean(leaveError))} onCancel={() => setConfirmation(null)} onConfirm={() => void exitTeam()}>
-      <div className="banner banner-warn">{LEAVE_KEY_HINT}</div>
-      {leaveKeys === null && keyCapability && !leaveError && <div role="status">正在确认将失效的团队共享…</div>}
-      {leaveError && <div className="banner banner-error" role="alert">无法确认钥匙影响：{leaveError}。<button type="button" className="btn btn-soft" onClick={() => setLeaveRetry(v => v + 1)}>{RETRY_LABEL}</button></div>}
-      {leaveKeys && <InfoRows rows={[{ label: '将停止向此团队共享', value: leaveKeys.length ? leaveKeys.map(k => `${k.envName}${k.note ? ` · ${k.note}` : ''}`).join('；') : '没有你创建并共享给此团队的钥匙' }]} />}
-    </ConfirmModal>}
-  </>
+          )}
+          {leaveKeys && (
+            <InfoRows rows={[{ label: t("Key shares stopped"), value: leaveKeys.length ? leaveKeys.map(k => `${k.envName}${k.note ? ` · ${k.note}` : ''}`).join('; ') : t("None of your shared keys are affected") }]} />
+          )}
+        </ConfirmModal>
+      )}</MotionPresence>
+    </>
+  )
 }

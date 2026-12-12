@@ -12,6 +12,7 @@ type YitanOidcVerifierConfig = {
   jwksUrl: string
   audience: string
   allowedAuthorizedParties: readonly string[]
+  deviceAuthorizedParties?: readonly string[]
   clockToleranceSeconds: number
   maxTokenAgeSeconds: number
 }
@@ -29,7 +30,8 @@ const BACKCHANNEL_LOGOUT_EVENT = 'http://schemas.openid.net/event/backchannel-lo
 export type YitanTokenPair = {
   accessToken: string
   idToken: string
-  nonce: string
+  nonce?: string
+  grantType?: 'device_code'
 }
 
 export type VerifiedYitanIdentity = {
@@ -76,8 +78,8 @@ function integerTimestamp(value: unknown): number | null {
     : null
 }
 
-function nonceMatches(actual: unknown, expected: string): boolean {
-  if (typeof actual !== 'string') return false
+function nonceMatches(actual: unknown, expected: string | undefined): boolean {
+  if (typeof actual !== 'string' || typeof expected !== 'string' || expected.length < 16) return false
   const actualBytes = Buffer.from(actual, 'utf8')
   const expectedBytes = Buffer.from(expected, 'utf8')
   return actualBytes.length === expectedBytes.length && timingSafeEqual(actualBytes, expectedBytes)
@@ -102,6 +104,10 @@ export function createYitanOidcVerifier(
   })
 ): (tokens: YitanTokenPair) => Promise<VerifiedYitanIdentity> {
   const allowedAuthorizedParties = new Set(verifierConfig.allowedAuthorizedParties)
+  // A separately provisioned public client is the only nonce-less exception.
+  // Never let configuration turn a desktop/web client into a device client.
+  const deviceAuthorizedParties = new Set((verifierConfig.deviceAuthorizedParties ?? [])
+    .filter(client => client !== 'skillhub-desktop' && client !== 'skillhub-web'))
 
   return async (tokens: YitanTokenPair): Promise<VerifiedYitanIdentity> => {
     try {
@@ -119,17 +125,20 @@ export function createYitanOidcVerifier(
 
       const accessSubject = nonEmptyClaim(accessResult.payload.sub, 255)
       const authorizedParty = nonEmptyClaim(accessResult.payload.azp, 255)
-      if (!accessSubject || !authorizedParty || !allowedAuthorizedParties.has(authorizedParty)) {
+      const device = tokens.grantType === 'device_code'
+      if (!accessSubject || !authorizedParty || (device
+        ? !deviceAuthorizedParties.has(authorizedParty)
+        : !allowedAuthorizedParties.has(authorizedParty))) {
         throw new YitanOidcVerificationError()
       }
 
       const idResult = await jwtVerify(tokens.idToken, keyResolver, {
         algorithms: ['RS256'],
         issuer: verifierConfig.issuer,
-        audience: [...allowedAuthorizedParties],
+        audience: device ? [...deviceAuthorizedParties] : [...allowedAuthorizedParties],
         clockTolerance: verifierConfig.clockToleranceSeconds,
         maxTokenAge: verifierConfig.maxTokenAgeSeconds,
-        requiredClaims: ['iss', 'aud', 'sub', 'exp', 'iat', 'nonce'],
+        requiredClaims: ['iss', 'aud', 'sub', 'exp', 'iat', ...(device ? [] : ['nonce'])],
       })
       if (idResult.protectedHeader.alg !== 'RS256' || !nonEmptyClaim(idResult.protectedHeader.kid, 255)) {
         throw new YitanOidcVerificationError()
@@ -143,7 +152,9 @@ export function createYitanOidcVerifier(
         || accessIssuedAt === null
         || idIssuedAt === null
         || !audienceContains(idResult.payload.aud, authorizedParty)
-        || !nonceMatches(idResult.payload.nonce, tokens.nonce)
+        || (idResult.payload.azp !== undefined && idResult.payload.azp !== authorizedParty)
+        || (accessResult.payload.client_id !== undefined && accessResult.payload.client_id !== authorizedParty)
+        || (!device && !nonceMatches(idResult.payload.nonce, tokens.nonce))
       ) {
         throw new YitanOidcVerificationError()
       }
@@ -241,6 +252,7 @@ export async function verifyYitanTokenPair(
     jwksUrl: config.YITAN_OIDC_JWKS_URL,
     audience: config.YITAN_OIDC_AUDIENCE,
     allowedAuthorizedParties: config.YITAN_OIDC_ALLOWED_AZP,
+    deviceAuthorizedParties: config.YITAN_OIDC_DEVICE_ALLOWED_AZP,
     clockToleranceSeconds: config.YITAN_OIDC_CLOCK_TOLERANCE_SECONDS,
     maxTokenAgeSeconds: config.YITAN_OIDC_MAX_TOKEN_AGE_SECONDS,
   })

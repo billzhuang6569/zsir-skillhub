@@ -46,16 +46,16 @@ export function customAvatarResponseIsCurrent(request: { userId: string; space: 
 
 /** Feedback for deliberate user actions; background generation details stay private. */
 export function customAvatarErrorMessage(error: unknown, action: 'upload' | 'restore'): string {
-  if (action === 'restore') return '暂时无法恢复默认头像，请稍后再试；当前头像已保留'
+  if (action === 'restore') return 'Could not restore the default avatar. Your current avatar was kept; try again later'
   if (error instanceof ApiError && error.kind === 'http') {
-    if (error.status === 429 && error.code === 'AVATAR_DAILY_QUOTA') return '暂时无法更换头像，请稍后再试'
-    if (error.status === 429) return error.retryAfterSeconds ? `上传过于频繁，${error.retryAfterSeconds} 秒后再试` : '上传过于频繁，请稍后再试'
-    if (error.status === 400 && error.code === 'AVATAR_IMAGE_DIMENSIONS') return '图片太小，至少 256×256'
+    if (error.status === 429 && error.code === 'AVATAR_DAILY_QUOTA') return 'Could not change avatar. Try again later'
+    if (error.status === 429) return error.retryAfterSeconds ? `Too many uploads. Try again in ${error.retryAfterSeconds} seconds` : 'Too many uploads. Try again later'
+    if (error.status === 400 && error.code === 'AVATAR_IMAGE_DIMENSIONS') return 'Image is too small; minimum size is 256×256'
     if (error.status === 400 || error.status === 409 || error.status === 404) return error.message
-    if ((error.status ?? 0) >= 500) return '头像服务暂时不可用，请稍后重试'
+    if ((error.status ?? 0) >= 500) return 'Avatar service is unavailable. Try again later'
   }
-  if (error instanceof ApiError) return '头像服务暂时不可用，请稍后重试'
-  return error instanceof Error ? error.message : '头像服务暂时不可用，请稍后重试'
+  if (error instanceof ApiError) return 'Avatar service is unavailable. Try again later'
+  return error instanceof Error ? error.message : 'Avatar service is unavailable. Try again later'
 }
 
 export type CustomAvatarOutcome ={ status: 'applied'; avatar: ApiSkillAvatar } | { status: 'stale' }
@@ -87,17 +87,17 @@ async function applyCustomAvatarResult(skill: LocalSkill, userId: string, result
 export async function uploadCustomSkillAvatar(skill: LocalSkill, image: CustomAvatarImage, userId: string, space: SpaceHandle, sheetOpen: () => boolean): Promise<CustomAvatarOutcome> {
   const current = (): boolean => customAvatarResponseIsCurrent({ userId, space, skillId: skill.id, sheetOpen },
     { currentUserId: useStore.getState().currentUser?.id, space: readAuthSpace(), skill: useStore.getState().skills.find(item => item.id === skill.id) })
-  if (!canChangeSkillAvatar(skill, userId)) throw new Error('当前账号不能更换这个 Skill 的头像')
+  if (!canChangeSkillAvatar(skill, userId)) throw new Error('Your account cannot change this Skill’s avatar')
   let result: ApiSkillAvatar
   if (skill.localPath) {
     const deviceId = skill.avatarLocalId ?? await ensureSkillAvatarIdentity(skill.id)
     const identity = avatarIdentityFor(skill, userId, deviceId)
-    if (!identity) throw new Error('无法确定这个 Skill 的头像身份')
+    if (!identity) throw new Error('Cannot identify this Skill’s avatar')
     if (!current()) return { status: 'stale' }
     result = await apiUploadSkillAvatar(avatarRegistration(skill, identity), image, space)
   } else if (skill.serverId) {
     result = await apiUploadCloudSkillAvatar(skill.serverId, image, space)
-  } else throw new Error('无法确定这个 Skill 的头像身份')
+  } else throw new Error('Cannot identify this Skill’s avatar')
   return applyCustomAvatarResult(skill, userId, result, current)
 }
 
@@ -105,15 +105,15 @@ export async function uploadCustomSkillAvatar(skill: LocalSkill, image: CustomAv
 export async function restoreGeneratedSkillAvatar(skill: LocalSkill, userId: string, space: SpaceHandle, sheetOpen: () => boolean): Promise<CustomAvatarOutcome> {
   const current = (): boolean => customAvatarResponseIsCurrent({ userId, space, skillId: skill.id, sheetOpen },
     { currentUserId: useStore.getState().currentUser?.id, space: readAuthSpace(), skill: useStore.getState().skills.find(item => item.id === skill.id) })
-  if (!canChangeSkillAvatar(skill, userId)) throw new Error('当前账号不能更换这个 Skill 的头像')
+  if (!canChangeSkillAvatar(skill, userId)) throw new Error('Your account cannot change this Skill’s avatar')
   let result: ApiSkillAvatar
   if (skill.localPath) {
     const identity = avatarIdentityFor(skill, userId)
-    if (!identity) throw new Error('无法确定这个 Skill 的头像身份')
+    if (!identity) throw new Error('Cannot identify this Skill’s avatar')
     result = await apiRestoreSkillAvatar(identity.stableId, space)
   } else if (skill.serverId) {
     result = await apiRestoreCloudSkillAvatar(skill.serverId, space)
-  } else throw new Error('无法确定这个 Skill 的头像身份')
+  } else throw new Error('Cannot identify this Skill’s avatar')
   return applyCustomAvatarResult(skill, userId, result, current)
 }
 
@@ -179,7 +179,7 @@ async function persistParking(userId: string, retry: AvatarRetryState): Promise<
 }
 
 // Internal diagnostic only; the APP no longer offers task recovery controls (#228).
-const PARKING_PROBLEM = '头像停放记录无法读取，已暂停新的头像生成请求。'
+const PARKING_PROBLEM = 'Cannot read the pending avatar record. New avatar generation requests are paused.'
 
 /** Reads the persisted parking; returns false (and pauses generation) on any read or parse failure. */
 async function loadParking(userId: string, retry: AvatarRetryState, current: () => boolean): Promise<boolean> {

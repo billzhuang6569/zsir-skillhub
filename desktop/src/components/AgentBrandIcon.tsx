@@ -5,8 +5,23 @@ import chatgptLogo from '../assets/agents/chatgpt.png'
 import workbuddyLogo from '../assets/agents/workbuddy.png'
 import doubaoLogo from '../assets/agents/doubao.png'
 import traeLogo from '../assets/agents/trae.png'
+import cursorLogo from '../assets/agents/cursor.png'
+import opencodeLogo from '../assets/agents/opencode.png'
+import openclawLogo from '../assets/agents/openclaw.png'
+import geminiLogo from '../assets/agents/gemini.png'
 
-const productLogos: Record<string, string> = { claude: claudeLogo, codex: chatgptLogo, workbuddy: workbuddyLogo, 'workbuddy-ai': workbuddyLogo, doubao: doubaoLogo, trae: traeLogo }
+const productLogos: Record<string, string> = {
+  claude: claudeLogo,
+  codex: chatgptLogo,
+  workbuddy: workbuddyLogo,
+  'workbuddy-ai': workbuddyLogo,
+  doubao: doubaoLogo,
+  trae: traeLogo,
+  cursor: cursorLogo,
+  opencode: opencodeLogo,
+  openclaw: openclawLogo,
+  gemini: geminiLogo,
+}
 
 type AgentIdentity = Pick<AgentInfo, 'key' | 'name'>
 

@@ -79,7 +79,7 @@ export function cropToCanvas<C extends CropCanvas, I>(image: I, width: number, h
   canvas.width = output
   canvas.height = output
   const context = canvas.getContext('2d')
-  if (!context) throw new Error('无法处理图片，请换一张试试')
+  if (!context) throw new Error('Could not process image. Try another one.')
   context.imageSmoothingEnabled = true
   context.imageSmoothingQuality = 'high'
   const { sx, sy, size } = cropRect(transform, width, height, viewport)
@@ -96,6 +96,6 @@ export async function encodeAvatar(canvas: BlobCanvas): Promise<EncodedAvatar> {
   const webp = await encode('image/webp')
   if (webp && webp.type === 'image/webp') return { mimeType: 'image/webp', blob: webp }
   const jpeg = await encode('image/jpeg')
-  if (!jpeg) throw new Error('无法处理图片，请换一张试试')
+  if (!jpeg) throw new Error('Could not process image. Try another one.')
   return { mimeType: 'image/jpeg', blob: jpeg }
 }

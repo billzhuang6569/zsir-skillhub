@@ -48,7 +48,7 @@ test('direct sharing retains the provider person chip without a team name', () =
 })
 
 test('structured key errors have actionable copy; only revision conflict requests a sync', () => {
-  const cases = { KEY_DELETED: /已被删除/, KEY_REVOKED: /共享已取消/, KEY_TEAM_MEMBERSHIP_REQUIRED: /不在这个团队/, KEY_RECIPIENT_UNAVAILABLE: /接收者当前不可用/, KEY_ACCESS_DENIED: /无权访问/, KEY_SERVICE_UNAVAILABLE: /服务暂不可用/, KEY_RUN_CONFLICT: /授权上下文已变化/, KEY_REVISION_CONFLICT: /输入已保留/, KEY_OPERATION_CONFLICT: /创建可能已经/ }
+  const cases = { KEY_DELETED: /has been deleted/, KEY_REVOKED: /no longer shared/, KEY_TEAM_MEMBERSHIP_REQUIRED: /no longer on this team/, KEY_RECIPIENT_UNAVAILABLE: /recipient is unavailable/, KEY_ACCESS_DENIED: /no longer have access/, KEY_SERVICE_UNAVAILABLE: /service is unavailable/, KEY_RUN_CONFLICT: /authorization context has changed/, KEY_REVISION_CONFLICT: /input is preserved/, KEY_OPERATION_CONFLICT: /already have been saved/ }
   for (const [code, expected] of Object.entries(cases)) {
     const error = `409 ${code}`
     assert.match(keyError(error), expected)
@@ -68,8 +68,8 @@ test('structured key errors have actionable copy; only revision conflict request
 test('deleted dialog targets remain visible and disabled; choice defaults to selection without consent', () => {
   const noop = (): void => {}
   const markup = renderToStaticMarkup(createElement(KeyValueDialog, { context: context(), current: key('K'), unavailable: true, onClose: noop, onDone: noop, onRefresh: noop }))
-  assert.match(markup, /更新 API_KEY 的值/)
-  assert.match(markup, /这把钥匙已被删除/)
+  assert.match(markup, /Update API_KEY value/)
+  assert.match(markup, /This key has been deleted/)
   assert.match(markup, /form="unified-key-value"[^>]*disabled=""/)
   assert.match(markup, /maxLength="500"/)
   const choice = renderToStaticMarkup(createElement(KeySelectionDialog, { context: context(), skillId: 'A', row: resolution('K'), onClose: noop, onDone: noop }))
@@ -117,12 +117,12 @@ test('acknowledgement does not mark a key notice read; local read persists per a
 test('online and syncing failures render accurate actions and retain the keys destination', () => {
   const now = Date.now()
   const records = (['needs_online','syncing'] as const).map(reasonCode => ({ version:1,skillId:reasonCode,at:now,outcome:'failed' as const,reasonCode,keys:['API_KEY'],exitCode:null,agent:null,message:null }))
-  assert.deepEqual(records.map(runFailureActionLabel),['登录并重试','查看钥匙状态'])
+  assert.deepEqual(records.map(runFailureActionLabel),['Sign in and retry','View key status'])
   assert.deepEqual(records.map(runFailureAction),['fill-keys','fill-keys'])
   const markup = renderToStaticMarkup(createElement(NotificationCenter, { entries:records.map(r=>runFailureEntry(r,r.skillId)),onClose:():void=>{} }))
-  assert.match(markup,/登录并重试/)
-  assert.match(markup,/查看钥匙状态/)
-  assert.doesNotMatch(markup,/去填写/)
+  assert.match(markup,/Sign in and retry/)
+  assert.match(markup,/View key status/)
+  assert.doesNotMatch(markup,/Fill in/)
 })
 
 test('relation revision ignores metadata-object identity and changes for epoch, instance or key ids', () => {
@@ -154,7 +154,7 @@ test('one subscription coalesces focus reads, retains context on error and disca
     windowMock.dispatchEvent(new Event('focus'))
     reject(new Error('503 KEY_SERVICE_UNAVAILABLE')); await flush()
     assert.equal(useStore.getState().unifiedKeys.context,cached)
-    assert.match(useStore.getState().unifiedKeys.error ?? '',/服务暂不可用/)
+    assert.match(useStore.getState().unifiedKeys.error ?? '',/service is unavailable/)
     windowMock.dispatchEvent(new Event('focus'))
     const changed = {...context(),epoch:2}
     resolve(changed); await flush()
@@ -172,7 +172,7 @@ test('recovery warnings survive the unified empty page and unavailable capabilit
     const markup = renderToStaticMarkup(createElement(UnifiedKeysPage,{ context:value,contextError:'暂未刷新',refresh:():void=>{} }))
     assert.match(markup,/游客旧钥匙尚未恢复/)
     assert.match(markup,/暂未刷新/)
-    assert.match(markup,/当前不能添加账号钥匙/)
+    assert.match(markup,/Sign in or upgrade the server to manage account keys/)
     assert.doesNotMatch(markup,/添加第一把/)
 })
 
@@ -217,7 +217,7 @@ test('recipient sees own paths and no owner actions; owner groups use grants', (
   assert.deepEqual(ownerActions(owner), ['update', 'share', 'usage', 'delete'])
   const recipient = key('K', { isOwner: false, sources: [{ kind: 'user', sharedBy: owner.owner }] })
   assert.deepEqual(ownerActions(recipient), [])
-  assert.deepEqual(keySourceLabels(recipient), ['提供者 直接共享给你'])
+  assert.deepEqual(keySourceLabels(recipient), ['Shared directly by 提供者'])
   assert.equal(keysForTeam([recipient], 'T').length, 0)
 })
 
@@ -237,12 +237,12 @@ test('editable published library selection uses native null version and lost-key
 })
 
 test('sync and conflict wording never claims pending values synced or a supplier execution succeeded', () => {
-  assert.equal(keySyncLabel(key('K', { syncState: 'pending_upload' }), 'instance'), '仅在本机 · 待同步')
-  assert.equal(keySyncLabel(key('K', { syncState: 'server_upgrade_required' }), 'instance'), '仅在本机 · 服务器需升级')
-  assert.equal(keySyncLabel(key('K', { syncState: 'local_only' }), 'instance'), '仅本机')
-  assert.equal(keySyncLabel(key('K', { valueReady: false }), 'instance'), '正在同步 · instance')
-  assert.match(keyError('409 KEY_REVISION_CONFLICT'), /输入已保留/)
-  assert.match(KEY_USAGE_SCOPE, /不代表程序或供应商执行成功/)
+  assert.equal(keySyncLabel(key('K', { syncState: 'pending_upload' }), 'instance'), 'Local only · Pending sync')
+  assert.equal(keySyncLabel(key('K', { syncState: 'server_upgrade_required' }), 'instance'), 'Local only · Server upgrade required')
+  assert.equal(keySyncLabel(key('K', { syncState: 'local_only' }), 'instance'), 'Local only')
+  assert.equal(keySyncLabel(key('K', { valueReady: false }), 'instance'), 'Syncing · instance')
+  assert.match(keyError('409 KEY_REVISION_CONFLICT'), /input is preserved/)
+  assert.match(KEY_USAGE_SCOPE, /not successful execution by the program or provider/)
 })
 
 test('leave confirmation fetches the owner impact list and blocks confirmation on incomplete/error responses', () => {
@@ -251,7 +251,7 @@ test('leave confirmation fetches the owner impact list and blocks confirmation o
   assert.match(source, /confirmDisabled=\{keyCapability && \(leaveKeys === null \|\| Boolean\(leaveError\)\)\}/)
   assert.match(source, /leaveKeys\.map\(k =>/)
   assert.match(source, /await syncUnifiedKeys\(space, currentUser\.id\)/)
-  assert.match(LEAVE_KEY_HINT, /留在团队的同事先创建并共享替代钥匙/)
+  assert.match(LEAVE_KEY_HINT, /ask a remaining member to create and share a replacement first/)
 })
 
 test('dialogs use one submit path and stable creation operation; metadata preview never fetches values', () => {
@@ -268,9 +268,9 @@ test('dialogs use one submit path and stable creation operation; metadata previe
 
 test('team loss, deletion and owner departure notices preserve their different consequences', () => {
   const entry = (reason: string) => serverEntry({ id: 'notice', type: 'key_access_changed', payload: { envName: 'API_KEY', note: 'company', reason }, createdAt: '2026-11-01T00:00:00Z', read: true })
-  assert.match(richText(entry('TEAM_MEMBER_LEFT').title), /失去团队共享/)
-  assert.match(richText(entry('KEY_DELETED').title), /已删除/)
-  assert.match(richText(entry('OWNER_TEAM_SHARE_REMOVED').description), /钥匙仍归你所有/)
+  assert.match(richText(entry('TEAM_MEMBER_LEFT').title), /no longer shared with the team/)
+  assert.match(richText(entry('KEY_DELETED').title), /was deleted/)
+  assert.match(richText(entry('OWNER_TEAM_SHARE_REMOVED').description), /You still own the key/)
   assert.match(read('components/NotificationCenter.tsx'), /entry\.type === 'key_access_changed' \|\| entry\.unread/)
 })
 
@@ -281,7 +281,7 @@ test('notification focus reveals an existing key before using DOM presence, and 
   assert.match(page, /affectedKeySkills\(unavailableKey/)
   assert.match(page, /state\.serverInfo && !capable/)
   assert.match(page, /listTeamKeys\(team\.id, context\.accountUserId\)/)
-  assert.match(page, /旧团队凭据 · 只读/)
+  assert.match(page, /legacyTeams/)
   assert.match(read('components/KeyInstallGuide.tsx'), /envDeps: skill\.envDeps\.slice\(page \* 2, page \* 2 \+ 2\)/)
   assert.match(read('pages/TeamSharedPage.tsx'), /pendingCommentNavigation\.tab === 'environment'/)
 })

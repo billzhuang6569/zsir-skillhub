@@ -17,25 +17,25 @@ function status(items: MigrationItem[]): MigrationStatus {
 }
 const conflict = item({ id: 'conflict', precheck: { operationKey: 'operation', status: 'conflict', reason: 'name_exists', existingSkillId: 'existing' } })
 
-test('snapshot failures show a safe error code and Chinese reason in both entry flows', () => {
+test('snapshot failures show a safe error code and plain English reason in both entry flows', () => {
   for (const code of ['HTTP_401', 'HTTP_403']) {
-    assert.equal(migrationSnapshotError(code), `未能读取迁移内容（原账号登录已失效 · ${code}），请重试或取消。`)
+    assert.equal(migrationSnapshotError(code), `Could not read migration data (Source account session expired · ${code}). Retry or cancel.`)
   }
-  assert.match(migrationSnapshotError(new Error('MIGRATION_NETWORK')), /无法连接原服务器.*MIGRATION_NETWORK/)
-  assert.match(migrationSnapshotError('无法连接服务器，请检查地址与网络'), /无法连接原服务器.*MIGRATION_NETWORK/)
-  assert.match(migrationSnapshotError('MIGRATION_INVALID_CONTEXT'), /切换状态已变化/)
-  assert.match(migrationSnapshotError('MIGRATION_SESSION_CHANGED'), /切换状态已变化/)
+  assert.match(migrationSnapshotError(new Error('MIGRATION_NETWORK')), /Cannot connect to the source server.*MIGRATION_NETWORK/)
+  assert.match(migrationSnapshotError('无法连接服务器，请检查地址与网络'), /Cannot connect to the source server.*MIGRATION_NETWORK/)
+  assert.match(migrationSnapshotError('MIGRATION_INVALID_CONTEXT'), /Switching state changed/)
+  assert.match(migrationSnapshotError('MIGRATION_SESSION_CHANGED'), /Switching state changed/)
   assert.match(migrationSnapshotError('SkillHub 空间或账号已切换，本次请求结果已丢弃'), /MIGRATION_SESSION_CHANGED/)
-  assert.match(migrationSnapshotError('FUTURE_ERROR'), /（FUTURE_ERROR）/)
-  assert.match(migrationReason('FUTURE_ERROR'), /迁移未完成/)
+  assert.match(migrationSnapshotError('FUTURE_ERROR'), /\(FUTURE_ERROR\)/)
+  assert.match(migrationReason('FUTURE_ERROR'), /Migration incomplete/)
   assert.match(migrationSnapshotError(new Error('SkillHub 服务地址无效')), /SkillHub 服务地址无效/)
-  assert.equal(migrationReason('SOURCE_PACKAGE_UNAVAILABLE'), '原服务器上没有可安装的包')
-  assert.equal(migrationReason('MIGRATION_LOCAL_PACKAGE_FAILED'), '本机文件夹无法打包')
-  assert.equal(migrationReason('AVATAR_SKIPPED'), '头像不可用，已跳过')
+  assert.equal(migrationReason('SOURCE_PACKAGE_UNAVAILABLE'), 'No installable package on the source server')
+  assert.equal(migrationReason('MIGRATION_LOCAL_PACKAGE_FAILED'), 'Could not package the local folder')
+  assert.equal(migrationReason('AVATAR_SKIPPED'), 'Avatar unavailable; skipped')
   for (const code of ['MIGRATION_INVALID_PROFILE', 'MIGRATION_INVALID_PACKAGE', 'MIGRATION_SOURCE_CHANGED', 'CATALOG_UNAVAILABLE']) {
-    assert.match(migrationReason(code), /[\u4e00-\u9fff]/)
+    assert.ok(migrationReason(code).length > 8)
   }
-  assert.match(migrationReason('HTTP_500'), /请求失败（HTTP_500）/)
+  assert.match(migrationReason('HTTP_500'), /request failed \(HTTP_500\)/)
 })
 test('avatar skipped count includes each snapshot warning and target result', () => {
   assert.equal(migrationAvatarSkipped(item({
@@ -47,12 +47,12 @@ test('report uses result reasons and counts existing store entries as mapped', (
   for (const state of ['imported', 'mapped']) {
     assert.equal(migrationResultReason(item({ state, precheck: { operationKey: 'a', status: 'ok', reason: 'READY', existingSkillId: null } })), '')
   }
-  assert.equal(migrationResultReason(item({ state: 'skipped', reason: 'USER_SKIPPED' })), '已选择跳过')
-  assert.equal(migrationResultReason(item({ state: 'failed', reason: 'MIGRATION_NETWORK' })), '无法连接原服务器')
+  assert.equal(migrationResultReason(item({ state: 'skipped', reason: 'USER_SKIPPED' })), 'Skipped by choice')
+  assert.equal(migrationResultReason(item({ state: 'failed', reason: 'MIGRATION_NETWORK' })), 'Cannot connect to the source server')
   const counts = migrationCounts(status([item({ category: 'reacquire', state: 'mapped' })]))
   assert.equal(counts.mapped, 1)
   assert.equal(counts.imported, 0)
-  for (const code of ['MIGRATION_ORGANIZER_RETRY', 'MIGRATION_LIBRARY_SYNC_REQUIRED', 'MIGRATION_RETRY_REQUIRED', 'MIGRATION_INTERRUPTED']) assert.match(migrationReason(code), /[\u4e00-\u9fff]/)
+  for (const code of ['MIGRATION_ORGANIZER_RETRY', 'MIGRATION_LIBRARY_SYNC_REQUIRED', 'MIGRATION_RETRY_REQUIRED', 'MIGRATION_INTERRUPTED']) assert.ok(migrationReason(code).length > 8)
 })
 
 test('precheck counts ready, skipped, conflicting, over quota and pending delta independently', () => {
@@ -89,14 +89,14 @@ test('key copying is opt-in and preserves each explicit conflict strategy', () =
   assert.ok(migrationKeyError([{ name: 'A', conflict: { action: 'rename', name: 'bad name' } }]))
   assert.ok(migrationKeyError([...choices, { name: 'D', conflict: { action: 'rename', name: 'A_KEY' } }]))
 })
-test('reason and categories are Chinese without echoing unknown native errors', () => {
-  assert.equal(migrationReason('TEAM_SHARED_NOT_COPYABLE'), '团队共享不支持复制')
-  assert.equal(migrationReason('name_exists'), '目标账号已有同名 Skill')
-  assert.match(migrationReason('SKILL_LIMIT,STORAGE_LIMIT'), /数量上限.*存储上限/)
+test('reason and categories are plain English without echoing unknown native errors', () => {
+  assert.equal(migrationReason('TEAM_SHARED_NOT_COPYABLE'), 'Team shares cannot be copied')
+  assert.equal(migrationReason('name_exists'), 'A Skill with this name already exists in the destination account')
+  assert.match(migrationReason('SKILL_LIMIT,STORAGE_LIMIT'), /Skill limit.*storage limit/)
   assert.doesNotMatch(migrationReason('secret-value'), /secret-value/)
-  assert.equal(migrationCategory(item({ category: 'reacquire' })), '商店 · 重新取得')
-  assert.equal(migrationCategory(item({ category: 'store_copy', storeState: 'delisted' })), '商店 · 个人副本（已下架）')
-  assert.equal(migrationGroup(item({ category: 'team' })), '团队共享')
+  assert.equal(migrationCategory(item({ category: 'reacquire' })), 'Store · Reacquire')
+  assert.equal(migrationCategory(item({ category: 'store_copy', storeState: 'delisted' })), 'Store · Personal copy (Delisted)')
+  assert.equal(migrationGroup(item({ category: 'team' })), 'Team share')
 })
 test('source-only login cancels the candidate transaction after confirmation', () => {
   assert.equal(migrationCommitChoice(true), '取消')

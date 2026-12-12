@@ -64,7 +64,15 @@ const YitanLinkBody = YitanTokenPairBody.extend({
   expectedLocalUserId: z.string().uuid(),
 }).strict()
 
-const YitanExchangeBody = YitanTokenPairBody.extend({ purpose: z.enum(['product', 'catalog']).default('product') }).strict()
+const YitanExchangeBody = z.union([
+  YitanTokenPairBody.extend({ purpose: z.enum(['product', 'catalog']).default('product') }).strict(),
+  z.object({
+    accessToken: z.string().min(1).max(16_384),
+    idToken: z.string().min(1).max(16_384),
+    grantType: z.literal('device_code'),
+    purpose: z.literal('product').default('product'),
+  }).strict(),
+])
 
 function exchangeResponse(fastify: Parameters<FastifyPluginAsync>[0], user: PublicUserSource & { tokenVersion: number; catalogTokenVersion: number }, purpose: 'product' | 'catalog'): unknown {
   if (purpose === 'product') return authResponse(fastify, user, user.tokenVersion)

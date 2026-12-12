@@ -38,6 +38,11 @@ import { recordTeamActivities, recordTeamActivity } from '../lib/team-activity.j
 import { SkillSourceUrlSchema } from '../lib/skill-source.js'
 import { aiBatchRoutes } from './ai-batches.js'
 import { acquiredTeamRecipients, resolveTeamVersion } from '../lib/team-skill-version.js'
+import { closeChangeProposals } from '../lib/change-proposals.js'
+import { changeProposalRoutes } from './change-proposals.js'
+import { CATEGORY_LIST, SKILL_LABEL_CATALOG } from '../lib/taxonomy-presets.js'
+import { ensurePersonalClassification, ensureTeamClassification, teamClassifications } from '../lib/scoped-taxonomy.js'
+export { SKILL_LABEL_CATALOG } from '../lib/taxonomy-presets.js'
 
 export const SkillNameSchema = z.string()
   .trim()
@@ -69,7 +74,7 @@ export const EnvDependenciesSchema = z.array(EnvDependencySchema).max(100).super
 })
 
 const CompatibleAgentSchema = z.enum([
-  'claude', 'codex', 'agent-skills', 'workbuddy', 'workbuddy-ai', 'doubao', 'opencode', 'openclaw', 'gemini', 'trae',
+  'claude', 'codex', 'agent-skills', 'workbuddy', 'workbuddy-ai', 'doubao', 'cursor', 'opencode', 'openclaw', 'gemini', 'trae',
 ])
 export const ImportCompatibleAgentsSchema = z.array(CompatibleAgentSchema)
 type CompatibleAgent = z.infer<typeof CompatibleAgentSchema>
@@ -196,12 +201,6 @@ const OpenAiResponsesSchema = z.object({
   })).optional().default([]),
 })
 
-const CATEGORY_LIST = [
-  '协作与办公', '自动化与集成', '搜索与研究',
-  '内容与创作', '开发与工程', '数据与分析',
-  '其他',
-] as const
-
 type SkillCategory = typeof CATEGORY_LIST[number]
 
 /**
@@ -209,16 +208,6 @@ type SkillCategory = typeof CATEGORY_LIST[number]
  * Broad `category` values remain for compatibility, while generated profiles may
  * only use labels from this catalog.
  */
-export const SKILL_LABEL_CATALOG = [
-  '代码开发', '代码审查', '调试排障', '测试验证', '版本管理', '发布部署',
-  '信息检索', '网页浏览', '深度研究', '知识管理',
-  '内容写作', '文档处理', '图像创作', '音视频处理', '演示文稿',
-  '数据处理', '数据分析', '数据可视化', 'AI生成',
-  '流程自动化', 'API集成', '命令行工具', '文件管理',
-  '团队协作', '项目管理', '办公效率',
-  'Agent工具', 'Skill管理', '环境配置', '安全合规', '通用工具',
-] as const
-
 export type SkillProfileLabel = typeof SKILL_LABEL_CATALOG[number]
 
 export const SKILL_LABEL_TAXONOMY: ReadonlyArray<{
@@ -1020,6 +1009,7 @@ ${sanitized.content.slice(0, 3000)}`
 
 export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
   fastify.addHook('onRequest', authMiddleware)
+  await fastify.register(changeProposalRoutes)
   if (config.SKILLHUB_PROFILE === 'selfhost') await fastify.register(aiBatchRoutes, { prefix: '/analysis/batches' })
   const versionWrites = new Map<string, { count: number; resetAt: number }>()
   const packageReads = new Map<string, { count: number; resetAt: number }>()
@@ -1131,6 +1121,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
       const versions = await db.skillVersion.findMany({ where: { OR: shares.map(share => ({ skillId: share.skill.id, version: share.skill.currentVersion })) }, select: { skillId: true, sourceUrl: true } })
       const sharedSources = new Map(versions.map(version => [version.skillId, version.sourceUrl]))
       const displayed = new Map((await projectSkillAvatars(shares.map(share => share.skill))).map(skill => [skill.id, skill]))
+      const classifications = await teamClassifications(teamId, shares.map(share => share.skill.id))
       return shares.map((share) => {
         const sharer = sharerById.get(share.sharedById)
         return {
@@ -1143,6 +1134,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
             ? { id: sharer.id, displayName: sharer.displayName, avatarUrl: sharer.avatarUrl }
             : null,
           sharedAt: share.createdAt.toISOString(),
+          teamClassification: classifications.get(share.skill.id) ?? null,
         }
       })
     }
@@ -1472,6 +1464,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
         sourceContent: sharedVersion.sourceContent,
         versions: [formalVersionDto(sharedVersion)],
         teamShares: skill.teamShares.filter((share) => allowedTeamIds.has(share.team.id) && share.teamId === selected.teamId),
+        ...(req.query.teamId ? { teamClassification: (await teamClassifications(selected.teamId, [skill.id])).get(skill.id) ?? null } : {}),
       })
     }
     return withoutPrivateSkillFields(await projectSkillAvatar(skill))
@@ -1539,6 +1532,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
       if (skill.authorId !== req.user.id) return { outcome: 'forbidden' } as const
 
       const now = new Date()
+      await closeChangeProposals(transaction, { skillId: skill.id })
       // Removing every team share takes the Skill out of all team keys'
       // scope; the keys themselves belong to their teams and stay.
       const removedTeamShares = await transaction.skillTeamShare.deleteMany({
@@ -1918,10 +1912,11 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
             }
             if (reserved) {
               await transaction.libraryEntryVersion.update({ where: { id: reserved.id }, data: { formalVersionId: version.id, cardSha256: versionCard!.sha256 } })
-              await transaction.libraryEntry.update({ where: { id: reserved.entryId }, data: {
+              const updatedEntry = await transaction.libraryEntry.update({ where: { id: reserved.entryId }, data: {
                 revision: { increment: 1 },
                 ...(reserved.entry.currentVersionReceiptId === reserved.id ? { cardSha256: versionCard!.sha256 } : {}),
               } })
+              await ensurePersonalClassification(transaction, updatedEntry)
             }
             await transaction.skill.update({
               where: { id: req.params.id },
@@ -1996,6 +1991,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
           create: { skillId: req.params.id, teamId, sharedById: req.user.id, versionId: installableVersion.id },
           select: { skillId: true, teamId: true, sharedById: true, createdAt: true },
         })
+        await ensureTeamClassification(transaction, teamId, req.params.id)
         if (!existingShare) {
           await recordTeamActivity(transaction, {
             teamId,
@@ -2039,9 +2035,10 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
       packageSha256: selected.version.packageSha256, recipientCount: recipients.length })
   })
 
-  fastify.put<{ Params: { id: string; teamId: string }; Body: { versionId: string; expectedVersionId: string | null } }>(
+  fastify.put<{ Params: { id: string; teamId: string }; Body: { versionId: string; expectedVersionId: string | null; mergedProposalIds?: string[] } }>(
     '/:id/shares/:teamId', async (req, reply): Promise<FastifyReply> => {
-      const body = z.object({ versionId: z.string().uuid(), expectedVersionId: z.string().uuid().nullable() }).safeParse(req.body)
+      const body = z.object({ versionId: z.string().uuid(), expectedVersionId: z.string().uuid().nullable(),
+        mergedProposalIds: z.array(z.string().uuid()).max(20).refine(ids => new Set(ids).size === ids.length).default([]) }).safeParse(req.body)
       if (!body.success) return reply.badRequest(body.error.message)
       const { id: skillId, teamId } = req.params
       const owner = await db.skill.findUnique({ where: { id: skillId }, select: { authorId: true, deletedAt: true } })
@@ -2075,8 +2072,20 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
         const currentOrdinal = versionOrdinal(currentVersion.version)
         // A legacy null pin already follows currentVersion; fixing that exact version is not a rollback.
         if (ordinal === null || currentOrdinal === null || ordinal < currentOrdinal || (share.versionId !== null && share.versionId !== undefined && ordinal === currentOrdinal)) return { status: 409, code: 'TEAM_VERSION_NOT_NEWER', currentVersion } as const
+        const proposals = body.data.mergedProposalIds.length ? await transaction.skillChangeProposal.findMany({
+          where: { id: { in: body.data.mergedProposalIds }, skillId, teamId, status: 'open' },
+        }) : []
+        if (proposals.length !== body.data.mergedProposalIds.length) return { status: 409, code: 'PROPOSAL_NOT_OPEN' } as const
+        if (proposals.length) {
+          await transaction.skillChangeProposal.updateMany({ where: { id: { in: proposals.map(proposal => proposal.id) }, status: 'open' },
+            data: { status: 'merged', mergedVersionId: version.id, resolvedAt: new Date() } })
+          await transaction.notification.createMany({ data: proposals.map(proposal => ({ userId: proposal.proposerId,
+            type: 'skill_change_proposal_merged', payload: { skillId, teamId, skillName: skill.displayName,
+              proposalId: proposal.id, mergedVersionId: version.id, message: '作者采用了你的修改' } })) })
+        }
         const recipients = await acquiredTeamRecipients(transaction, skillId, teamId, req.user.id)
         await transaction.skillTeamShare.update({ where: { skillId_teamId: { skillId, teamId } }, data: { versionId: version.id } })
+        await ensureTeamClassification(transaction, teamId, skillId)
         const payload = { skillId, teamId, skillName: skill.displayName, version: version.version }
         await recordTeamActivity(transaction, { teamId, actorId: req.user.id, type: 'skill_version_published', payload })
         if (recipients.length) await transaction.notification.createMany({ data: recipients.map(userId => ({ userId, type: 'skill_update', payload })) })
@@ -2105,6 +2114,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
         const removed = await transaction.skillTeamShare.deleteMany({
           where: { skillId: req.params.id, teamId: req.params.teamId },
         })
+        await closeChangeProposals(transaction, { skillId: req.params.id, teamId: req.params.teamId })
         if (removed.count > 0) {
           const recipients = await acquiredTeamRecipients(transaction, skill.id, req.params.teamId, req.user.id)
           if (recipients.length) await transaction.notification.createMany({ data: recipients.map(userId => ({

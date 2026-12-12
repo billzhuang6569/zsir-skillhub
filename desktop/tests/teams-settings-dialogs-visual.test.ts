@@ -1,6 +1,7 @@
 /** #262 (V5 of #256): Teams, Settings, account dialogs, the 「钥匙」 skeleton and generic dialogs on the design system. */
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { registerHooks } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
@@ -37,11 +38,11 @@ test('外观 is a three-way segmented control bound to the persisted theme prefe
   assert.doesNotMatch(settings, /<select aria-label="外观"/)
   assert.match(settings, /const theme = useTheme\(\)/)
   assert.match(settings, /import \{ THEME_PREFERENCES, THEME_PREFERENCE_LABELS, type ThemePreference \} from '\.\.\/lib\/theme\.js'/)
-  assert.match(settings, /<SegmentedControl mode="radiogroup" size="sm" aria-label="外观" options=\{THEME_OPTIONS\} value=\{theme\.preference\} onChange=\{theme\.setPreference\} \/>/)
+  assert.match(settings, /<SegmentedControl mode="radiogroup" size="sm" aria-label="Appearance" options=\{THEME_OPTIONS\} value=\{theme\.preference\} onChange=\{theme\.setPreference\} \/>/)
   assert.match(settings, /THEME_PREFERENCES\.map\(\(value\) => \(\{ value, label: THEME_PREFERENCE_LABELS\[value\], icon: THEME_ICONS\[value\] \}\)\)/)
   assert.match(settings, /const THEME_ICONS = \{ system: 'monitor', light: 'sun', dark: 'moon' \} as const/)
   assert.deepEqual([...theme.THEME_PREFERENCES], ['system', 'light', 'dark'])
-  assert.deepEqual(theme.THEME_PREFERENCES.map((value) => theme.THEME_PREFERENCE_LABELS[value]), ['跟随系统', '浅色', '深色'])
+  assert.deepEqual(theme.THEME_PREFERENCES.map((value) => theme.THEME_PREFERENCE_LABELS[value]), ['System', 'Pearl', 'Obsidian'])
 
   for (const value of theme.THEME_PREFERENCES) {
     useStore.getState().setThemePreference(value)
@@ -54,28 +55,33 @@ test('外观 is a three-way segmented control bound to the persisted theme prefe
   assert.doesNotMatch(settings, /settings-segmented/)
 })
 
-test('Settings groups are surface cards with a hairline and the 帮助与关于 version row stays free for #186', () => {
-  const app = source('src/styles/app.css')
-  assert.match(app, /\.settings-group\{background:var\(--color-surface\);border:1px solid var\(--color-line\);border-radius:var\(--radius-lg\);/)
+test('Settings groups are surface cards with a hairline and the About version row stays free for #186', () => {
+  const settingsCss = source('src/pages/SettingsPage.css')
+  assert.match(settingsCss, /\.settings-content \.settings-group\s*\{[^}]*border-radius: 17px;[^}]*border: 1px solid var\(--color-line-whisper\);[^}]*background: var\(--color-surface\);/s)
   const settings = source('src/pages/SettingsPage.tsx')
-  // Legal buttons stay beside the version in its own row.
-  assert.match(settings, /<div className="settings-row settings-about-row"><div className="settings-row-info"><b>一探 SkillHub<\/b><span>v\{appVersion\} · 内部正式版<\/span><\/div>/)
-  assert.match(app, /\.settings-row-info\{flex:1;min-width:0\}/)
+  assert.match(settings, /className="about-brand-row"><BrandMark size=\{34\}/)
+  assert.match(settings, /Copyright Reserved by @一探究竟的小庄Sir &amp; 北京超光子文化传媒有限公司/)
+  assert.match(settingsCss, /\.settings-row-info\s*\{[^}]*flex: 1;/s)
 })
 
-test('unified key page exposes all and team views with independent creation', () => {
+test('unified key page exposes single-column vault and team views with .val-cap flex-none guardrail', () => {
   const page = source('src/pages/KeysPage.tsx')
-  assert.match(page, /value: 'all', label: '全部钥匙'/)
-  assert.match(page, /value: 'team', label: '按团队'/)
+  assert.match(page, /value: 'all', label: 'All Keys'/)
+  assert.match(page, /value: 'team', label: 'By Team'/)
   assert.match(page, /uniqueKeys\(context\.keys\)/)
   assert.match(page, /keysForTeam\(all, team\.id\)/)
-  assert.match(page, /添加并共享给此团队/)
-  assert.match(keys.KEYS_PAGE_COPY.personalSubtitle, /加密缓存/)
+  assert.match(page, /Add & Share to Team/)
+  assert.match(keys.KEYS_PAGE_COPY.personalSubtitle, /encrypted local cache/)
   assert.doesNotMatch(keys.KEYS_PAGE_COPY.personalSubtitle, /后续界面/)
   const css = source('src/components/UnifiedKeys.css')
   assert.match(css, /@container \(min-width: 680px\)/)
   assert.match(css, /@container \(min-width: 1040px\)/)
-
+  // Mandatory v2 Keys Vault CSS guardrails:
+  const vaultCss = source('src/components/KeysVault.css')
+  assert.match(vaultCss, /\.val-cap\s*\{[^}]*flex:\s*none;/s)
+  assert.match(vaultCss, /\.val-row > \.val-cap\s*\{[^}]*flex:\s*1;\s*min-width:\s*0;/s)
+  assert.match(vaultCss, /\.val-cap\.selected[\s\S]*?\{[^}]*border-color:\s*var\(--color-obsidian\);[^}]*box-shadow:\s*inset 0 0 0 0\.75px var\(--color-obsidian\)/s)
+  assert.match(vaultCss, /\.val-count-peek\s*\{[^}]*pointer-events:\s*none;/s)
 })
 
 test('KeyCard: the header toggles the Skill list (aria-expanded); names use the code font', () => {
@@ -83,18 +89,17 @@ test('KeyCard: the header toggles the Skill list (aria-expanded); names use the 
   assert.match(card, /className="key-card-head" aria-expanded=\{open\} aria-controls=\{bodyId\} onClick=\{onToggle\}/)
   assert.match(card, /<code className="key-card-name" title=\{name\}>\{name\}<\/code>/)
   const styles = source('src/components/KeyCard.css')
-  assert.match(styles, /\.key-card-name \{[^}]*var\(--font-code\)/s)
+  assert.match(styles, /\.key-card-name \{[^}]*var\(--font-mono\)/s)
   assert.match(styles, /\.key-skill-list \{[^}]*flex-wrap: wrap;/s)
   assert.match(styles, /@media \(prefers-reduced-motion: reduce\)/)
 })
 
-test('the sidebar reaches 「钥匙」 without sign-in and the App routes it', () => {
+test('the sidebar reaches Keys without sign-in and the App routes it', () => {
   const sidebar = source('src/components/Sidebar.tsx')
-  assert.match(sidebar, /\{ view: 'keys',\s+icon: 'key-round', label: '钥匙' \}/)
+  assert.match(sidebar, /\{ view: 'keys',\s+icon: 'key-round',\s+label: 'Keys' \}/)
   assert.ok(sidebar.indexOf("view: 'keys'") < sidebar.indexOf("view: 'settings'"))
   assert.match(source('src/store/index.ts'), /export type View = [^\n]*'keys'/)
   assert.match(source('src/App.tsx'), /\{view === 'keys'\s+&& <KeyVaultPage key=\{`keys:\$\{spaceKey\}`\} \/>\}/)
-  // #253 binds the personal vault to the page shell; the Settings placeholder list is gone.
   assert.match(source('src/pages/KeyVaultPage.tsx'), /<KeysPage\n\s+keys=\{keyVault\.keys\}\n\s+autoAllow=\{keyVault\.autoAllow\}/)
   assert.doesNotMatch(source('src/pages/SettingsPage.tsx'), /KeyVaultList|我的钥匙/)
 })
@@ -104,48 +109,46 @@ test('dialog focus trap, Escape, outside click and double-submit guards do not r
   assert.match(trap, /if \(event\.key === 'Escape' && !event\.isComposing && event\.keyCode !== 229\) \{\n\s+event\.preventDefault\(\)\n\s+event\.stopImmediatePropagation\(\)\n\s+if \(!escapeDisabledRef\.current\) onEscapeRef\.current\(\)/)
   assert.match(trap, /if \(closeOnBackdrop && event\.target === event\.currentTarget && !escapeDisabledRef\.current\)/)
   assert.match(trap, /aria-modal="true"/)
-  assert.match(trap, /return createPortal\(dialog, document\.body\)/)
+  assert.match(trap, /return createPortal\(<MotionSurface>\{dialog\}<\/MotionSurface>, document\.body\)/)
 
   const confirm = source('src/components/ConfirmModal.tsx')
   assert.match(confirm, /onEscape=\{onCancel\} escapeDisabled=\{busy\}/)
-  assert.match(confirm, /<button className="btn btn-ghost" onClick=\{onCancel\} disabled=\{busy\}>取消<\/button>/)
-  assert.match(confirm, /className=\{`btn \$\{destructive \? 'btn-danger' : 'btn-primary'\}`\} onClick=\{onConfirm\} disabled=\{busy \|\| confirmDisabled\}>\{busy \? '处理中…' : confirmLabel\}/)
+  assert.match(confirm, /<button className="btn btn-ghost" onClick=\{onCancel\} disabled=\{busy\}>Cancel<\/button>/)
+  assert.match(confirm, /className=\{`btn \$\{destructive \? 'btn-danger' : 'btn-primary'\}`\} onClick=\{onConfirm\} disabled=\{busy \|\| confirmDisabled\}>\{busy \? 'Working…' : confirmLabel\}/)
 
-  assert.match(source('src/components/FeedbackDialog.tsx'), /onEscape=\{\(\) => !busy && onClose\(\)\} escapeDisabled=\{busy\} closeOnBackdrop/)
+  assert.match(source('src/components/FeedbackDialog.tsx'), /onEscape=\{onClose\}\n\s+closeOnBackdrop/)
   assert.match(source('src/components/AppUpdateDialog.tsx'), /onEscape=\{dismissAppUpdate\} escapeDisabled=\{busy\}/)
   assert.match(source('src/components/AvatarCropDialog.tsx'), /onEscape=\{onCancel\} escapeDisabled=\{working\}/)
   assert.match(source('src/components/TeamInviteDialog.tsx'), /onEscape=\{onCancel\} escapeDisabled=\{busy\}/)
-  assert.match(source('src/components/AuthDialog.tsx'), /className="btn btn-primary auth-dialog-submit" type="submit" disabled=\{submitting\}/)
+  assert.match(source('src/components/AuthDialog.tsx'), /className="btn btn-primary" type="submit" disabled=\{submitting\}/)
 })
 
-test('dialogs use radius-lg cards, a token scrim inside the rounded window and a 2px brand focus ring', () => {
+test('dialogs use v2 cards, a token scrim inside the rounded window and a 2px brand focus ring', () => {
   const app = source('src/styles/app.css')
   assert.match(app, /\.modal-layer, \.scrim \{ border-radius: var\(--window-radius\); overflow: hidden; \}/)
-  assert.match(app, /\.modal-layer\{[^}]*background:var\(--color-overlay\)/)
-  assert.match(app, /\.modal-card\{[^}]*border:1px solid var\(--color-line\);background:var\(--color-surface\);[^}]*border-radius:var\(--radius-lg\);[^}]*box-shadow:var\(--shadow-card\)\}/)
-  assert.match(app, /\.btn:focus-visible \{ outline: 2px solid var\(--color-brand\); outline-offset: 2px; \}/)
-  assert.match(app, /\.btn-primary \{\n\s+background: var\(--color-brand\);\n\s+color: var\(--color-on-brand\);/)
-  assert.match(app, /\.btn-ghost \{\n\s+background: var\(--color-surface\);\n\s+border-color: var\(--color-line\);/)
-  assert.match(app, /\.btn-danger \{ background: var\(--color-danger\); color: var\(--color-on-brand\);/)
+  assert.match(app, /\.modal-layer\s*\{[^}]*background: var\(--color-overlay\)/s)
+  assert.match(app, /\.modal-card\s*\{[^}]*background: var\(--color-surface\);[^}]*border-radius: 22px;/s)
+  assert.match(app, /\.btn:focus-visible \{ outline: 2px solid var\(--color-iris\); outline-offset: 2px; \}/)
+  assert.match(app, /\.btn-primary,\n\.btn-obsidian \{\n\s+background: var\(--color-obsidian\);\n\s+color: var\(--color-on-obsidian\);/)
+  assert.match(app, /\.btn-ghost \{\n\s+background: transparent;\n\s+border-color: var\(--color-line\);/)
+  assert.match(app, /\.btn-danger \{ background: var\(--color-danger\); color: var\(--color-on-accent\);/)
   const toast = source('src/components/Toast.css')
-  assert.match(toast, /\.toast \{[^}]*border-radius: var\(--radius-lg\);[^}]*background: var\(--color-surface\);/s)
+  assert.match(toast, /\.toast \{[^}]*border-radius: var\(--radius-pill\);[^}]*background: var\(--color-obsidian\);[^}]*color: var\(--color-on-obsidian\);/s)
   assert.doesNotMatch(source('src/components/Toast.tsx'), /style=\{\{ color: '#/)
 })
 
-test('team cards and member rows use surface cards, hairline rings and 44px+ targets', () => {
-  const app = source('src/styles/app.css')
-  // #295 board 8: My Team lists teams as rows grouped 我创建的 / 已加入的.
+test('My Teams v2 dominant split workspace uses left switcher rail, inset obsidian selection, and floating right TeamDetailSheet', () => {
   const teamsCss = source('src/pages/TeamsPage.css')
-  assert.match(teamsCss, /\.team-list-row \{[^}]*min-height: 64px;[^}]*border-radius: var\(--radius-md\);/s)
-  assert.match(teamsCss, /\.team-list-row\.active \{ background: var\(--color-surface\); border-color: var\(--color-brand-line\);/)
-  assert.match(source('src/pages/TeamsPage.tsx'), /我创建的 · \{myTeams\.length\}[^]*已加入的 · \{joinedTeams\.length\}/)
-  assert.match(app, /\.team-avatar\{[^}]*box-shadow:0 0 0 1px var\(--color-line\);/)
-  assert.match(app, /\.member-row\{[^}]*min-height:56px;/)
-  assert.match(app, /\.member-avatar\{[^}]*box-shadow:0 0 0 1px var\(--color-line\)\}/)
+  assert.match(teamsCss, /\.teams-switcher-rail\s*\{[^}]*min-width: 228px;[^}]*max-width: 268px;/s)
+  assert.match(teamsCss, /\.team-list-row\s*\{[^}]*min-height: 54px;[^}]*border-radius: 13px;/s)
+  assert.match(teamsCss, /\.team-list-row\.active\s*\{[^}]*border-color: var\(--color-obsidian\);[^}]*box-shadow: inset 0 0 0 0\.75px var\(--color-obsidian\)/s)
+  assert.match(source('src/pages/TeamsPage.tsx'), /Owned · \{myTeams\.length\}[^]*Joined · \{joinedTeams\.length\}/)
+  assert.match(source('src/pages/TeamsPage.tsx'), /className="team-panel-content" key=\{openTeamId\}/)
+  assert.match(source('src/pages/TeamsPage.tsx'), /<TeamDetailSheet mode="workspace" teamId=\{openTeamId\} onClose=/)
   const sheet = source('src/components/TeamDetailSheet.css')
-  assert.match(sheet, /\.team-member-row,\n\.team-request-row \{[^}]*min-height: 56px;/)
-  assert.match(sheet, /\.team-person-avatar \{[^}]*box-shadow: 0 0 0 1px var\(--color-line\);/s)
-  assert.match(sheet, /\.team-tab\.on \{ border-bottom-color: var\(--color-brand\); color: var\(--color-brand\);/)
+  assert.match(sheet, /\.team-workspace-card\s*\{[^}]*border-radius: var\(--radius-xl\);[^}]*box-shadow: var\(--shadow-float\);/s)
+  assert.match(sheet, /\.team-skill-row\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\) 64px 92px 28px;/s)
+  assert.match(sheet, /\.team-member-row,\n\.team-request-row\s*\{[^}]*min-height: 54px;/s)
 })
 
 const legacyNames = LEGACY_TOKEN_NAMES
@@ -172,14 +175,6 @@ test('files owned by #262 use only canonical design tokens (no --accent, --ink2,
   ]
   for (const path of owned) assert.doesNotMatch(source(path), legacyPattern, `${path} still uses a deprecated token alias`)
 
-  // Shared app.css blocks restyled here: buttons, dialogs, forms, teams, members, settings.
   const app = source('src/styles/app.css')
-  const buttons = app.slice(app.indexOf('/* ---- Buttons ----'), app.indexOf('.skill-manage-menu {'))
-  assert.ok(buttons.length > 0)
-  assert.doesNotMatch(buttons, legacyPattern)
-  for (const start of ['.empty-actions,.modal-actions{', '.modal-layer{', '.form-stack{', '.teams-page-body{', '.member-list{', '.settings-page{', '.team-card,.joined-team-row{']) {
-    const line = app.split('\n').find((candidate) => candidate.startsWith(start))
-    assert.ok(line, `${start} block exists`)
-    assert.doesNotMatch(line, legacyPattern, `${start} block still uses a deprecated token alias`)
-  }
+  assert.doesNotMatch(app, legacyPattern, 'app.css still uses a deprecated token alias')
 })

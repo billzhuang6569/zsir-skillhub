@@ -32,8 +32,7 @@ describe.skipIf(!postgresUrl)('PostgreSQL library tags and quick access', () => 
   let prisma: PrismaClient
   let app: FastifyInstance
 
-  async function entry(userId: string, name: string): Promise<string> {
-    const id = randomUUID()
+  async function entry(userId: string, name: string, id = randomUUID()): Promise<string> {
     await prisma.libraryEntry.create({ data: { id, userId, name, cardSha256: CARD, requestDigest: 'fixture' } })
     return id
   }
@@ -87,6 +86,7 @@ describe.skipIf(!postgresUrl)('PostgreSQL library tags and quick access', () => 
 
     expect(await call('PUT', `/api/library/tags/${first}`, { names: ['Writing', ' writing ', '办公'] }))
       .toEqual({ status: 200, body: { entryId: first, names: ['Writing', '办公'] } })
+    await prisma.librarySkillTag.updateMany({ where: { entryId: first }, data: { createdAt: new Date('2020-01-01') } })
     expect((await call('PUT', `/api/library/tags/${second}`, { names: ['WRITING'] })).body)
       .toEqual({ entryId: second, names: ['Writing'] })
 
@@ -192,6 +192,7 @@ describe.skipIf(!postgresUrl)('PostgreSQL library tags and quick access', () => 
     const a = await entry(OWNER, 'a')
     const b = await entry(OWNER, 'b')
     await call('PUT', `/api/library/tags/${a}`, { names: ['Draft', 'Final'] })
+    await prisma.librarySkillTag.updateMany({ where: { entryId: a }, data: { createdAt: new Date('2020-01-01') } })
     await call('PUT', `/api/library/tags/${b}`, { names: ['Draft'] })
     await call('PUT', '/api/library/quick-access', { baseRevision: 0, items: [{ kind: 'tag', ref: 'Draft' }] })
 
@@ -207,6 +208,59 @@ describe.skipIf(!postgresUrl)('PostgreSQL library tags and quick access', () => 
     const deleted = await call('POST', '/api/library/tags/delete', { name: 'final' })
     expect(deleted.body).toEqual({ tags: [], quickAccess: { revision: 4, items: [] } })
     expect(await prisma.libraryEntry.count({ where: { id: { in: [a, b] } } })).toBe(2)
+  })
+
+  it.each([false, true])('orders tied legacy tags and canonical casing independently of insertion direction (reverse=%s)', async (reverse) => {
+    const low = await entry(OWNER, 'low', '10000000-0000-4000-8000-000000000001')
+    const high = await entry(OWNER, 'high', 'f0000000-0000-4000-8000-000000000001')
+    const older = await entry(OWNER, 'older', 'f0000000-0000-4000-8000-000000000002')
+    const gone = await entry(OWNER, 'deleted')
+    const fresh = await entry(OWNER, 'fresh')
+    const tied = new Date('2020-01-02')
+    const rows = [
+      { entryId: high, nameKey: 'a', name: 'A' },
+      { entryId: high, nameKey: 'work', name: 'WORK' },
+      { entryId: low, nameKey: 'z', name: 'Z' },
+      { entryId: low, nameKey: 'work', name: 'Work' },
+      { entryId: low, nameKey: '办公', name: '办公' },
+      { entryId: low, nameKey: 'ä', name: 'Ä' },
+      { entryId: older, nameKey: 'source', name: 'Source' },
+    ]
+    for (const row of reverse ? rows.slice().reverse() : rows) {
+      await prisma.librarySkillTag.create({ data: { userId: OWNER, ...row, createdAt: tied } })
+    }
+    await prisma.librarySkillTag.create({ data: { userId: OWNER, entryId: older, nameKey: '先', name: '先', createdAt: new Date('2020-01-01') } })
+    await prisma.librarySkillTag.create({ data: { userId: OWNER, entryId: gone, nameKey: 'work', name: 'wOrK', createdAt: new Date('2019-01-01') } })
+    await prisma.libraryEntry.update({ where: { id: gone }, data: { deletedAt: new Date() } })
+    expect((await call('GET', '/api/library/tags')).body).toEqual({ tags: [
+      { entryId: older, names: ['先', 'Source'] },
+      { entryId: low, names: ['Work', 'Z', 'Ä', '办公'] },
+      { entryId: high, names: ['A', 'WORK'] },
+    ] })
+    expect((await call('GET', '/api/library/tags', undefined, OTHER)).body).toEqual({ tags: [] })
+    const pinned = { revision: 1, items: [{ kind: 'tag', ref: 'Work' }] }
+    expect(await call('PUT', '/api/library/quick-access', { baseRevision: 0, items: [{ kind: 'tag', ref: 'WORK' }] }))
+      .toEqual({ status: 200, body: pinned })
+    expect((await call('GET', '/api/library/quick-access')).body).toEqual(pinned)
+    expect(await call('PUT', `/api/library/tags/${fresh}`, { names: ['WORK', 'work'] }))
+      .toEqual({ status: 200, body: { entryId: fresh, names: ['Work'] } })
+    expect(await call('PATCH', `/api/library/tags/${low}`, { remove: ['Z'], add: ['WORK'] }))
+      .toEqual({ status: 200, body: { entryId: low, names: ['WORK', 'Ä', '办公'] } })
+    // Restore inconsistent legacy spellings to exercise rename's own target selection.
+    await prisma.librarySkillTag.update({ where: { userId_entryId_nameKey: { userId: OWNER, entryId: low, nameKey: 'work' } }, data: { name: 'Work' } })
+    expect(await call('POST', '/api/library/tags/rename', { from: 'source', to: 'WORK' }))
+      .toEqual({ status: 200, body: { tags: [
+        { entryId: older, names: ['先', 'Work'] },
+        { entryId: low, names: ['Work', 'Ä', '办公'] },
+        { entryId: high, names: ['A', 'Work'] },
+        { entryId: fresh, names: ['Work'] },
+      ], quickAccess: pinned } })
+    expect(await call('POST', '/api/library/tags/delete', { name: 'WORK' }))
+      .toEqual({ status: 200, body: { tags: [
+        { entryId: older, names: ['先'] },
+        { entryId: low, names: ['Ä', '办公'] },
+        { entryId: high, names: ['A'] },
+      ], quickAccess: { revision: 2, items: [] } } })
   })
 
   it('applies tag deltas atomically so concurrent additions and removals all survive (#326)', async () => {

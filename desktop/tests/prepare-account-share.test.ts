@@ -188,7 +188,7 @@ test('account switch after formal POST success blocks the native formal binding 
       fixture.switchAccount()
       return response
     }
-    await assert.rejects(fixture.share(), /账号已切换/)
+    await assert.rejects(fixture.share(), /Account changed/)
     assert.equal(fixture.requests.length, 1)
     assert.deepEqual(fixture.recorded, [])
     assert.equal(fixture.shares(), 0)
@@ -198,7 +198,7 @@ test('account switch after formal POST success blocks the native formal binding 
 test('receipt replacement during packaging prevents materializing a stale reserved number', async () => {
   await withPreparationFixture(async fixture => {
     fixture.changeReceiptDuringPackaging()
-    await assert.rejects(fixture.share(), /回执在打包期间发生变化/)
+    await assert.rejects(fixture.share(), /receipt changed during packaging/)
     assert.deepEqual(fixture.requests, [])
     assert.deepEqual(fixture.recorded, [])
     assert.equal(fixture.shares(), 0)

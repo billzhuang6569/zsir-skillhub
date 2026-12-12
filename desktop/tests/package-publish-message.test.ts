@@ -3,15 +3,15 @@ import test from 'node:test'
 import { ApiError, apiSubmitMarketplaceSkill } from '../src/lib/api.ts'
 import { userMessage } from '../src/lib/user-message.ts'
 
-const fallback = '该版本当前没有可公开的安装包，请重新上传版本后再试'
+const fallback = 'This version does not have a publishable package yet. Upload a new version first.'
 const cases = [
-  ['forbidden_file', '安装包里的「tokens.json」被识别为凭据文件，请改名或移除后重新上传版本'],
-  ['sensitive_content', '「tokens.json」中有疑似密钥或令牌的文本，请改为占位内容后重新上传版本'],
-  ['invalid_text', '「tokens.json」不是有效的文本文件，请检查编码后重新上传版本'],
-  ['limits', '安装包超过公开发布的大小限制，请精简后重新上传版本'],
-  ['review_limit', '安装包超过公开发布的大小限制，请精简后重新上传版本'],
-  ['structure', '安装包结构不完整（缺少 SKILL.md 或 ZIP 结构异常），请重新上传版本'],
-  ['missing_skill_md', '安装包结构不完整（缺少 SKILL.md 或 ZIP 结构异常），请重新上传版本'],
+  ['forbidden_file', 'File "tokens.json" looks like a credential file. Rename or remove it before publishing.'],
+  ['sensitive_content', 'File "tokens.json" appears to contain a secret or token. Replace it with a placeholder before publishing.'],
+  ['invalid_text', 'File "tokens.json" is not valid UTF-8 text. Check its encoding and upload again.'],
+  ['limits', 'Package exceeds the public size limit. Trim large assets and upload again.'],
+  ['review_limit', 'Package exceeds the public size limit. Trim large assets and upload again.'],
+  ['structure', 'Package structure is incomplete (missing SKILL.md or invalid archive).'],
+  ['missing_skill_md', 'Package structure is incomplete (missing SKILL.md or invalid archive).'],
   ...['missing_package', 'unavailable', 'env_declaration', 'unknown', null].map(reason => [reason, fallback]),
 ]
 
@@ -55,5 +55,5 @@ test('mapping requires both status and code and handles missing paths', () => {
   }
   assert.equal(userMessage(new ApiError('http', 'rejected', {
     status: 409, code: 'PACKAGE_NOT_PUBLISHABLE', reason: 'forbidden_file',
-  })), '安装包里的「未知文件」被识别为凭据文件，请改名或移除后重新上传版本')
+  })), 'File "unknown file" looks like a credential file. Rename or remove it before publishing.')
 })

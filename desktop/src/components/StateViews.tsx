@@ -1,4 +1,5 @@
 import type { CSSProperties, ReactNode } from 'react'
+import { t, useI18n } from '../lib/i18n.js'
 import { Icon, type IconName } from './Icon.js'
 import { RETRY_LABEL, type StateCopy } from '../lib/state-copy.js'
 import './StateViews.css'
@@ -20,6 +21,7 @@ type EmptyStateProps = {
 }
 
 export function EmptyState({ copy, icon, compact = false, variant = 'block', className, children }: EmptyStateProps) {
+  useI18n()
   if (variant === 'inline') return <div className={['compact-empty state-inline', className ?? ''].filter(Boolean).join(' ')}>
     <b>{copy.title}</b><span>{copy.hint}</span>{children}
   </div>
@@ -43,9 +45,10 @@ type LoadErrorProps = {
 
 /** 「<对象>加载失败：原因」+ 重试, announced as an alert. */
 export function LoadError({ message, onRetry, retrying = false, variant = 'banner', className }: LoadErrorProps) {
+  useI18n()
   return <div className={[variant === 'inline' ? 'load-error load-error-inline' : 'banner banner-error load-error', className ?? ''].filter(Boolean).join(' ')} role="alert">
     <Icon name="warn" size={15} />
-    <div className="load-error-body"><span>{message}</span><button type="button" className="link-button" disabled={retrying} onClick={onRetry}>{RETRY_LABEL}</button></div>
+    <div className="load-error-body"><span>{message}</span><button type="button" className="link-button" disabled={retrying} onClick={onRetry}>{t(RETRY_LABEL)}</button></div>
   </div>
 }
 

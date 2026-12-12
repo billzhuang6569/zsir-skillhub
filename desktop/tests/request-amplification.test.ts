@@ -50,7 +50,7 @@ test('HTTP failures keep status, business code and Retry-After instead of a bare
 test('transport failures are told apart: network, caller abort and timeout', async () => {
   const network = await rejection(new TypeError('Load failed'))
   assert.equal(network.kind, 'network')
-  assert.equal(userMessage(network), '连接失败，请检查网络后重试')
+  assert.equal(userMessage(network), 'Connection failed. Check your network and try again.')
 
   const controller = new AbortController()
   const original = serverFixture.fetch
@@ -66,7 +66,7 @@ test('transport failures are told apart: network, caller abort and timeout', asy
     const timedOut = apiGetSkillAvatars(serverFixture.space, new AbortController().signal)
     mock.timers.tick(15_000)
     await assert.rejects(timedOut, (error: unknown) => error instanceof ApiError && error.kind === 'timeout'
-      && userMessage(error) === '请求超时，请稍后重试')
+      && userMessage(error) === 'Request timed out. Try again.')
   } finally {
     mock.timers.reset()
     serverFixture.fetch = original

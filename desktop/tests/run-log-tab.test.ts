@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import test from 'node:test'
 import { findRunAt } from '../src/lib/run-log.ts'
 
@@ -21,10 +21,10 @@ test('run failures navigate to the log and key failures retain the key action', 
 test('log tab typography uses design tokens only and loads with a skeleton', () => {
   const css = source('components/RunLogTab.css'), log = source('components/RunLogTab.tsx')
   assert.doesNotMatch(css, /font-size:\s*\d/)
-  for (const [selector, token] of [['.run-log-summary', '--font-size-description'], ['.run-log-outcome', '--font-size-description'], ['.run-log-meta', '--font-size-caption'], ['.run-log-reason', '--font-size-description'], ['.run-log-stderr', '--font-size-code']]) {
+  for (const [selector, token] of [['.run-log-summary', '--font-size-micro'], ['.run-log-outcome', '--font-size-micro'], ['.run-log-meta', '--font-size-micro'], ['.run-log-reason', '--font-size-caption'], ['.run-log-stderr', '--font-size-micro']]) {
     assert.match(css, new RegExp(`${selector.replace('.', '\\.')} \\{[^}]*font-size: var\\(${token}\\)`))
   }
-  assert.match(css, /\.run-log-stderr \{[^}]*overflow: auto[^}]*font-family: var\(--font-code\)/)
+  assert.match(css, /\.run-log-stderr \{[^}]*overflow: auto[^}]*font-family: var\(--font-mono\)/)
   assert.match(log, /<SkeletonBlock layout="text" compact label=\{LOADING_COPY\.runLog\} \/>/)
   assert.match(log, /<pre className="run-log-stderr">/)
 })
@@ -37,6 +37,6 @@ test('log tab is available for local and system skills and delegates rendering',
   assert.match(log, /clearRunHistory/)
   assert.match(log, /stderrTail/)
   assert.match(log, /handledFocus\.current === focus/)
-  assert.match(log, /error && !records && <button[^>]*[^]*?清除记录/)
-  assert.match(detail, /key: 'logs', label: '日志', icon: 'activity'/)
+  assert.match(log, /error && !records && <button[^>]*[^]*?Clear/)
+  assert.match(detail, /key: 'logs', label: 'Runs', icon: 'activity'/)
 })

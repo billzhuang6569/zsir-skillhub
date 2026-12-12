@@ -8,6 +8,8 @@ const manifestPaths = {
   serverPackage: 'server/package.json',
   serverPackageLock: 'server/package-lock.json',
   cargoPackage: 'desktop/src-tauri/Cargo.toml',
+  corePackage: 'desktop/src-tauri/crates/skillhub-core/Cargo.toml',
+  cliPackage: 'desktop/src-tauri/crates/skillhub-cli/Cargo.toml',
   cargoLock: 'desktop/src-tauri/Cargo.lock',
   tauriConfig: 'desktop/src-tauri/tauri.conf.json',
 }
@@ -145,7 +147,11 @@ function main() {
     [manifestPaths.serverPackage, readJsonVersion(manifestPaths.serverPackage)],
     [manifestPaths.serverPackageLock, readPackageLockRootVersion(manifestPaths.serverPackageLock, '@skillhub/server')],
     [manifestPaths.cargoPackage, readCargoPackageVersion(manifestPaths.cargoPackage)],
+    [manifestPaths.corePackage, readCargoPackageVersion(manifestPaths.corePackage)],
+    [manifestPaths.cliPackage, readCargoPackageVersion(manifestPaths.cliPackage)],
     [manifestPaths.cargoLock, readCargoLockPackageVersion(manifestPaths.cargoLock, 'skillhub')],
+    [`${manifestPaths.cargoLock}#skillhub-core`, readCargoLockPackageVersion(manifestPaths.cargoLock, 'skillhub-core')],
+    [`${manifestPaths.cargoLock}#skillhub-cli`, readCargoLockPackageVersion(manifestPaths.cargoLock, 'skillhub-cli')],
     [manifestPaths.tauriConfig, readJsonVersion(manifestPaths.tauriConfig)],
   ])
   const uniqueVersions = new Set(versions.values())

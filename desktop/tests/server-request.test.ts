@@ -46,7 +46,7 @@ test('server IPC wrappers preserve JSON, decode binary metadata, and bind cancel
     assert.equal(await cancelServerRequest(space, request.requestId), true)
     for (const invalid of [new ArrayBuffer(2), new Uint8Array([255, 255, 255, 255]).buffer]) {
       wire = invalid
-      await assert.rejects(serverRequest(request), /二进制响应格式无效/)
+      await assert.rejects(serverRequest(request), /Invalid SkillHub binary response/)
     }
   } finally {
     if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)

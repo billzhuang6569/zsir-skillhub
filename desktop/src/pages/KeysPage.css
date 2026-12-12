@@ -13,13 +13,13 @@
   gap: var(--space-3);
 }
 
-.keys-team-label { color: var(--color-muted); font-size: var(--font-size-description); }
+.keys-team-label { color: var(--color-ink-secondary); font-size: var(--font-size-body); }
 
 .keys-team-line {
   flex: 1;
   min-width: 160px;
-  color: var(--color-muted);
-  font-size: var(--font-size-caption);
+  color: var(--color-ink-secondary);
+  font-size: var(--font-size-micro);
 }
 
 .keys-empty {
@@ -30,7 +30,7 @@
   border: 1px dashed var(--color-line);
   border-radius: var(--radius-lg);
   background: var(--color-surface);
-  color: var(--color-muted);
+  color: var(--color-ink-secondary);
   text-align: center;
 }
 
@@ -46,8 +46,8 @@
 
 .keys-empty p {
   max-width: 360px;
-  font-size: var(--font-size-description);
-  line-height: var(--line-height-description);
+  font-size: var(--font-size-body);
+  line-height: var(--line-height-body);
 }
 
 /* 列表上方的状态 / 设置区（#253 钥匙库接入）。 */
@@ -68,5 +68,5 @@
   background: var(--color-surface);
 }
 
-.keys-notice-info { display: grid; gap: 2px; min-width: 0; color: var(--color-muted); font-size: var(--font-size-description); }
+.keys-notice-info { display: grid; gap: 2px; min-width: 0; color: var(--color-ink-secondary); font-size: var(--font-size-body); }
 .keys-notice-info b { color: var(--color-ink); font-weight: var(--font-weight-label); }

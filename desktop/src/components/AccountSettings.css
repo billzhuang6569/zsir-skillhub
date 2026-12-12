@@ -1,4 +1,21 @@
-.account-summary { flex-wrap: wrap; }
+.account-settings { container-type: inline-size; container-name: account-settings; min-width: 0; }
+.account-settings .account-summary {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  column-gap: 12px;
+  row-gap: 10px;
+  align-items: center;
+  min-height: 64px;
+  padding: 12px 0;
+}
+.settings-content .service-settings .account-settings { margin: 0 16px; }
+.account-summary .settings-row-info { min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.account-summary .settings-row-info > b { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.account-summary .account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: inherit; color: inherit; margin-top: 0; }
+.account-summary .inline-status { flex: none; }
+.account-summary .settings-row-info > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-summary .account-avatar-uploader, .account-summary .account-guest-avatar { width: 40px; height: 40px; }
+.account-summary .account-avatar-uploader { --avatar-upload-size: 40px; }
 .account-settings:not(:last-child) { border-bottom: 1px solid var(--color-line); }
 .account-settings-selfhost .account-actions { justify-content: flex-end; }
 .account-avatar-uploader { margin-right: 1px; }
@@ -12,12 +29,17 @@
   border: 1px solid var(--color-line);
   border-radius: var(--radius-md);
   background: var(--color-surface-sunken);
-  color: var(--color-muted);
+  color: var(--color-ink-secondary);
   font-size: 16px;
   font-weight: 700;
 }
-.account-actions { display: flex; align-items: center; gap: 7px; margin-left: auto; }
-.account-settings button:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+.account-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.account-actions .btn { max-width: 100%; }
+@container account-settings (max-width: 620px) {
+  .account-settings .account-summary { grid-template-columns: 40px minmax(0, 1fr); }
+  .account-summary > .account-actions, .account-summary-guest > button { grid-column: 2 / -1; justify-content: flex-start; justify-self: start; }
+}
+.account-settings button:focus-visible { outline: 2px solid var(--color-iris); outline-offset: 2px; }
 
 .account-editor {
   display: grid;
@@ -30,9 +52,9 @@
 }
 .account-editor:last-child { border-bottom: 0; }
 .account-editor-profile { grid-template-columns: minmax(0, 1fr); }
-.account-editor label { min-width: 0; display: flex; flex-direction: column; gap: 6px; color: var(--color-muted); font-size: var(--font-size-caption); font-weight: 650; }
+.account-editor label { min-width: 0; display: flex; flex-direction: column; gap: 6px; color: var(--color-ink-secondary); font-size: var(--font-size-micro); font-weight: 650; }
 .account-editor input { width: 100%; height: 39px; padding: 0 11px; border: 1px solid var(--color-line); border-radius: var(--radius-md); background: var(--color-surface); color: var(--color-ink); outline: none; font: 13px var(--font-sans); }
-.account-editor input:focus-visible { border-color: var(--color-brand); outline: 2px solid var(--color-brand); outline-offset: 2px; }
+.account-editor input:focus-visible { border-color: var(--color-iris); outline: 2px solid var(--color-iris); outline-offset: 2px; }
 .account-editor input[aria-invalid="true"] { border-color: var(--color-danger); }
 .account-error { grid-column: 1 / -1; padding: 9px 11px; border: 1px solid color-mix(in srgb, var(--color-danger) 30%, transparent); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--color-danger) 9%, transparent); color: var(--color-danger); font-size: 11.5px; line-height: 1.5; }
 .account-error-standalone { margin: 0 20px 16px; }
@@ -40,11 +62,9 @@
 
 @media (max-width: 760px) {
   .account-summary-guest { flex-wrap: wrap; }
-  .account-actions { width: 100%; margin-left: 55px; flex-wrap: wrap; }
   .account-editor { grid-template-columns: 1fr; }
 }
 
 @media (max-width: 520px) {
-  .account-actions { margin-left: 0; }
   .account-editor { padding: 16px; }
 }

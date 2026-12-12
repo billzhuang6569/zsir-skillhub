@@ -55,10 +55,10 @@ async function buildApp(): Promise<FastifyInstance> {
   return app
 }
 
-describe('team invite routes', () => {
+describe.each(['yitan-official', 'selfhost'] as const)('team invite routes in %s', profile => {
   let app: FastifyInstance | undefined
 
-  beforeEach(() => { vi.clearAllMocks(); mockIdentity.value = { id: 'instance-a' }; config.PUBLIC_BASE_URL = 'https://skills.example.test/base'; config.SKILLHUB_PROFILE = 'yitan-official' })
+  beforeEach(() => { vi.clearAllMocks(); mockIdentity.value = { id: 'instance-a' }; config.PUBLIC_BASE_URL = 'https://skills.example.test/base'; config.SKILLHUB_PROFILE = profile })
   afterEach(async () => { await app?.close(); app = undefined })
 
   it('returns retryable unavailability while instance identity is not ready', async () => {
@@ -128,9 +128,14 @@ describe('team invite routes', () => {
     expect(mockDb.team.findUnique).not.toHaveBeenCalled()
   })
 
-  it('invalidates existing invitations when PUBLIC_BASE_URL changes', async () => {
-    const old = token()
-    config.PUBLIC_BASE_URL = 'https://moved.example.test'
+  it.each(['base-url', 'instance', 'expired', 'tampered'] as const)('rejects invitations on preview and accept: %s', async reason => {
+    let old = token(reason === 'expired' ? Date.now() - 1 : Date.now() + 60_000)
+    if (reason === 'base-url') config.PUBLIC_BASE_URL = 'https://moved.example.test'
+    if (reason === 'instance') mockIdentity.value = { id: 'instance-b' }
+    if (reason === 'tampered') {
+      const [prefix, payload, signature] = old.split('.')
+      old = `${prefix}.${payload}.${signature.startsWith('a') ? 'b' : 'a'}${signature.slice(1)}`
+    }
     app = await buildApp()
     expect((await app.inject(`/api/team-invites/${old}`)).statusCode).toBe(404)
     expect((await app.inject({ method: 'POST', url: `/api/team-invites/${old}/accept` })).statusCode).toBe(404)
@@ -138,27 +143,16 @@ describe('team invite routes', () => {
     expect(mockDb.$transaction).not.toHaveBeenCalled()
   })
 
-  it.each([
-    { profile: 'yitan-official' as const, expired: false, status: 200 },
-    { profile: 'yitan-official' as const, expired: true, status: 404 },
-    { profile: 'selfhost' as const, expired: false, status: 404 },
-  ])('checks legacy invitations on preview and accept: $profile, expired=$expired', async ({ profile, expired, status }) => {
-    config.SKILLHUB_PROFILE = profile
+  it.each([false, true])('rejects legacy invitations on preview and accept: expired=%s', async expired => {
     const message = token(Date.now() + (expired ? -60_000 : 60_000)).split('.').slice(0, 2).join('.')
     const signature = createHmac('sha256', secret).update(message).digest().subarray(0, 20).toString('base64url')
     const legacyToken = `${message}.${signature}`
-    mockDb.team.findUnique.mockResolvedValue(activeTeam)
-    const transaction = {
-      team: { findUnique: vi.fn().mockResolvedValue(activeTeam) },
-      teamMember: { findUnique: vi.fn().mockResolvedValue({ teamId, userId: memberId }) },
-    }
-    mockDb.$transaction.mockImplementation(async (callback: (client: typeof transaction) => Promise<unknown>) => callback(transaction))
     app = await buildApp()
 
-    expect((await app.inject(`/api/team-invites/${legacyToken}`)).statusCode).toBe(status)
-    expect((await app.inject({ method: 'POST', url: `/api/team-invites/${legacyToken}/accept` })).statusCode).toBe(status)
-    expect(mockDb.team.findUnique).toHaveBeenCalledTimes(status === 200 ? 1 : 0)
-    expect(mockDb.$transaction).toHaveBeenCalledTimes(status === 200 ? 1 : 0)
+    expect((await app.inject(`/api/team-invites/${legacyToken}`)).statusCode).toBe(404)
+    expect((await app.inject({ method: 'POST', url: `/api/team-invites/${legacyToken}/accept` })).statusCode).toBe(404)
+    expect(mockDb.team.findUnique).not.toHaveBeenCalled()
+    expect(mockDb.$transaction).not.toHaveBeenCalled()
   })
 
   it('accepts an owner invitation atomically without an approval round trip', async () => {

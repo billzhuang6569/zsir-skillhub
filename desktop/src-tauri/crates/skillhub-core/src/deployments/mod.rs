@@ -1,0 +1,1086 @@
+//! Device-local intent. Disk observations never overwrite an explicit disabled tombstone.
+#[cfg(test)]
+pub mod tests;
+use crate::{commands, runtime_env, spaces::SidecarScope, AgentInfo, SkillHubProfile};
+use runtime_env::RuntimeSession;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Intent {
+    #[default]
+    Unset,
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutoEnableMode {
+    #[default]
+    LibraryOnly,
+    DefaultAgents,
+}
+
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DevicePolicy {
+    pub auto_enable_mode: AutoEnableMode,
+    pub default_agents: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Asset {
+    pub skill_id: String,
+    pub slot: String,
+    pub agents: BTreeMap<String, Intent>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManagedLink {
+    pub asset_key: String,
+    pub skill_id: String,
+    pub scope: SidecarScope,
+    pub agent_key: String,
+    pub slot: String,
+    pub generation: String,
+    #[serde(default)]
+    pub legacy_root: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Deployments {
+    pub version: u8,
+    pub scope: SidecarScope,
+    pub device_policy: DevicePolicy,
+    pub assets: BTreeMap<String, Asset>,
+    pub managed_links: Vec<ManagedLink>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Observation {
+    Active,
+    MissingLink,
+    DisabledResidual,
+    WaitingForAgent,
+    UnmanagedOnly,
+    UnmanagedConflict,
+    Off,
+    PendingDownload,
+    ProjectionBroken,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Row {
+    pub asset_key: String,
+    pub skill_id: String,
+    pub agent_key: String,
+    pub slot: String,
+    pub intent: Intent,
+    pub state: Observation,
+    pub error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Snapshot {
+    pub generation: u64,
+    pub device_policy: DevicePolicy,
+    pub rows: Vec<Row>,
+}
+
+pub fn asset_key(id: &str, profile: &SkillHubProfile) -> String {
+    profile
+        .library_entry_id
+        .as_ref()
+        .map_or_else(|| format!("local:{id}"), |entry| format!("entry:{entry}"))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProjectionOrigin {
+    pub workspace_scope: String,
+    pub asset_id: String,
+}
+
+pub fn projection_origin(id: &str, profile: &SkillHubProfile) -> Option<ProjectionOrigin> {
+    use sha2::{Digest, Sha256};
+    let scope = profile.scope.as_ref()?;
+    let bytes = serde_json::to_vec(&(crate::official_channel::CHANNEL, scope)).ok()?;
+    Some(ProjectionOrigin {
+        workspace_scope: format!("{:x}", Sha256::digest(bytes)),
+        asset_id: format!("{:x}", Sha256::digest(asset_key(id, profile).as_bytes())),
+    })
+}
+
+pub fn projection_origin_at(
+    home: &Path,
+    id: &str,
+    profile: &SkillHubProfile,
+) -> Option<ProjectionOrigin> {
+    if profile.scope.is_some() {
+        return projection_origin(id, profile);
+    }
+    let session = runtime_env::read_session_for_recovery_at(home).ok()?;
+    if !crate::library_sync::legacy_owner_evidence(home, id, profile, &session) {
+        return None;
+    }
+    let mut profile = profile.clone();
+    profile.scope = Some(SidecarScope::for_session(&session));
+    projection_origin(id, &profile)
+}
+
+pub fn retire_origins_at(
+    home: &Path,
+    session: &RuntimeSession,
+    state: &Deployments,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let file = home.join("runtime/retired-projection-origins.json");
+    let mut origins: BTreeMap<String, std::collections::BTreeSet<String>> = if file.exists() {
+        runtime_env::read_private_json(&file)?
+    } else {
+        BTreeMap::new()
+    };
+    let scope = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(
+                crate::official_channel::CHANNEL,
+                SidecarScope::for_session(session)
+            ))
+            .map_err(|e| e.to_string())?
+        )
+    );
+    for asset in state.assets.values() {
+        origins
+            .entry(asset.skill_id.clone())
+            .or_default()
+            .insert(scope.clone());
+    }
+    runtime_env::write_private_json(&file, &origins)
+}
+
+pub(crate) fn reject_ambiguous_origin_at(home: &Path, id: &str) -> Result<(), String> {
+    let session = runtime_env::read_session_for_recovery_at(home)?;
+    let file = home.join("runtime/retired-projection-origins.json");
+    if !file.exists() {
+        return Ok(());
+    }
+    let origins: BTreeMap<String, std::collections::BTreeSet<String>> =
+        runtime_env::read_private_json(&file)?;
+    let profile = commands::library_read_profile_readonly(
+        &crate::workspace::WorkspacePaths::new(home, &session)?
+            .skills()
+            .join(id),
+    )?;
+    let origin = projection_origin(id, &profile).ok_or(crate::ownership::UNKNOWN)?;
+    if origins
+        .get(id)
+        .is_some_and(|scopes| scopes.iter().any(|scope| *scope != origin.workspace_scope))
+    {
+        return Err("WORKSPACE_IDENTITY_MISMATCH: Refresh the Agent. For an explicit terminal call, confirm --current-workspace.".into());
+    }
+    Ok(())
+}
+
+pub fn validate_origin_at(home: &Path, id: &str, origin: &ProjectionOrigin) -> Result<(), String> {
+    commands::validate_skill_id_for_lock(id)?;
+    let session = runtime_env::runtime_session_snapshot_at(home)?;
+    let profile = commands::library_read_profile_readonly(
+        &crate::workspace::WorkspacePaths::new(home, &session)?
+            .skills()
+            .join(id),
+    )?;
+    if crate::ownership::require_profile(&profile, &session).is_err()
+        || projection_origin(id, &profile).as_ref() != Some(origin)
+    {
+        return Err(
+            "WORKSPACE_IDENTITY_MISMATCH: Refresh or restart the Agent before requesting keys."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Flags occur before the child's `--`. Preserve manual terminal calls, but reject
+/// unbound legacy Agent instructions rather than resolving a same-name new account skill.
+pub fn guarded_cli_args(
+    args: &[String],
+) -> Result<(Vec<String>, Option<runtime_env::CurrentSessionLease>), String> {
+    let mut clean = Vec::new();
+    let mut scope = None;
+    let mut asset = None;
+    let mut current_workspace = false;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--" {
+            clean.extend_from_slice(&args[index..]);
+            break;
+        }
+        if args[index] == "--current-workspace" {
+            if current_workspace {
+                return Err("Duplicate current workspace confirmation".into());
+            }
+            current_workspace = true;
+            index += 1;
+            continue;
+        }
+        let field = match args[index].as_str() {
+            "--workspace-scope" => Some(&mut scope),
+            "--asset-id" => Some(&mut asset),
+            _ => None,
+        };
+        if let Some(field) = field {
+            if field.is_some() {
+                return Err("Duplicate projection origin".into());
+            }
+            *field = Some(
+                args.get(index + 1)
+                    .ok_or("Incomplete projection origin")?
+                    .clone(),
+            );
+            index += 2;
+        } else {
+            clean.push(args[index].clone());
+            index += 1;
+        }
+    }
+    let protected = clean
+        .first()
+        .is_some_and(|command| command == "run" || command == "consent")
+        || (clean.first().is_some_and(|command| command == "env")
+            && clean.get(1).is_some_and(|command| {
+                matches!(
+                    command.as_str(),
+                    "request" | "select" | "grant" | "revoke" | "set"
+                )
+            }));
+    if !protected {
+        if scope.is_some() || asset.is_some() || current_workspace {
+            return Err("Projection origin is only valid for runtime commands".into());
+        }
+        return Ok((clean, None));
+    }
+    if clean.first().is_some_and(|command| command == "run")
+        && (clean.len() < 4
+            || clean[2] != "--"
+            || runtime_env::explicit_environment_enumerator(&clean[3], &clean[4..]))
+    {
+        return Ok((clean, None));
+    }
+    let id = if clean.first().is_some_and(|s| s == "run") {
+        clean.get(1)
+    } else if clean.first().is_some_and(|s| s == "env") && clean.get(1).is_some_and(|s| s == "set")
+    {
+        clean.get(2)
+    } else {
+        clean
+            .iter()
+            .position(|s| s == "--skill-id")
+            .and_then(|i| clean.get(i + 1))
+    };
+    match (scope, asset) {
+        (Some(workspace_scope), Some(asset_id)) => {
+            let id = id.ok_or("Missing skill identity")?;
+            let home = crate::skillhub_dir();
+            let session = runtime_env::runtime_session_snapshot_at(&home)?;
+            let lease = runtime_env::acquire_current_session_lease_at(&home, &session)?.ok_or(crate::spaces::STALE)?;
+            validate_origin_at(&home, id, &ProjectionOrigin { workspace_scope, asset_id })?;
+            Ok((clean, Some(lease)))
+        }
+        (None, None) if current_workspace => Ok((clean, None)),
+        (None, None) if crate::last_run::detect_agent().is_none() => {
+            if let Some(id) = id { reject_ambiguous_origin_at(&crate::skillhub_dir(), id)?; }
+            Ok((clean, None))
+        },
+        _ => Err("WORKSPACE_IDENTITY_MISMATCH: Refresh or restart the Agent to load current skill instructions.".into()),
+    }
+}
+
+pub fn path(home: &Path, session: &RuntimeSession) -> PathBuf {
+    crate::workspace::WorkspacePaths::new(home, session)
+        .expect("validated stable deployment session")
+        .deployments()
+}
+
+pub fn agent_slot(user_home: &Path, agent: &str, slot: &str) -> Result<PathBuf, String> {
+    commands::validate_skill_id_for_lock(slot)?;
+    let (_, _, relative) = crate::known_agents()
+        .into_iter()
+        .find(|(key, _, _)| *key == agent)
+        .ok_or("Unknown Agent")?;
+    Ok(user_home.join(relative).join(slot))
+}
+
+pub(crate) fn recorded_slot(user_home: &Path, link: &ManagedLink) -> Result<PathBuf, String> {
+    if !link.legacy_root {
+        return agent_slot(user_home, &link.agent_key, &link.slot);
+    }
+    commands::validate_skill_id_for_lock(&link.slot)?;
+    // Compatibility root is supplied by the existing platform registry, never JSON.
+    if link.agent_key != "codex" {
+        return Err("Invalid legacy Agent mapping".into());
+    }
+    let relative = crate::legacy_managed_projection_dirs()
+        .into_iter()
+        .next()
+        .ok_or("Legacy Agent root is not supported")?;
+    Ok(user_home.join(relative).join(&link.slot))
+}
+
+pub(crate) fn profile_for_session(
+    home: &Path,
+    id: &str,
+    session: &RuntimeSession,
+) -> Result<SkillHubProfile, String> {
+    commands::validate_real_directory(
+        &crate::workspace::WorkspacePaths::new(home, session)?
+            .skills()
+            .join(id),
+        "Managed Skill directory",
+    )?;
+    // No runtime snapshot here: callers may already hold the exclusive session lease.
+    let mut profile = commands::read_profile_at_root(
+        &crate::workspace::WorkspacePaths::new(home, session)?.skills(),
+        id,
+    )?;
+    if profile.scope.is_none()
+        && crate::library_sync::legacy_owner_evidence(home, id, &profile, session)
+    {
+        profile.scope = Some(SidecarScope::for_session(session));
+    }
+    Ok(profile)
+}
+
+pub(crate) fn profiles(
+    home: &Path,
+    session: &RuntimeSession,
+) -> Result<Vec<(String, SkillHubProfile)>, String> {
+    let mut result = Vec::new();
+    let entries = match fs::read_dir(crate::workspace::WorkspacePaths::new(home, session)?.skills())
+    {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(result),
+        Err(e) => return Err(e.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let Some(id) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if id == crate::system_skill::SYSTEM_MANAGER_ID
+            || !entry.file_type().map_err(|e| e.to_string())?.is_dir()
+        {
+            continue;
+        }
+        if let Ok(profile) = profile_for_session(home, &id, session) {
+            if !profile.is_system && crate::ownership::require_profile(&profile, session).is_ok() {
+                result.push((id, profile));
+            }
+        }
+    }
+    Ok(result)
+}
+
+pub fn load_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+) -> Result<Deployments, String> {
+    let file = path(home, session);
+    let mut state = if fs::symlink_metadata(&file).is_ok() {
+        let state: Deployments = runtime_env::read_private_json(&file)?;
+        if state.version != 2 || state.scope != SidecarScope::for_session(session) {
+            return Err("Invalid deployment identity".into());
+        }
+        state
+    } else {
+        Deployments {
+            version: 2,
+            scope: SidecarScope::for_session(session),
+            device_policy: policy_at(home)?,
+            assets: BTreeMap::new(),
+            managed_links: vec![],
+        }
+    };
+    // The ledger is observation evidence, never an authority to remove a path.
+    state.managed_links.clear();
+    for (id, profile) in profiles(home, session)? {
+        let key = asset_key(&id, &profile);
+        let slot = commands::projection_name_from_profile(&id, &profile)?;
+        if !state.assets.contains_key(&key) && profile.library_entry_id.is_some() {
+            if let Some(local) = state.assets.remove(&format!("local:{id}")) {
+                state.assets.insert(key.clone(), local);
+            }
+        }
+        let asset = state.assets.entry(key.clone()).or_insert_with(|| Asset {
+            skill_id: id.clone(),
+            slot: slot.clone(),
+            agents: BTreeMap::new(),
+        });
+        asset.skill_id = id.clone();
+        asset.slot = slot;
+        {
+            for (agent, _, _) in crate::known_agents() {
+                let expected = agent_slot(user_home, agent, &asset.slot)?;
+                let mut slots = std::collections::BTreeSet::from([asset.slot.clone()]);
+                match fs::read_dir(expected.parent().ok_or("Missing Agent root")?) {
+                    Ok(entries) => {
+                        for entry in entries {
+                            let entry = entry.map_err(|e| e.to_string())?;
+                            if let Some(name) = entry
+                                .file_name()
+                                .to_str()
+                                .filter(|name| commands::validate_skill_id_for_lock(name).is_ok())
+                            {
+                                slots.insert(name.to_string());
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.to_string()),
+                }
+                for slot in slots {
+                    let link = agent_slot(user_home, agent, &slot)?;
+                    if owned(&link, home, session, &id)? {
+                        // A verified current-owner link is evidence even when an
+                        // empty/partial ledger already exists. Never replace an
+                        // explicit disabled tombstone with an observation.
+                        asset.agents.entry(agent.into()).or_insert(Intent::Enabled);
+                        let mut observed = asset.clone();
+                        observed.slot = slot;
+                        state.managed_links.push(record(
+                            &key,
+                            &observed,
+                            agent,
+                            &state.scope,
+                            &link,
+                        )?);
+                    }
+                }
+            }
+        }
+        for relative in crate::legacy_managed_projection_dirs() {
+            let root = user_home.join(relative);
+            let entries = match fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                let Some(slot) = entry
+                    .file_name()
+                    .to_str()
+                    .filter(|slot| commands::validate_skill_id_for_lock(slot).is_ok())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if owned(&entry.path(), home, session, &id)? {
+                    asset
+                        .agents
+                        .entry("codex".into())
+                        .or_insert(Intent::Enabled);
+                    let mut observed = asset.clone();
+                    observed.slot = slot;
+                    let mut link = record(&key, &observed, "codex", &state.scope, &entry.path())?;
+                    link.legacy_root = true;
+                    state.managed_links.push(link);
+                }
+            }
+        }
+    }
+    Ok(state)
+}
+
+pub fn save_at(home: &Path, session: &RuntimeSession, state: &Deployments) -> Result<(), String> {
+    runtime_env::write_private_json(&path(home, session), state)
+}
+
+pub fn bootstrap_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+) -> Result<Deployments, String> {
+    let state = load_at(home, user_home, session)?;
+    if !path(home, session).exists() {
+        save_at(home, session, &state)?;
+    }
+    Ok(state)
+}
+
+pub fn verify_switch_sources_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+) -> Result<(), String> {
+    let file = path(home, session);
+    if file.exists() {
+        let previous: Deployments = runtime_env::read_private_json(&file)?;
+        if previous.scope != SidecarScope::for_session(session) {
+            return Err("Deployment identity changed; switch blocked".into());
+        }
+        for link in &previous.managed_links {
+            if link.skill_id == crate::system_skill::SYSTEM_MANAGER_ID {
+                continue;
+            }
+            let slot = recorded_slot(user_home, link)?;
+            if owned(&slot, home, session, &link.skill_id)?
+                || commands::deployment_projection_broken_at(home, &link.skill_id, &slot)
+            {
+                let profile = profile_for_session(home, &link.skill_id, session)?;
+                crate::ownership::require_profile(&profile, session)?;
+                if !owned(&slot, home, session, &link.skill_id)? {
+                    return Err(
+                        "An old managed projection cannot be verified. Repair it before switching."
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    for (id, _) in profiles(home, session)? {
+        for relative in crate::managed_projection_dirs() {
+            let entries = match fs::read_dir(user_home.join(relative)) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if commands::deployment_projection_broken_at(home, &id, &entry.path())
+                    && !owned(&entry.path(), home, session, &id)?
+                {
+                    return Err(
+                        "An old managed projection cannot be verified. Repair it before switching."
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn owned(
+    link: &Path,
+    home: &Path,
+    session: &RuntimeSession,
+    id: &str,
+) -> Result<bool, String> {
+    Ok(commands::managed_skill_agent_projection_state_at(
+        link,
+        home,
+        &crate::workspace::WorkspacePaths::new(home, session)?.skills(),
+        id,
+    )? == commands::ManagedSkillAgentProjectionState::Installed)
+}
+
+pub(crate) fn record(
+    key: &str,
+    asset: &Asset,
+    agent: &str,
+    scope: &SidecarScope,
+    link: &Path,
+) -> Result<ManagedLink, String> {
+    let generation = fs::canonicalize(link)
+        .map_err(|e| e.to_string())?
+        .file_name()
+        .ok_or("Invalid generation")?
+        .to_string_lossy()
+        .into_owned();
+    Ok(ManagedLink {
+        asset_key: key.into(),
+        skill_id: asset.skill_id.clone(),
+        scope: scope.clone(),
+        agent_key: agent.into(),
+        slot: asset.slot.clone(),
+        generation,
+        legacy_root: false,
+    })
+}
+
+/// Both owner sidecar and exact marker/target are checked again immediately before unlink.
+pub fn detach_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+    link: &ManagedLink,
+) -> Result<(), String> {
+    commands::validate_skill_id_for_lock(&link.skill_id)?;
+    if link.scope != SidecarScope::for_session(session)
+        || link.skill_id == crate::system_skill::SYSTEM_MANAGER_ID
+    {
+        return Err("Invalid link owner".into());
+    }
+    let profile = profile_for_session(home, &link.skill_id, session)?;
+    crate::ownership::require_profile(&profile, session)?;
+    if asset_key(&link.skill_id, &profile) != link.asset_key {
+        return Err("Asset identity changed".into());
+    }
+    let slot = recorded_slot(user_home, link)?;
+    if fs::symlink_metadata(&slot).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    if !owned(&slot, home, session, &link.skill_id)? {
+        return Err("Managed slot changed; switch blocked. Refresh and try again.".into());
+    }
+    let actual = fs::canonicalize(&slot).map_err(|e| e.to_string())?;
+    if actual
+        .file_name()
+        .is_none_or(|name| name != link.generation.as_str())
+    {
+        return Err("Deployment generation changed; switch blocked".into());
+    }
+    commands::remove_owned_symlink_atomically(
+        &slot,
+        &[
+            actual,
+            crate::workspace::WorkspacePaths::new(home, session)?
+                .projections()
+                .join(&link.skill_id)
+                .join("current"),
+            crate::workspace::WorkspacePaths::new(home, session)?
+                .skills()
+                .join(&link.skill_id),
+        ],
+        home,
+    )
+}
+
+pub fn policy_at(home: &Path) -> Result<DevicePolicy, String> {
+    let path = home.join("runtime/device-deployment-policy.json");
+    if !path.exists() {
+        return Ok(DevicePolicy::default());
+    }
+    let policy: DevicePolicy = runtime_env::read_private_json(&path)?;
+    validate_policy(&policy)?;
+    Ok(policy)
+}
+
+pub(crate) fn validate_policy(policy: &DevicePolicy) -> Result<(), String> {
+    for key in &policy.default_agents {
+        agent_slot(Path::new(""), key, "validation")?;
+    }
+    Ok(())
+}
+
+pub fn reconcile_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+    agents: &[AgentInfo],
+    state: &mut Deployments,
+    dry_run: bool,
+) -> Result<Vec<Row>, String> {
+    let policy = policy_at(home)?;
+    let ids = state
+        .assets
+        .values()
+        .map(|asset| asset.skill_id.clone())
+        .collect::<Vec<_>>();
+    for id in ids {
+        apply_policy(state, &id, &policy, agents);
+    }
+    reconcile_scoped_at(home, user_home, session, agents, state, dry_run, None)
+}
+
+pub(crate) fn reconcile_scoped_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+    agents: &[AgentInfo],
+    state: &mut Deployments,
+    dry_run: bool,
+    targets: Option<&std::collections::BTreeSet<(String, String)>>,
+) -> Result<Vec<Row>, String> {
+    if !dry_run {
+        for link in &state.managed_links {
+            if let Some(asset) = state.assets.get(&link.asset_key) {
+                let in_scope = targets.is_none_or(|targets| {
+                    targets.contains(&(asset.skill_id.clone(), link.agent_key.clone()))
+                });
+                if in_scope && (link.legacy_root || link.slot != asset.slot) {
+                    detach_at(home, user_home, session, link)?;
+                }
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    let mut links = Vec::new();
+    for (key, asset) in &state.assets {
+        if asset.skill_id == crate::system_skill::SYSTEM_MANAGER_ID {
+            continue;
+        }
+        commands::validate_skill_id_for_lock(&asset.skill_id)?;
+        let _skill = if dry_run {
+            None
+        } else {
+            Some(
+                crate::skill_lock::try_lock_skill_dir_at(home, &asset.skill_id)?
+                    .ok_or("Skill is being updated; retry reconciliation")?,
+            )
+        };
+        let profile = profile_for_session(home, &asset.skill_id, session).ok();
+        let valid = profile.as_ref().is_some_and(|p| {
+            !p.is_system
+                && crate::ownership::require_profile(p, session).is_ok()
+                && asset_key(&asset.skill_id, p) == *key
+        });
+        for (agent, _, _) in crate::known_agents() {
+            let intent = asset.agents.get(agent).copied().unwrap_or_default();
+            let slot = agent_slot(user_home, agent, &asset.slot)?;
+            let observed = commands::managed_skill_agent_projection_state_at(
+                &slot,
+                home,
+                &crate::workspace::WorkspacePaths::new(home, session)?.skills(),
+                &asset.skill_id,
+            )?;
+            let installed = observed == commands::ManagedSkillAgentProjectionState::Installed;
+            let occupied = observed == commands::ManagedSkillAgentProjectionState::Occupied;
+            let writable = agents
+                .iter()
+                .any(|a| a.key == agent && crate::admits_skill_writes(a));
+            let mut observation = if intent == Intent::Enabled {
+                if valid && commands::deployment_projection_broken_at(home, &asset.skill_id, &slot)
+                {
+                    Observation::ProjectionBroken
+                } else if occupied {
+                    Observation::UnmanagedConflict
+                } else if !valid {
+                    Observation::PendingDownload
+                } else if !writable {
+                    Observation::WaitingForAgent
+                } else if installed {
+                    Observation::Active
+                } else {
+                    Observation::MissingLink
+                }
+            } else if installed && valid {
+                Observation::DisabledResidual
+            } else if occupied {
+                Observation::UnmanagedOnly
+            } else {
+                Observation::Off
+            };
+            let mut error = None;
+            let execute = !dry_run
+                && targets.is_none_or(|targets| {
+                    targets.contains(&(asset.skill_id.clone(), agent.to_string()))
+                });
+            if execute && observation == Observation::DisabledResidual {
+                let item = record(key, asset, agent, &state.scope, &slot)?;
+                if let Err(e) = detach_at(home, user_home, session, &item) {
+                    error = Some(e);
+                } else {
+                    observation = Observation::Off;
+                }
+            }
+            if execute && observation == Observation::Active {
+                if let Err(e) = commands::refresh_deployment_slot_at(
+                    home,
+                    &crate::workspace::WorkspacePaths::new(home, session)?.skills(),
+                    &asset.skill_id,
+                    &slot,
+                ) {
+                    observation = Observation::ProjectionBroken;
+                    error = Some(e);
+                }
+            }
+            if execute && observation == Observation::MissingLink {
+                let result = (|| {
+                    // Never create a root for an absent or unconfirmed Agent.
+                    fs::create_dir_all(slot.parent().ok_or("Missing Agent root")?)
+                        .map_err(|e| e.to_string())?;
+                    commands::validate_real_directory(
+                        slot.parent().ok_or("Missing Agent root")?,
+                        "Agent Skill directory",
+                    )?;
+                    let target = commands::refresh_skill_projection_at(
+                        home,
+                        &crate::workspace::WorkspacePaths::new(home, session)?.skills(),
+                        &asset.skill_id,
+                    )?;
+                    create_link(&target, &slot)
+                })();
+                match result {
+                    Ok(()) => observation = Observation::Active,
+                    Err(e) => {
+                        observation = Observation::ProjectionBroken;
+                        error = Some(e);
+                    }
+                }
+            }
+            if valid
+                && (observation == Observation::Active || installed)
+                && fs::symlink_metadata(&slot).is_ok()
+            {
+                links.push(record(key, asset, agent, &state.scope, &slot)?);
+            }
+            rows.push(Row {
+                asset_key: key.clone(),
+                skill_id: asset.skill_id.clone(),
+                agent_key: agent.into(),
+                slot: asset.slot.clone(),
+                intent,
+                state: observation,
+                error,
+            });
+        }
+    }
+    if !dry_run {
+        state.managed_links = links;
+        save_at(home, session, state)?;
+    }
+    Ok(rows)
+}
+
+pub(crate) fn create_link(target: &Path, link: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let result = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let result = crate::platform_fs::unix_fs::symlink(target, link);
+    result.map_err(|e| e.to_string())
+}
+
+/// The first-run workspace migration can hold the account locks for a couple of
+/// minutes; deployment reads wait for it (bounded) instead of surfacing "busy".
+pub(crate) const READ_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
+pub(crate) const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub(crate) fn lock_with_wait(
+    home: &Path,
+    wait: std::time::Duration,
+    busy: &str,
+) -> Result<crate::runtime_env::SessionLease, String> {
+    let deadline = std::time::Instant::now() + wait;
+    let mut delay = std::time::Duration::from_millis(25);
+    loop {
+        if let Some(lock) = crate::spaces::try_lock(home, "deployments.lock")? {
+            return Ok(lock);
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(busy.into());
+        }
+        std::thread::sleep(delay.min(deadline - now));
+        delay = (delay * 2).min(std::time::Duration::from_millis(500));
+    }
+}
+
+pub fn current(dry_run: bool) -> Result<Snapshot, String> {
+    let home = crate::skillhub_dir();
+    let user_home = crate::user_home_dir().ok_or("Cannot find home directory")?;
+    let session = runtime_env::runtime_session_snapshot_at(&home)?;
+    let _lease = runtime_env::acquire_current_session_lease_at(&home, &session)?
+        .ok_or(crate::spaces::STALE)?;
+    let _lock = lock_with_wait(&home, READ_LOCK_WAIT, "Deployments busy; try again")?;
+    let mut state = load_at(&home, &user_home, &session)?;
+    let rows = reconcile_at(
+        &home,
+        &user_home,
+        &session,
+        &crate::detect_agents(),
+        &mut state,
+        dry_run,
+    )?;
+    Ok(Snapshot {
+        generation: session.generation(),
+        device_policy: policy_at(&home)?,
+        rows,
+    })
+}
+
+pub fn apply_defaults_at(home: &Path, session: &RuntimeSession, id: &str) -> Result<(), String> {
+    let user_home = crate::user_home_dir().ok_or("Cannot find home directory")?;
+    let _lock = lock_with_wait(home, WRITE_LOCK_WAIT, "Deployments busy; sync again")?;
+    let policy = policy_at(home)?;
+    let agents = crate::detect_agents();
+    let mut state = load_at(home, &user_home, session)?;
+    apply_policy(&mut state, id, &policy, &agents);
+    save_at(home, session, &state)?;
+    Ok(())
+}
+
+/// Explicit acquisition/install paths already hold their ownership lease. Record
+/// intent before touching links, without recursively running the reconciler.
+pub(crate) fn record_explicit_intent(
+    id: &str,
+    agents: &[String],
+    intent: Intent,
+) -> Result<(), String> {
+    let home = crate::skillhub_dir();
+    let user_home = crate::user_home_dir().ok_or("Cannot find home directory")?;
+    let session = runtime_env::read_session_for_recovery_at(&home)?;
+    let _lock = lock_with_wait(&home, WRITE_LOCK_WAIT, "Deployments busy; retry")?;
+    let mut state = load_at(&home, &user_home, &session)?;
+    let profile = profile_for_session(&home, id, &session)?;
+    crate::ownership::require_profile(&profile, &session)?;
+    let asset = state
+        .assets
+        .get_mut(&asset_key(id, &profile))
+        .ok_or(crate::ownership::UNKNOWN)?;
+    for agent in agents {
+        agent_slot(&user_home, agent, &asset.slot)?;
+        asset.agents.insert(agent.clone(), intent);
+    }
+    save_at(&home, &session, &state)
+}
+
+pub(crate) fn apply_policy(
+    state: &mut Deployments,
+    id: &str,
+    policy: &DevicePolicy,
+    agents: &[AgentInfo],
+) {
+    state.device_policy = policy.clone();
+    if policy.auto_enable_mode == AutoEnableMode::DefaultAgents {
+        for asset in state
+            .assets
+            .values_mut()
+            .filter(|asset| asset.skill_id == id)
+        {
+            for key in &policy.default_agents {
+                if agents
+                    .iter()
+                    .any(|a| a.key == *key && crate::admits_skill_writes(a))
+                    && asset.agents.get(key).copied().unwrap_or_default() == Intent::Unset
+                {
+                    asset.agents.insert(key.clone(), Intent::Enabled);
+                }
+            }
+        }
+    }
+}
+
+pub async fn deployment_snapshot() -> Result<Snapshot, String> {
+    // Sync commands run on the main thread; this walks every Skill x Agent link and
+    // re-detects Agents, so it must never block the UI thread.
+    tokio::task::spawn_blocking(|| current(true))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+pub async fn deployment_reconcile(dry_run: bool) -> Result<Snapshot, String> {
+    tokio::task::spawn_blocking(move || current(dry_run))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+pub fn deployment_batch(
+    space: crate::server_request::SpaceHandle,
+    skill_ids: Vec<String>,
+    agents: Vec<String>,
+    enabled: bool,
+) -> Result<Snapshot, String> {
+    batch_impl(skill_ids, agents, enabled, Some(&space))
+}
+
+pub fn batch_current(
+    skill_ids: Vec<String>,
+    agents: Vec<String>,
+    enabled: bool,
+) -> Result<Snapshot, String> {
+    batch_impl(skill_ids, agents, enabled, None)
+}
+
+pub(crate) fn batch_impl(
+    skill_ids: Vec<String>,
+    agents: Vec<String>,
+    enabled: bool,
+    expected: Option<&crate::server_request::SpaceHandle>,
+) -> Result<Snapshot, String> {
+    let home = crate::skillhub_dir();
+    let user_home = crate::user_home_dir().ok_or("Cannot find home directory")?;
+    let session = runtime_env::runtime_session_snapshot_at(&home)?;
+    if expected
+        .is_some_and(|space| *space != crate::server_request::SpaceRegistry::handle(Some(&session)))
+    {
+        return Err(crate::spaces::STALE.into());
+    }
+    let _lease = runtime_env::acquire_current_session_lease_at(&home, &session)?
+        .ok_or(crate::spaces::STALE)?;
+    let _lock = lock_with_wait(&home, WRITE_LOCK_WAIT, "Deployments busy; try again")?;
+    let mut state = load_at(&home, &user_home, &session)?;
+    for agent in &agents {
+        agent_slot(&user_home, agent, "validation")?;
+    }
+    let targets = skill_ids
+        .iter()
+        .flat_map(|id| agents.iter().map(move |agent| (id.clone(), agent.clone())))
+        .collect();
+    for id in skill_ids {
+        let asset = state
+            .assets
+            .values_mut()
+            .find(|asset| asset.skill_id == id)
+            .ok_or(crate::ownership::UNKNOWN)?;
+        if id == crate::system_skill::SYSTEM_MANAGER_ID {
+            return Err("System Manager is not an account deployment".into());
+        }
+        match fs::symlink_metadata(
+            crate::workspace::WorkspacePaths::new(&home, &session)?
+                .skills()
+                .join(&id),
+        ) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.to_string()),
+            Ok(_) => crate::ownership::require_profile(
+                &profile_for_session(&home, &id, &session)?,
+                &session,
+            )?,
+        }
+        for agent in &agents {
+            asset.agents.insert(
+                agent.clone(),
+                if enabled {
+                    Intent::Enabled
+                } else {
+                    Intent::Disabled
+                },
+            );
+        }
+    }
+    // Persist intent first, so interrupted enabling/disabling is replayable.
+    save_at(&home, &session, &state)?;
+    let rows = reconcile_scoped_at(
+        &home,
+        &user_home,
+        &session,
+        &crate::detect_agents(),
+        &mut state,
+        false,
+        Some(&targets),
+    )?;
+    Ok(Snapshot {
+        generation: session.generation(),
+        device_policy: policy_at(&home)?,
+        rows,
+    })
+}
+
+pub fn deployment_set_policy(policy: DevicePolicy) -> Result<DevicePolicy, String> {
+    validate_policy(&policy)?;
+    let _lock = lock_with_wait(
+        &crate::skillhub_dir(),
+        WRITE_LOCK_WAIT,
+        "Deployments busy; retry",
+    )?;
+    runtime_env::write_private_json(
+        &crate::skillhub_dir().join("runtime/device-deployment-policy.json"),
+        &policy,
+    )?;
+    Ok(policy)
+}

@@ -8,6 +8,8 @@ import { resolveServerRoute } from './server-routes.ts'
 import { currentMediaSpace } from './tauri.ts'
 import { restoreMediaContext, setMediaContext } from './media.ts'
 import { cachedCatalog, catalogOfflineAt, CATALOG_INSTALL_OFFLINE } from './catalog-cache.ts'
+import type { TaxonomyDefinitionDto, TaxonomyPatchRequest, SkillClassificationDto, ClassificationPatchRequest } from './taxonomy.ts'
+export type { TaxonomyDefinitionDto, TaxonomyPatchRequest, TaxonomyPatchOperation, SkillClassificationDto, ClassificationPatchRequest } from './taxonomy.ts'
 
 export function normalizeTrustedServerOrigin(value: unknown): string {
   if (typeof value !== 'string') throw new Error('SkillHub server origin is missing')
@@ -69,8 +71,9 @@ export class ApiError extends Error {
   readonly reason: string | null
   readonly path: string | null
   readonly retryAfterSeconds: number | null
+  readonly payload: unknown
 
-  constructor(kind: ApiErrorKind, message: string, details: { status?: number; code?: string | null; reason?: string | null; path?: string | null; retryAfterSeconds?: number | null } = {}) {
+  constructor(kind: ApiErrorKind, message: string, details: { status?: number; code?: string | null; reason?: string | null; path?: string | null; retryAfterSeconds?: number | null; payload?: unknown } = {}) {
     super(message)
     this.name = 'ApiError'
     this.kind = kind
@@ -79,6 +82,7 @@ export class ApiError extends Error {
     this.reason = details.reason ?? null
     this.path = details.path ?? null
     this.retryAfterSeconds = details.retryAfterSeconds ?? null
+    this.payload = details.payload
   }
 }
 
@@ -97,6 +101,7 @@ async function responseError(response: Response): Promise<ApiError> {
     : typeof payload?.error === 'string' ? payload.error
       : `${response.status} ${response.statusText}`
   return new ApiError('http', text, {
+    payload,
     status: response.status,
     code: typeof payload?.code === 'string' ? payload.code : null,
     reason: typeof payload?.reason === 'string' ? payload.reason : null,
@@ -155,13 +160,13 @@ async function apiResponse(path: string, options: FetchOptions = {}): Promise<Re
     if (controller.signal.aborted) throw abortedError()
     if (error instanceof ApiError) throw error
     const message = error instanceof Error ? error.message : String(error)
-    if (message === 'SkillHub 请求超时，请重试') throw new ApiError('timeout', 'Request timed out')
-    if (['SkillHub 请求已取消', 'SkillHub 空间或账号已切换，本次请求结果已丢弃', 'SkillHub APP 正在同步账号，请稍后重试'].includes(message)) {
+    if (message === 'SkillHub \u8bf7\u6c42\u8d85\u65f6，\u8bf7\u91cd\u8bd5') throw new ApiError('timeout', 'Request timed out')
+    if (['SkillHub \u8bf7\u6c42\u5df2\u53d6\u6d88', 'SkillHub \u7a7a\u95f4\u6216\u8d26\u53f7\u5df2\u5207\u6362，\u672c\u6b21\u8bf7\u6c42\u7ed3\u679c\u5df2\u4e22\u5f03', 'SkillHub APP \u6b63\u5728\u540c\u6b65\u8d26\u53f7，\u8bf7\u7a0d\u540e\u91cd\u8bd5'].includes(message)) {
       throw new ApiError('aborted', 'Request aborted')
     }
-    if (message === '请先在 SkillHub APP 登录') {
+    if (message === '\u8bf7\u5148\u5728 SkillHub APP \u767b\u5f55') {
       if (space && !preserveSession) await notifyApiUnauthorized(space)
-      throw new ApiError('http', message, { status: 401 })
+      throw new ApiError('http', 'Please sign in to the SkillHub app', { status: 401 })
     }
     throw new ApiError('network', message)
   } finally {
@@ -179,6 +184,20 @@ async function apiFetch<T>(path: string, options: FetchOptions = {}): Promise<T>
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
+
+export async function apiGetTaxonomy(teamId?: string, space?: SpaceHandle): Promise<{ taxonomy: TaxonomyDefinitionDto; canEdit?: boolean }> {
+  return apiFetch(teamId ? `/teams/${encodeURIComponent(teamId)}/taxonomy` : '/library/taxonomy', { space })
+}
+export async function apiPatchTaxonomy(body: TaxonomyPatchRequest, space?: SpaceHandle): Promise<{ taxonomy: TaxonomyDefinitionDto }> { return apiFetch('/library/taxonomy', { method: 'PATCH', body, space }) }
+export async function apiGetClassifications(cursor?: string, space?: SpaceHandle): Promise<{ taxonomyVersion: number; catalogRevision: number; items: SkillClassificationDto[]; nextCursor: string | null }> {
+  return apiFetch(`/library/classifications?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { space })
+}
+function classificationPath(id: string, teamId?: string): string { return teamId ? `/teams/${encodeURIComponent(teamId)}/skills/${encodeURIComponent(id)}/classification` : `/library/${encodeURIComponent(id)}/classification` }
+export async function apiGetClassification(id: string, teamId?: string, space?: SpaceHandle): Promise<{ classification: SkillClassificationDto; canEdit?: boolean }> { return apiFetch(classificationPath(id, teamId), { space }) }
+export async function apiPatchClassification(id: string, body: ClassificationPatchRequest, teamId?: string, space?: SpaceHandle): Promise<{ classification: SkillClassificationDto }> { return apiFetch(classificationPath(id, teamId), { method: 'PATCH', body, space }) }
+export async function apiRetryClassification(id: string, teamId?: string, space?: SpaceHandle): Promise<{ classification: SkillClassificationDto }> { return apiFetch(`${classificationPath(id, teamId)}/retry`, { method: 'POST', space }) }
+export type TeamManagementRequest = { baseTeamUpdatedAt?: string; profile?: { name?: string; description?: string | null; avatarUrl?: string | null }; taxonomy?: TaxonomyPatchRequest }
+export async function apiManageTeam(id: string, body: TeamManagementRequest, space?: SpaceHandle): Promise<{ team: ApiTeam; taxonomy: TaxonomyDefinitionDto }> { return apiFetch(`/teams/${encodeURIComponent(id)}/management`, { method: 'PATCH', body, space }) }
 
 export type ApiTeam = {
   id: string
@@ -221,7 +240,7 @@ export type ApiTeamDetail = {
   credentialCount?: number
 }
 
-/** One 团队动态 row (#293): names and ids only, never key values. */
+/** One Team activity row (#293): names and ids only, never key values. */
 export type ApiTeamActivity = {
   id: string
   type: string
@@ -246,6 +265,7 @@ export type ApiTeamInviteAcceptance = {
 }
 
 export type ApiSkill = {
+  teamClassification?: SkillClassificationDto | null
   analysisStatus?: 'unanalysed' | 'completed'
   enrichmentPending?: boolean
   id: string
@@ -629,7 +649,7 @@ export async function apiCandidate<T>(space: SpaceHandle, path: '/setup/status' 
     body: body === undefined ? undefined : { kind: 'json', value: body },
   })
   if (!sameSpace(source, await currentSpace()) || (response.space && !sameSpace(response.space, space))) {
-    throw new ApiError('aborted', '空间已切换')
+    throw new ApiError('aborted', 'Space changed')
   }
   const result = new Response(response.body.kind === 'json' ? JSON.stringify(response.body.value)
     : response.body.kind === 'bytes' ? new Uint8Array(response.body.value) : null,
@@ -643,7 +663,7 @@ export const apiSetupAdmin = (body: { code: string; email: string; displayName: 
   apiFetch('/setup/admin', { method: 'POST', body, space, preserveSessionOn401: true })
 export async function apiHealth(): Promise<ApiHealth> {
   const { space, serverBase, mediaKey, previousOrigins } = await currentMediaSpace()
-  if (!sameSpace(space, await currentSpace())) throw new ApiError('aborted', '空间已切换')
+  if (!sameSpace(space, await currentSpace())) throw new ApiError('aborted', 'Space changed')
   restoreMediaContext(mediaKey, serverBase, previousOrigins)
   const response = await apiResponse('/health', { preserveSessionOn401: true, space })
   if (!response.ok) throw await responseError(response)

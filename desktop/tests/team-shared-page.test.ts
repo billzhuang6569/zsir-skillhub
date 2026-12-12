@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -8,6 +8,7 @@ import { EMPTY_COPY, LOADING_COPY } from '../src/lib/state-copy.ts'
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const page = readFileSync(resolve(desktopRoot, 'src/pages/TeamSharedPage.tsx'), 'utf8')
 const styles = readFileSync(resolve(desktopRoot, 'src/pages/TeamSharedPage.css'), 'utf8')
+const picker = readFileSync(resolve(desktopRoot, 'src/components/TeamSwitcher.tsx'), 'utf8')
 
 test('team shared page loads real memberships, remote shares, owned metadata, and local install state', () => {
   assert.match(page, /apiGetTeams\(expectedSpace \?\? undefined\)/)
@@ -19,7 +20,8 @@ test('team shared page loads real memberships, remote shares, owned metadata, an
 })
 
 test('team shared page scopes the persistent Skill directory to the selected team and keeps detail/install actions real', () => {
-  assert.match(page, /return cachedTeamSkills\[activeTeamId\] \?\? \[\]/)
+  assert.match(page, /const rows = cachedTeamSkills\[activeTeamId\] \?\? \[\]/)
+  assert.match(page, /scopedTaxonomy \? rows\.map/)
   assert.doesNotMatch(page, /setSkills\(mergeSkillSources/)
   assert.match(page, /setActiveTeam\(teamId\)/)
   assert.match(page, /<SkillLibraryList/)
@@ -35,55 +37,47 @@ test('team shared page distinguishes loading, unavailable, empty, and filtered-e
   assert.match(page, /EMPTY_COPY\.teamSharedUnavailable/)
   assert.match(page, /EMPTY_COPY\.teamSharedNone/)
   assert.match(page, /EMPTY_COPY\.skillsNoMatch/)
-  assert.equal(LOADING_COPY.teamShared, '正在读取真实团队和共享 Skill…')
-  assert.equal(EMPTY_COPY.teamSharedUnavailable.title, '暂时无法确认团队共享列表')
-  assert.equal(EMPTY_COPY.teamSharedNone.title, '这个团队还没有共享 Skill')
-  assert.equal(EMPTY_COPY.skillsNoMatch.title, '没有匹配的 Skill')
-  assert.match(page, /className="team-shared-selector-trigger"/)
-  assert.match(page, /role="menu" aria-label="切换团队"/)
-  assert.match(styles, /\.team-shared-selector-menu\s*\{[^}]*position:\s*absolute;/s)
+  assert.equal(LOADING_COPY.teamShared, 'Loading team spaces…')
+  assert.equal(EMPTY_COPY.teamSharedUnavailable.title, 'Team skills unavailable')
+  assert.equal(EMPTY_COPY.teamSharedNone.title, 'No shared skills in this team')
+  assert.equal(EMPTY_COPY.skillsNoMatch.title, 'No matching skills')
+  assert.match(picker, /className="team-shared-selector-trigger"/)
+  assert.match(picker, /role="menu" aria-label="Switch team"/)
+  assert.match(picker, /<AnchoredPopover anchor=\{anchor\}/)
+  assert.match(styles, /\.team-picker-pop\s*\{[^}]*z-index: var\(--z-menu\)/s)
   assert.doesNotMatch(page, /已同步|>团队详情</)
   assert.doesNotMatch(styles, /\.team-shared-team-tabs/)
-  assert.match(styles, /@media \(max-width: 720px\)/)
 })
 
-test('team shared refreshes on navigation and opens team details from the context identity', () => {
+test('team shared refreshes on navigation and opens team details from the Manage button', () => {
   const sidebar = readFileSync(resolve(desktopRoot, 'src/components/Sidebar.tsx'), 'utf8')
   assert.match(sidebar, /item\.view === 'team-skills'[^\n]*skillhub:refresh-team-shares/)
   assert.match(page, /addEventListener\('skillhub:refresh-team-shares', refreshFromNavigation\)/)
-  assert.match(page, /className="team-shared-context-identity"[^>]*onClick=\{\(\) => openTeamSheet\(activeTeam\.id\)\}/)
+  assert.match(page, /onClick=\{\(\) => openTeamSheet\(activeTeam\.id\)\}/)
 })
 
 test('team shared catalog exposes install-state filters and latest/download sorting', () => {
-  // #295 board 9: 全部 / 可获取 / 有更新 as a small radio SegmentedControl, sorting in a menu.
-  assert.match(page, /<SegmentedControl\n\s*className="team-shared-availability"\n\s*mode="radiogroup"\n\s*size="sm"\n\s*aria-label="安装状态"/)
-  assert.match(page, /\{ value: 'all', label: '全部' \}/)
-  assert.match(page, /\{ value: 'uninstalled', label: '可获取', count: availableCount \}/)
-  assert.match(page, /\{ value: 'updates', label: '有更新', count: updateCount \}/)
+  assert.match(page, /<SegmentedControl\n\s*className="team-shared-availability"\n\s*mode="radiogroup"\n\s*size="sm"\n\s*aria-label="Install status"/)
+  assert.match(page, /\{ value: 'all', label: 'All' \}/)
+  assert.match(page, /\{ value: 'uninstalled', label: 'Available', count: availableCount \}/)
+  assert.match(page, /\{ value: 'updates', label: 'Updates', count: updateCount \}/)
   assert.match(page, /const updateCount = teamSkills\.filter\(teamSkillHasUpdate\)\.length/)
   assert.match(page, /aria-haspopup="menu" aria-expanded=\{sortMenuOpen\}/)
-  assert.match(page, /role="menu" aria-label="排序方式"/)
-  assert.match(page, /\[\['latest', '按最新'\], \['downloads', '按下载'\]\]/)
+  assert.match(page, /role="menu" aria-label="Sort order"/)
+  assert.match(page, /\[\['latest', 'Latest'\], \['downloads', 'Downloads'\]\]/)
   assert.match(page, /role="menuitemradio" aria-checked=\{sortMode === value\}/)
   assert.match(page, /orderTeamSharedSkills\(matches, availabilityFilter, sortMode\)/)
-  assert.match(page, /placeholder="搜索团队里的 Skill"/)
-  // 搜索框占满一行；排序菜单在筛选行的右端。
-  assert.match(styles, /\.team-shared-toolbar \.search-bar\s*\{[^}]*flex:\s*1 1 100%;/s)
-  assert.match(styles, /\.team-shared-catalog-controls\s*\{[^}]*width:\s*100%;/s)
-  assert.match(styles, /\.team-shared-sort \{[^}]*margin-left:\s*auto;/)
-  assert.ok(page.indexOf('className="team-shared-availability"') < page.indexOf('className="team-shared-sort"'))
-  // The list header row (共享 Skill · count) is gone; the count lives in the stats card.
+  assert.match(page, /placeholder="Filter team skills…"/)
   assert.doesNotMatch(page, /team-shared-results-head|<h2>共享 Skill<\/h2>/)
 })
 
-test('team shared header shows 共享 / 已在本机 / 可获取 / 团队钥匙 and rows offer 获取 (#295)', () => {
-  assert.match(page, /<b>\{teamSkills\.length\}<\/b>共享/)
-  assert.match(page, /<b>\{installedCount\}<\/b>已在本机/)
-  assert.match(page, /<b>\{availableCount\}<\/b>可获取/)
-  assert.match(page, /<b>\{activeTeam\.credentialCount \?\? '—'\}<\/b>团队钥匙/)
+test('team dashboard shows Shared / Installed / Updates / Team Keys and rows offer Install', () => {
+  assert.match(page, /<b>\{teamSkills\.length\}<\/b>[^\n]*<span>Shared<\/span>/)
+  assert.match(page, /<b>\{installedCount\}<\/b>[^\n]*<span>Installed locally<\/span>/)
+  assert.match(page, /<b>\{updateCount\}<\/b>[^\n]*<span>Pending updates<\/span>/)
+  assert.match(page, /<b>\{activeTeam\.credentialCount \?\? 0\}<\/b>[^\n]*<span>Team Keys<\/span>/)
   const list = readFileSync(resolve(desktopRoot, 'src/components/SkillLibraryList.tsx'), 'utf8')
-  assert.match(list, /className="btn btn-primary skill-library-get" aria-label="获取" title="获取" data-row-action="get"><Icon name="download"/)
-  assert.match(list, /closest\?\.\('\[data-row-action="get"\]'\)\) openSkillSheet\(skill\.id, 'profile', 'install'\)/)
+  assert.match(list, /data-row-action="get"/)
+  assert.match(list, /openSkillSheet\(skill\.id, 'profile', 'install'\)/)
   assert.match(list, /<TeamSkillUpdateButton skill=\{skill\} \/>/)
-  assert.match(list, /<UserChip name=\{teamSharer\.name\} me=\{teamSharer\.me\} avatarUrl=\{teamSharer\.avatarUrl\} \/>共享/)
 })

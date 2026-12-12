@@ -1,8 +1,11 @@
+import MotionPresence from './MotionPresence.js'
+import Collapse from './Collapse.js'
 import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { Icon, type IconName } from './Icon.js'
 import { nextRovingIndex } from '../lib/ui-helpers.js'
 import { KEYS_PAGE_COPY, skillInitials, type KeySkillChip } from '../lib/keys.js'
 import './KeyCard.css'
+import AnchoredPopover from './AnchoredPopover.js'
 
 export type MenuItem = {
   id: string
@@ -73,7 +76,7 @@ export function MenuButton({ label, items, children, className = 'ico-btn', disa
       onClick={() => setOpen((value) => !value)}
       onKeyDown={(event) => { if (event.key === 'ArrowDown' || event.key === 'ContextMenu' || event.key === 'F10' && event.shiftKey) { event.preventDefault(); event.stopPropagation(); setOpen(true) } }}
     >{children}</button>
-    {open && <div ref={menuRef} id={menuId} className={`key-menu key-menu-${align}`} role="menu" aria-label={label} onKeyDown={onMenuKeyDown}>
+    <MotionPresence>{open && <AnchoredPopover anchor={triggerRef} className="overlay-menu" align={align} onClose={() => setOpen(false)}><div ref={menuRef} id={menuId} className={`key-menu key-menu-${align}`} role="menu" aria-label={label} onKeyDown={onMenuKeyDown}>
       {items.map((item) => <button
         key={item.id}
         type="button"
@@ -82,7 +85,7 @@ export function MenuButton({ label, items, children, className = 'ico-btn', disa
         disabled={item.disabled}
         onClick={() => { setOpen(false); item.onSelect() }}
       >{item.icon && <Icon name={item.icon} size={14} />}<span>{item.label}</span></button>)}
-    </div>}
+    </div></AnchoredPopover>}</MotionPresence>
   </span>
 }
 
@@ -125,7 +128,7 @@ export function KeySkillChipButton({ chip, busy, readOnly = false, onToggle }: {
     aria-pressed={chip.enabled}
     aria-disabled={readOnly || undefined}
     aria-busy={busy || undefined}
-    aria-label={`${chip.name}${chip.sub ? `（${chip.sub}）` : ''}：${state}`}
+    aria-label={`${chip.name}${chip.sub ? ` (${chip.sub})` : ''}: ${state}`}
     disabled={busy}
     onClick={() => { if (!readOnly) onToggle(chip) }}
   >
@@ -171,8 +174,8 @@ export function KeyCard({ id, tone, open, onToggle, names, meta, summary, action
       </button>
       {actions && <span className="key-card-actions">{actions}</span>}
     </div>
-    {panel && <div className="key-card-panel">{panel}</div>}
-    {open && <div className="key-card-body" id={bodyId}>{children}</div>}
+    <Collapse collapsed={!panel}><MotionPresence duration={220}>{panel && <div className="key-card-panel">{panel}</div>}</MotionPresence></Collapse>
+    <Collapse collapsed={!open} id={bodyId}><MotionPresence duration={220}>{open && <div className="key-card-body">{children}</div>}</MotionPresence></Collapse>
   </article>
 }
 

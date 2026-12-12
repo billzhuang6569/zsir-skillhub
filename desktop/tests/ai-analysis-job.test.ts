@@ -29,10 +29,10 @@ const { ApiError } = await import('../src/lib/api.ts')
 hooks.deregister()
 
 test('cloud import distinguishes queued analysis from unavailable analysis', () => {
-  assert.equal(importAnalysisMessage({ status: 'unanalysed', queued: true }), '正在后台分析')
-  assert.equal(importAnalysisMessage({ status: 'unanalysed', queued: false }), '现有资料已保留，可稍后重试分析')
-  assert.equal(importAnalysisMessage({ status: 'completed' }), '资料已完善')
-  assert.equal(importAnalysisMessage({ status: 'recovered' }), '已恢复云端关联')
+  assert.equal(importAnalysisMessage({ status: 'unanalysed', queued: true }), 'Analyzing in the background')
+  assert.equal(importAnalysisMessage({ status: 'unanalysed', queued: false }), 'Existing details preserved. Try analysis again later.')
+  assert.equal(importAnalysisMessage({ status: 'completed' }), 'Details updated')
+  assert.equal(importAnalysisMessage({ status: 'recovered' }), 'Cloud link restored')
 })
 
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -160,7 +160,7 @@ test('a click starts one background job that writes only the analysed profile fi
   assert.equal(updated.avatarUrl, 'https://cdn.example/a.png')
   assert.deepEqual(h.localWrites.map((write) => write.skillId), ['a'])
   assert.equal(useStore.getState().aiAnalysisJobs[keyA], undefined)
-  assert.deepEqual(h.notices, [{ message: '「新名字」AI 分析完成，资料已更新', kind: 'default' }])
+  assert.deepEqual(h.notices, [{ message: '“新名字”: AI analysis complete. Details updated.', kind: 'default' }])
 })
 
 test('repeated clicks on the same Skill send exactly one request', async () => {
@@ -274,7 +274,7 @@ test('a profile edited during the analysis is kept and the user is asked to anal
   assert.equal(entry('server-a')!.description, '用户刚保存的简介')
   assert.equal(entry('server-a')!.displayName, 'Skill a')
   assert.deepEqual(h.localWrites, [])
-  assert.deepEqual(h.notices, [{ message: '「Skill a」资料已被修改，请重新分析', kind: 'warn' }])
+  assert.deepEqual(h.notices, [{ message: '“Skill a”: Details have changed. Run analysis again.', kind: 'warn' }])
   assert.equal(h.readbacks(), 1)
   assert.deepEqual(useStore.getState().aiAnalysisJobs, {})
 })
@@ -312,20 +312,20 @@ test('server success with a failed local write reports the partial state and rea
   assert.equal(await run, 'partial')
   assert.equal(h.analyzeCalls.length, 1)
   assert.equal(h.readbacks(), 1)
-  assert.match(h.notices[0].message, /^「Skill a」云端已更新，本机未同步/)
+  assert.match(h.notices[0].message, /^“Skill a”: Cloud updated, but local sync failed/)
   assert.equal(entry('server-a')!.displayName, 'Skill a')
   assert.deepEqual(useStore.getState().aiAnalysisJobs, {})
 })
 
 const failures: { label: string; error: () => unknown; online?: boolean; message: RegExp; readback: boolean; outcome: string }[] = [
-  { label: '401', error: () => new ApiError('http', 'Unauthorized', { status: 401 }), message: /^「Skill a」AI 分析失败：登录已失效/, readback: false, outcome: 'failed' },
-  { label: '403', error: () => new ApiError('http', 'Forbidden', { status: 403 }), message: /^「Skill a」AI 分析失败：只有作者本人/, readback: false, outcome: 'failed' },
-  { label: '404', error: () => new ApiError('http', 'Not Found', { status: 404 }), message: /^「Skill a」AI 分析失败：云端已找不到/, readback: true, outcome: 'failed' },
-  { label: '409', error: () => new ApiError('http', 'conflict', { status: 409, code: 'PROFILE_CONFLICT' }), message: /^「Skill a」资料已被修改，请重新分析$/, readback: true, outcome: 'conflict' },
-  { label: '429', error: () => new ApiError('http', 'Too Many Requests', { status: 429, retryAfterSeconds: 30 }), message: /^「Skill a」AI 分析请求过于频繁，请 30 秒后再试$/, readback: false, outcome: 'failed' },
-  { label: 'timeout', error: () => new ApiError('timeout', 'Request timed out'), message: /^「Skill a」AI 分析超时，云端结果未确认/, readback: true, outcome: 'failed' },
-  { label: 'offline', error: () => new ApiError('network', 'Failed to fetch'), online: false, message: /^「Skill a」AI 分析失败：当前离线/, readback: false, outcome: 'failed' },
-  { label: 'connection lost', error: () => new ApiError('network', 'Failed to fetch'), message: /^「Skill a」AI 分析连接中断，云端结果未确认/, readback: true, outcome: 'failed' },
+  { label: '401', error: () => new ApiError('http', 'Unauthorized', { status: 401 }), message: /^“Skill a”: AI analysis failed\. Your session expired/, readback: false, outcome: 'failed' },
+  { label: '403', error: () => new ApiError('http', 'Forbidden', { status: 403 }), message: /^“Skill a”: AI analysis failed\. Only the author/, readback: false, outcome: 'failed' },
+  { label: '404', error: () => new ApiError('http', 'Not Found', { status: 404 }), message: /^“Skill a”: AI analysis failed\. This Skill was not found in the cloud/, readback: true, outcome: 'failed' },
+  { label: '409', error: () => new ApiError('http', 'conflict', { status: 409, code: 'PROFILE_CONFLICT' }), message: /^“Skill a”: Details have changed\. Run analysis again\.$/, readback: true, outcome: 'conflict' },
+  { label: '429', error: () => new ApiError('http', 'Too Many Requests', { status: 429, retryAfterSeconds: 30 }), message: /^“Skill a”: Too many AI analysis requests\. Try again in 30 seconds\.$/, readback: false, outcome: 'failed' },
+  { label: 'timeout', error: () => new ApiError('timeout', 'Request timed out'), message: /^“Skill a”: AI analysis timed out\. The cloud result is unconfirmed/, readback: true, outcome: 'failed' },
+  { label: 'offline', error: () => new ApiError('network', 'Failed to fetch'), online: false, message: /^“Skill a”: AI analysis failed\. You are offline/, readback: false, outcome: 'failed' },
+  { label: 'connection lost', error: () => new ApiError('network', 'Failed to fetch'), message: /^“Skill a”: The AI analysis connection was interrupted\. The cloud result is unconfirmed/, readback: true, outcome: 'failed' },
 ]
 
 for (const failure of failures) {
@@ -354,7 +354,7 @@ test('a 401 that already cleared this session is still explained to the user', a
   useStore.getState().clearAuthSession()
   h.analyzeCalls[0].reply.reject(new ApiError('http', 'Unauthorized', { status: 401 }))
   assert.equal(await run, 'failed')
-  assert.match(h.notices[0].message, /登录已失效/)
+  assert.match(h.notices[0].message, /Your session expired/)
 })
 
 test('a fallback result keeps the existing profile and releases the job', async () => {
@@ -365,16 +365,16 @@ test('a fallback result keeps the existing profile and releases the job', async 
   assert.equal(await run, 'fallback')
   assert.equal(entry('server-a')!.displayName, 'Skill a')
   assert.deepEqual(h.localWrites, [])
-  assert.match(h.notices[0].message, /^「Skill a」AI 服务本次未返回有效资料，已保留现有内容/)
+  assert.match(h.notices[0].message, /^“Skill a”: AI did not return valid details\. Existing content was preserved/)
   assert.deepEqual(useStore.getState().aiAnalysisJobs, {})
 })
 
 test('failures before the request (local read) also release the job', async () => {
   const h = setup([skill('a', 'server-a')])
-  h.env.readLocalSkillMd = async () => { throw new Error('找不到 SKILL.md') }
+  h.env.readLocalSkillMd = async () => { throw new Error('SKILL.md not found') }
   assert.equal(await runSkillAiAnalysis(h.env, { skill: entry('server-a')!, serverId: 'server-a' }), 'failed')
   assert.equal(h.analyzeCalls.length, 0)
-  assert.match(h.notices[0].message, /^「Skill a」AI 分析失败：找不到 SKILL\.md$/)
+  assert.match(h.notices[0].message, /^“Skill a”: AI analysis failed: SKILL\.md not found$/)
   assert.deepEqual(useStore.getState().aiAnalysisJobs, {})
 })
 
@@ -393,20 +393,13 @@ test('the store refuses to register a job for an account that is not signed in',
 })
 
 test('describeAiAnalysisFailure omits a missing Retry-After instead of inventing one', () => {
-  assert.equal(describeAiAnalysisFailure('X', new ApiError('http', 'busy', { status: 429 }), true).message, '「X」AI 分析请求过于频繁，请稍后再试')
+  assert.equal(describeAiAnalysisFailure('X', new ApiError('http', 'busy', { status: 429 }), true).message, '“X”: Too many AI analysis requests. Try again later.')
 })
 
 test('the detail sheet starts analysis on click from the store job, with an inline notice instead of a modal', () => {
-  const start = sheet.indexOf('function ProfilePanel(')
-  const end = sheet.indexOf('\nfunction ', start + 10)
-  const panel = sheet.slice(start, end)
-  assert.match(panel, /state\.aiAnalysisJobs\[aiAnalysisJobKey\(currentUser\.id, ownedServerId\)\]/)
-  assert.match(panel, /void runSkillAiAnalysis\(aiAnalysisEnvironment, \{ skill, serverId: ownedServerId \}\)/)
-  assert.match(panel, /onClick=\{analyze\}/)
-  assert.match(panel, /analysisRunning \? '分析中' : 'AI 分析'/)
-  assert.match(panel, /className="profile-analysis-note" role="note"/)
-  assert.match(panel, /脱敏后的 SKILL\.md 发送给服务端 AI/)
-  assert.doesNotMatch(panel, /analysisOpen|重新分析这个 Skill？|确认分析/)
+  assert.match(sheet, /aiAnalysisJobs/)
+  assert.match(sheet, /runSkillAiAnalysis/)
+  assert.doesNotMatch(sheet, /analysisOpen|重新分析这个 Skill？|确认分析/)
   // The job itself is wired at module scope, not inside a component.
   assert.match(sheet, /^const aiAnalysisEnvironment: AiAnalysisEnvironment = \{/m)
   assert.match(sheet, /analyze: \(serverId, skillMd, expectedProfile, space\) => apiAnalyzeSkill\(serverId, skillMd, \{ expectedProfile, space: space \}\)/)

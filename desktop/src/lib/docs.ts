@@ -2,7 +2,7 @@ import { OFFICIAL_ENDPOINTS } from './official-endpoints.ts'
 
 export function docsUrl(slug: string, anchor?: string): string {
   if (!/^[a-z0-9-]+(?:\/[a-z0-9-]+)*$/.test(slug) || (anchor !== undefined && !/^[a-z0-9-]+$/.test(anchor))) {
-    throw new Error('无效的文档地址')
+    throw new Error('Invalid documentation URL')
   }
   return `${OFFICIAL_ENDPOINTS.docsOrigin.replace(/\/+$/, '')}/${slug}/${anchor ? `#${anchor}` : ''}`
 }

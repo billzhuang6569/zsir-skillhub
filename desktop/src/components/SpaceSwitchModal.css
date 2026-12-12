@@ -1,0 +1,54 @@
+/* Space Switch modal (Design System v2) */
+.space-modal-card {
+  width: min(440px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border-radius: var(--radius-panel);
+}
+
+.space-choice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.space-choice-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 12px 13px;
+  border: 1px solid var(--color-line);
+  border-radius: var(--radius-card);
+  background: var(--color-shell);
+  color: var(--color-ink);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) ease, background-color var(--dur-fast) ease, box-shadow var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
+}
+@media (hover: hover) and (pointer: fine) {
+  .space-choice-card:hover { background: var(--color-surface); border-color: var(--color-line-strong); }
+}
+.space-choice-card:active { transform: scale(var(--scale-press)); }
+.space-choice-card.active {
+  background: var(--color-surface);
+  border-color: var(--color-obsidian);
+  box-shadow: inset 0 0 0 0.75px var(--color-obsidian), var(--shadow-card);
+}
+.space-choice-ico {
+  width: 36px;
+  height: 36px;
+  border-radius: var(--radius-control);
+  flex: none;
+  display: grid;
+  place-items: center;
+  background: var(--color-surface);
+  border: 1px solid var(--color-line-whisper);
+  color: var(--color-ink);
+}
+.space-choice-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.space-choice-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.space-choice-title b { font-size: var(--font-size-item-title); font-weight: 600; }
+.space-choice-copy small { font-size: 12px; color: var(--color-ink-secondary); }

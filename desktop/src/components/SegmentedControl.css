@@ -1,38 +1,83 @@
-/* Segmented control (#289): sunken track, raised selected segment, icons before labels. */
+/* Segmented control (v2 · Pearl & Obsidian, 1:1 app-prototype.html .seg) */
 .ui-seg {
+  position: relative;
   display: inline-flex;
   flex: none;
   padding: 3px;
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  gap: 2px;
+  border: 0;
+  border-radius: var(--radius-pill);
   background: var(--color-surface-sunken);
 }
+.ui-seg-glider {
+  position: absolute;
+  top: 3px;
+  bottom: 3px;
+  left: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-pill);
+  pointer-events: none;
+  transition: transform 200ms var(--ease-out);
+}
 .ui-seg-item {
+  position: relative;
+  z-index: 1;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 14px;
+  justify-content: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-pill);
   background: transparent;
-  color: var(--color-muted);
+  color: var(--color-ink-secondary);
   cursor: pointer;
-  font: var(--font-weight-label) 13px / var(--line-height-label) var(--font-sans);
+  font: 500 11.5px/1 var(--font-sans);
   white-space: nowrap;
-  transition: background var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard);
+  transition: color var(--dur-fast) ease, background-color var(--dur-fast) ease, transform var(--dur-fast) var(--ease-out);
 }
-.ui-seg-item:hover:not(:disabled) { color: var(--color-ink); }
-.ui-seg-item:disabled { cursor: not-allowed; opacity: .5; }
-.ui-seg-on, .ui-seg-on:hover:not(:disabled) {
+.ui-seg-item:active:not(:disabled) { transform: scale(var(--scale-press)); }
+@media (hover: hover) and (pointer: fine) {
+  .ui-seg-item:hover:not(:disabled) { color: var(--color-ink); }
+}
+.ui-seg-item:disabled { cursor: not-allowed; opacity: .45; }
+@media (hover: hover) and (pointer: fine) {
+  .ui-seg-on:hover:not(:disabled) {
   background: var(--color-surface);
   color: var(--color-ink);
-  box-shadow: var(--shadow-sm);
+  font-weight: 600;
+  box-shadow: var(--shadow-pill);
 }
-.ui-seg-count { font-size: 11px; font-weight: var(--font-weight-caption); color: var(--color-muted); }
-.ui-seg-sm .ui-seg-item { height: 28px; padding: 0 13px; font-size: 12.5px; }
-.ui-seg-item:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 1px; }
+}
+.ui-seg-on {
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font-weight: 600;
+  box-shadow: var(--shadow-pill);
+}
+@media (hover: hover) and (pointer: fine) {
+  .ui-seg-gliding .ui-seg-on:hover:not(:disabled) {
+  background: transparent;
+  box-shadow: none;
+}
+}
+.ui-seg-gliding .ui-seg-on {
+  background: transparent;
+  box-shadow: none;
+}
+.ui-seg-count {
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-ink-muted);
+}
+.ui-seg-sm .ui-seg-item { height: 24px; padding: 0 9px; font-size: 11px; }
+.ui-seg-item:focus-visible { outline: 2px solid var(--color-iris); outline-offset: 1px; }
 
 @media (prefers-reduced-motion: reduce) {
-  .ui-seg-item { transition: none; }
+  .ui-seg-glider { transition: none; }
+  .ui-seg-item:active:not(:disabled) { transform: none; }
 }

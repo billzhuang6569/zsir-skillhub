@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Generates desktop/src/styles/design-tokens.css from desktop/design-tokens.json (#258).
+// Generates desktop/src/styles/design-tokens.css from desktop/design-tokens.json (Design System v2 · Pearl & Obsidian).
 //   node scripts/generate-design-tokens.mjs           write the CSS
 //   node scripts/generate-design-tokens.mjs --check   exit 1 when the committed CSS is stale
 // Optional --input <json> / --output <css> override the default paths (used by the tests).
@@ -21,17 +21,16 @@ function fail(message) {
 }
 
 /** A token value is either one string for both themes or `{ light, dark }`. */
-function themedValue(token, where) {
-  const { value } = token
+function themedValue(value, where, name) {
   if (typeof value === 'string') return { light: value, dark: value, themed: false }
   if (value && typeof value === 'object' && typeof value.light === 'string' && typeof value.dark === 'string') {
     return { light: value.light, dark: value.dark, themed: value.light !== value.dark }
   }
-  return fail(`${where} "${token.name}" needs a string value or { light, dark }`)
+  return fail(`${where} "${name}" needs a string value or { light, dark }`)
 }
 
 function assertName(name, where) {
-  if (typeof name !== 'string' || !/^[a-z][a-z0-9-]*$/.test(name)) fail(`${where} has an invalid name: ${String(name)}`)
+  if (typeof name !== 'string' || !/^[a-z0-9][a-z0-9-]*$/.test(name)) fail(`${where} has an invalid name: ${String(name)}`)
 }
 
 function tokenList(section, where) {
@@ -41,10 +40,11 @@ function tokenList(section, where) {
   return tokens
 }
 
-/** Flattens the tokens.json shape into ordered CSS custom properties, grouped for readable output. */
+/** Flattens the v2 tokens.json shape into ordered CSS custom properties, grouped for readable output. */
 export function collectDeclarations(tokens) {
   const themes = tokens?.color?.themes?.map((theme) => theme.id)
   if (JSON.stringify(themes) !== JSON.stringify(THEMES)) fail('color.themes must be [light, dark]')
+  if (tokens.legacy !== undefined) fail('the legacy section was removed; use the canonical v2 token names')
 
   const groups = []
   const seen = new Set()
@@ -59,39 +59,78 @@ export function collectDeclarations(tokens) {
     return created
   }
 
-  const designColors = group('Color · design system')
-  const desktopColors = group('Color · desktop supplements')
+  const designColors = group('Color · Pearl & Obsidian')
+  const desktopColors = group('Color · Desktop supplements')
   for (const token of tokenList(tokens.color, 'color')) {
-    const value = themedValue(token, 'color')
-    add(token.scope === 'desktop' ? desktopColors : designColors, `color-${token.name}`, value.light, value.dark)
+    const value = themedValue(token.value, 'color', token.name)
+    const cssName = token.name.startsWith('aura-') ? token.name : `color-${token.name}`
+    add(token.scope === 'desktop' ? desktopColors : designColors, cssName, value.light, value.dark)
   }
 
-  const type = group('Type')
-  const families = tokens.type?.families ?? {}
-  for (const family of ['sans', 'code']) {
-    if (typeof families[family] !== 'string') fail(`type.families.${family} is required`)
+  const type = group('Typography')
+  const families = tokens.typography?.families ?? {}
+  for (const family of ['sans', 'mono']) {
+    if (typeof families[family] !== 'string') fail(`typography.families.${family} is required`)
     add(type, `font-${family}`, families[family], families[family])
   }
-  for (const typeGroup of tokens.type?.groups ?? []) {
-    for (const style of typeGroup.styles ?? []) {
-      assertName(style.name, 'type style')
-      add(type, `font-size-${style.name}`, style.fontSize, style.fontSize)
-      add(type, `line-height-${style.name}`, style.lineHeight, style.lineHeight)
-      add(type, `font-weight-${style.name}`, String(style.fontWeight), String(style.fontWeight))
-      if (style.letterSpacing) add(type, `letter-spacing-${style.name}`, style.letterSpacing, style.letterSpacing)
-    }
+  const scale = tokens.typography?.scale
+  if (!Array.isArray(scale)) fail('typography.scale must be an array')
+  for (const style of scale) {
+    assertName(style?.name, 'typography style')
+    add(type, `font-size-${style.name}`, style.size, style.size)
+    add(type, `line-height-${style.name}`, style.lineHeight, style.lineHeight)
+    add(type, `font-weight-${style.name}`, String(style.weight), String(style.weight))
+    if (style.tracking !== undefined) add(type, `letter-spacing-${style.name}`, style.tracking, style.tracking)
   }
 
-  for (const [key, title] of [['spacing', 'Spacing'], ['radius', 'Radius'], ['shadow', 'Shadow'], ['motion', 'Motion']]) {
-    const target = group(title)
-    for (const token of tokenList(tokens[key], key)) {
-      const value = themedValue(token, key)
-      add(target, token.name, value.light, value.dark)
-    }
+  const spacing = group('Spacing')
+  const spaceScale = tokens.spacing?.scale
+  if (!spaceScale || typeof spaceScale !== 'object') fail('spacing.scale must be an object')
+  for (const [step, value] of Object.entries(spaceScale)) {
+    assertName(step, 'spacing.scale')
+    const resolved = themedValue(value, 'spacing.scale', step)
+    add(spacing, `space-${step}`, resolved.light, resolved.dark)
+  }
+  for (const supplement of tokens.spacing?.supplements ?? []) {
+    assertName(supplement?.name, 'spacing.supplements')
+    const resolved = themedValue(supplement.value, 'spacing.supplements', supplement.name)
+    add(spacing, supplement.name, resolved.light, resolved.dark)
   }
 
-  // The pre-#258 aliases (--accent, --ink2, --tsh-* …) were deleted in V6 (#263); they must not come back.
-  if (tokens.legacy !== undefined) fail('the legacy section was removed in #263; use the canonical token names')
+  const radius = group('Radius')
+  if (!tokens.radius || typeof tokens.radius !== 'object') fail('radius must be an object')
+  for (const [name, value] of Object.entries(tokens.radius)) {
+    assertName(name, 'radius')
+    const resolved = themedValue(value, 'radius', name)
+    add(radius, `radius-${name}`, resolved.light, resolved.dark)
+  }
+
+  const shadow = group('Shadow')
+  if (!tokens.shadow || typeof tokens.shadow !== 'object') fail('shadow must be an object')
+  for (const [name, value] of Object.entries(tokens.shadow)) {
+    assertName(name, 'shadow')
+    const resolved = themedValue(value, 'shadow', name)
+    add(shadow, `shadow-${name}`, resolved.light, resolved.dark)
+  }
+
+  const motion = group('Motion · emil-design-eng')
+  for (const [name, value] of Object.entries(tokens.motion?.curves ?? {})) {
+    assertName(name, 'motion.curves')
+    const resolved = themedValue(value, 'motion.curves', name)
+    add(motion, `ease-${name}`, resolved.light, resolved.dark)
+  }
+  for (const [name, value] of Object.entries(tokens.motion?.durations ?? {})) {
+    assertName(name, 'motion.durations')
+    const resolved = themedValue(value, 'motion.durations', name)
+    const cssName = name === 'aura-cycle' ? 'aura-cycle' : `dur-${name}`
+    add(motion, cssName, resolved.light, resolved.dark)
+  }
+  for (const [name, value] of Object.entries(tokens.motion?.transforms ?? {})) {
+    assertName(name, 'motion.transforms')
+    const resolved = themedValue(String(value), 'motion.transforms', name)
+    add(motion, name, resolved.light, resolved.dark)
+  }
+
   return groups
 }
 
@@ -113,11 +152,11 @@ export function renderCss(tokens) {
   }
   return [
     '/* ============================================================',
-    '   一探 SkillHub · 设计系统 Token（生成文件，勿手改）',
-    '   Source: desktop/design-tokens.json (Tan Skillhub Design System tokens.json)',
+    '   SkillHub Desktop · Design System v2 Tokens (Generated, do not edit)',
+    '   Source: desktop/design-tokens.json (Pearl & Obsidian v2)',
     '   Regenerate: npm run tokens   ·   Gate: npm run tokens:check',
-    '   Light lives on :root. Dark applies when the OS prefers dark and the user did',
-    '   not force light, or when the user forces dark via <html data-theme="dark">.',
+    '   Light (Pearl) lives on :root. Dark (Obsidian Velvet) applies when OS',
+    '   prefers dark without forced light, or via <html data-theme="dark">.',
     '   ============================================================ */',
     block(':root', lightLines),
     '',
@@ -153,7 +192,7 @@ export function contrastRatio(foreground, background) {
 export function colorValue(tokens, name, theme) {
   const token = tokens.color.tokens.find((candidate) => candidate.name === name)
   if (!token) throw new Error(`unknown colour token ${name}`)
-  return themedValue(token, 'color')[theme]
+  return themedValue(token.value, 'color', name)[theme]
 }
 
 function optionValue(argv, flag, fallback) {

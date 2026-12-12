@@ -66,7 +66,7 @@ function validatedToken(value: string): string | null {
 
 export async function parseTeamInvite(value: string): Promise<ParsedTeamInvite | null> {
   if (value.length > 64 * 1024) return null
-  const appMatch = value.match(new RegExp(`${DEEP_LINK_SCHEME}://join-team/([^\\s<>"'，。；]+)`, 'i'))
+  const appMatch = value.match(new RegExp(`${DEEP_LINK_SCHEME}://join-team/([^\\s<>"'\uff0c\u3002\uff1b]+)`, 'i'))
   if (appMatch?.[1]) {
     try {
       if (appMatch[0].length > 4096) return null
@@ -83,7 +83,7 @@ export async function parseTeamInvite(value: string): Promise<ParsedTeamInvite |
 
   const links = value.match(/https?:\/\/[^\s<>"']+/gi) ?? []
   for (const rawLink of links) {
-    const candidate = rawLink.replace(/[，。；、）)\]]+$/, '')
+    const candidate = rawLink.replace(/[\uff0c\u3002\uff1b\u3001\uff09)\]]+$/, '')
     try {
       if (candidate.length > 4096) continue
       const url = new URL(candidate)
@@ -104,12 +104,12 @@ export async function parseTeamInvite(value: string): Promise<ParsedTeamInvite |
 
 export function teamInviteMessage(input: { teamName: string; teamId: string; token: string; landingPageUrl?: string }): string {
   return [
-    `邀请你加入一探 SkillHub 团队「${input.teamName}」`,
+    `You're invited to join the SkillHub team "${input.teamName}".`,
     '',
-    '复制这段文字后打开一探 SkillHub，软件会自动识别邀请：',
+    'Copy this message and open SkillHub to detect the invitation:',
     input.landingPageUrl ?? teamInviteWebLink(input.token),
     '',
-    '也可以在 My Team 中手动输入团队 ID：',
+    'Or enter the team ID manually in My Teams:',
     input.teamId,
   ].join('\n')
 }

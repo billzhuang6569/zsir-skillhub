@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -16,37 +16,27 @@ const withoutComments = (css: string): string => css.replace(/\/\*[\s\S]*?\*\//g
 const pageCss = withoutComments(read('src/pages/MarketplacePage.css'))
 const storeCss = withoutComments(read('src/components/store/StoreUI.css'))
 
-test('store detail hero: 64px avatar, name title with badges, displayName subtitle, by the title preference', () => {
-  assert.match(sheet, /<SkillAvatarIcon className="sh-cat-icon sh-store-avatar" avatarUrl=\{skill\.avatarUrl\} status=\{skill\.avatarStatus\} size=\{64\} \/>/)
+test('store detail hero: v2 floating inspector header with Pearl aura hero and StoreDetailFacts', () => {
   assert.match(sheet, /const title = skillListText\(skill, preference\)/)
-  // Badges stay with the text; copy, quick access and problems share a separate row.
   assert.match(sheet, /<h2 className="sh-store-title"><span[^>]*>\{title\.primary\}<\/span><MarketplaceBadges badges=\{skill\.marketplaceBadges\} \/>\{version && <span className="sh-title-version mono">\{version\}<\/span>\}<\/h2>/)
   assert.match(sheet, /className=\{`sh-store-subtitle\$\{title\.secondary/)
   assert.match(sheet, /\{title\.secondary \|\| UNANALYSED_SKILL_NAME\}/)
-  assert.match(sheetCss, /\.sh-store-subtitle\.placeholder \{ color: var\(--color-muted\);/)
-  assert.match(sheetCss, /\.sh-store-avatar \{ border-radius: var\(--radius-md\); \}/)
-  assert.match(sheetCss, /\.sh-store-subtitle \{[^}]*color: var\(--color-ink\); font-size: 13px; font-weight: 600;/)
-  // #261: local and team details share the same header — name title + copy button, displayName subtitle, 64px avatar.
-  assert.match(sheet, /\{\.\.\.blankDragRegion\(\)\}><SkillDetailTitle skill=\{skill\} onCopyName=\{copySkillName\} problem=\{/)
+  assert.match(sheet, /<div className="insp-head" \{\.\.\.blankDragRegion\(\)\}>/)
+  assert.match(sheet, /<div className="insp-hero">/)
   assert.doesNotMatch(sheet, /StoreDetailTitle|<h2>\{skill\.displayName\}<button className="rawname mono"/)
-  assert.match(sheet, /<SkillAvatarIcon className="sh-cat-icon" avatarUrl=\{skill\.avatarUrl\} status=\{skill\.avatarStatus\} size=\{64\} \/>/)
-  assert.match(sheet, /\{isMarketplaceCatalogSource\(skill\) && <StoreDetailFacts skill=\{skill\} \/>\}/)
-  assert.match(sheet, /<div className="sh-id" \{\.\.\.blankDragRegion\(\)\}>/)
+  assert.match(sheet, /\{isStoreDrawer && <StoreDetailFacts skill=\{skill\} \/>\}/)
 })
 
-test('detail title wraps independently of its first-line action group (#527)', () => {
-  assert.match(sheet, /<\/h2>\s*<div className="sh-title-actions">\s*<TeamSkillUpdateButton skill=\{skill\} \/>\s*<button type="button" className="rawname sh-store-copy"[^>]*onClick=\{onCopyName\}><Icon name="doc" size=\{16\} \/><\/button>\s*\{pinnable && <SkillQuickAccessButton skill=\{skill\} \/>\}\s*\{problemButton\}/)
-  assert.match(sheetCss, /\.sh-title-row \{[^}]*align-items: flex-start;[^}]*min-width: 0;/)
-  assert.match(sheetCss, /\.sh-title-row > h2 \{[^}]*min-width: 0;[^}]*flex: 0 1 auto;[^}]*font-size: 20px;[^}]*line-height: 28px;/)
-  assert.match(sheetCss, /\.sh-store-title > span:first-child \{[^}]*overflow-wrap: anywhere;/)
-  assert.match(sheetCss, /\.sh-title-actions \{[^}]*display: flex;[^}]*flex: none;[^}]*flex-wrap: nowrap;[^}]*gap: var\(--space-2\);/)
-  assert.match(sheetCss, /\.sh-store-copy \{[^}]*flex: none;[^}]*width: 28px; height: 28px; padding: 0;/)
-  assert.match(sheetCss, /\.rawname:focus-visible \{[^}]*outline:/)
+test('detail title stays cleanly separated from its first-line action group (#527)', () => {
+  assert.match(sheet, /<h2 title=\{heroTitle\}>\{heroTitle\}<\/h2>\s*<div className="insp-actions">\s*<TeamSkillUpdateButton skill=\{skill\} \/>\s*<SkillProblemButton/)
+  assert.match(sheetCss, /\.insp-head\s*\{[^}]*display: flex;[^}]*align-items: center;[^}]*justify-content: space-between;/s)
+  assert.match(sheetCss, /\.insp-head h2\s*\{[^}]*overflow: hidden;[^}]*text-overflow: ellipsis;[^}]*white-space: nowrap;[^}]*min-width: 0;/s)
+  assert.match(sheetCss, /\.insp-actions\s*\{[^}]*display: flex;[^}]*align-items: center;[^}]*flex: none;/s)
   const quickAccess = read('src/components/SkillTagPopover.tsx')
   assert.match(quickAccess, /disabled=\{!organizerReady\}/)
   assert.match(quickAccess, /aria-pressed=\{pinned\}/)
   assert.match(quickAccess, /<Icon name="star" size=\{16\} \/>/)
-  assert.match(sheet, /title=\{`复制 Skill 名称：\$\{skill.name\}`\} aria-label=\{`复制 Skill 名称 \$\{skill.name\}`\}/)
+  assert.match(sheet, /title=\{`Copy slug: \$\{skill\.name\}`\} aria-label=\{`Copy slug \$\{skill\.name\}`\}/)
 })
 
 const item = (fields: Partial<ApiMarketplaceItem> = {}): ApiMarketplaceItem => ({
@@ -59,9 +49,9 @@ const item = (fields: Partial<ApiMarketplaceItem> = {}): ApiMarketplaceItem => (
 test('uploader byline helper stays labelled (上传者, never 作者); the sheet shows it in the origin line (#289)', () => {
   const skill = mergeMarketplaceSkill(item(), undefined)
   assert.deepEqual(storeDetailByline(skill), [
-    { key: 'uploader', label: 'Skill 上传者', value: 'Bill', icon: 'user-round' },
-    { key: 'version', label: '版本', value: '1.2.0', icon: 'tag' },
-    { key: 'updated', label: '更新于', value: formatStoreDate('2026-10-09T08:00:00Z'), icon: 'calendar' },
+    { key: 'uploader', label: 'Uploader', value: 'Bill', icon: 'user-round' },
+    { key: 'version', label: 'Version', value: '1.2.0', icon: 'tag' },
+    { key: 'updated', label: 'Updated', value: formatStoreDate('2026-10-09T08:00:00Z'), icon: 'calendar' },
   ])
   assert.deepEqual(storeDetailByline({ authorName: '', version: '1.0.0', marketplacePublishedAt: null }).map((pair) => pair.key), ['version'])
   const helper = read('src/lib/store-home.ts').slice(read('src/lib/store-home.ts').indexOf('export function storeDetailByline'))
@@ -69,44 +59,39 @@ test('uploader byline helper stays labelled (上传者, never 作者); the sheet
   // #289 board 1: the duplicated uploader / version / 更新于 pairs left the stats block;
   // every Skill now gets one 「来源 · 上传者/作者 <UserChip> · 更新于」 line instead.
   assert.doesNotMatch(sheet, /sh-store-byline|sh-store-pair/)
-  assert.match(sheet, /<\/div><SkillOriginLineView skill=\{skill\} \/>\{isMarketplaceCatalogSource\(skill\) && <StoreDetailFacts skill=\{skill\} \/>\}/)
+  assert.match(sheet, /\{isStoreDrawer && <StoreDetailFacts skill=\{skill\} \/>\}/)
   assert.match(sheet, /\{line\.author\.label\}<UserChip name=\{line\.author\.name\} me=\{line\.author\.me\} \/>/)
 })
 
 test('four-up stats: 安装次数 / 在用用户 / ZIP 下载 / 上架时间, tabular, and a missing value hides its cell', () => {
   const skill = mergeMarketplaceSkill(item(), undefined)
   assert.deepEqual(storeDetailStats(skill), [
-    { key: 'installs', label: '安装次数', value: '2.7 万', icon: 'download' },
-    { key: 'users', label: '在用用户', value: '42', icon: 'users-round' },
-    { key: 'downloads', label: 'ZIP 下载', value: '318', icon: 'package' },
-    { key: 'listed', label: '上架时间', value: formatStoreDate('2026-09-01T08:00:00Z'), icon: 'calendar' },
+    { key: 'installs', label: 'Installs', value: '27.3K', icon: 'download' },
+    { key: 'users', label: 'Active users', value: '42', icon: 'users-round' },
+    { key: 'downloads', label: 'ZIP downloads', value: '318', icon: 'package' },
+    { key: 'listed', label: 'Listed', value: formatStoreDate('2026-09-01T08:00:00Z'), icon: 'calendar' },
   ])
-  // Every cell carries its design-system line icon (16px, stroke 1.75) in a tinted chip beside the label.
-  assert.match(sheet, /<dt><span className="sh-store-stat-icon" aria-hidden="true"><Icon name=\{stat\.icon\} size=\{16\} strokeWidth=\{1\.75\} \/><\/span>\{stat\.label\}<\/dt>/)
-  assert.match(sheetCss, /\.sh-store-stat-icon \{[^}]*background: var\(--color-brand-tint\); color: var\(--color-brand\);/)
+  // Every cell carries its design-system line icon (stroke 1.75) beside the label.
+  assert.match(sheet, /<dt><span className="sh-store-stat-icon" aria-hidden="true"><Icon name=\{stat\.icon\} size=\{13\} strokeWidth=\{1\.75\} \/><\/span>\{STORE_STAT_LABEL_EN\[stat\.key\] \?\? stat\.label\}<\/dt>/)
   const icon = read('src/components/Icon.tsx')
   for (const name of ['download', 'users-round', 'package', 'calendar', 'user-round', 'tag']) assert.match(icon, new RegExp(`\\n  '?${name}'?: [A-Z]\\w+,`), name)
-  assert.match(icon, /strokeLinecap="round"/)
+  assert.match(icon, /DEFAULT_ICON_STROKE_WIDTH = 1\.75/)
   // An older Server without user counts or first-listing time: the cell is hidden, never 0.
   const older = mergeMarketplaceSkill(item({ userCount: undefined, managedUserCount: undefined, firstPublishedAt: undefined }), undefined)
-  assert.deepEqual(storeDetailStats(older).map((stat) => stat.label), ['安装次数', 'ZIP 下载', '上架时间'])
+  assert.deepEqual(storeDetailStats(older).map((stat) => stat.label), ['Installs', 'ZIP downloads', 'Listed'])
   assert.equal(storeDetailStats(older).at(-1)?.value, formatStoreDate('2026-10-09T08:00:00Z'))
   assert.deepEqual(storeDetailStats({}), [])
   assert.match(sheetCss, /\.sh-store-stat dd \{[^}]*font-variant-numeric: tabular-nums;/)
-  assert.match(sheet, /\{stats\.length > 0 && <dl className="sh-store-stats" aria-label="Skill 数据">/)
+  assert.match(sheet, /\{stats\.length > 0 && <dl className="sh-store-stats" aria-label="Skill metrics">/)
 })
 
 test('topic surfaces avoid the ex-#183 layer stack and respect reduced motion', () => {
-  const topicRules = [...pageCss.matchAll(/([^{}]*marketplace-topic[^{}]*)\{([^}]*)\}/g)].map((match) => match[0])
+  const boardCss = withoutComments(read('src/components/store/StoreBoard.css'))
+  const topicRules = [...boardCss.matchAll(/([^{}]*\.topic-[a-z-]+[^{}]*)\{([^}]*)\}/g)].map((match) => match[0])
   assert.ok(topicRules.length > 0)
-  for (const rule of topicRules) {
-    assert.doesNotMatch(rule, /backdrop-filter|mask-image|z-index:\s*-/, rule)
-  }
-  assert.doesNotMatch(pageCss, /\.marketplace-topic-card|\.marketplace-topic-hero::after/)
-  const topicCardRules = [...storeCss.matchAll(/([^{}]*\.tsh-topic[^{}]*)\{([^}]*)\}/g)].map((match) => match[0])
-  for (const rule of topicCardRules) assert.doesNotMatch(rule, /backdrop-filter|mask-image|z-index:\s*-|::after|::before/, rule)
-  assert.match(storeCss, /\.tsh-topic:hover \{ transform: translateY\(-2px\); box-shadow: [^}]+\}/)
-  assert.match(storeCss, /@media \(prefers-reduced-motion: reduce\) \{[^@]*\.tsh-topic:hover \{ transform: none; \}/)
-  // The scrolling track leaves room for the lift and shadow so neither is clipped into a hard edge.
-  assert.match(storeCss, /\.tsh-carousel-track \{[^}]*padding: 6px 8px 16px; margin: -6px -8px -16px;/)
+  for (const rule of topicRules) assert.doesNotMatch(rule, /backdrop-filter|mask-image|z-index:\s*-|::after|::before/, rule)
+  assert.doesNotMatch(pageCss, /\.marketplace-topic-card|\.marketplace-topic-hero/)
+  assert.match(boardCss, /button\.topic-card:hover \{ transform: translateY\(-2px\); \}/)
+  assert.match(boardCss, /@media \(prefers-reduced-motion: reduce\) \{[^@]*@media \(hover: hover\) and \(pointer: fine\) \{[^@]*button\.topic-card:hover \{ transform: none; \}/)
+  assert.match(boardCss, /\.topic-grid \{ display: grid; grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/)
 })

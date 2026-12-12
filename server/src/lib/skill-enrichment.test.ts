@@ -48,7 +48,7 @@ describe.each(['selfhost', 'yitan-official'])('persistent enrichment (%s)', prof
     await scanSkillEnrichment()
     expect(mock.skill.findMany).toHaveBeenCalledWith(expect.objectContaining({ take: 10,
       where: { deletedAt: null, analysisStatus: 'unanalysed', avatarUrl: null, enrichment: null } }))
-    expect(mock.skillEnrichment.createMany).toHaveBeenCalledWith({ data: [{ skillId: 'skill', phase: 'analysis' }], skipDuplicates: true })
+    expect(mock.skillEnrichment.createMany).toHaveBeenCalledWith({ data: [{ skillId: 'skill', phase: 'analysis', nextAttemptAt: expect.any(Date) }], skipDuplicates: true })
   })
   it('uses low priority and latest author content, protects manual labels, then schedules the avatar', async () => {
     await enrichmentCycle()
@@ -118,7 +118,7 @@ describe.each(['selfhost', 'yitan-official'])('persistent enrichment (%s)', prof
     mock.ai = false; mock.skillEnrichment.findMany.mockResolvedValue([])
     await enrichmentCycle()
     expect(mock.skillEnrichment.findMany).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ phase: { in: ['analysis', 'avatar'] } }) }))
-    expect(mock.skillEnrichment.createMany).toHaveBeenCalledWith({ data: [{ skillId: 'skill', phase: 'analysis' }], skipDuplicates: true })
+    expect(mock.skillEnrichment.createMany).toHaveBeenCalledWith({ data: [{ skillId: 'skill', phase: 'analysis', nextAttemptAt: expect.any(Date) }], skipDuplicates: true })
   })
   it('leaves the only AI slot for users', async () => {
     mock.config.AI_MAX_CONCURRENT = 1; mock.skillEnrichment.findMany.mockResolvedValue([])

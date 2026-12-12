@@ -11,7 +11,7 @@ type UserChipProps = {
   title?: string
 }
 
-export const USER_CHIP_SELF_LABEL = '你'
+export const USER_CHIP_SELF_LABEL = 'You'
 
 /**
  * User name as a labelled chip (#289, global rule from the design review):

@@ -1,6 +1,7 @@
 /** Theme preference (#258): data-theme per preference, matchMedia follow, persistence round-trip. */
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { registerHooks } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
@@ -91,13 +92,13 @@ test('App applies the preference to <html> before paint and Settings offers the 
   const app = readFileSync(resolve(desktopRoot, 'src/App.tsx'), 'utf8')
   assert.match(app, /useLayoutEffect\(\(\) => \{\n\s+applyThemePreference\(document\.documentElement, theme\.preference\)\n\s+\}, \[theme\.preference\]\)/)
   const settings = readFileSync(resolve(desktopRoot, 'src/pages/SettingsPage.tsx'), 'utf8')
-  assert.match(settings, /<SegmentedControl mode="radiogroup" size="sm" aria-label="外观" options=\{THEME_OPTIONS\} value=\{theme\.preference\} onChange=\{theme\.setPreference\} \/>/)
-  assert.match(settings, /<SegmentedControl mode="radiogroup" size="sm" aria-label="列表主要显示" options=\{TITLE_OPTIONS\} value=\{skillTitlePreference\} onChange=\{setSkillTitlePreference\} \/>/)
-  assert.match(settings, /\{ value: 'skill-name', label: 'Skill 名', icon: 'code' \}/)
-  assert.match(settings, /\{ value: 'ai-title', label: '友好名', icon: 'type' \}/)
+  assert.match(settings, /<SegmentedControl mode="radiogroup" size="sm" aria-label="Appearance" options=\{THEME_OPTIONS\} value=\{theme\.preference\} onChange=\{theme\.setPreference\} \/>/)
+  assert.match(settings, /<SegmentedControl mode="radiogroup" size="sm" aria-label="Primary skill title" options=\{TITLE_OPTIONS\} value=\{skillTitlePreference\} onChange=\{setSkillTitlePreference\} \/>/)
+  assert.match(settings, /\{ value: 'skill-name', label: 'Skill Slug', icon: 'code' \}/)
+  assert.match(settings, /\{ value: 'ai-title', label: 'Friendly Name', icon: 'type' \}/)
   assert.doesNotMatch(settings, /AI 分析标题/)
   assert.match(settings, /label: THEME_PREFERENCE_LABELS\[value\], icon: THEME_ICONS\[value\]/)
-  assert.deepEqual(theme.THEME_PREFERENCES.map((value) => theme.THEME_PREFERENCE_LABELS[value]), ['跟随系统', '浅色', '深色'])
+  assert.deepEqual(theme.THEME_PREFERENCES.map((value) => theme.THEME_PREFERENCE_LABELS[value]), ['System', 'Pearl', 'Obsidian'])
   const hook = readFileSync(resolve(desktopRoot, 'src/lib/use-theme.ts'), 'utf8')
   assert.match(hook, /useSyncExternalStore\(subscribeSystemDark, systemPrefersDark/)
 })
@@ -105,8 +106,8 @@ test('App applies the preference to <html> before paint and Settings offers the 
 test('the window shell paints the theme background while the window itself stays transparent', () => {
   const css = readFileSync(resolve(desktopRoot, 'src/styles/app.css'), 'utf8')
   assert.match(css, /html, body, #root \{ background: transparent; \}/)
-  assert.match(css, /\.app-shell \{ background: var\(--color-bg\);[^}]*border: 1px solid var\(--color-window-border\);/)
-  assert.match(css, /\.modal-layer\{[^}]*background:var\(--color-overlay\)/)
+  assert.match(css, /\.app-shell\s*\{[^}]*background: var\(--color-shell\);[^}]*border: 1px solid var\(--color-window-border\);/)
+  assert.match(css, /\.modal-layer\s*\{[^}]*background:\s*var\(--color-overlay\)/)
   assert.match(css, /\.scrim \{[^}]*background: var\(--color-scrim\);/)
   assert.doesNotMatch(css, /rgba\(88, ?99, ?120/)
 })

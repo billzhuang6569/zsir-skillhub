@@ -1,0 +1,95 @@
+/* Entry choreography from the v2.3 board. Only compositor properties animate. */
+@keyframes viewFadeIn { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes tabSlideR { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: none; } }
+@keyframes tabSlideL { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: none; } }
+@keyframes tabSlideRAlt { from { opacity: 0; transform: translateX(8px); } to { opacity: 1; transform: none; } }
+@keyframes tabSlideLAlt { from { opacity: 0; transform: translateX(-8px); } to { opacity: 1; transform: none; } }
+@keyframes rowEnter { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes rowEnterAlt { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@keyframes surfaceEnter { from { opacity: 0; transform: scale(.96); } to { opacity: 1; transform: none; } }
+@keyframes motionFade { from { opacity: 0; } to { opacity: 1; } }
+.view-enter { animation: viewFadeIn 170ms var(--ease-out); }
+.tab-enter-r { animation: tabSlideR 175ms var(--ease-out); }
+.tab-enter-l { animation: tabSlideL 175ms var(--ease-out); }
+.tab-enter-r[data-motion-phase="true"] { animation-name: tabSlideRAlt; }
+.tab-enter-l[data-motion-phase="true"] { animation-name: tabSlideLAlt; }
+.app-main > .v2-page { animation: viewFadeIn 170ms var(--ease-out); }
+.row-enter { animation: rowEnter 200ms var(--ease-out) var(--row-delay, 0ms) backwards; }
+.row-enter-alt { animation: rowEnterAlt 200ms var(--ease-out) var(--row-delay, 0ms) backwards; }
+/* Disclosure is the deliberate layout exception; cards only animate transform/opacity. */
+.motion-collapse { display: grid; grid-template-rows: 1fr; opacity: 1; transform: translateY(0); transition: grid-template-rows 220ms var(--ease-out), opacity 220ms var(--ease-out), transform 220ms var(--ease-out); }
+.motion-collapse[data-collapsed="true"] { grid-template-rows: 0fr; opacity: 0; transform: translateY(-4px); transition-duration: 180ms; }
+.motion-collapse-inner { min-height: 0; overflow: hidden; }
+.motion-chevron { transition: transform 220ms var(--ease-out); }
+.motion-chevron.expanded { transform: rotate(180deg); }
+
+/* Portal roots retain their actual subtree until the exit completes. */
+[data-motion-presence] { opacity: 1; animation: none; transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out); }
+[data-motion-presence="exiting"] { opacity: 0; pointer-events: none; }
+[data-motion-presence].modal-layer > :is(.modal-card, .cmdk-card),
+[data-motion-presence].auth-layer > div { transform: scale(1); transition: transform 200ms var(--ease-out); animation: none; }
+[data-motion-presence="exiting"].modal-layer > :is(.modal-card, .cmdk-card),
+[data-motion-presence="exiting"].auth-layer > div { transform: scale(.96); }
+[data-motion-presence]:is([data-anchored-popover], .skill-context-menu, .kv-context-menu, .skill-tag-popover, .team-menu-popover, .batch-bar) { transform: scale(1); transition-duration: 160ms; }
+[data-motion-presence="exiting"]:is([data-anchored-popover], .skill-context-menu, .kv-context-menu, .skill-tag-popover, .team-menu-popover, .batch-bar) { transform: scale(.96); }
+[data-motion-presence].team-panel-presence { height: 100%; min-width: 0; transition: transform 220ms var(--ease-drawer), opacity 220ms var(--ease-drawer); }
+[data-motion-presence="exiting"].team-panel-presence { transform: translateX(24px); }
+.team-panel-content { height: 100%; animation: viewFadeIn 200ms var(--ease-out); }
+[data-motion-presence]:is(.team-detail-overlay, .sh-overlay) { transition-timing-function: var(--ease-drawer); transition-duration: 220ms; }
+[data-motion-presence="exiting"]:is(.team-detail-overlay, .sh-overlay) { transform: translateX(24px); }
+[data-motion-presence].detail-sheet:not(.workspace) { transition-timing-function: var(--ease-drawer); transition-duration: 220ms; }
+[data-motion-presence="exiting"].detail-sheet:not(.workspace) { transform: translateX(24px); }
+[data-motion-presence].local-skill-preview { transition: transform 220ms var(--ease-drawer), opacity 220ms var(--ease-drawer); }
+[data-motion-presence="exiting"].local-skill-preview { position: absolute; right: 12px; top: 12px; bottom: 12px; margin: 0; transform: translateX(24px); }
+.batch-bar { transform-origin: bottom center; }
+.teams-workspace-main { position: relative; }
+.teams-workspace-main > .teams-workspace-empty { position: absolute; inset: 8px 8px 8px 4px; }
+@starting-style {
+  [data-motion-presence] { opacity: 0; }
+  [data-motion-presence].modal-layer > :is(.modal-card, .cmdk-card), [data-motion-presence].auth-layer > div { transform: scale(.96); }
+  [data-motion-presence]:is([data-anchored-popover], .skill-context-menu, .kv-context-menu, .skill-tag-popover, .team-menu-popover, .batch-bar) { transform: scale(.96); }
+  [data-motion-presence].team-panel-presence { transform: translateX(24px); }
+  [data-motion-presence]:is(.team-detail-overlay, .sh-overlay) { transform: translateX(24px); }
+  [data-motion-presence].detail-sheet:not(.workspace) { transform: translateX(24px); }
+  [data-motion-presence].local-skill-preview { transform: translateX(24px); }
+}
+/* Shortcut surfaces remain immediate, including exit. */
+[data-motion-presence].cmdk-layer, [data-motion-presence].cmdk-layer > * { animation: none !important; transition: none !important; transform: none !important; }
+/* No forwards fill: completed transforms must not trap fixed portals or press states. */
+.modal-card { animation: surfaceEnter 200ms var(--ease-out); }
+[data-anchored-popover] { animation: surfaceEnter 150ms var(--ease-out); }
+[data-anchored-popover].ui-tip-portal { animation: motionFade 110ms var(--ease-out); }
+.skill-context-menu, .kv-context-menu, .skill-tag-popover, .overlay-menu:not([data-anchored-popover]) > div, .team-menu-popover {
+  animation: surfaceEnter 150ms var(--ease-out);
+  transform-origin: top left;
+}
+.ui-tip { transition: opacity 110ms var(--ease-out), transform 110ms var(--ease-out); }
+.ui-tip-open { animation: motionFade 110ms var(--ease-out); }
+@starting-style { .ui-tip-open { opacity: 0; } }
+
+/* Press wins over an in-flight entry and uses no layout properties. */
+:is(button, [role="button"], [role="option"], [role="menuitem"], a[href], summary) {
+  transition: transform 140ms var(--ease-out);
+}
+:is(button, [role="button"], [role="option"], [role="menuitem"], a[href], summary):active:not(:disabled):not([aria-disabled="true"]):not(.skill-library-row):not(.tp-spot-row) {
+  transform: scale(.97) !important;
+}
+/* Store cards use an invisible hit-target button: press the visible surface. */
+:is(.store-card, .sb-row):has(> .sb-open) { transition: transform 140ms var(--ease-out); }
+:is(.store-card, .sb-row):has(> .sb-open:active:not(:disabled)) { transform: scale(.97) !important; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition-property: opacity !important; transition-duration: 50ms !important; }
+  .view-enter, .app-main > .v2-page, .tab-enter-r, .tab-enter-l, .row-enter, .row-enter-alt, .modal-card, [data-anchored-popover], .ui-tip-open,
+  .skill-context-menu, .kv-context-menu, .skill-tag-popover, .overlay-menu:not([data-anchored-popover]) > div, .team-menu-popover {
+    animation: motionFade 50ms ease-out !important;
+    transform: none !important;
+  }
+  :is(button, [role="button"], [role="option"], [role="menuitem"], a[href], summary):active { transform: none !important; }
+  :is(.store-card, .sb-row):has(> .sb-open:active) { transform: none !important; }
+  .ui-tip { transform: none; transition: opacity 50ms ease-out; }
+  .motion-collapse, [data-motion-presence], [data-motion-presence] > *, .motion-chevron { transform: none !important; transition-property: opacity !important; transition-duration: 80ms !important; }
+  .team-panel-content { animation: motionFade 80ms var(--ease-out); }
+  .inspector-wrap { transform: none !important; transition: opacity 80ms var(--ease-drawer) !important; }
+  .key-inspector-slot { transform: none !important; transition: opacity 80ms var(--ease-drawer) !important; }
+}

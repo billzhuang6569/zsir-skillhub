@@ -30,7 +30,7 @@ export async function runSkillInstallFlow<T extends InstallFlowAsset>(
   let storeId = input.asset.id
   let currentAsset = input.asset
   if (!input.asset.localPath) {
-    if (!input.importRemote) throw new Error('该资产缺少可下载的安装包')
+    if (!input.importRemote) throw new Error('This item has no downloadable package')
     const imported = await input.importRemote()
     localId = imported.id
     input.replace(storeId, imported)

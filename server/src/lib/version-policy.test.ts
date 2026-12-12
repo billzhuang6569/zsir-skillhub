@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { allocateVersion, versionOrdinal } from './version-policy.js'
+import { allocateVersion, VersionIntentSchema, versionOrdinal } from './version-policy.js'
 
 describe('numeric Skill version policy', () => {
+  it('accepts revision metadata and excludes an absent label from numbering', () => {
+    const intent = { kind: 'revision', requestId: '11111111-1111-4111-8111-111111111111', cardSha256: 'a'.repeat(64), source: 'proposal', publishable: false, publishError: 'INVALID_PACKAGE', deviceLabel: 'Mac' }
+    expect(VersionIntentSchema.parse(intent)).toEqual(intent)
+    expect(versionOrdinal(null)).toBeNull()
+    for (const overrides of [{ source: 'unknown' }, { publishError: 'x'.repeat(65) }, { deviceLabel: 'x'.repeat(121) }, { publishable: 'false' }, { label: '0.1.0' }]) {
+      expect(VersionIntentSchema.safeParse({ ...intent, ...overrides }).success).toBe(false)
+    }
+  })
   it('preserves the complete 1000-label domain, carry and manual jumps', () => {
     expect(allocateVersion(-1)).toBe('0.1.0')
     expect(allocateVersion(-1, '0.0.0', 'manual')).toBe('0.0.0')

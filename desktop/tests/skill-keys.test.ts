@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import test from 'node:test'
 import {
   KEY_COPY,
@@ -48,61 +48,59 @@ class MemoryStorage {
 
 // ── Copy ──
 
-test('copy table: 你的钥匙 / X 团队的钥匙 / 需要选择用哪把钥匙 / 需要填写 N 把钥匙 / 正在使用', () => {
-  assert.equal(sourceOptionLabel(personal(true)), '你的钥匙')
-  assert.equal(sourceOptionLabel(personal(true), 'override'), '你的钥匙（仅此 Skill）')
-  assert.equal(sourceOptionLabel(team('t1', '设计组')), '设计组 团队的钥匙')
-  assert.equal(KEY_COPY.needsChoice, '需要选择用哪把钥匙')
-  assert.equal(needsValueLabel(3), '需要填写 3 把钥匙')
-  assert.equal(KEY_COPY.using, '正在使用')
-  assert.equal(KEY_COPY.fillHint, '保存到你的钥匙库，所有需要它的 Skill 都能用')
-  assert.equal(KEY_COPY.shareKeysToTeam, '共享钥匙给团队')
+test('copy table: Your key / X team key / Choose a key / N keys need a value / Using', () => {
+  assert.equal(sourceOptionLabel(personal(true)), 'Your key')
+  assert.equal(sourceOptionLabel(personal(true), 'override'), 'Your key (this Skill only)')
+  assert.equal(sourceOptionLabel(team('t1', '设计组')), '设计组 team key')
+  assert.equal(KEY_COPY.needsChoice, 'Choose a key')
+  assert.equal(needsValueLabel(3), '3 keys need a value')
+  assert.equal(KEY_COPY.using, 'Using')
+  assert.equal(KEY_COPY.fillHint, 'Save to your key vault for any Skill that needs it')
+  assert.equal(KEY_COPY.shareKeysToTeam, 'Share keys with team')
   assert.equal('shareHint' in KEY_COPY, false)
   const ui = read('src/components/SkillKeys.tsx') + read('src/components/SkillDetailSheet.tsx') + read('src/lib/skill-keys.ts') + read('src/lib/skill-library.ts')
   for (const old of ['用户自建', '尚未选择可用来源', '项配置', '提供给团队', '填写个人值']) assert.doesNotMatch(ui.replace(/\/\/.*$/gm, ''), new RegExp(old), old)
   assert.doesNotMatch(read('src/components/SkillDetailSheet.tsx'), /由 \$\{[^}]*\} 共享/)
   const manager = read('src-tauri/system-skills/yitan-skillhub-manager/references/credentials-runtime.md')
   for (const phrase of ['你的钥匙', 'XX 团队的钥匙', '需要选择用哪把钥匙', '需要填写 N 把钥匙', '正在使用']) assert.ok(manager.includes(phrase), phrase)
-  assert.ok(manager.includes("printf '%s' '<用户明确提供并同意保存的值>'"))
-  assert.ok(manager.includes("'a'\\''b'"))
-  assert.ok(manager.includes('```powershell'))
-  assert.ok(manager.includes('Windows PowerShell 5.1 默认以 ASCII'))
-  assert.ok(manager.includes('PowerShell 7'))
-  assert.ok(manager.includes('不要使用 cmd 的 echo'))
+  assert.ok(manager.includes('skillhub env set "<local-skill-id>" --key "<KEY>" --json'))
+  assert.ok(manager.includes('CLI 从终端关闭回显读取输入'))
+  assert.ok(manager.includes('不要在 Agent 控制或录制输入的终端填值'))
+  assert.doesNotMatch(manager, /printf '%s' '<用户明确提供并同意保存的值>'/)
   assert.ok(manager.includes('待允许，未注入；请在 APP 确认使用'))
   assert.ok(manager.includes('不要再次 env set'))
-  assert.match(read('src-tauri/src/runtime_env.rs'), /未配置，未注入/)
+  assert.match(read('src-tauri/crates/skillhub-core/src/runtime_env.rs'), /未配置，未注入/)
 })
 
 // ── Three states ──
 
 test('state transitions: fill → ready; revoke → needs_value; second team → needs_choice; choose → ready', () => {
-  // Nothing anywhere: 需要填写.
+  // Nothing anywhere: needs_value.
   const empty = row()
   assert.equal(keyRowStatus(empty, false, false), 'needs_value')
-  // Filled into the vault: ready, using 你的钥匙.
+  // Filled into the vault: ready, using Your key.
   const filled = row({ valid: true, state: 'ready', effective: { kind: 'personal' }, source: 'vault', personalSource: 'vault', options: [personal(true)] })
   assert.equal(keyRowStatus(filled, false, false), 'ready')
-  assert.equal(usingLabel(filled), '使用：你的钥匙')
-  // Revoked from the 钥匙 page: back to 需要填写.
+  assert.equal(usingLabel(filled), 'Using: Your key')
+  // Revoked from the Keys page: back to needs_value.
   assert.equal(keyRowStatus({ ...filled, valid: false, state: 'needs_value', effective: null, source: null, personalSource: null, options: [personal(false)] }, false, false), 'needs_value')
   // One team offers the key: used automatically.
   const oneTeam = row({ valid: true, state: 'ready', effective: { kind: 'team', teamId: 't1' }, source: 'team', options: [personal(false), team('t1', 'A')] })
   assert.equal(keyRowStatus(oneTeam, false, false), 'ready')
-  assert.equal(usingLabel(oneTeam), '使用：A 团队的钥匙')
+  assert.equal(usingLabel(oneTeam), 'Using: A team key')
   assert.equal(canSwitchSource(oneTeam), false)
-  // A second team offers the same key: 需要选择 between A and B.
+  // A second team offers the same key: needs_choice between A and B.
   const twoTeams = row({ valid: false, state: 'needs_choice', options: [personal(false), team('t1', 'A'), team('t2', 'B')] })
   assert.equal(keyRowStatus(twoTeams, false, false), 'needs_choice')
-  assert.deepEqual(keyChoices(twoTeams).map((option) => sourceOptionLabel(option)), ['A 团队的钥匙', 'B 团队的钥匙'])
+  assert.deepEqual(keyChoices(twoTeams).map((option) => sourceOptionLabel(option)), ['A team key', 'B team key'])
   // The user chooses B: ready, and switching stays possible.
   const chosen = { ...twoTeams, valid: true, state: 'ready' as const, selected: { kind: 'team' as const, teamId: 't2' }, effective: { kind: 'team' as const, teamId: 't2' } }
   assert.equal(keyRowStatus(chosen, false, false), 'ready')
-  assert.equal(usingLabel(chosen), '使用：B 团队的钥匙')
+  assert.equal(usingLabel(chosen), 'Using: B team key')
   assert.equal(canSwitchSource(chosen), true)
   // A per-Skill override is switchable even with a single candidate.
   assert.equal(canSwitchSource({ ...filled, personalSource: 'override' }), true)
-  assert.equal(usingLabel({ ...filled, personalSource: 'override' }), '使用：你的钥匙（仅此 Skill）')
+  assert.equal(usingLabel({ ...filled, personalSource: 'override' }), 'Using: Your key (this Skill only)')
 })
 
 test('rows from an older native layer without `state` derive the same three states', () => {
@@ -111,12 +109,12 @@ test('rows from an older native layer without `state` derive the same three stat
   assert.equal(keyRowState({ valid: false, options: [personal(false)] }), 'needs_value')
 })
 
-test('a usable vault key still awaiting first-use consent shows 等待授权 and opens the consent dialog', () => {
+test('a usable vault key still awaiting first-use consent shows needs_consent and opens the consent dialog', () => {
   const consent = row({ valid: true, state: 'ready', effective: { kind: 'personal' }, source: 'vault', needsConsent: true, options: [personal(true)] })
   assert.equal(keyRowStatus(consent, false, false), 'needs_consent')
   const elements = keyRowElements({ role: 'guest', status: 'needs_consent', row: consent, dependency: { key: 'FAL_KEY' }, installed: true })
   assert.equal(elements.primary, 'consent')
-  assert.equal(elements.using, '使用：你的钥匙')
+  assert.equal(elements.using, 'Using: Your key')
   assert.equal(elements.switchable, false)
   // The list badge stays quiet: consent rows are valid for the policy.
   assert.deepEqual(summarizeRequiredEnvRows([consent]), { needsValue: 0, needsChoice: 0 })
@@ -179,13 +177,13 @@ test('every pending origin offers confirmation and cannot offer fill, selection 
     }
   }
   const sheet = read('src/components/SkillDetailSheet.tsx')
-  assert.match(sheet, /snapshot\?\.state === 'declared_empty' && <div className="key-empty"><span>\{requirementSkill\.envDeps\.some\(dependency => dependency\.pending\) \? '作者已确认无需钥匙；以下为待确认建议' : '这个 Skill 不需要钥匙'/)
-  assert.match(sheet, /尚未确认需要哪些钥匙/)
-  assert.match(sheet, /snapshot\.reason \?\? '需求说明有误/)
+  assert.match(sheet, /snapshot\?\.state === 'declared_empty' && <div className="key-empty"><span>\{requirementSkill\.envDeps\.some\(dependency => dependency\.pending\) \? 'Author confirmed no keys needed; pending suggestions below' : 'This skill requires no keys'/)
+  assert.match(sheet, /Required keys not confirmed yet/)
+  assert.match(sheet, /snapshot\.reason \?\? 'Invalid key declaration/)
   assert.match(sheet, /copyRequest && <ConfirmModal/)
-  assert.match(sheet, /副本是你自己的 Skill，运行时会直接使用你的钥匙，不再逐次询问/)
+  assert.match(sheet, /uses your own keys directly/)
   assert.match(read('src/components/SkillKeys.tsx'), /useEffect\(\(\) => \{ setRequired\(dependency\.required\) \}, \[dependency\.required\]\)/)
-  assert.match(sheet, /不会自动跟随原版更新，也不会继承原 Skill 的钥匙选择与使用同意/)
+  assert.match(sheet, /does not auto-sync with the original, and does not inherit prior key bindings or consent/)
 })
 
 test('obtain links open only over https', () => {
@@ -194,18 +192,18 @@ test('obtain links open only over https', () => {
   assert.match(read('src/components/SkillKeys.tsx'), /void openUrl\(elements\.obtainUrl!\)/)
 })
 
-test('「什么是钥匙？」 explainer: exact copy, dismissed once per computer, storage failures are harmless', () => {
-  assert.equal(KEY_COPY.explainerTitle, '什么是钥匙？')
-  assert.equal(KEY_COPY.explainerDismiss, '不再显示')
-  assert.deepEqual([KEY_COPY.explainerWhatTitle, KEY_COPY.explainerWhereTitle, KEY_COPY.explainerHowTitle], ['是什么', '存在哪', '怎么用'])
-  assert.equal(KEY_COPY.explainerWhat, '有些 Skill 需要外部服务（如 fal.ai 作图），要用到 API Key，才能正常使用。')
-  assert.equal(KEY_COPY.explainerWhere, '账号钥匙由 Server 加密保存，其运营者持有解密材料，本机保留加密缓存；仅本机空间只在这台电脑加密保存。')
-  assert.equal(KEY_COPY.explainerHow, '为每个 Skill 选择具体钥匙并按需允许使用。已有选择保持不变，失效后请明确重新选择。')
-  assert.equal(KEY_COPY.sectionSubtitle, '只注入已声明、已选择且获准使用的钥匙；界面不显示值，也不写进 Skill 包。')
-  assert.equal(KEY_COPY.shareToTeam, '共享给团队')
-  assert.equal(KEY_COPY.declarationsTitle, '钥匙声明')
-  assert.equal(KEY_COPY.declarationsSubtitle, '作者可见，决定这个 Skill 需要哪些钥匙')
-  assert.equal(KEY_COPY.writeBack, '写回 SKILL.md')
+test('What are keys explainer: exact copy, dismissed once per computer, storage failures are harmless', () => {
+  assert.equal(KEY_COPY.explainerTitle, 'What are keys?')
+  assert.equal(KEY_COPY.explainerDismiss, 'Don’t show again')
+  assert.deepEqual([KEY_COPY.explainerWhatTitle, KEY_COPY.explainerWhereTitle, KEY_COPY.explainerHowTitle], ['What they are', 'Where they are stored', 'How to use them'])
+  assert.equal(KEY_COPY.explainerWhat, 'Some Skills need API keys to use external services, such as fal.ai for image generation.')
+  assert.equal(KEY_COPY.explainerWhere, 'Account keys are encrypted on the server, whose operator holds the decryption material, and cached locally in encrypted form. Local-only spaces store keys encrypted on this computer only.')
+  assert.equal(KEY_COPY.explainerHow, 'Choose a key for each Skill and grant access as needed. Existing selections stay in place; choose again if one becomes invalid.')
+  assert.equal(KEY_COPY.sectionSubtitle, 'Only declared, selected, and authorized keys are injected. Values are hidden and never included in the Skill package.')
+  assert.equal(KEY_COPY.shareToTeam, 'Share with team')
+  assert.equal(KEY_COPY.declarationsTitle, 'Key declarations')
+  assert.equal(KEY_COPY.declarationsSubtitle, 'Visible to the author; defines which keys this Skill needs')
+  assert.equal(KEY_COPY.writeBack, 'Write to SKILL.md')
 
   assert.equal(KEYS_EXPLAINER_STORAGE_KEY, 'yitan-skillhub.keys-explainer-dismissed.v1')
   const storage = new MemoryStorage()
@@ -261,17 +259,17 @@ test('the guide is offered only on the success path of every store / team instal
   const market = read('src/pages/MarketplacePage.tsx')
   const join = market.slice(market.indexOf('const joinMySkills = async'), market.indexOf("} catch (error: unknown) { if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'failed')", market.indexOf('const joinMySkills = async')))
   assert.match(join, /if \(!confirmed\) offerKeyInstallGuide\(local\)\n\s+return true/)
-  assert.match(read('src/App.tsx'), /<KeyInstallGuide \/>\n\s+\{!spacePending && <KeyConsentDialog key=\{`consent:\$\{spaceKey\}`\} \/>\}/)
+  assert.match(read('src/App.tsx'), /<KeyInstallGuide \/>\n\s+<MotionPresence>\{!spacePending && <KeyConsentDialog key=\{`consent:\$\{spaceKey\}`\} \/>\}<\/MotionPresence>/)
 })
 
 test('guide summary: all green closes in one click; otherwise rows are filled inline', () => {
-  assert.deepEqual(keyGuideSummary(['ready', 'ready']), { allReady: true, pending: 0, title: '已就绪' })
-  assert.deepEqual(keyGuideSummary(['ready', 'needs_value', 'needs_choice']), { allReady: false, pending: 2, title: '还有 2 把钥匙要处理' })
+  assert.deepEqual(keyGuideSummary(['ready', 'ready']), { allReady: true, pending: 0, title: 'Ready' })
+  assert.deepEqual(keyGuideSummary(['ready', 'needs_value', 'needs_choice']), { allReady: false, pending: 2, title: '2 keys need attention' })
   assert.equal(keyGuideSummary([]).allReady, false)
   const guide = read('src/components/KeyInstallGuide.tsx')
   assert.match(guide, /envDeps: skill\.envDeps\.filter\(dependency => !dependency\.pending\)/)
-  assert.match(guide, /if \(declaredSkill\.envDeps\.length === 0\) return null/)
-  assert.match(guide, /summary\.allReady\n\s+\? <button type="button" className="btn btn-primary" autoFocus disabled=\{busy\} onClick=\{onClose\}>完成<\/button>/)
+  assert.match(guide, /declaredSkill && declaredSkill\.envDeps\.length > 0 && <KeyInstallGuideDialog/)
+  assert.match(guide, /summary\.allReady\n\s+\? <button type="button" className="btn btn-primary" autoFocus disabled=\{busy\} onClick=\{onClose\}>Done<\/button>/)
   assert.match(guide, /<KeyRequirementList skill=\{\{ \.\.\.skill, envDeps: skill\.envDeps\.slice\(page \* 2, page \* 2 \+ 2\) \}\}[^\n]*variant="guide" onBusyChange=\{setBusy\} \/>/)
   // Remembered as soon as it opens, so closing never brings it back automatically.
   assert.match(guide, /rememberKeyGuideShown\(detail\.skillId\)\n\s+setSkillId\(detail\.skillId\)/)
@@ -283,22 +281,26 @@ test('values are never echoed: no value reaches toasts, labels or the guide', ()
   const keys = read('src/components/SkillKeys.tsx')
   for (const toastCall of keys.match(/toast\([^)]*\)/g) ?? []) assert.doesNotMatch(toastCall, /\bvalue\b/, toastCall)
   assert.match(keys, /<input type="password"/)
-  assert.doesNotMatch(read('src/lib/skill-keys.ts').replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, ''), /\bvalue\b/)
+  const libWithoutStrings = read('src/lib/skill-keys.ts')
+    .replace(/^\s*(\/\/|\*|\/\*\*).*$/gm, '')
+    .replace(/'[^']*'/g, "''")
+    .replace(/`[^`]*`/g, '``')
+  assert.doesNotMatch(libWithoutStrings, /\bvalue\b/)
   assert.doesNotMatch(read('src/components/KeyInstallGuide.tsx'), /setSkillEnv|type="text"/)
 })
 
-test('visual: canonical tokens, warning + key-round for 需要填写, success for 可用, md buttons, narrow and reduced-motion', () => {
+test('visual: canonical tokens, warning + key-round for needs_value, success for ready, pill buttons, narrow and reduced-motion', () => {
   const css = read('src/components/SkillKeys.css')
   const legacy = LEGACY_TOKEN_NAMES
   for (const name of legacy) assert.doesNotMatch(css, new RegExp(`var\\(--${name}\\)`), name)
   assert.doesNotMatch(css, /gradient\(|border-left/)
   assert.match(css, /\.key-req-badge\.success \{ background: var\(--color-success-tint\); color: var\(--color-success\); \}/)
   assert.match(css, /\.key-req-badge\.warning \{ background: var\(--color-warning-tint\); color: var\(--color-warning\); \}/)
-  assert.match(css, /\.key-req-action \.btn \{ border-radius: var\(--radius-md\);/)
-  assert.match(css, /\.key-req-name \{[^}]*var\(--font-code\)/s)
+  assert.match(css, /\.key-req-action \.btn \{ border-radius: var\(--radius-pill\);/)
+  assert.match(css, /\.key-req-name \{[^}]*var\(--font-mono\)/s)
   assert.match(css, /@media \(max-width: 520px\)/)
   assert.match(css, /@media \(prefers-reduced-motion: reduce\)/)
-  assert.match(css, /:focus-visible[^{]*\{\s*outline: 2px solid var\(--color-brand\);/)
+  assert.match(css, /:focus-visible[^{]*\{\s*outline: 2px solid var\(--color-iris\);/)
   const keys = read('src/components/SkillKeys.tsx')
   assert.match(keys, /needs_value: \{ label: KEY_COPY\.needsValue, icon: 'key-round', tone: 'warning' \}/)
   assert.match(keys, /ready: \{ label: KEY_COPY\.ready, icon: 'check', tone: 'success' \}/)
@@ -306,17 +308,17 @@ test('visual: canonical tokens, warning + key-round for 需要填写, success fo
   assert.doesNotMatch(keys, /<(div|span)[^>]*onClick/)
 })
 
-// ── 「变量名不一致」 (#288) ──
+// ── Alias suggestion (#288) ──
 
 test('alias suggestion copy: same service, different variable name, value not re-entered', () => {
-  assert.equal(KEY_COPY.aliasSuggestionTitle('fal.ai'), '你已有一把 fal.ai 钥匙：')
-  assert.equal(KEY_COPY.aliasUseButton('FAL_KEY'), '用 FAL_KEY')
-  assert.equal(KEY_COPY.aliasFillNew, '填写新的值')
-  assert.equal(KEY_COPY.aliasLinkedToast('FAL_API_KEY', 'FAL_KEY'), '已关联：FAL_API_KEY 现在也使用你的 FAL_KEY')
+  assert.equal(KEY_COPY.aliasSuggestionTitle('fal.ai'), 'You already have a fal.ai key: ')
+  assert.equal(KEY_COPY.aliasUseButton('FAL_KEY'), 'Use FAL_KEY')
+  assert.equal(KEY_COPY.aliasFillNew, 'Enter a new value')
+  assert.equal(KEY_COPY.aliasLinkedToast('FAL_API_KEY', 'FAL_KEY'), 'Linked: FAL_API_KEY now uses your FAL_KEY')
   assert.equal(KEY_COPY.aliasSuggestionBody('FAL_API_KEY'), `${KEY_COPY.aliasSuggestionMiddle}FAL_API_KEY${KEY_COPY.aliasSuggestionTail}`)
   assert.equal(
     aliasSuggestionText('fal.ai', 'FAL_KEY', 'FAL_API_KEY'),
-    '你已有一把 fal.ai 钥匙：FAL_KEY。它们是同一家服务的 Key，只是变量名不同。用它的话，运行这个 Skill 时会以 FAL_API_KEY 的名字注入，值不需要再填一遍。',
+    'You already have a fal.ai key: FAL_KEY. These keys are for the same service but have different variable names. Use it to inject the value as FAL_API_KEY when this Skill runs, without entering it again.',
   )
   const codes = aliasSuggestionSegments('fal.ai', 'FAL_KEY', 'FAL_API_KEY').filter((segment) => segment.code).map((segment) => segment.text)
   assert.deepEqual(codes, ['FAL_KEY', 'FAL_API_KEY'])

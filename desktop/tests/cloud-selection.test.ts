@@ -24,11 +24,11 @@ test('cloud selection keeps stable identity across landing, filtered ranges and 
 test('placeholder and foreign source account copies remain deletable while sharing is blocked', () => {
   const skill = { isOwn: false, localPath: '', cloudDownload: {}, libraryAccountId: 'u', libraryEntryId: 'entry' }
   assert.equal(cloudOperationReason(skill, 'u', 'delete', true, true), null)
-  assert.match(cloudOperationReason(skill, 'u', 'share', true, true) ?? '', /下载/)
-  assert.match(cloudOperationReason(skill, 'other', 'delete', true, true) ?? '', /关联/)
-  assert.match(cloudOperationReason({ ...skill, isSystem: true }, 'u', 'delete', true, true) ?? '', /系统/)
-  assert.match(cloudOperationReason({ ...skill, localPath: '/skill', cloudDownload: undefined }, 'u', 'share', true, true) ?? '', /权限/)
-  assert.match(cloudOperationReason(skill, 'u', 'delete', true, false) ?? '', /联网/)
+  assert.match(cloudOperationReason(skill, 'u', 'share', true, true) ?? '', /Download/)
+  assert.match(cloudOperationReason(skill, 'other', 'delete', true, true) ?? '', /linked/)
+  assert.match(cloudOperationReason({ ...skill, isSystem: true }, 'u', 'delete', true, true) ?? '', /System/)
+  assert.match(cloudOperationReason({ ...skill, localPath: '/skill', cloudDownload: undefined }, 'u', 'share', true, true) ?? '', /permissions/)
+  assert.match(cloudOperationReason(skill, 'u', 'delete', true, false) ?? '', /Internet/)
 })
 
 test('modifier navigation only moves focus and Space can toggle the focused row', () => {
@@ -82,7 +82,7 @@ test('batch stops remaining writes when execute rejects after an account switch'
   }, item => ({ id: String(item), name: String(item) }), result => results.push(result))
   assert.deepEqual(writes, [1])
   assert.deepEqual(results.map(result => result.kind), ['stopped', 'stopped'])
-  assert.match(results[0].message, /原账号操作结果需重新核验/)
+  assert.match(results[0].message, /verify the result for the previous account/)
 })
 
 test('batch lets result reporting failures surface instead of treating them as item failures', async () => {
@@ -105,7 +105,7 @@ test('shared preparation uploads a saved new version and blocks same-label conte
   assert.deepEqual(published, ['server:0.1.1'])
   assert.equal(prepared.version, '0.1.1')
   assert.equal(prepared.serverId, 'server')
-  await assert.rejects(prepareAccountSkillForShare({ ...input, skill: { ...input.skill, version: '0.1.0' } }), /同一版本/)
+  await assert.rejects(prepareAccountSkillForShare({ ...input, skill: { ...input.skill, version: '0.1.0' } }), /content differ for this version/)
   assert.equal(published.length, 1)
   const identical = await prepareAccountSkillForShare({ ...input, prepare: async () => ({ serverId: 'server', serverOwnerId: 'u', currentVersion: '0.1.0', contentMatchesVersion: true }) })
   assert.equal(identical.version, '0.1.0')
@@ -119,10 +119,10 @@ test('shared preparation keeps unpublished content on failures and account switc
     prepare: async () => { matching = false; return { serverId: 'server', serverOwnerId: 'u', currentVersion: '0.1.0', contentMatchesVersion: false } },
     publish: async () => { writes++ },
   }
-  await assert.rejects(prepareAccountSkillForShare(input), /账号已切换/)
+  await assert.rejects(prepareAccountSkillForShare(input), /Account changed/)
   assert.equal(writes, 0)
   matching = true
-  await assert.rejects(prepareAccountSkillForShare({ ...input, skill: { ...input.skill, hasWorkingCopy: true } }), /未保存/)
+  await assert.rejects(prepareAccountSkillForShare({ ...input, skill: { ...input.skill, hasWorkingCopy: true } }), /Save or discard your changes first/)
   assert.equal(writes, 0)
 })
 
@@ -133,7 +133,7 @@ test('matching public version readback after a lost upload never completes prepa
   const unknown = shareVersionReadbackUnknown(receipt, versions)
   assert.ok(unknown instanceof SharePreparationUnknown)
   assert.equal(unknown.receipt, receipt)
-  assert.match(unknown.message, /观察到同版本.*完整版本请求尚未核验/)
+  assert.match(unknown.message, /matching version.*full version request has not been verified/)
   assert.ok(shareVersionReadbackUnknown(receipt, []) instanceof SharePreparationUnknown)
   let uploads = 0
   let shares = 0

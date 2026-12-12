@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 import { isTauri } from '@tauri-apps/api/core'
 import { relaunch } from '@tauri-apps/plugin-process'
 import { check, type Update } from '@tauri-apps/plugin-updater'
@@ -18,7 +19,7 @@ export async function checkForAppUpdate(options: { silent?: boolean } = {}): Pro
   if (checking) return checking
   const run = async (): Promise<void> => {
     if (!supportsAppUpdates()) {
-      if (!options.silent) useStore.getState().setAppUpdate({ phase: 'error', error: '应用更新只能在已安装的 SkillHub 中检查' })
+      if (!options.silent) useStore.getState().setAppUpdate({ phase: 'error', error: 'Updates can only be checked in an installed SkillHub app' })
       return
     }
     useStore.getState().setAppUpdate({ phase: 'checking' })
@@ -34,10 +35,10 @@ export async function checkForAppUpdate(options: { silent?: boolean } = {}): Pro
       useStore.getState().setAppUpdate({
         phase: 'available',
         version: update.version,
-        notes: update.body?.trim() || '包含稳定性和体验改进。',
+        notes: update.body?.trim() || t("Includes stability and usability improvements."),
       })
     } catch (error: unknown) {
-      const next = { phase: 'error' as const, error: `检查更新失败：${messageOf(error)}` }
+      const next = { phase: 'error' as const, error: t("Could not check for updates: {value}", { value: messageOf(error) }) }
       useStore.getState().setAppUpdate(options.silent ? { phase: 'idle' } : next)
     }
   }
@@ -47,7 +48,7 @@ export async function checkForAppUpdate(options: { silent?: boolean } = {}): Pro
 
 export async function downloadAndInstallAppUpdate(): Promise<void> {
   if (!availableUpdate) {
-    useStore.getState().setAppUpdate({ phase: 'error', error: '更新信息已失效，请重新检查' })
+    useStore.getState().setAppUpdate({ phase: 'error', error: 'Update information expired. Check again.' })
     return
   }
   const { version, notes } = useStore.getState().appUpdate
@@ -65,7 +66,7 @@ export async function downloadAndInstallAppUpdate(): Promise<void> {
     useStore.getState().setAppUpdate({ phase: 'ready', version, notes, downloadedBytes, totalBytes })
   } catch (error: unknown) {
     useStore.getState().setAppUpdate({
-      phase: 'error', version, notes, error: `更新安装失败：${messageOf(error)}`,
+      phase: 'error', version, notes, error: t("Could not install update: {value}", { value: messageOf(error) }),
     })
   }
 }

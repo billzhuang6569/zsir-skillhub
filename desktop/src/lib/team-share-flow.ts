@@ -24,7 +24,7 @@ export function shareVersionReadbackUnknown(receipt: ShareVersionReceipt, versio
 }[]): SharePreparationUnknown {
   const observed = versions.some(item => item.version === receipt.version && item.packageSha256 === receipt.packageSha256
     && item.changelog === receipt.changelog && (item.gitHash ?? undefined) === receipt.gitHash)
-  return new SharePreparationUnknown(observed ? '观察到同版本及内容包，但完整版本请求尚未核验；未继续共享' : '版本上传结果仍需完整核验；未继续共享', receipt)
+  return new SharePreparationUnknown(observed ? 'A matching version and package were found, but the full version request has not been verified. Sharing was stopped' : 'The version upload still needs verification. Sharing was stopped', receipt)
 }
 
 export function startTeamShareJob(
@@ -60,18 +60,18 @@ export async function ensureCurrentAccountServerSkill<T extends OwnedServerSkill
   currentUserId: string
   sync: () => Promise<T | null>
 }): Promise<{ skill: T; serverId: string }> {
-  if (input.skill.catalogOrigin) throw new Error('官方商店 Skill 不拥有作者权限')
+  if (input.skill.catalogOrigin) throw new Error('You do not have author permissions for store Skills')
   let ownedSkill = input.skill
   let serverId = currentOwnedServerSkillId(ownedSkill, input.currentUserId)
 
   if (!serverId) {
     const synced = await input.sync()
-    if (!synced) throw new Error('当前 Skill 尚未完成账号同步')
+    if (!synced) throw new Error('This Skill has not finished syncing to your account')
     ownedSkill = synced
     serverId = currentOwnedServerSkillId(ownedSkill, input.currentUserId)
   }
 
-  if (!serverId) throw new Error('当前 Skill 的云端归属与登录账号不一致')
+  if (!serverId) throw new Error('This Skill belongs to a different account')
   return { skill: ownedSkill, serverId }
 }
 
@@ -95,16 +95,16 @@ export async function prepareAccountSkillForShare<T extends OwnedServerSkill & {
   prepare: () => Promise<{ serverId: string; serverOwnerId: string; currentVersion: string; contentMatchesVersion: boolean }>
   publish: (serverId: string, version: string) => Promise<void>
 }): Promise<T> {
-  const check = (): void => { if (!input.sessionMatches()) throw new Error('账号已切换，已停止共享准备') }
+  const check = (): void => { if (!input.sessionMatches()) throw new Error('Account changed; share preparation stopped') }
   check()
-  if (input.skill.catalogOrigin) throw new Error('官方商店 Skill 不拥有作者权限')
-  if (input.skill.hasWorkingCopy) throw new Error('存在未保存的内容修改，请先处理')
+  if (input.skill.catalogOrigin) throw new Error('You do not have author permissions for store Skills')
+  if (input.skill.hasWorkingCopy) throw new Error('Save or discard your changes first')
   const asset = await input.prepare()
   check()
-  if (asset.serverOwnerId !== input.currentUserId) throw new Error('作者资产与当前账号不一致')
+  if (asset.serverOwnerId !== input.currentUserId) throw new Error('The author asset belongs to a different account')
   let version = asset.currentVersion
   if (!asset.contentMatchesVersion) {
-    if (!input.skill.version || input.skill.version === asset.currentVersion) throw new Error('同一版本的本机内容与云端不同，请先保存为新版本')
+    if (!input.skill.version || input.skill.version === asset.currentVersion) throw new Error('Local and cloud content differ for this version. Save a new version first')
     await input.publish(asset.serverId, input.skill.version)
     check()
     version = input.skill.version
@@ -120,7 +120,7 @@ export async function moveLocalSkillToRecycle(input: {
 }): Promise<{ remoteWarning?: string }> {
   // Local recycle is deliberately not an account/cloud deletion operation.
   // Keep the input contract compatible with callers; never call deleteRemote.
-  if (!input.skill.localPath) throw new Error('此 Skill 不在本机，无需移入本机回收站')
+  if (!input.skill.localPath) throw new Error('This Skill is not on this device and cannot be moved to its trash')
   await input.deleteLocal()
   return {}
 }

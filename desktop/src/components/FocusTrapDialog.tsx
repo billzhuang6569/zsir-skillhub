@@ -1,5 +1,7 @@
 import { useLayoutEffect, useRef, type CSSProperties, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
+import { useInspectorDismiss } from './InspectorPresence.js'
+import { MotionSurface, useMotionPresence } from './MotionPresence.js'
 
 const FOCUSABLE_SELECTOR = [
   'a[href]',
@@ -61,6 +63,8 @@ export default function FocusTrapDialog({
   style,
   ariaHidden,
 }: FocusTrapDialogProps) {
+  const inspectorActive = useInspectorDismiss(onEscape)
+  const present = useMotionPresence()
   const dialogRef = useRef<HTMLDivElement>(null)
   const onEscapeRef = useRef(onEscape)
   const escapeDisabledRef = useRef(escapeDisabled)
@@ -68,6 +72,7 @@ export default function FocusTrapDialog({
   escapeDisabledRef.current = escapeDisabled
 
   useLayoutEffect(() => {
+    if (!inspectorActive || !present) return
     const dialog = dialogRef.current
     if (!dialog) return
     const restoreFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
@@ -121,7 +126,7 @@ export default function FocusTrapDialog({
         const topmost = Array.from(
           document.querySelectorAll<HTMLElement>('[role="dialog"][aria-modal="true"]'),
         ).filter(isVisible).pop()
-        if (restoreFocus?.isConnected && (!topmost || topmost.contains(restoreFocus))) {
+        if (restoreFocus?.isConnected && !restoreFocus.closest('[inert]') && (!topmost || topmost.contains(restoreFocus))) {
           restoreFocus.focus({ preventScroll: true })
         } else if (topmost) {
           const fallbackFocus = focusableElements(topmost)[0] ?? topmost
@@ -129,7 +134,7 @@ export default function FocusTrapDialog({
         }
       })
     }
-  }, [])
+  }, [inspectorActive, present])
 
   const dialog = <div
     ref={dialogRef}
@@ -150,5 +155,6 @@ export default function FocusTrapDialog({
   // Dialogs can be opened from inside workspace panes that create their own
   // stacking contexts. Mounting at the document root keeps the backdrop and
   // card above the complete app instead of underneath sibling panes.
-  return createPortal(dialog, document.body)
+  if (!inspectorActive) return null
+  return createPortal(<MotionSurface>{dialog}</MotionSurface>, document.body)
 }

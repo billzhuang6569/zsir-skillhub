@@ -120,5 +120,5 @@ test('Marketplace updates require the fixed Listing checksum and an explicit rec
     detailSource,
     /replacementRecoveryId\s*&& plan\.sources\.length > 0\s*&& \(!installPreflight \|\| !sameAgentPreflightState\(installPreflight, plan\)\)[\s\S]*?rollbackMarketplaceReplacement\(replacementRecoveryId\)[\s\S]*?setInstallPreflight\(plan\)[\s\S]*?setInstallStep\('confirm'\)/,
   )
-  assert.match(detailSource, /现有 Skill 和 Agent 投影不会变化/)
+  assert.match(detailSource, /existing skill and agent links stay untouched/)
 })

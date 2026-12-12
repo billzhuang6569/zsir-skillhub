@@ -18,9 +18,11 @@ export function useUnifiedKeySubscription(): void {
 
 export function subscribeUnifiedKeys(): () => void {
   const owner = currentIdentity()
-  const { activeSpace: space, spacePending, authStatus } = useStore.getState()
+  const { activeSpace: space, spacePending } = useStore.getState()
   useStore.setState({ unifiedKeys: { ...EMPTY_UNIFIED_KEYS_STATE, identity: owner } })
-  if (!space || spacePending || authStatus === 'restoring') return () => {}
+  // Native key metadata is readable before the cloud session is restored; gating on
+  // authStatus made Keys skeleton forever whenever the restore never settled.
+  if (!space || spacePending) return () => {}
   let active = true
   let running = false
   let queued = false

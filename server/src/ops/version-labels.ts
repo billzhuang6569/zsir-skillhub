@@ -11,7 +11,7 @@ import { lockSkillMutation, lockUserMutation } from '../lib/mutation-lock.js'
 import { versionOrdinal } from '../lib/version-policy.js'
 
 const digest = (value: unknown): string => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-const ReceiptState = z.object({ id: z.string(), label: z.string(), cardSha256: z.string(), formalVersionId: z.string().nullable(), immutable: z.string() }).strict()
+const ReceiptState = z.object({ id: z.string(), label: z.string().nullable(), cardSha256: z.string(), formalVersionId: z.string().nullable(), immutable: z.string() }).strict()
 const VersionState = z.object({ id: z.string(), label: z.string(), cardSha256: z.string().nullable(), createdAt: z.string(), immutable: z.string() }).strict()
 const SkillState = z.object({ id: z.string(), authorId: z.string(), importVersionId: z.string().nullable(), currentVersion: z.string(), versionHighWater: z.number().int(), immutable: z.string(), versions: z.array(VersionState) }).strict()
 const EntryState = z.object({ id: z.string(), userId: z.string(), authorSkillId: z.string().nullable(), revision: z.number().int(), versionHighWater: z.number().int(), immutable: z.string(), receipts: z.array(ReceiptState) }).strict()
@@ -88,7 +88,8 @@ export async function planVersionLabels(client: PrismaClient, versionLimit: numb
   const plan = { ...unsigned, planDigest: planDigest(unsigned) }
   const target = transformed(plan, false)
   for (const entry of target.entries) {
-    if (new Set(entry.receipts.map((r) => r.label)).size !== entry.receipts.length) blockers.push(`${entry.id}: migration collides with a personal receipt`)
+    const labels = entry.receipts.flatMap((r) => r.label === null ? [] : [r.label])
+    if (new Set(labels).size !== labels.length) blockers.push(`${entry.id}: migration collides with a personal receipt`)
   }
   for (const skill of target.skills) {
     const reserved = target.entries.filter((entry) => entry.authorSkillId === skill.id).flatMap((entry) => entry.receipts)

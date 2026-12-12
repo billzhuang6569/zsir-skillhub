@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useState } from 'react'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { apiCreateTeamInvite, type ApiTeamInvite } from '../lib/api.js'
@@ -23,6 +24,7 @@ export default function TeamInviteCreatorDialog({
   teamName: string
   onClose: () => void
 }) {
+  useI18n()
   const [invite, setInvite] = useState<ApiTeamInvite | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -58,48 +60,48 @@ export default function TeamInviteCreatorDialog({
     if (!value) return
     try {
       await navigator.clipboard.writeText(value)
-      toast(kind === 'id' ? '团队码已复制' : kind === 'link' ? '邀请链接已复制' : '邀请文字已复制')
+      toast(kind === 'id' ? t("Team code copied") : kind === 'link' ? t("Invite link copied") : t("Invitation copied"))
     } catch (reason: unknown) {
-      toast(`复制失败：${teamErrorMessage(reason)}`, 'error')
+      toast(t("Copy failed: {value}", { value: teamErrorMessage(reason) }), 'error')
     }
   }
 
   return <FocusTrapDialog
     className="modal-layer above-sheet"
-    label="邀请团队成员"
+    label={t("Invite team members")}
     onEscape={onClose}
     escapeDisabled={loading}
     closeOnBackdrop
   >
     <div className="modal-card compact team-invite-creator-dialog">
       <div className="modal-head">
-        <div><span className="eyebrow">团队邀请</span><h2>邀请加入「{teamName}」</h2></div>
-        <button className="ico-btn" type="button" disabled={loading} onClick={onClose} aria-label="关闭邀请窗口"><Icon name="x" size={16} /></button>
+        <div><span className="eyebrow">{t("Team invitation")}</span><h2>{t("Invite people to “")}{teamName}”</h2></div>
+        <button className="ico-btn" type="button" disabled={loading} onClick={onClose} aria-label={t("Close invitation dialog")}><Icon name="x" size={16} /></button>
       </div>
 
-      <section className="team-invite-code" aria-label="团队码">
-        <div><span>团队码</span><b className="mono">{teamId}</b></div>
-        <button className="btn btn-ghost btn-sm" type="button" onClick={() => void copy('id')}><Icon name="copy" size={13} />复制</button>
+      <section className="team-invite-code" aria-label={t("Team code")}>
+        <div><span>{t("Team code")}</span><b className="mono">{teamId}</b></div>
+        <button className="btn btn-ghost btn-sm" type="button" onClick={() => void copy('id')}><Icon name="copy" size={13} />{t("Copy")}</button>
       </section>
 
       {isLoopbackInviteServer(spaceProfile(space), serverBase) && <p className="modal-copy" role="status">
-        这个实例部署在你的电脑上，其他人无法访问。要邀请成员，请把实例部署到服务器。
-        <button className="link-button" type="button" onClick={() => void openUrl(SELF_HOST_DOCS).catch(() => toast('无法打开部署文档', 'error'))}>查看部署文档 ↗</button>
+        {t("This instance runs on your computer and cannot be accessed by others. Deploy it to a server to invite members.")}
+        <button className="link-button" type="button" onClick={() => void openUrl(SELF_HOST_DOCS).catch(() => toast(t("Could not open deployment docs"), 'error'))}>{t("View deployment docs ↗")}</button>
       </p>}
 
       {!invite ? <div className="team-invite-create-action">
-        <p>也可以创建带授权信息的邀请链接，队友打开后可直接加入。</p>
-        <button className="btn btn-primary" type="button" disabled={loading} onClick={() => void createInvite()}>{loading ? <><span className="spin-icon" />正在创建…</> : <><Icon name="link" size={14} />创建邀请链接</>}</button>
+        <p>{t("Create an authorized invite link so teammates can join directly.")}</p>
+        <button className="btn btn-primary" type="button" disabled={loading} onClick={() => void createInvite()}>{loading ? <><span className="spin-icon" />{t("Creating…")}</> : <><Icon name="link" size={14} />{t("Create invite link")}</>}</button>
       </div> : <>
         <div className="team-invite-options">
-          <button type="button" onClick={() => void copy('link')}><span className="team-invite-option-icon"><Icon name="link" size={15} /></span><span><b>复制邀请链接</b><small>队友打开链接后即可进入加入流程</small></span><Icon name="copy" size={13} /></button>
-          <button type="button" onClick={() => void copy('message')}><span className="team-invite-option-icon"><Icon name="doc" size={15} /></span><span><b>复制完整邀请</b><small>包含团队名称、团队码和邀请链接</small></span><Icon name="copy" size={13} /></button>
+          <button type="button" onClick={() => void copy('link')}><span className="team-invite-option-icon"><Icon name="link" size={15} /></span><span><b>{t("Copy invite link")}</b><small>{t("Teammates can open the link to join")}</small></span><Icon name="copy" size={13} /></button>
+          <button type="button" onClick={() => void copy('message')}><span className="team-invite-option-icon"><Icon name="doc" size={15} /></span><span><b>{t("Copy full invitation")}</b><small>{t("Includes the team name, code, and invite link")}</small></span><Icon name="copy" size={13} /></button>
         </div>
-        <div className="team-invite-expiry"><Icon name="clock" size={12} />邀请链接有效至 {new Date(invite.expiresAt).toLocaleString('zh-CN')}</div>
+        <div className="team-invite-expiry"><Icon name="clock" size={12} />{t("Invite link expires")} {new Date(invite.expiresAt).toLocaleString('zh-CN')}</div>
       </>}
 
-      {error && <div className="banner banner-error"><Icon name="warn" size={14} /><div>{error}<button className="link-button" disabled={loading} onClick={() => void createInvite()}>重试</button></div></div>}
-      <div className="modal-actions"><button className="btn btn-ghost" type="button" disabled={loading} onClick={onClose}>完成</button></div>
+      {error && <div className="banner banner-error"><Icon name="warn" size={14} /><div>{error}<button className="link-button" disabled={loading} onClick={() => void createInvite()}>{t("Retry")}</button></div></div>}
+      <div className="modal-actions"><button className="btn btn-ghost" type="button" disabled={loading} onClick={onClose}>{t("Done")}</button></div>
     </div>
   </FocusTrapDialog>
 }

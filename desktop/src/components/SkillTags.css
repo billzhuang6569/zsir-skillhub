@@ -10,14 +10,14 @@
   max-width: 96px;
   height: 16px;
   padding: 0 6px;
-  border: 1px solid var(--color-brand-line);
+  border: 1px solid var(--color-iris-line);
   border-radius: var(--radius-pill);
-  background: var(--color-brand-tint);
-  color: var(--color-brand);
+  background: var(--color-iris-tint);
+  color: var(--color-iris);
   font: 600 10.5px/14px var(--font-sans);
   white-space: nowrap;
 }
-.skill-tag-chip.more { flex: none; border-color: var(--color-line); background: var(--color-surface); color: var(--color-muted); }
+.skill-tag-chip.more { flex: none; border-color: var(--color-line); background: var(--color-surface); color: var(--color-ink-secondary); }
 .skill-tag-chip-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 @container skill-library (max-width: 560px) {
   .skill-tag-chip { max-width: 72px; }
@@ -26,7 +26,7 @@
 /* Detail 「标签」 row: AI labels keep the muted outline chips; custom tags are brand chips with ×. */
 .profile-tag-groups { display: flex; flex-direction: column; gap: 6px; }
 .profile-tag-groups .skill-tag-chips { display: contents; }
-.profile-tag-groups .skill-tag-chip { max-width: 100%; height: 24px; padding: 0 9px; font-size: var(--font-size-caption); }
+.profile-tag-groups .skill-tag-chip { max-width: 100%; height: 24px; padding: 0 9px; font-size: var(--font-size-micro); }
 .profile-tag-groups .skill-tag-chip.removable { padding-right: 3px; }
 .profile-tag-mine { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .skill-tag-chip-remove {
@@ -41,13 +41,34 @@
   color: inherit;
   cursor: pointer;
 }
-.skill-tag-chip-remove:hover { background: color-mix(in srgb, var(--color-brand) 16%, transparent); }
-.skill-tag-chip-remove:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 0; }
-.profile-tag-add { height: 24px; padding: 0 9px; border-radius: var(--radius-pill); border-style: dashed; }
+@media (hover: hover) and (pointer: fine) {
+.skill-tag-chip-remove:hover { background: color-mix(in srgb, var(--color-iris) 16%, transparent); } }
+.skill-tag-chip-remove:focus-visible { outline: 2px solid var(--color-iris); outline-offset: 0; }
+.profile-tag-add,
+.profile-tag-add.btn,
+.detail-sheet .profile-tag-add {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 9px;
+  gap: 4px;
+  border-radius: var(--radius-pill);
+  border: 1px dashed var(--color-line-strong);
+  background: transparent;
+  color: var(--color-ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+}
+@media (hover: hover) and (pointer: fine) {
+.profile-tag-add.btn:hover, .detail-sheet .profile-tag-add:hover {
+  border-color: var(--color-ink-muted);
+  color: var(--color-ink);
+  background: var(--color-hover);
+} }
 
 .skill-tag-popover {
   position: fixed;
-  z-index: 130;
+  z-index: var(--z-menu);
   width: 260px;
   max-width: calc(100vw - 16px);
   max-height: min(380px, calc(100vh - 16px));
@@ -62,13 +83,13 @@
   backdrop-filter: blur(18px);
   color: var(--color-ink);
   font-family: var(--font-sans);
-  animation: skill-tag-popover-in var(--motion-fast) var(--ease-standard);
+  animation: skill-tag-popover-in var(--dur-fast) var(--ease-out);
 }
 @keyframes skill-tag-popover-in { from { opacity: 0; transform: translateY(-3px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) {
   .skill-tag-popover { animation: none; }
 }
-.skill-tag-popover-head { display: flex; align-items: center; gap: 6px; color: var(--color-muted); font-size: var(--font-size-caption); font-weight: 650; }
+.skill-tag-popover-head { display: flex; align-items: center; gap: 6px; color: var(--color-ink-secondary); font-size: var(--font-size-micro); font-weight: 650; }
 .skill-tag-popover-input {
   width: 100%;
   height: 32px;
@@ -80,9 +101,9 @@
   font: 13px var(--font-sans);
   outline: 0;
 }
-.skill-tag-popover-input:focus { border-color: var(--color-brand); box-shadow: 0 0 0 2px var(--color-brand-tint); }
+.skill-tag-popover-input:focus { border-color: var(--color-iris); box-shadow: 0 0 0 2px var(--color-iris-tint); }
 .skill-tag-popover-input[aria-invalid="true"] { border-color: var(--color-danger); }
-.skill-tag-popover-error { margin: 0; color: var(--color-danger); font-size: var(--font-size-caption); line-height: var(--line-height-caption); }
+.skill-tag-popover-error { margin: 0; color: var(--color-danger); font-size: var(--font-size-micro); line-height: var(--line-height-micro); }
 .skill-tag-popover-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; overflow: auto; list-style: none; }
 .skill-tag-popover-option {
   display: grid;
@@ -95,12 +116,13 @@
   font-size: 13px;
   cursor: pointer;
 }
-.skill-tag-popover-option:hover { background: var(--color-hover); }
-.skill-tag-popover-option:focus-within { background: var(--color-brand-tint); }
-.skill-tag-popover-option input { width: 14px; height: 14px; margin: 0; accent-color: var(--color-brand); }
-.skill-tag-popover-option input:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+@media (hover: hover) and (pointer: fine) {
+.skill-tag-popover-option:hover { background: var(--color-hover); } }
+.skill-tag-popover-option:focus-within { background: var(--color-iris-tint); }
+.skill-tag-popover-option input { width: 14px; height: 14px; margin: 0; accent-color: var(--color-iris); }
+.skill-tag-popover-option input:focus-visible { outline: 2px solid var(--color-iris); outline-offset: 2px; }
 .skill-tag-popover-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.skill-tag-popover-option small { color: var(--color-muted); font: 11px var(--font-code); font-variant-numeric: tabular-nums; }
+.skill-tag-popover-option small { color: var(--color-ink-secondary); font: 11px var(--font-mono); font-variant-numeric: tabular-nums; }
 .skill-tag-popover-create {
   display: flex;
   align-items: center;
@@ -110,15 +132,16 @@
   border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--color-brand);
+  color: var(--color-iris);
   font: 600 13px var(--font-sans);
   text-align: left;
   cursor: pointer;
 }
 .skill-tag-popover-create span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.skill-tag-popover-create:hover,
-.skill-tag-popover-create:focus-visible { background: var(--color-brand-tint); outline: 0; }
-.skill-tag-popover-hint { margin: 0; color: var(--color-muted); font-size: 11px; line-height: 15px; }
+.skill-tag-popover-create:focus-visible { background: var(--color-iris-tint); outline: 0; }
+@media (hover: hover) and (pointer: fine) {
+.skill-tag-popover-create:hover { background: var(--color-iris-tint); outline: 0; } }
+.skill-tag-popover-hint { margin: 0; color: var(--color-ink-secondary); font-size: 11px; line-height: 15px; }
 
 /* 「我的 Skills · 标签」 (#324): collapsible groups, 【无标签】 last; rows reuse SkillLibraryList. */
 .skill-tag-groups { display: flex; flex-direction: column; gap: var(--space-3); }
@@ -141,12 +164,13 @@
   cursor: pointer;
   scroll-margin-top: var(--space-4);
 }
-.skill-tag-group-toggle:hover { background: var(--color-hover); }
-.skill-tag-group-toggle > svg { flex: none; color: var(--color-muted); }
-.skill-tag-group-toggle > .skill-tag-group-chevron { transform: rotate(0deg); transition: transform var(--motion-fast) var(--ease-standard); }
+@media (hover: hover) and (pointer: fine) {
+.skill-tag-group-toggle:hover { background: var(--color-hover); } }
+.skill-tag-group-toggle > svg { flex: none; color: var(--color-ink-secondary); }
+.skill-tag-group-toggle > .skill-tag-group-chevron { transform: rotate(0deg); transition: transform var(--dur-fast) var(--ease-out); }
 .skill-tag-group.collapsed .skill-tag-group-chevron { transform: rotate(-90deg); }
 .skill-tag-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.skill-tag-group.untagged .skill-tag-group-name { color: var(--color-muted); }
+.skill-tag-group.untagged .skill-tag-group-name { color: var(--color-ink-secondary); }
 .skill-tag-group-count {
   flex: none;
   min-width: 20px;
@@ -154,23 +178,23 @@
   padding: 0 6px;
   border-radius: var(--radius-pill);
   background: var(--color-surface-sunken);
-  color: var(--color-muted);
-  font: 600 11px/18px var(--font-code);
+  color: var(--color-ink-secondary);
+  font: 600 11px/18px var(--font-mono);
   font-variant-numeric: tabular-nums;
   text-align: center;
 }
-.skill-tag-group-more { flex: none; width: 30px; height: 30px; color: var(--color-muted); }
+.skill-tag-group-more { flex: none; width: 30px; height: 30px; color: var(--color-ink-secondary); }
 .skill-tag-group-body { margin-top: var(--space-1); }
 .skill-tag-group-empty {
   margin: 0;
   padding: var(--space-3) var(--space-4);
   border: 1px dashed var(--color-line);
   border-radius: var(--radius-lg);
-  color: var(--color-muted);
-  font-size: var(--font-size-caption);
-  line-height: var(--line-height-caption);
+  color: var(--color-ink-secondary);
+  font-size: var(--font-size-micro);
+  line-height: var(--line-height-micro);
 }
-.skill-tag-rename-note { margin: 0; color: var(--color-muted); font-size: var(--font-size-caption); line-height: var(--line-height-caption); }
+.skill-tag-rename-note { margin: 0; color: var(--color-ink-secondary); font-size: var(--font-size-micro); line-height: var(--line-height-micro); }
 @media (prefers-reduced-motion: reduce) {
   .skill-tag-group-toggle > .skill-tag-group-chevron { transition: none; }
 }

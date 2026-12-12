@@ -81,7 +81,7 @@ function nextUtcMidnight(now: number): number {
 
 function isGenerationDisabled(error: ApiError): boolean {
   // Servers before the code field only sent the message.
-  return error.status === 503 && (error.code === 'AVATAR_GENERATION_DISABLED' || error.message === '头像生成暂未开启')
+  return error.status === 503 && (error.code === 'AVATAR_GENERATION_DISABLED' || error.message === '\u5934\u50cf\u751f\u6210\u6682\u672a\u5f00\u542f')
 }
 
 function pauseGeneration(state: AvatarRetryState, until: number): void {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import test from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { allowedTopicImageUrl, topicArticle, topicArticleOf, type TopicArticle } from '../src/lib/topic-article.ts'
@@ -74,7 +75,7 @@ test('old Servers (no body) fall back to the old layout', () => {
   assert.ok(topicArticleOf({ contentMarkdown: '' }))
   const page = readFileSync(new URL('../src/pages/MarketplacePage.tsx', import.meta.url), 'utf8')
   assert.match(page, /const article = topicArticleOf\(topic\)/)
-  assert.match(page, /\{topic\.introContent && <p className="marketplace-topic-intro">\{topic\.introContent\}<\/p>\}/)
+  assert.match(page, /\{topic\.introContent && <p className="sb-topic-intro">\{topic\.introContent\}<\/p>\}/)
   assert.match(page, /data-topic-layout=\{article \? 'article' : topicLoad === 'loading' \? 'loading' : 'legacy'\}/)
 })
 
@@ -94,7 +95,7 @@ test('fragments render without raw HTML: skill: links are text, web links stay l
   assert.doesNotMatch(html, /<script>/)
   assert.match(html, /&lt;script&gt;/)
   assert.match(html, /<img src="skillhub-media:\/\/localhost\/official%2Fh%2Fpicem-media.whatonearth.work%2Fpublic%2Fa.webp" alt="图" loading="lazy" referrerpolicy="no-referrer">/)
-  assert.match(html, /<span class="markdown-image-placeholder" title="https:\/\/evil.example\/a.png">图片：外<\/span>/)
+  assert.match(html, /<span class="markdown-image-placeholder" title="https:\/\/evil.example\/a.png">Image: 外<\/span>/)
   assert.doesNotMatch(html, /href="javascript:/)
   assert.equal(allowedTopicImageUrl('https://picem-media.whatonearth.work&#46;evil.example/a.png'), null)
   assert.equal(allowedTopicImageUrl('http://picem-media.whatonearth.work/a.png'), null)
@@ -112,9 +113,9 @@ test('withdrawn / unknown embeds have no store Skill (→ 「此 Skill 已下架
   assert.equal(installAllPlan(store({ serverId: C, version: '2.0.0', localPath: '/x', marketplaceLocalVersion: '1.0.0' })), 'needs-update')
   const view = readFileSync(new URL('../src/components/store/TopicArticle.tsx', import.meta.url), 'utf8')
   assert.match(view, /if \(!skill\) return <MissingTopicSkill key=\{id\} \/>/)
-  assert.match(view, /<strong>此 Skill 已下架<\/strong>/)
+  assert.match(view, /<strong>This Skill is no longer available<\/strong>/)
   // Embedded cards are the store SkillCard / SkillRow whose 安装 / 已加入 / 更新 come from StoreInstallButton.
-  assert.match(view, /segment\.ids\.length === 1 \? <StoreSkillRow key=\{id\} \{\.\.\.item\(skill\)\} \/> : <StoreSkillCard key=\{id\} \{\.\.\.item\(skill\)\} \/>/)
+  assert.match(view, /segment\.ids\.length === 1 \? <StoreRow key=\{id\} \{\.\.\.item\(skill\)\} \/> : <StoreCard key=\{id\} \{\.\.\.item\(skill\)\} \/>/)
 })
 
 test('the page wires cards and 全部安装 into the existing join flow, links into the system browser, and back keeps the scroll', () => {
@@ -136,8 +137,8 @@ test('the page wires cards and 全部安装 into the existing join flow, links i
   assert.match(css, /\.tsh-article-prose \{[^}]*max-width: var\(--article-column\);[^}]*font-size: 16px; line-height: 30px;/)
   assert.match(css, /\.tsh-article-cards \{[^}]*grid-template-columns: minmax\(0, 1fr\);[^}]*max-width: var\(--article-column\);[^}]*min-width: 0;/)
   assert.match(css, /\.tsh-article-cards > \* \{ min-width: 0; \}/)
-  assert.match(css, /\.tsh-article-cards\.is-1 \.tsh-row-desc \{[^}]*-webkit-line-clamp: 2;/)
+  assert.match(css, /\.tsh-article-cards \.store-card \{ min-height: 0; \}/)
   assert.match(css, /\.tsh-article-end \{[^}]*max-width: var\(--article-column\);/)
   assert.doesNotMatch(css, /820px/)
-  assert.match(css, /@media \(prefers-reduced-motion: reduce\)/)
+  assert.match(css, /@media \(max-width: 760px\)/)
 })

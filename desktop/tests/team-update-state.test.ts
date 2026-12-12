@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { teamKeyChanges, teamUpdateAccountMatches, teamUpdateState, type TeamUpdateInput } from '../src/lib/team-update-state.ts'
@@ -35,9 +35,9 @@ test('push binds the displayed team version and refreshes a stale confirmation',
   assert.match(push, /apiPushTeamVersion\(skill.serverId, team.id, published.current, info.versionId, activeSpace\)/)
   assert.match(push, /useEffect\(\(\) => \{\s*if \(open\) return/)
   assert.match(push, /if \(!published.current\) published.current = \(await apiCreateSkillVersion/)
-  assert.match(push, /reason.code === 'TEAM_VERSION_CHANGED'[\s\S]*await prepare\(true\)[\s\S]*团队版本已被更新，请重新确认/)
+  assert.match(push, /reason.code === 'TEAM_VERSION_CHANGED'[\s\S]*await prepare\(true\)[\s\S]*The team version has changed\. Please review it again\./)
   const update = readFileSync(new URL('../src/components/TeamSkillUpdateButton.tsx', import.meta.url), 'utf8')
-  assert.match(update, /if \(!skill.serverId \|\| !skill.serverOwnerId \|\| !skill.teamSharedFrom\) \{\s*setError\('这个 Skill 缺少团队来源信息，请重新获取'\)/)
+  assert.match(update, /if \(!skill.serverId \|\| !skill.serverOwnerId \|\| !skill.teamSharedFrom\) \{\s*setError\('This Skill is missing its team source\. Get it again\.'\)/)
   const startup = readFileSync(new URL('../src-tauri/src/lib.rs', import.meta.url), 'utf8')
   assert.match(startup, /if commands::source_edits::cleanup_team_previews\(\).is_err\(\)/)
   assert.doesNotMatch(startup, /cleanup_team_previews\(\)\.map_err/)

@@ -3,16 +3,16 @@ import { sourceModificationLabel, sourceUpdateBlockReason } from '../src/lib/ski
 
 test('source checks block updates while loading and use the native fallback when unavailable', () => {
   const unavailable = skill({ sourceModifiedFiles: undefined, sourceLocalModified: false, hasWorkingCopy: false })
-  assert.equal(sourceUpdateBlockReason(unavailable, true), '正在核验取得时的内容…')
+  assert.equal(sourceUpdateBlockReason(unavailable, true), 'Checking the acquired content…')
   assert.equal(sourceUpdateBlockReason(unavailable, false), null)
-  assert.match(sourceUpdateBlockReason({ ...unavailable, sourceLocalModified: true }, false)!, /本机修改/)
-  assert.match(sourceUpdateBlockReason({ ...unavailable, hasWorkingCopy: true }, false)!, /本机修改/)
+  assert.match(sourceUpdateBlockReason({ ...unavailable, sourceLocalModified: true }, false)!, /Local changes found/)
+  assert.match(sourceUpdateBlockReason({ ...unavailable, hasWorkingCopy: true }, false)!, /Local changes found/)
 })
 
 test('acquired modifications remain visible after a snapshot', () => {
-  assert.equal(sourceModificationLabel(skill({ acquisitionSource: 'team', sourceModifiedFiles: 2, hasWorkingCopy: false })), '团队共享后修改')
-  assert.equal(sourceModificationLabel(skill({ acquisitionSource: 'marketplace', sourceModifiedFiles: 1 })), '商店获取后修改')
-  assert.equal(sourceModificationLabel(skill({ acquisitionSource: 'local', catalogOrigin: 'https://catalog.example.test', sourceModifiedFiles: 1 })), '商店获取后修改')
+  assert.equal(sourceModificationLabel(skill({ acquisitionSource: 'team', sourceModifiedFiles: 2, hasWorkingCopy: false })), 'Modified after team sharing')
+  assert.equal(sourceModificationLabel(skill({ acquisitionSource: 'marketplace', sourceModifiedFiles: 1 })), 'Modified after installing from the store')
+  assert.equal(sourceModificationLabel(skill({ acquisitionSource: 'local', catalogOrigin: 'https://catalog.example.test', sourceModifiedFiles: 1 })), 'Modified after installing from the store')
   assert.equal(sourceModificationLabel(skill({ acquisitionSource: 'team', sourceModifiedFiles: 0 })), null)
   assert.equal(sourceModificationLabel(skill({ acquisitionSource: 'local', sourceModifiedFiles: 1 })), null)
 })
@@ -82,9 +82,9 @@ test('required environment rows separate needing a value from needing a choice',
   assert.deepEqual(summarizeRequiredEnvRows(rows), { needsValue: 2, needsChoice: 1 })
 })
 
-test('list key badge: only 需要填写 N 把钥匙 (warning + key-round) or 需要选择, both opening the key section', () => {
-  assert.deepEqual(envKeyIssue({ needsValue: 2, needsChoice: 1 }), { label: '需要填写 2 把钥匙', tone: 'warning', icon: 'key-round', target: 'env' })
-  assert.deepEqual(envKeyIssue({ needsValue: 0, needsChoice: 3 }), { label: '需要选择', tone: 'warning', icon: 'list', target: 'env' })
+test('list key badge: only N keys need a value (warning + key-round) or Selection required, both opening the key section', () => {
+  assert.deepEqual(envKeyIssue({ needsValue: 2, needsChoice: 1 }), { kind: 'keys', label: '2 keys need a value', tone: 'warning', icon: 'key-round', target: 'env' })
+  assert.deepEqual(envKeyIssue({ needsValue: 0, needsChoice: 3 }), { kind: 'keys', label: 'Selection required', tone: 'warning', icon: 'list', target: 'env' })
   // Ready (and consent-pending, which the policy reports as valid) rows raise no badge.
   assert.equal(envKeyIssue({ needsValue: 0, needsChoice: 0 }), null)
   assert.equal(envKeyIssue(undefined), null)
@@ -92,7 +92,7 @@ test('list key badge: only 需要填写 N 把钥匙 (warning + key-round) or 需
   assert.equal(sameEnvKeySummary({ needsValue: 1, needsChoice: 0 }, { needsValue: 0, needsChoice: 1 }), false)
   const skill = { agents: {}, isOrphan: false, hasWorkingCopy: false, accountSyncRequired: false }
   assert.equal(issueForSkill(skill, summarizeRequiredEnvRows([{ required: true, valid: true, state: 'ready' }]), false, true, null), null)
-  assert.equal(issueForSkill(skill, undefined, true, true, null)?.label, '钥匙检查未完成')
+  assert.equal(issueForSkill(skill, undefined, true, true, null)?.label, 'Key check incomplete')
   for (const old of ['缺少', '项配置']) assert.ok(!envKeyIssue({ needsValue: 1, needsChoice: 0 })!.label.includes(old))
 })
 
@@ -266,63 +266,63 @@ test('batch work retains order, failures and a hard concurrency limit', async ()
 
 const NOW_289 = new Date(2026, 9, 14, 15, 0).getTime()
 
-test('更新于 is relative: 今天 / 昨天 / N 天前 / M月D日, other years add the year, invalid is null', () => {
-  assert.equal(formatUpdatedRelative(new Date(2026, 9, 14, 9, 0).toISOString(), NOW_289), '今天')
-  assert.equal(formatUpdatedRelative(new Date(2026, 9, 13, 23, 0).toISOString(), NOW_289), '昨天')
-  assert.equal(formatUpdatedRelative(new Date(2026, 9, 10, 8, 0).toISOString(), NOW_289), '4 天前')
-  assert.equal(formatUpdatedRelative(new Date(2026, 8, 2, 8, 0).toISOString(), NOW_289), '9月2日')
-  assert.equal(formatUpdatedRelative(new Date(2025, 11, 31, 8, 0).toISOString(), NOW_289), '2025年12月31日')
+test('Updated is relative: Today / Yesterday / N days ago / Mon D, other years add the year, invalid is null', () => {
+  assert.equal(formatUpdatedRelative(new Date(2026, 9, 14, 9, 0).toISOString(), NOW_289), 'Today')
+  assert.equal(formatUpdatedRelative(new Date(2026, 9, 13, 23, 0).toISOString(), NOW_289), 'Yesterday')
+  assert.equal(formatUpdatedRelative(new Date(2026, 9, 10, 8, 0).toISOString(), NOW_289), '4 days ago')
+  assert.equal(formatUpdatedRelative(new Date(2026, 8, 2, 8, 0).toISOString(), NOW_289), 'Sep 2')
+  assert.equal(formatUpdatedRelative(new Date(2025, 11, 31, 8, 0).toISOString(), NOW_289), 'Dec 31, 2025')
   assert.equal(formatUpdatedRelative(undefined, NOW_289), null)
   assert.equal(formatUpdatedRelative('not a date', NOW_289), null)
 })
 
-test('origin line: source from acquisition fields, author chip only when known, 你 for the current account', () => {
+test('origin line: source from acquisition fields, author chip only when known, me for the current account', () => {
   const updatedAt = new Date(2026, 9, 13, 10, 0).toISOString()
   const store = skillOriginLine(skill({ acquisitionSource: 'marketplace', localPath: '/x', authorName: 'Bill', serverOwnerId: 'u-bill', updatedAt }), { currentUserId: 'u-me' }, NOW_289)
-  assert.deepEqual(store, { source: '从商店安装', author: { name: 'Bill', me: false, label: '上传者' }, updated: '昨天' })
+  assert.deepEqual(store, { source: 'Installed from store', author: { name: 'Bill', me: false, label: 'Uploader' }, updated: 'Yesterday' })
   const listing = skillOriginLine(skill({ acquisitionSource: 'marketplace', authorName: 'Bill', marketplacePublishedAt: updatedAt }), { currentUserId: null, storeListing: true }, NOW_289)
-  assert.equal(listing.source, 'Skill 商店')
-  assert.equal(listing.updated, '昨天')
+  assert.equal(listing.source, 'Skill Store')
+  assert.equal(listing.updated, 'Yesterday')
   const team = skillOriginLine(skill({ acquisitionSource: 'team', teamSharedFrom: 'team-1' }), { currentUserId: 'u-me', teamName: '一队' }, NOW_289)
-  assert.deepEqual(team, { source: '团队「一队」共享', author: null, updated: null })
-  assert.equal(skillOriginLine(skill({ teamSharedFrom: 'gone' }), { currentUserId: null }, NOW_289).source, '团队共享')
+  assert.deepEqual(team, { source: 'Shared by 一队', author: null, updated: null })
+  assert.equal(skillOriginLine(skill({ teamSharedFrom: 'gone' }), { currentUserId: null }, NOW_289).source, 'Shared by team')
   const mine = skillOriginLine(skill({ serverOwnerId: 'u-me', sources: ['本机创建'] }), { currentUserId: 'u-me' }, NOW_289)
-  assert.deepEqual(mine.author, { name: '', me: true, label: '作者' })
-  assert.equal(mine.source, '本机创建')
-  assert.equal(skillOriginLine(skill({ sources: ['本机'] }), { currentUserId: null }, NOW_289).source, '从本机导入')
+  assert.deepEqual(mine.author, { name: '', me: true, label: 'Author' })
+  assert.equal(mine.source, 'Created locally')
+  assert.equal(skillOriginLine(skill({ sources: ['本机'] }), { currentUserId: null }, NOW_289).source, 'Imported locally')
 })
 
-test('row warning icons cover every issue except 已修改; key tab count uses required unconfigured envDeps', () => {
-  assert.equal(isRowIssueIcon({ label: '已修改', icon: 'hist' }), false)
-  assert.equal(isRowIssueIcon({ label: '安装有问题', icon: 'warn' }), true)
+test('row warning icons cover every issue except Modified; key tab count uses required unconfigured envDeps', () => {
+  assert.equal(isRowIssueIcon({ label: 'Modified', icon: 'hist' }), false)
+  assert.equal(isRowIssueIcon({ label: 'Installation problem', icon: 'warn' }), true)
   assert.equal(isRowIssueIcon(null), false)
   assert.equal(envDepsNeedingAttention([
     { required: true, configured: false }, { required: true, configured: true }, { required: false, configured: false },
   ]), 1)
-  const version = issueForSkill({ agents: {}, isOrphan: false, hasWorkingCopy: false, accountSyncRequired: false }, undefined, false, true, '本机版本与记录不一致')
-  assert.equal(version?.title, '版本需要处理\n本机版本与记录不一致')
+  const version = issueForSkill({ agents: {}, isOrphan: false, hasWorkingCopy: false, accountSyncRequired: false }, undefined, false, true, 'Version mismatch')
+  assert.equal(version?.title, 'Version needs attention\nVersion mismatch')
 })
 
-test('诊断信息 is plain text: identity, path, version, each Agent state and the last run; no key values', () => {
+test('diagnostics is plain text: identity, path, version, each Agent state and the last run; no key values', () => {
   const text = skillDiagnosticsText(skill({ id: 'demo', name: 'demo', displayName: '演示', localPath: '/Users/a/demo', version: '1.2.0', versionStatus: 'confirmed', agents: { claude: 'broken', codex: 'on' } }), {
     version: 1, skillId: 'demo', at: new Date(2026, 9, 14, 10, 42).getTime(), outcome: 'failed', reasonCode: 'missing_key', keys: ['API_TOKEN'], exitCode: null, agent: 'claude', message: '',
   }, NOW_289)
   assert.equal(text, [
-    'Skill：demo（演示）', 'ID：demo', '本机路径：/Users/a/demo', '版本：1.2.0（confirmed）', 'Agent：',
-    '  - Claude Code：安装有问题', '  - ChatGPT：已安装',
-    '上次运行：上次运行失败 · 今天 10:42 · Claude Code · 缺少钥匙 API_TOKEN，Skill 没有拿到它就停止了。',
+    'Skill: demo (演示)', 'ID: demo', 'Local path: /Users/a/demo', 'Version: 1.2.0 (confirmed)', 'Agent: ',
+    '  - Claude Code: Installation problem', '  - ChatGPT: Installed',
+    'Last run: Last run failed · Today 10:42 · Claude Code · Missing keys: API_TOKEN. The Skill stopped without them.',
   ].join('\n'))
-  assert.match(skillDiagnosticsText(skill({ isOrphan: true })), /资料：暂不可用\nAgent：无$/)
+  assert.match(skillDiagnosticsText(skill({ isOrphan: true })), /Details: unavailable\nAgent: None$/)
 })
 
-test('team origin line names the member who shared it as 共享者 (#295 board 9)', () => {
+test('team origin line names the member who shared it as Shared by (#295 board 9)', () => {
   const shared = skillOriginLine(skill({ acquisitionSource: 'team', teamSharedFrom: 'team-1', authorName: 'Author', sharedBy: { id: 'u-li', displayName: '李雷', avatarUrl: null } }), { currentUserId: 'u-me', teamName: '一探内容组' }, NOW_289)
-  assert.deepEqual(shared, { source: '团队「一探内容组」共享', author: { name: '李雷', me: false, label: '共享者', avatarUrl: null }, updated: null })
+  assert.deepEqual(shared, { source: 'Shared by 一探内容组', author: { name: '李雷', me: false, label: 'Shared by', avatarUrl: null }, updated: null })
   const mine = skillOriginLine(skill({ acquisitionSource: 'team', teamSharedFrom: 'team-1', sharedBy: { id: 'u-me', displayName: '小庄Sir' } }), { currentUserId: 'u-me', teamName: '一队' }, NOW_289)
   assert.equal(mine.author?.me, true)
   // Without sharedBy the author stays the fallback.
   const fallback = skillOriginLine(skill({ acquisitionSource: 'team', teamSharedFrom: 'team-1', authorName: 'Author' }), { currentUserId: null, teamName: '一队' }, NOW_289)
-  assert.deepEqual(fallback.author, { name: 'Author', me: false, label: '作者' })
+  assert.deepEqual(fallback.author, { name: 'Author', me: false, label: 'Author' })
 })
 
 test('有更新 compares dotted versions; 可获取 / 有更新 filter the team catalog (#295)', () => {

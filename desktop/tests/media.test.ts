@@ -118,17 +118,20 @@ test('SkillAvatarIcon renders only native addresses and keeps its neutral placeh
 
 test('all JSX images are audited: server images use the media hook; remaining images are bundled or data', () => {
   const root = fileURLToPath(new URL('../src/', import.meta.url))
-  const nativeImages: Record<string, string> = {
+  const nativeImages: Record<string, string | string[]> = {
     'components/AvatarSettings.tsx': 'url',
     'components/SkillAvatarIcon.tsx': 'url!', 'components/AvatarUploader.tsx': 'displayUrl',
-    'components/Sidebar.tsx': 'imageUrl', 'components/TeamDetailSheet.tsx': 'url',
+    'components/SkillLibraryList.tsx': 'mediaUrl',
+    'components/Sidebar.tsx': ['imageUrl', 'brandLogoV2'], 'components/UserProfileModal.tsx': 'imageUrl',
+    'components/TeamDetailSheet.tsx': 'url',
     'components/TeamInviteDialog.tsx': 'imageUrl', 'components/UserChip.tsx': 'imageUrl',
-    'pages/TeamsPage.tsx': 'imageUrl', 'pages/TeamSharedPage.tsx': 'imageUrl',
+    'pages/TeamsPage.tsx': 'imageUrl', 'components/TeamSwitcher.tsx': 'url',
   }
-  const localImages: Record<string, string> = {
+  const localImages: Record<string, string | string[]> = {
     'components/BrandMark.tsx': 'inverse ? inverseBrandMarkUrl : brandMarkUrl',
-    'components/AuthDialog.tsx': 'appIconUrl', 'components/AgentBrandIcon.tsx': 'productLogos[agent.key]',
-    'components/FeedbackDialog.tsx': '`data:${attachment.mimeType};base64,${attachment.dataBase64}`',
+    'components/AgentBrandIcon.tsx': 'productLogos[agent.key]',
+    'components/FeedbackDialog.tsx': 'communityGroupQr',
+    'components/DonateModal.tsx': 'order.qrUrl',
   }
   const seen = new Set<string>()
   function scan(directory: string): void {
@@ -146,9 +149,12 @@ test('all JSX images are audited: server images use the media hook; remaining im
           assert.ok(src && ts.isJsxAttribute(src) && src.initializer && ts.isJsxExpression(src.initializer), name)
           const expected = nativeImages[name] ?? localImages[name]
           assert.ok(expected, `Unaudited image: ${name}`)
-          assert.equal(src.initializer.expression?.getText(ast), expected, name)
+          const actual = src.initializer.expression?.getText(ast)
+          if (Array.isArray(expected)) assert.ok(expected.includes(actual ?? ''), `${name}: unexpected img src ${actual}`)
+          else assert.equal(actual, expected, name)
           if (nativeImages[name]) {
-            const binding = expected.replace(/!$/, '')
+            const first = Array.isArray(expected) ? expected[0] : expected
+            const binding = first.replace(/!$/, '')
             assert.match(source, new RegExp(`const ${binding} = useMediaUrl\\(`), name)
           }
         }
@@ -167,4 +173,22 @@ test('all JSX images are audited: server images use the media hook; remaining im
     "img-src 'self' data: asset: http://asset.localhost skillhub-media: http://skillhub-media.localhost")
   assert.equal(config.app.security.csp.split(';').map((part: string) => part.trim()).find((part: string) => part.startsWith('connect-src ')),
     "connect-src 'self' ipc: http://ipc.localhost")
+})
+
+test('re-applying an identical media policy keeps image URLs stable and does not notify subscribers', () => {
+  setMediaContext(scope)
+  const before = mediaUrl(`${scope.serverBase}/media/${key}`)
+  assert.ok(before)
+  setMediaContext({ ...scope, allowedImageHosts: [...scope.allowedImageHosts] })
+  assert.equal(mediaUrl(`${scope.serverBase}/media/${key}`), before)
+})
+
+test('switching tabs must not clear the media context (avatar flash regression)', () => {
+  const app = readFileSync(join(fileURLToPath(new URL('../src', import.meta.url)), 'App.tsx'), 'utf8')
+  const effects = app.split('\n  useEffect(').filter(block => block.includes('setMediaContext(null)'))
+  assert.ok(effects.length >= 1)
+  for (const block of effects) {
+    const deps = block.match(/\}, \[([^\]]*)\]\)/)?.[1] ?? ''
+    assert.ok(!/\bview\b/.test(deps), `effect clearing the media context must not depend on view: [${deps}]`)
+  }
 })

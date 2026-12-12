@@ -14,6 +14,7 @@ import { startAgentAuditCleanup } from './lib/admin-agent-audit-cleanup.js'
 import { registerDiagnosticCapture } from './lib/admin-diagnostic-events.js'
 import { startAvatarWorker } from './lib/skill-avatars.js'
 import { startSkillEnrichmentWorker } from './lib/skill-enrichment.js'
+import { startTaxonomyWorker } from './lib/taxonomy-worker.js'
 import { assertAvatarReadModeAvailable } from './lib/avatar-model-verification.js'
 import { db } from './db.js'
 import { StorageUnavailableError } from './providers/storage-registry.js'
@@ -58,6 +59,7 @@ server.addHook('onSend', async (request, reply): Promise<void> => {
 // ---- Plugins ----
 let stopAvatarWorker: (() => Promise<void>) | undefined
 let stopSkillEnrichmentWorker: (() => Promise<void>) | undefined
+let stopTaxonomyWorker: (() => Promise<void>) | undefined
 let stopAgentAuditCleanup: (() => void) | undefined
 const stopStartupRetries: Array<() => void> = []
 const stopDiagnosticCapture = config.SKILLHUB_PROFILE === 'yitan-official' ? registerDiagnosticCapture(server) : undefined
@@ -67,6 +69,7 @@ server.addHook('onClose', async (): Promise<void> => {
   await stopDiagnosticCapture?.()
   await stopAvatarWorker?.()
   await stopSkillEnrichmentWorker?.()
+  await stopTaxonomyWorker?.()
 })
 await server.register(cors, skillHubCorsOptions(config.CORS_ORIGIN))
 
@@ -121,6 +124,7 @@ try {
   }
   stopAvatarWorker = startAvatarWorker(server.log)
   stopSkillEnrichmentWorker = startSkillEnrichmentWorker(server.log)
+  stopTaxonomyWorker = startTaxonomyWorker(server.log)
   server.log.info(`SkillHub API running on http://localhost:${port}`)
 } catch (err) {
   server.log.error(err)

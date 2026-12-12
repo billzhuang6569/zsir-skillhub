@@ -1,28 +1,32 @@
+import { t, useI18n } from '../lib/i18n.js'
+import { useShallow } from 'zustand/react/shallow'
+import { memo, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
 import WindowControls from './WindowControls.js'
 import { useMediaUrl } from '../lib/media.js'
-import { useStore } from '../store/index.js'
-import { Icon } from './Icon.js'
-import { BrandMark } from './BrandMark.js'
+import { useStore, type View } from '../store/index.js'
+import { Icon, type IconName } from './Icon.js'
 import { userInitials } from '../lib/auth.js'
-import type { View } from '../store/index.js'
-import './Sidebar.css'
-import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import SidebarResizer from './SidebarResizer.js'
 import SidebarQuickAccess from './SidebarQuickAccess.js'
 import { clampSidebarWidth, sidebarBounds } from '../lib/sidebar-width.js'
-import NotificationCenter, { useNotificationEntries, useRunFailurePolling } from './NotificationCenter.js'
-import { bellAriaLabel, notificationBadgeText, unreadNotificationCount } from '../lib/notification-center.js'
+import { useRunFailurePolling } from './NotificationCenter.js'
+import { notificationBadgeText } from '../lib/notification-center.js'
+import NotificationPeek from './NotificationPeek.js'
+import { readProfileAccent } from './UserProfileModal.js'
+import brandLogoV2 from '../assets/brand-logo-v2.png'
+import './Sidebar.css'
 
-type NavItem = { view: View; icon: Parameters<typeof Icon>[0]['name']; label: string; badge?: number }
+type NavItem = { view: View; icon: IconName; label: string }
 
 const NAV_ITEMS: NavItem[] = [
-  { view: 'skills',      icon: 'skills',  label: '我的 Skills' },
-  { view: 'team-skills', icon: 'shared-skills', label: '团队共享' },
-  { view: 'teams',       icon: 'team',    label: 'My Team' },
-  { view: 'marketplace', icon: 'market',  label: 'Skill 商店' },
-  { view: 'keys',        icon: 'key-round', label: '钥匙' },
-  { view: 'settings',    icon: 'gear',    label: '设置' },
+  { view: 'skills',        icon: 'home',        get label() { return t("My Skills") } },
+  { view: 'agents',        icon: 'cpu',         get label() { return t("My Agents") } },
+  { view: 'team-skills',   icon: 'users',       get label() { return t("Team Shared") } },
+  { view: 'teams',         icon: 'layout-grid', get label() { return t("My Teams") } },
+  { view: 'marketplace',   icon: 'store',       get label() { return t("Store") } },
+  { view: 'keys',          icon: 'key-round',   get label() { return t("Keys") } },
+  { view: 'settings',      icon: 'settings',    get label() { return t("Settings") } },
 ]
 
 function subscribeWindowWidth(onChange: () => void): () => void {
@@ -34,57 +38,60 @@ function windowWidth(): number {
   return window.innerWidth
 }
 
-export default function Sidebar({ onFeedback, onDonate }: { onFeedback: () => void; onDonate: () => void }) {
+function Sidebar({
+  onFeedback,
+  onDonate,
+  onProfile,
+  onOpenCmdk,
+}: {
+  onFeedback: () => void
+  onDonate: () => void
+  onProfile: () => void
+  onOpenCmdk: () => void
+}) {
+  useI18n()
   const {
     view, setView, closeSheet,
     currentUser, authStatus, promptForAuth,
     sidebarWidth, setSidebarWidth,
-  } = useStore()
+    sidebarCollapsed, toggleSidebar,
+  } = useStore(useShallow(state => ({ view: state.view, setView: state.setView, closeSheet: state.closeSheet, currentUser: state.currentUser, authStatus: state.authStatus, promptForAuth: state.promptForAuth, sidebarWidth: state.sidebarWidth, setSidebarWidth: state.setSidebarWidth, sidebarCollapsed: state.sidebarCollapsed, toggleSidebar: state.toggleSidebar })))
   const capabilities = useSpaceCapabilities()
   const imageUrl = useMediaUrl(currentUser?.avatarUrl)
   const sidebarRef = useRef<HTMLElement>(null)
-  // The preference survives page switches and restarts; the rendered width is
-  // clamped to the current window so the workspace never collapses.
+  const navBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const [gliderTop, setGliderTop] = useState<number | null>(null)
+  const [avatarFailed, setAvatarFailed] = useState(false)
+  const [accentBg, setAccentBg] = useState(readProfileAccent)
+
   const currentWindowWidth = useSyncExternalStore(subscribeWindowWidth, windowWidth, () => Number.NaN)
   const renderedWidth = clampSidebarWidth(sidebarWidth, currentWindowWidth)
   const bounds = sidebarBounds(currentWindowWidth)
-  const [showNotifications, setShowNotifications] = useState(false)
-  const [avatarFailed, setAvatarFailed] = useState(false)
-  const notificationAnchorRef = useRef<HTMLDivElement>(null)
-  const bellRef = useRef<HTMLButtonElement>(null)
-  // #295: one badge for unread server notices plus local run failures and key consent requests.
+
   useRunFailurePolling()
-  const notificationEntries = useNotificationEntries()
-  const unreadCount = unreadNotificationCount(notificationEntries)
+  const deploymentIssues = useStore(state => state.deployments?.rows.filter(row => ['missing_link', 'unmanaged_conflict', 'projection_broken', 'disabled_residual'].includes(row.state)).length ?? 0)
 
   useEffect(() => setAvatarFailed(false), [imageUrl])
   useEffect(() => {
-    if (!showNotifications) return
-    const closeOnEscape = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
-      setShowNotifications(false)
-      bellRef.current?.focus()
-    }
-    const closeOutside = (event: PointerEvent): void => {
-      if (!notificationAnchorRef.current?.contains(event.target as Node)) setShowNotifications(false)
-    }
-    window.addEventListener('keydown', closeOnEscape)
-    document.addEventListener('pointerdown', closeOutside)
-    return () => {
-      window.removeEventListener('keydown', closeOnEscape)
-      document.removeEventListener('pointerdown', closeOutside)
-    }
-  }, [showNotifications])
+    const syncAccent = (): void => setAccentBg(readProfileAccent())
+    window.addEventListener('skillhub-profile-accent-changed', syncAccent)
+    return () => window.removeEventListener('skillhub-profile-accent-changed', syncAccent)
+  }, [])
 
-  useEffect(() => {
-    if (authStatus !== 'authenticated') setShowNotifications(false)
-  }, [authStatus])
+  const visibleNavItems = NAV_ITEMS.filter(
+    (item) => capabilities.teams || (item.view !== 'teams' && item.view !== 'team-skills'),
+  )
+
+  useLayoutEffect(() => {
+    const activeEl = navBtnRefs.current[view]
+    if (!activeEl) { setGliderTop(null); return }
+    setGliderTop(activeEl.offsetTop)
+  }, [view, visibleNavItems.length, sidebarCollapsed])
 
   const navigate = (item: NavItem): void => {
-    setShowNotifications(false)
     if ((item.view === 'team-skills' || item.view === 'teams') && authStatus !== 'authenticated') {
       promptForAuth({
-        reason: item.view === 'team-skills' ? '登录后查看团队共享的 Skills' : '登录后管理您的团队',
+        reason: item.view === 'team-skills' ? t("Sign in to view team-shared skills") : t("Sign in to manage your teams"),
         intent: { kind: 'view', view: item.view },
       })
       return
@@ -95,74 +102,122 @@ export default function Sidebar({ onFeedback, onDonate }: { onFeedback: () => vo
     if (item.view === 'marketplace') window.dispatchEvent(new Event('skillhub:refresh-marketplace'))
   }
 
-  const openAccount = (): void => {
-    setShowNotifications(false)
-    if (capabilities.profile === 'local') { setView('settings'); return }
-    if (authStatus !== 'authenticated') {
-      promptForAuth({ reason: '登录后查看和修改个人资料', intent: { kind: 'account' } })
-      return
-    }
-    closeSheet()
-    setView('settings')
-  }
+  const isLocal = capabilities.profile === 'local'
+  const isSelfhost = capabilities.profile === 'selfhost'
+  const accountName = isLocal
+    ? t("Not Signed In")
+    : currentUser?.displayName ?? (authStatus === 'restoring' ? t("Restoring session…") : t("Not Signed In"))
+  const accountSub = isLocal
+    ? t("Not signed in · Local only")
+    : isSelfhost
+      ? (currentUser ? t("Self-Hosted · Synced") : t("Not signed in · Local only"))
+      : (currentUser ? t("Yitan Cloud · Synced") : t("Not signed in · Local only"))
 
   return (
-    <aside className="sidebar" ref={sidebarRef} style={{ '--sidebar-width': `${renderedWidth}px` } as CSSProperties}>
-      <WindowControls />
-      <div className="sidebar-brand" data-tauri-drag-region>
-        <BrandMark size={34} className="brand-mark" />
-        <div className="sidebar-wordmark">
-          <b>一探 SkillHub</b>
-          <span>SKILL MANAGER</span>
-        </div>
+    <aside
+      className={`sidebar${sidebarCollapsed ? ' collapsed' : ''}`}
+      ref={sidebarRef}
+      aria-hidden={sidebarCollapsed || undefined}
+      style={{ '--sidebar-width': `${renderedWidth}px` } as CSSProperties}
+    >
+      <div className="sidebar-top-bar">
+        <WindowControls />
+        <NotificationPeek />
+        <button
+          type="button"
+          className="rail-toggle-btn"
+          aria-label={t("Hide Sidebar")}
+          title={t("Hide Sidebar (⌘\\ or [)")}
+          onClick={() => toggleSidebar(true)}
+        >
+          <Icon name="panel-left" size={14} />
+        </button>
       </div>
 
-      <nav className="sidebar-nav" aria-label="主导航">
-        {NAV_ITEMS.filter(item => capabilities.teams || (item.view !== 'teams' && item.view !== 'team-skills')).map((item) => (
-          <button
-            key={item.view}
-            data-tour={item.view}
-            className={`sidebar-nav-btn${view === item.view ? ' active' : ''}`}
-            aria-current={view === item.view ? 'page' : undefined}
-            onClick={() => navigate(item)}
-          >
-            <Icon name={item.icon} size={16} />
-            <span className="sidebar-nav-label">{item.label}</span>
-            {item.badge != null && item.badge > 0 && (
-              <span className="sidebar-nav-badge">{item.badge}</span>
-            )}
-          </button>
-        ))}
+      <div className="sidebar-brand" data-tauri-drag-region>
+        <img src={brandLogoV2} alt="" aria-hidden="true" draggable={false} className="sidebar-brand-logo" />
+        <b>{t("SkillHub")}</b>
+      </div>
+
+      <button type="button" className="sidebar-cmdk-pill" onClick={onOpenCmdk} aria-label={t("Open Command Palette")}>
+        <Icon name="search" size={13} />
+        <span>{t("Quick Jump…")}</span>
+        <kbd className="cmdk-kbd">{t("⌘K")}</kbd>
+      </button>
+
+      <nav className="sidebar-nav" aria-label={t("Primary navigation")}>
+        {gliderTop !== null && (
+          <span
+            className="sidebar-nav-glider"
+            aria-hidden="true"
+            style={{ transform: `translateY(${gliderTop}px)` }}
+          />
+        )}
+        {visibleNavItems.map((item) => {
+          const active = view === item.view
+          const badge = item.view === 'agents' && deploymentIssues > 0 ? notificationBadgeText(deploymentIssues) : null
+          return (
+            <button
+              key={item.view}
+              ref={(el) => { navBtnRefs.current[item.view] = el }}
+              data-tour={item.view}
+              className={`sidebar-nav-btn${active ? ' active' : ''}`}
+              aria-current={active ? 'page' : undefined}
+              onClick={() => navigate(item)}
+            >
+              <Icon name={item.icon} size={15} />
+              <span className="sidebar-nav-label">{item.label}</span>
+              {badge !== null && (
+                <span className="sidebar-nav-badge" aria-label={t("{deploymentIssues} deployment issues", { deploymentIssues: deploymentIssues })}>{badge}</span>
+              )}
+            </button>
+          )
+        })}
       </nav>
 
       <SidebarQuickAccess />
 
       <div className="sidebar-footer">
-        <div className="sidebar-support-actions">{capabilities.account && <button type="button" className="sidebar-feedback" onClick={onFeedback}><Icon name="msg" size={15} />反馈</button>}<button type="button" className="sidebar-tokens" onClick={onDonate}>Buy me Tokens</button></div>
-        <div className="sidebar-user-row">
-          <button className="sidebar-account" onClick={openAccount} aria-label={capabilities.profile === 'local' ? '打开设置' : currentUser ? '打开个人设置' : '登录账号'}>
-            <span className="user-avatar" aria-hidden="true">
-              {capabilities.profile === 'local' ? <Icon name="laptop" size={20} /> : imageUrl && !avatarFailed
-                ? <img src={imageUrl} alt="" onError={() => setAvatarFailed(true)} />
-                : currentUser ? userInitials(currentUser) : '游'}
-            </span>
-            <span className="user-info">
-              <b>{capabilities.profile === 'local' ? '仅本机' : currentUser?.displayName ?? (authStatus === 'restoring' ? '正在恢复账号' : '未登录')}</b>
-              <span>{capabilities.profile === 'local' ? '不连接服务器' : currentUser?.email ?? '本机 Skill 可直接使用'}</span>
-            </span>
+        <div className="sidebar-micro-actions">
+          <button type="button" className="rail-micro-btn" onClick={onFeedback}>
+            <Icon name="message-square" size={12} />
+            <span>{t("Feedback")}</span>
           </button>
-          {authStatus === 'authenticated' && <div className="notification-anchor" ref={notificationAnchorRef}>
-            <button ref={bellRef} className={`bell-btn${showNotifications ? ' open' : ''}`} onClick={() => setShowNotifications((value) => !value)} aria-label={bellAriaLabel(unreadCount)} aria-expanded={showNotifications} aria-controls="notification-popover">
-              <Icon name="bell" size={15} />
-              {unreadCount > 0 && <span className="bell-badge" aria-hidden="true">{notificationBadgeText(unreadCount)}</span>}
-            </button>
-            {showNotifications && <div id="notification-popover" className="notification-popover" role="region" aria-label="通知列表">
-              <NotificationCenter entries={notificationEntries} onClose={() => setShowNotifications(false)} />
-            </div>}
-          </div>}
+          <button type="button" className="rail-micro-btn" onClick={onDonate}>
+            <Icon name="heart" size={12} />
+            <span>{t("Tokens")}</span>
+          </button>
         </div>
+
+        <button type="button" className={`account-card${!currentUser || isLocal ? ' is-guest' : ''}`} onClick={onProfile} aria-label={t("Open User Profile")}>
+          <span
+            className="account-top"
+            title={t("User Profile")}
+          >
+            <span className="account-av" style={{ background: isLocal ? 'var(--color-ink-secondary)' : accentBg }} aria-hidden="true">
+              {isLocal
+                ? <Icon name="laptop" size={14} />
+                : imageUrl && !avatarFailed
+                  ? <img src={imageUrl} alt="" onError={() => setAvatarFailed(true)} />
+                  : currentUser ? userInitials(currentUser) : t("G")}
+              <span className={`account-sync-dot${isLocal ? ' offline' : isSelfhost ? ' selfhost' : currentUser ? ' ok' : ' offline'}`} />
+            </span>
+            <span className="account-meta">
+              <b>{accountName}</b>
+              <span>{accountSub}</span>
+            </span>
+            <span className="account-top-chev" aria-hidden="true">
+              <Icon name="chevron-right" size={13} />
+            </span>
+          </span>
+        </button>
       </div>
-      <SidebarResizer targetRef={sidebarRef} width={renderedWidth} bounds={bounds} onCommit={setSidebarWidth} />
+
+      {!sidebarCollapsed && (
+        <SidebarResizer targetRef={sidebarRef} width={renderedWidth} bounds={bounds} onCommit={setSidebarWidth} />
+      )}
     </aside>
   )
 }
+
+export default memo(Sidebar)

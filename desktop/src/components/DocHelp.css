@@ -5,12 +5,14 @@
   padding: 0;
   border: 0;
   background: transparent;
-  color: var(--color-brand);
+  color: var(--color-iris);
   font-size: 12px;
   font-weight: 500;
   font-family: inherit;
   letter-spacing: normal;
   cursor: pointer;
 }
+@media (hover: hover) and (pointer: fine) {
 .doc-link:hover { text-decoration: underline; }
-.doc-link:focus-visible { outline: 2px solid var(--color-brand); outline-offset: 2px; }
+}
+.doc-link:focus-visible { outline: 2px solid var(--color-iris); outline-offset: 2px; }

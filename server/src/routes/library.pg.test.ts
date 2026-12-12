@@ -32,6 +32,7 @@ const mockConfig = vi.hoisted(() => ({
   SKILL_CARD_STORAGE_DIR: '',
   LIBRARY_CARD_UPLOADS_PER_HOUR: 10_000,
   LIBRARY_CARD_DOWNLOADS_PER_MINUTE: 10_000,
+  LIBRARY_MAX_REVISIONS_PER_ENTRY: 2000,
   SKILL_AVATARS_ENABLED: false,
   SKILL_AVATAR_MODEL_READS: 'legacy',
 }))
@@ -216,6 +217,110 @@ describePostgres('PostgreSQL Skill card library', () => {
     const response = await app.inject({ method: 'PUT', url: `/api/library/${id}`, headers: as(user), payload })
     return { status: response.statusCode, body: response.json() }
   }
+
+  it.each(['selfhost', 'yitan-official'])('records unnumbered revisions with immutable idempotency and legacy compatibility (%s)', async (deployment) => {
+    mockConfig.SKILLHUB_PROFILE = deployment
+    const card = await uploadCard(AUTHOR, skillZip('revisions'))
+    const id = randomUUID()
+    const source = { kind: 'card', cardSha256: card.body.sha256 }
+    await createEntry(AUTHOR, { id, name: 'revisions', profile, source })
+    const intent = { kind: 'revision', requestId: randomUUID(), cardSha256: card.body.sha256, source: 'agent_session', publishable: false, publishError: 'INVALID_PACKAGE', deviceLabel: 'Test Mac' }
+    const payload = { baseRevision: 1, versionIntent: intent }
+    const results = await Promise.all([patchEntry(id, payload), patchEntry(id, payload)])
+    for (const result of results) {
+      expect(result.status, JSON.stringify(result.body)).toBe(200)
+      expect(result.body.version).toMatchObject({ receiptId: intent.requestId, label: null, source: 'agent_session', publishable: false, publishError: 'INVALID_PACKAGE', deviceLabel: 'Test Mac' })
+      expect(result.body.versionHighWater).toBe(-1)
+    }
+    expect(await prisma.libraryEntryVersion.count({ where: { entryId: id } })).toBe(1)
+    for (const changed of [{ source: 'restore' }, { publishable: true }, { publishError: 'OTHER' }, { deviceLabel: 'Other' }, { cardSha256: 'f'.repeat(64) }]) {
+      const conflict = await patchEntry(id, { baseRevision: 1, versionIntent: { ...intent, ...changed } })
+      expect(conflict.status).toBe(409)
+      expect(conflict.body.code).toBe('VERSION_REQUEST_CONFLICT')
+    }
+    const next = await patchEntry(id, { baseRevision: results[0]!.body.revision, versionIntent: { ...intent, requestId: randomUUID(), publishable: true } })
+    expect(next.status).toBe(200)
+    expect(await prisma.libraryEntryVersion.count({ where: { entryId: id, label: null } })).toBe(2)
+    const replay = await patchEntry(id, payload)
+    expect(replay.body.version).toEqual(next.body.version)
+    expect(replay.body.acceptedVersionReceipt).toMatchObject({ receiptId: intent.requestId, label: null })
+    expect((await patchEntry(id, payload, STRANGER)).status).toBe(404)
+    const selected = await patchEntry(id, { baseRevision: next.body.revision, versionIntent: { kind: 'select', receiptId: intent.requestId } })
+    expect(selected.status).toBe(200)
+    expect(selected.body.version).toMatchObject({ receiptId: intent.requestId, label: null })
+    const legacy = await patchEntry(id, { baseRevision: selected.body.revision, versionIntent: { kind: 'save', requestId: randomUUID(), cardSha256: card.body.sha256, allocation: 'auto', label: '0.1.0' } })
+    // Legacy saves of unchanged content continue returning the current receipt.
+    expect(legacy.body.version).toEqual(selected.body.version)
+  })
+
+  it.each(['selfhost', 'yitan-official'])('50 unnumbered revisions leave the next publication at +1 (%s)', async (deployment) => {
+    mockConfig.SKILLHUB_PROFILE = deployment
+    const data = skillZip('revision-numbering')
+    await uploadCard(AUTHOR, data)
+    const id = randomUUID()
+    const initial = await createEntry(AUTHOR, { id, name: 'revision-numbering', profile, source: { kind: 'card', cardSha256: sha256(data) } })
+    const asset = await app.inject({ method: 'POST', url: `/api/library/${id}/author-asset`, headers: as(AUTHOR), payload: { baseRevision: initial.body.revision } })
+    expect(asset.statusCode, asset.body).toBe(201)
+    const skillId = asset.json().skill.id as string
+    let current = asset.json().entry as Record<string, unknown>
+    for (let n = 0; n < 50; n += 1) {
+      const revised = await patchEntry(id, { baseRevision: current.revision, versionIntent: { kind: 'revision', requestId: randomUUID(), cardSha256: sha256(data), source: 'local_edit', publishable: true } })
+      expect(revised.status, JSON.stringify(revised.body)).toBe(200)
+      current = revised.body
+      expect(current.versionHighWater).toBe(10)
+    }
+    expect(await prisma.libraryEntryVersion.count({ where: { entryId: id, label: null } })).toBe(50)
+    const next = skillZip('revision-numbering-next')
+    const published = await app.inject({ method: 'POST', url: `/api/skills/${skillId}/versions`, headers: as(AUTHOR), payload: {
+      version: '0.1.1', skillMd: '# revision-numbering-next\n', packageBase64: next.toString('base64'), packageSha256: sha256(next),
+    } })
+    expect(published.statusCode, published.body).toBe(201)
+    expect(published.json().version).toBe('0.1.1')
+    expect((await prisma.skill.findUniqueOrThrow({ where: { id: skillId } })).versionHighWater).toBe(11)
+    const selected = await patchEntry(id, { baseRevision: current.revision, source: { kind: 'card', cardSha256: sha256(next) }, versionIntent: { kind: 'formal', versionId: published.json().id } })
+    expect(selected.status, JSON.stringify(selected.body)).toBe(200)
+    expect(selected.body.version).toMatchObject({ label: '0.1.1', formalVersionId: published.json().id })
+  })
+
+  it.each(['selfhost', 'yitan-official'])('returns 409 at the configured receipt cap but keeps history, selection and retries available (%s)', async (deployment) => {
+    mockConfig.SKILLHUB_PROFILE = deployment
+    mockConfig.LIBRARY_MAX_REVISIONS_PER_ENTRY = 2
+    const first = await uploadCard(AUTHOR, skillZip('cap-first'))
+    const second = await uploadCard(AUTHOR, skillZip('cap-second'))
+    const id = randomUUID()
+    const created = await createEntry(AUTHOR, { id, name: 'cap', profile, source: { kind: 'card', cardSha256: first.body.sha256 }, versionIntent: { kind: 'save', requestId: randomUUID(), allocation: 'manual', label: '0.1.0', cardSha256: first.body.sha256 } })
+    const intent = { kind: 'revision', requestId: randomUUID(), source: 'restore', publishable: true, cardSha256: second.body.sha256 }
+    const payload = { baseRevision: created.body.revision, source: { kind: 'card', cardSha256: second.body.sha256 }, versionIntent: intent }
+    const accepted = await patchEntry(id, payload)
+    expect(accepted.status).toBe(200)
+    const rejected = await patchEntry(id, { baseRevision: accepted.body.revision, versionIntent: { ...intent, requestId: randomUUID() } })
+    expect(rejected.status).toBe(409)
+    expect(rejected.body.code).toBe('REVISION_LIMIT_REACHED')
+    expect((await patchEntry(id, payload)).status).toBe(200)
+    expect((await patchEntry(id, { baseRevision: accepted.body.revision, versionIntent: { kind: 'select', receiptId: intent.requestId } })).status).toBe(200)
+    const history = await app.inject({ method: 'GET', url: `/api/library/${id}/receipts`, headers: as(AUTHOR) })
+    expect(history.statusCode).toBe(200)
+    expect(history.json().receipts).toHaveLength(2)
+    const duplicateLabel = await patchEntry(id, { baseRevision: accepted.body.revision, source: { kind: 'card', cardSha256: first.body.sha256 }, versionIntent: { kind: 'save', requestId: randomUUID(), cardSha256: first.body.sha256, allocation: 'manual', label: '0.1.0' } })
+    expect(duplicateLabel.status).toBe(409)
+    expect(duplicateLabel.body.code).toBe('VERSION_LABEL_CONFLICT')
+    expect(await prisma.libraryEntryVersion.count({ where: { entryId: id } })).toBe(2)
+  })
+
+  it('keeps 2000 receipts readable and rejects the next revision at the default limit', async () => {
+    const card = await uploadCard(AUTHOR, skillZip('default-cap'))
+    const id = randomUUID()
+    await createEntry(AUTHOR, { id, name: 'default-cap', profile, source: { kind: 'card', cardSha256: card.body.sha256 } })
+    await prisma.libraryEntryVersion.createMany({ data: Array.from({ length: 2000 }, () => ({ entryId: id, cardSha256: String(card.body.sha256), label: null })) })
+    const history = await app.inject({ method: 'GET', url: `/api/library/${id}/receipts`, headers: as(AUTHOR) })
+    expect(history.statusCode).toBe(200)
+    expect(history.json().receipts).toHaveLength(2000)
+    const next = await patchEntry(id, { baseRevision: 1, versionIntent: { kind: 'revision', requestId: randomUUID(), cardSha256: card.body.sha256, source: 'local_edit', publishable: true } })
+    expect(next.status).toBe(409)
+    expect(next.body.code).toBe('REVISION_LIMIT_REACHED')
+    mockConfig.LIBRARY_MAX_REVISIONS_PER_ENTRY = 1
+    expect((await app.inject({ method: 'GET', url: `/api/library/${id}/receipts`, headers: as(AUTHOR) })).statusCode).toBe(200)
+  })
 
   it('allocates immutable receipts, preserves old retries and clears only the current pointer for old clients', async () => {
     const a = await uploadCard(AUTHOR, skillZip('receipt-a'))
@@ -623,6 +728,7 @@ describePostgres('PostgreSQL Skill card library', () => {
   })
 
   beforeEach(async () => {
+    mockConfig.LIBRARY_MAX_REVISIONS_PER_ENTRY = 2000
     mockConfig.SKILLHUB_PROFILE = 'yitan-official'
     mockConfig.SKILL_AVATAR_MODEL_READS = 'legacy'
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected HTTP in library PG tests')))

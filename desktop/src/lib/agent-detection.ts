@@ -7,7 +7,24 @@ export async function refreshAgentCapabilities(
 ): Promise<AgentDetectionResult<AgentInfo[]>> {
   return runLatestAgentDetection(
     detect,
-    (agents) => useStore.getState().setAgentCapabilities(agents),
+    (agents) => { lastDetectionAt = Date.now(); useStore.getState().setAgentCapabilities(agents) },
     (status) => useStore.getState().setAgentDetectionStatus(status),
   )
+}
+
+/** Agent probing scans the filesystem; navigation reuses a recent result instead of re-probing. */
+export const AGENT_DETECTION_MAX_AGE_MS = 30_000
+let lastDetectionAt = 0
+
+export async function refreshAgentCapabilitiesIfStale(
+  maxAgeMs: number = AGENT_DETECTION_MAX_AGE_MS,
+  now: () => number = Date.now,
+): Promise<AgentDetectionResult<AgentInfo[]>> {
+  const state = useStore.getState()
+  if (state.agentDetectionStatus === 'success' && state.agentCapabilities.length && now() - lastDetectionAt < maxAgeMs) {
+    return { status: 'success', value: state.agentCapabilities }
+  }
+  const result = await refreshAgentCapabilities()
+  if (result.status === 'success') lastDetectionAt = now()
+  return result
 }

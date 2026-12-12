@@ -21,11 +21,12 @@ fn find_key_index(root: &Path) -> Option<PathBuf> {
 fn set_key_from_stdin(home: &Path, key: &str, note: &str, value: &str) -> Output {
     use std::io::Write as _;
     use std::process::Stdio;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_skillhub"))
+    let mut child = terminal_cli_command()
         .args([
             "env",
             "set",
             "retry-probe",
+            "--stdin",
             "--key",
             key,
             "--note",
@@ -48,6 +49,239 @@ fn set_key_from_stdin(home: &Path, key: &str, note: &str, value: &str) -> Output
     child.wait_with_output().unwrap()
 }
 
+#[cfg(unix)]
+fn human_env_confirmation(home: &Path, args: &[&str], value: Option<&str>, cancel: bool) -> Output {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+    use std::process::Stdio;
+    let (mut master, mut slave) = (-1, -1);
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        },
+        0
+    );
+    let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+    let slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    let mut child = terminal_cli_command()
+        .args(args)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .stdin(slave.try_clone().unwrap())
+        .stderr(slave.try_clone().unwrap())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut transcript = String::new();
+    let mut confirmed = false;
+    let mut entered = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while child.try_wait().unwrap().is_none() {
+        let mut ready = libc::pollfd {
+            fd: master.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut ready, 1, 50) } > 0 {
+            let mut bytes = [0; 4096];
+            let count = master.read(&mut bytes).unwrap();
+            transcript.push_str(&String::from_utf8_lossy(&bytes[..count]));
+            if !confirmed && transcript.contains("Ctrl-C") {
+                if cancel {
+                    master.write_all(&[3]).unwrap();
+                } else {
+                    let challenge = transcript
+                        .split("请输入 ")
+                        .nth(1)
+                        .unwrap()
+                        .split_whitespace()
+                        .next()
+                        .unwrap();
+                    master
+                        .write_all(format!("{challenge}\n").as_bytes())
+                        .unwrap();
+                }
+                confirmed = true;
+            }
+            if confirmed && !entered && transcript.contains("请输入钥匙值") {
+                master
+                    .write_all(format!("{}\n", value.expect("update value")).as_bytes())
+                    .unwrap();
+                entered = true;
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("CLI human confirmation timed out: {transcript}");
+        }
+    }
+    let output = child.wait_with_output().unwrap();
+    if let Some(value) = value {
+        assert!(!transcript.contains(value));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(value));
+    }
+    output
+}
+
+#[cfg(unix)]
+#[test]
+fn human_cli_select_update_once_always_revoke_cancel_and_session_binding() {
+    let home = TestHome::new();
+    assert!(run_cli(home.path(), &["server", "use", "local"])
+        .status
+        .success());
+    let source = home.path().join("human-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(
+        source.join("SKILL.md"),
+        "---\nname: retry-probe\n---\n# Probe\n",
+    )
+    .unwrap();
+    assert!(import_folder(home.path(), &source, "retry-probe")
+        .status
+        .success());
+    let saved = set_key_from_stdin(home.path(), "API_KEY", "work", "fake-human-cli-original");
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stdout)
+    );
+    let saved = json_stdout(&saved);
+    let key_id = saved["data"]["keyId"].as_str().unwrap();
+    let select = [
+        "env",
+        "select",
+        "--skill-id",
+        "retry-probe",
+        "--key",
+        "API_KEY",
+        "--key-id",
+        key_id,
+    ];
+    assert!(human_env_confirmation(home.path(), &select, None, false)
+        .status
+        .success());
+    let grant = |permission| {
+        human_env_confirmation(
+            home.path(),
+            &[
+                "env",
+                "grant",
+                "--skill-id",
+                "retry-probe",
+                "--key",
+                "API_KEY",
+                "--key-id",
+                key_id,
+                "--permission",
+                permission,
+            ],
+            None,
+            false,
+        )
+    };
+    assert!(grant("once").status.success());
+    let probe = home.path().join("probe.cjs");
+    std::fs::write(
+        &probe,
+        "if(!process.env.API_KEY) process.exit(9); process.stdout.write('ALLOWED');",
+    )
+    .unwrap();
+    let run = || {
+        run_cli(
+            home.path(),
+            &["run", "retry-probe", "--", "node", probe.to_str().unwrap()],
+        )
+    };
+    let first = run();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(first.stdout, b"ALLOWED");
+    let second = run();
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("NEEDS_CONSENT"));
+    assert!(grant("always").status.success());
+    for _ in 0..2 {
+        assert!(run().status.success());
+    }
+    let update = human_env_confirmation(
+        home.path(),
+        &[
+            "env",
+            "set",
+            "retry-probe",
+            "--key",
+            "API_KEY",
+            "--key-id",
+            key_id,
+        ],
+        Some("fake-human-cli-updated"),
+        false,
+    );
+    assert!(
+        update.status.success(),
+        "{}",
+        String::from_utf8_lossy(&update.stdout)
+    );
+    assert_eq!(json_stdout(&update)["data"]["keyId"], key_id);
+    let revoke = human_env_confirmation(
+        home.path(),
+        &[
+            "env",
+            "revoke",
+            "--skill-id",
+            "retry-probe",
+            "--key",
+            "API_KEY",
+            "--key-id",
+            key_id,
+        ],
+        None,
+        false,
+    );
+    assert!(revoke.status.success());
+    assert!(!run().status.success());
+    let cancelled = human_env_confirmation(
+        home.path(),
+        &[
+            "env",
+            "grant",
+            "--skill-id",
+            "retry-probe",
+            "--key",
+            "API_KEY",
+            "--key-id",
+            key_id,
+            "--permission",
+            "always",
+        ],
+        None,
+        true,
+    );
+    assert!(!cancelled.status.success());
+    assert!(!run().status.success());
+    assert!(grant("always").status.success());
+    assert!(run_cli(home.path(), &["server", "use", "official"])
+        .status
+        .success());
+    assert!(run_cli(home.path(), &["server", "use", "local"])
+        .status
+        .success());
+    assert!(
+        !run().status.success(),
+        "returning to the same space must not replay consent"
+    );
+}
+
 #[test]
 fn env_set_lost_responses_accept_changed_note_corrected_value_and_one_conflict_retry() {
     for (note, value, conflict) in [
@@ -65,9 +299,7 @@ fn env_set_lost_responses_accept_changed_note_corrected_value_and_one_conflict_r
         assert!(import_folder(home.path(), &source, "retry-probe")
             .status
             .success());
-        let sidecar = home
-            .path()
-            .join(".skillhub/skills/retry-probe/.skillhub.json");
+        let sidecar = workspace(home.path()).join("skills/retry-probe/.skillhub.json");
         let original = std::fs::read(&sidecar).unwrap();
         let mut profile: Value = serde_json::from_slice(&original).unwrap();
         profile["skillhub"]["isOwn"] = false.into();
@@ -185,8 +417,16 @@ fn env_set_tty_cancel_and_invalid_input_restore_and_flush_terminal() {
             unsafe { value.assume_init() }
         };
         let original = attributes();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_skillhub"))
-            .args(["env", "set", "unused", "--key", "API_KEY", "--json"])
+        let mut child = terminal_cli_command()
+            .args([
+                "env",
+                "set",
+                "unused",
+                "--key",
+                "API_KEY",
+                "--current-workspace",
+                "--json",
+            ])
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .stdin(slave.try_clone().unwrap())
@@ -235,9 +475,7 @@ fn env_set_retries_reuse_the_key_after_selection_fails() {
     assert!(import_folder(home.path(), &source, "retry-probe")
         .status
         .success());
-    let sidecar = home
-        .path()
-        .join(".skillhub/skills/retry-probe/.skillhub.json");
+    let sidecar = workspace(home.path()).join("skills/retry-probe/.skillhub.json");
     let mut profile: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
     profile["skillhub"]["isOwn"] = false.into();
     profile["skillhub"]["acquisitionSource"] = "marketplace".into();
@@ -245,8 +483,16 @@ fn env_set_retries_reuse_the_key_after_selection_fails() {
     std::fs::write(sidecar, serde_json::to_vec(&profile).unwrap()).unwrap();
     let mut previous_index = None;
     for _ in 0..2 {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_skillhub"))
-            .args(["env", "set", "retry-probe", "--key", "API_KEY", "--json"])
+        let mut child = terminal_cli_command()
+            .args([
+                "env",
+                "set",
+                "retry-probe",
+                "--stdin",
+                "--key",
+                "API_KEY",
+                "--json",
+            ])
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .stdin(Stdio::piped())
@@ -345,7 +591,7 @@ fn missing_declaration_never_blocks_spawn_or_inherits_a_parent_shell_key() {
             "if(process.env.FAL_KEY) process.exit(9); process.stdout.write('OPTIONAL_SKIPPED_OK');",
         )
         .unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_skillhub"));
+        let mut cmd = terminal_cli_command();
         let output = cmd
             .args([
                 "run",
@@ -391,6 +637,30 @@ fn packaged_cli_lifecycle_runs_before_release() {
 
 struct TestHome(PathBuf);
 
+fn workspace(home: &Path) -> PathBuf {
+    let channel = home.join(".skillhub");
+    let session: Value = std::fs::read(channel.join("runtime/session.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    let storage = if session["deployment"]["profile"] == "local" {
+        channel.join("spaces/local")
+    } else {
+        channel
+    };
+    let guest: Value = std::fs::read(storage.join("guest/guest-id.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or(Value::Null);
+    if guest["userId"] == session["userId"] || session["userId"].is_null() {
+        storage.join("guest")
+    } else {
+        storage
+            .join("accounts")
+            .join(session["userId"].as_str().unwrap())
+    }
+}
+
 impl TestHome {
     fn new() -> Self {
         let path = std::env::temp_dir().join(format!(
@@ -414,13 +684,209 @@ impl Drop for TestHome {
 }
 
 fn run_cli(home: &Path, args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_skillhub"));
-    command
+    terminal_cli_command()
         .args(args)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .output()
         .expect("run packaged CLI entrypoint")
+}
+
+fn terminal_cli_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_skillhub"));
+    // These cases model an explicit terminal caller, not cached Agent instructions.
+    for (name, _) in std::env::vars_os() {
+        let name_text = name.to_string_lossy();
+        if name_text.starts_with("CODEX_")
+            || matches!(
+                name_text.as_ref(),
+                "CLAUDECODE" | "CLAUDE_CODE_ENTRYPOINT" | "GEMINI_CLI"
+            )
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+#[test]
+fn cached_agent_origin_cannot_inject_the_new_accounts_marker_value() {
+    use sha2::{Digest, Sha256};
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Scope {
+        space_id: String,
+        runtime_user_id: String,
+    }
+    let home = TestHome::new();
+    assert!(run_cli(home.path(), &["server", "use", "local"])
+        .status
+        .success());
+    let source = home.path().join("origin-source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("SKILL.md"), "---\nname: retry-probe\nmetadata:\n  skillhub:\n    env:\n      - key: API_KEY\n---\n# Origin fixture\n").unwrap();
+    assert!(import_folder(home.path(), &source, "retry-probe")
+        .status
+        .success());
+    let root = home.path().join(".skillhub");
+    let session_path = root.join("runtime/session.json");
+    let mut session: Value =
+        serde_json::from_slice(&std::fs::read(&session_path).unwrap()).unwrap();
+    let scope = Scope {
+        space_id: session["spaceId"].as_str().unwrap().into(),
+        runtime_user_id: session["userId"].as_str().unwrap().into(),
+    };
+    let old_scope = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(skillhub_lib::official_channel::CHANNEL, scope)).unwrap()
+        )
+    );
+    let asset = format!("{:x}", Sha256::digest(b"local:retry-probe"));
+    // Simulate the committed target identity and a same-name, separately owned Skill.
+    let original_skill = workspace(home.path()).join("skills/retry-probe");
+    let other = uuid::Uuid::new_v4().to_string();
+    session["userId"] = other.clone().into();
+    session["generation"] = (session["generation"].as_u64().unwrap() + 1).into();
+    std::fs::write(&session_path, serde_json::to_vec(&session).unwrap()).unwrap();
+    let target_skill = workspace(home.path()).join("skills/retry-probe");
+    std::fs::create_dir_all(&target_skill).unwrap();
+    for name in ["SKILL.md", ".skillhub.json"] {
+        std::fs::copy(original_skill.join(name), target_skill.join(name)).unwrap();
+    }
+    let sidecar_path = target_skill.join(".skillhub.json");
+    let mut profile: Value =
+        serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap();
+    profile["skillhub"]["scope"]["runtimeUserId"] = other.into();
+    std::fs::write(&sidecar_path, serde_json::to_vec(&profile).unwrap()).unwrap();
+    let marker = "B_MARKER_NOT_A_SECRET";
+    let set = set_key_from_stdin(home.path(), "API_KEY", "Marker fixture", marker);
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stdout)
+    );
+    let output_path = home.path().join("child-was-started.txt");
+    let probe = home.path().join("origin-probe.cjs");
+    // The final path signals readiness only after its content is complete.
+    std::fs::write(
+        &probe,
+        format!(
+            "const fs = require('fs'); const output = {}; const temp = output + '.tmp'; fs.writeFileSync(temp, process.env.API_KEY || 'missing'); fs.renameSync(temp, output); setTimeout(() => {{}}, 3000)",
+            serde_json::to_string(&output_path).unwrap()
+        ),
+    )
+    .unwrap();
+    let stale = run_cli(
+        home.path(),
+        &[
+            "run",
+            "retry-probe",
+            "--workspace-scope",
+            &old_scope,
+            "--asset-id",
+            &asset,
+            "--",
+            "node",
+            probe.to_str().unwrap(),
+        ],
+    );
+    assert!(!stale.status.success());
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("WORKSPACE_IDENTITY_MISMATCH"));
+    assert!(
+        !output_path.exists(),
+        "stale Agent must not start any child with B's key"
+    );
+    assert!(!String::from_utf8_lossy(&stale.stdout).contains(marker));
+    assert!(!String::from_utf8_lossy(&stale.stderr).contains(marker));
+    let request = run_cli(
+        home.path(),
+        &[
+            "env",
+            "request",
+            "--skill-id",
+            "retry-probe",
+            "--key",
+            "OTHER_KEY",
+            "--workspace-scope",
+            &old_scope,
+            "--asset-id",
+            &asset,
+            "--json",
+        ],
+    );
+    assert!(!request.status.success());
+    assert!(String::from_utf8_lossy(&request.stderr).contains("WORKSPACE_IDENTITY_MISMATCH"));
+    let unbound = Command::new(env!("CARGO_BIN_EXE_skillhub"))
+        .args(["run", "retry-probe", "--", "node", probe.to_str().unwrap()])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!unbound.status.success());
+    assert!(!output_path.exists());
+    let current_scope = Scope {
+        space_id: session["spaceId"].as_str().unwrap().into(),
+        runtime_user_id: session["userId"].as_str().unwrap().into(),
+    };
+    let current_scope = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(&(skillhub_lib::official_channel::CHANNEL, current_scope)).unwrap()
+        )
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_skillhub"))
+        .args([
+            "run",
+            "retry-probe",
+            "--workspace-scope",
+            &current_scope,
+            "--asset-id",
+            &asset,
+            "--",
+            "node",
+            probe.to_str().unwrap(),
+        ])
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .spawn()
+        .unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !output_path.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(std::fs::read_to_string(&output_path).unwrap(), marker);
+    assert!(run_cli(home.path(), &["server", "use", "local"])
+        .status
+        .success());
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "a started child must not retain the origin session lease"
+    );
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn agent_reconcile_dry_run_and_list_expose_desired_state_without_deploying() {
+    let home = TestHome::new();
+    assert!(run_cli(home.path(), &["server", "use", "local"])
+        .status
+        .success());
+    let output = run_cli(home.path(), &["agent", "reconcile", "--dry-run", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(json_stdout(&output)["data"]["rows"].is_array());
+    let output = run_cli(home.path(), &["agent", "list", "--json"]);
+    assert!(output.status.success());
+    for agent in json_stdout(&output)["data"]["agents"].as_array().unwrap() {
+        assert!(agent["desiredCount"].is_number());
+        assert!(agent["activeCount"].is_number());
+        assert!(agent["isDefaultAgent"].is_boolean());
+    }
 }
 
 #[test]
@@ -514,7 +980,7 @@ fn encrypted_vault_migration_survives_separate_cli_processes() {
     std::fs::write(skill.join("SKILL.md"), "---\nmetadata:\n  skillhub:\n    env:\n      - key: FAL_KEY\n        required: true\n---\n# fixture\n").unwrap();
     std::fs::write(
         skill.join(".skillhub.json"),
-        r#"{"version":"1","skillhub":{"id":"encrypted-probe"}}"#,
+        r#"{"version":"1","skillhub":{"id":"encrypted-probe","scope":{"spaceId":"official","runtimeUserId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}}"#,
     )
     .unwrap();
     std::fs::write(&input, "FAL_KEY=fake-cli-encrypted-value\n").unwrap();
@@ -611,11 +1077,11 @@ fn env_declare_updates_actual_content_without_values_or_cli_copy_creation() {
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&session, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let skill = home.path().join(".skillhub/skills/writer");
+    let skill = workspace(home.path()).join("skills/writer");
     std::fs::create_dir_all(&skill).unwrap();
     let document = "---\nname: writer\nmetadata: {author: x}\n---\n# Content\n";
     std::fs::write(skill.join("SKILL.md"), document).unwrap();
-    std::fs::write(skill.join(".skillhub.json"), r#"{"version":"1","skillhub":{"id":"writer","name":"writer","isOwn":false,"acquisitionSource":"local","envDependencies":[]}}"#).unwrap();
+    std::fs::write(skill.join(".skillhub.json"), r#"{"version":"1","skillhub":{"id":"writer","name":"writer","isOwn":false,"acquisitionSource":"local","envDependencies":[],"scope":{"spaceId":"official","runtimeUserId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"}}}"#).unwrap();
     let declared = run_cli(
         home.path(),
         &[
@@ -1116,8 +1582,8 @@ fn first_import_preflight_and_apply_work_from_an_empty_home() {
         .to_string()
         .contains("不是完成任务的必需步骤"));
     assert!(
-        home.path()
-            .join(".skillhub/skills")
+        workspace(home.path())
+            .join("skills")
             .join(skill_id)
             .join("SKILL.md")
             .is_file(),
@@ -1128,7 +1594,9 @@ fn first_import_preflight_and_apply_work_from_an_empty_home() {
 #[test]
 fn installed_system_manager_source_is_rejected_without_trusting_skill_names() {
     let home = TestHome::new();
-    let manager = home.path().join(".skillhub/skills/yitan-skillhub-manager");
+    let manager = home
+        .path()
+        .join(".skillhub/system-skills/yitan-skillhub-manager");
     std::fs::create_dir_all(&manager).expect("create installed Manager fixture");
     std::fs::write(
         manager.join("SKILL.md"),
@@ -1173,9 +1641,8 @@ fn installed_system_manager_source_is_rejected_without_trusting_skill_names() {
     let apply_json = json_stdout(&apply);
     assert!(!apply.status.success());
     assert_eq!(apply_json["error"]["code"], "VALIDATION_FAILED");
-    assert!(!home
-        .path()
-        .join(".skillhub/skills/manager-acceptance-installed-copy")
+    assert!(!workspace(home.path())
+        .join("skills/manager-acceptance-installed-copy")
         .exists());
 
     let ordinary = home.path().join("ordinary-manager-name");
@@ -1285,8 +1752,8 @@ fn import_apply_merges_non_low_env_suggestions() {
 
     let sidecar: Value = serde_json::from_str(
         &std::fs::read_to_string(
-            home.path()
-                .join(".skillhub/skills")
+            workspace(home.path())
+                .join("skills")
                 .join(skill_id)
                 .join(".skillhub.json"),
         )
@@ -1406,8 +1873,8 @@ fn import_apply_reads_frontmatter_declaration_and_source_sidecar() {
     );
     let sidecar: Value = serde_json::from_str(
         &std::fs::read_to_string(
-            home.path()
-                .join(".skillhub/skills")
+            workspace(home.path())
+                .join("skills")
                 .join(skill_id)
                 .join(".skillhub.json"),
         )
@@ -1470,9 +1937,8 @@ fn import_apply_rejects_an_invalid_declaration() {
     let message = output["error"]["message"].as_str().expect("error message");
     assert!(message.contains("metadata.skillhub.env"), "{message}");
     assert!(message.contains("https://"), "{message}");
-    assert!(!home
-        .path()
-        .join(".skillhub/skills/cli-env-invalid")
+    assert!(!workspace(home.path())
+        .join("skills/cli-env-invalid")
         .exists());
 }
 
@@ -1495,12 +1961,13 @@ fn env_set_reads_stdin_declares_selects_and_never_echoes_the_value() {
         .status
         .success());
     let secret = "fake-stdin-value-no-echo";
-    let mut command = Command::new(env!("CARGO_BIN_EXE_skillhub"));
+    let mut command = terminal_cli_command();
     let mut child = command
         .args([
             "env",
             "set",
             "set-probe",
+            "--stdin",
             "--key",
             "API_KEY",
             "--note",
@@ -1538,7 +2005,7 @@ fn env_set_reads_stdin_declares_selects_and_never_echoes_the_value() {
     assert!(!text.contains(secret));
     assert!(text.contains("API_KEY"));
     let declaration =
-        std::fs::read_to_string(home.path().join(".skillhub/skills/set-probe/SKILL.md")).unwrap();
+        std::fs::read_to_string(workspace(home.path()).join("skills/set-probe/SKILL.md")).unwrap();
     assert!(declaration.contains("key: API_KEY"));
     assert!(!declaration.contains("required:"));
     assert!(!declaration.contains(secret));
@@ -1560,9 +2027,7 @@ fn env_set_reads_stdin_declares_selects_and_never_echoes_the_value() {
             String::from_utf8_lossy(&run.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&run.stdout), "SET_OK");
-        let sidecar = home
-            .path()
-            .join(".skillhub/skills/set-probe/.skillhub.json");
+        let sidecar = workspace(home.path()).join("skills/set-probe/.skillhub.json");
         let mut profile: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
         profile["skillhub"]["isOwn"] = false.into();
         std::fs::write(sidecar, serde_json::to_vec(&profile).unwrap()).unwrap();
@@ -1592,8 +2057,16 @@ fn env_set_reads_stdin_declares_selects_and_never_echoes_the_value() {
         assert!(!stderr.contains("API_KEY 未配置"));
     }
     for value in ["", "\n"] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_skillhub"))
-            .args(["env", "set", "set-probe", "--key", "EMPTY_KEY", "--json"])
+        let mut child = terminal_cli_command()
+            .args([
+                "env",
+                "set",
+                "set-probe",
+                "--stdin",
+                "--key",
+                "EMPTY_KEY",
+                "--json",
+            ])
             .env("HOME", home.path())
             .env("USERPROFILE", home.path())
             .stdin(Stdio::piped())

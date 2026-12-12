@@ -1,0 +1,51 @@
+[package]
+name = "skillhub-core"
+version = "0.36.0"
+edition = "2021"
+
+[build-dependencies]
+serde_json = "1"
+url = "2"
+base64 = "0.22"
+
+[dependencies]
+ring = { version = "=0.17.14", default-features = false }
+serde         = { version = "1", features = ["derive"] }
+serde_json    = "1"
+dirs          = "5"
+walkdir       = "2"
+regex         = "1"
+reqwest       = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls"] }
+rustls        = { version = "=0.23.42", default-features = false, features = ["std"] }
+git2          = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
+http = "1"
+anyhow        = "1"
+tokio         = { version = "1", features = ["full"] }
+open          = "5"
+base64        = "0.22"
+sha2          = "0.10"
+libc          = "0.2"
+uuid          = { version = "1", features = ["v4", "serde"] }
+zip           = { version = "2", default-features = false, features = ["deflate"] }
+zeroize       = "1.8"
+chrono        = { version = "0.4", default-features = false, features = ["std"] }
+# Already in the tree through `url`; account sync NFC-normalizes package paths
+# exactly like the server's `skillhub-content-v1` content hash.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+
+
+[target.'cfg(windows)'.dependencies]
+junction = { version = "2", default-features = false }
+winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Console",
+  "Win32_System_IO",
+  "Win32_System_DataExchange",
+  "Win32_Security",
+  "Win32_Security_Authorization",
+  "Win32_System_JobObjects",
+  "Win32_System_Threading",
+  "Win32_System_Diagnostics_ToolHelp",
+] }

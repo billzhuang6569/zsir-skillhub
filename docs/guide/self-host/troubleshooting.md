@@ -68,11 +68,15 @@ APP 无法连接时，先确认服务器已启动，再原样复制部署向导�
 
 ## database-migration-failed
 
-**现象：** Server 输出迁移错误并反复重启，健康检查不通过。
+**现象：** Server 输出 `stage=migrate category=...` 并反复重启，健康检查不通过；失败进程不会启动业务服务。
 
-**原因：** 数据库连接、权限或 migration 状态异常。
+**原因：** `EACCES` 表示文件访问被拒绝；`P1000` 表示数据库认证失败，`P1001` 表示数据库不可达，`P1010` 表示数据库访问被拒绝，`P3009` 或 `P3018` 表示迁移状态或执行失败。其他已知 Prisma 错误只显示对应代码，未识别输出显示 `unknown`。日志只保留阶段与固定类别，不输出原始诊断中的连接串、SQL 或路径。
 
-**解决：** 先 `docker compose logs server` 查看原因，再 `docker compose stop server` 停止循环；保留数据与备份，修复数据库或迁移状态后用 `docker compose up -d --wait --wait-timeout 180` 恢复。不能跳过迁移，迁移后不能只回退镜像。
+**解决：** 先 `docker compose logs server` 查看类别，再 `docker compose stop server` 停止循环；保留数据与备份，按类别核对数据库可达性、认证、授权或迁移状态。`unknown` 不能说明具体根因，不要直接公开原始 Prisma 输出。修复后用 `docker compose up -d --wait --wait-timeout 180` 恢复。不能跳过迁移，迁移后不能只回退镜像。
+
+严格 `umask 077` 下检出的源码（文件 0600、目录 0700）受支持。安装、升级和恢复在构建前只读检查 Dockerfile 的实际 COPY 输入；升级在备份和停止服务之前检查。输入仍可由当前用户读取、目录可遍历时会提示并继续，镜像内仅将应用 package 文件、dist、Prisma schema 与 migrations 归一化为文件 0644、目录 0755；入口及 Prisma 引擎保持可执行，服务仍以非 root 的 node 用户运行，构建时也以该用户验证读取。
+
+若预检失败，检查源码是否完整、当前用户是否有读取文件和遍历目录的权限，再重试；不要递归开放整个源码、node_modules 或数据卷。若旧镜像报 `EACCES`，在完整的新源码上重新构建镜像；自定义挂载也可能覆盖镜像内文件，需要单独检查。无需改为 `umask 022`：`.env`、备份与恢复材料继续使用私有权限，预检不会修改宿主源码或秘密文件。
 
 ## restore-existing-env
 

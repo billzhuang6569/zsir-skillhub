@@ -41,7 +41,7 @@ export async function runAccountDeleteJob<T>(options: AccountDeleteJobOptions<T>
   for (const target of options.targets) {
     const id = options.idOf(target)
     if (!options.canContinue()) {
-      results.push({ id, name: options.nameOf(target), kind: 'stopped', message: '账号已切换，未执行' })
+      results.push({ id, name: options.nameOf(target), kind: 'stopped', message: 'Account changed; not performed' })
       options.onSettled(id, false)
       continue
     }
@@ -79,15 +79,15 @@ export function summarizeAccountDelete(results: readonly BatchResult[]): Account
     const rest = failed.length - 1
     return {
       kind: 'error',
-      message: `${failed.length} 个未能从账号删除：「${first.name}」${first.message}${rest > 0 ? `，其余 ${rest} 个可重新选择后重试` : ''}${done.length > 0 ? `；已删除 ${done.length} 个` : ''}`,
+      message: `Failed to remove ${failed.length} from your account: “${first.name}” ${first.message}${rest > 0 ? `; select the remaining ${rest} and try again` : ''}${done.length > 0 ? `; ${done.length} removed` : ''}`,
     }
   }
   if (pending.length > 0) {
-    return { kind: 'warn', message: `${pending.length} 个的账号结果待同步确认，稍后会自动核对${done.length > 0 ? `；已删除 ${done.length} 个` : ''}` }
+    return { kind: 'warn', message: `${pending.length} removals await sync confirmation and will be checked automatically${done.length > 0 ? `; ${done.length} removed` : ''}` }
   }
   if (stopped.length > 0) {
-    return { kind: 'warn', message: `账号已切换，${stopped.length} 个未执行${done.length > 0 ? `；已删除 ${done.length} 个` : ''}` }
+    return { kind: 'warn', message: `Account changed; ${stopped.length} not performed${done.length > 0 ? `; ${done.length} removed` : ''}` }
   }
-  if (done.length > 0) return { kind: 'default', message: done.length === 1 ? `已从账号删除「${done[0].name}」` : `已从账号删除 ${done.length} 个 Skill` }
+  if (done.length > 0) return { kind: 'default', message: done.length === 1 ? `Removed “${done[0].name}” from your account` : `Removed ${done.length} Skills from your account` }
   return null
 }

@@ -1,6 +1,11 @@
+[workspace]
+members = ["crates/skillhub-core", "crates/skillhub-cli"]
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "skillhub"
-version = "0.35.1"
+version = "0.36.0"
 edition = "2021"
 
 [lib]
@@ -11,6 +16,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+skillhub-core = { path = "crates/skillhub-core" }
 ring = { version = "=0.17.14", default-features = false }
 tauri         = { version = "2", features = ["macos-private-api"] }
 tauri-plugin-dialog  = "2"
@@ -26,7 +32,7 @@ walkdir       = "2"
 regex         = "1"
 reqwest       = { version = "0.13", default-features = false, features = ["json", "multipart", "rustls"] }
 rustls        = { version = "=0.23.42", default-features = false, features = ["std"] }
-git2          = { version = "0.21", default-features = false }
+git2          = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 anyhow        = "1"
 tokio         = { version = "1", features = ["full"] }
 open          = "5"

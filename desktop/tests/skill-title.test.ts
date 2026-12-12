@@ -3,7 +3,7 @@ import test from 'node:test'
 import { skillListText, truncateSkillName, UNANALYSED_SKILL_NAME } from '../src/lib/skill-title.ts'
 
 test('list and detail share the missing friendly name copy', () => {
-  assert.equal(UNANALYSED_SKILL_NAME, '尚未分析技能名')
+  assert.equal(UNANALYSED_SKILL_NAME, 'Skill name not yet analyzed')
 })
 
 const skill = { name: 'hollywood-writer', displayName: '好莱坞编剧助手' }

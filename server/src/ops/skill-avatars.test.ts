@@ -2,12 +2,14 @@ vi.mock('../lib/avatar-model.js', async (original) => ({ ...await original<typeo
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mock = vi.hoisted(() => ({
   skill: { count: vi.fn(), findMany: vi.fn(), updateMany: vi.fn() },
-  skillAvatar: { count: vi.fn(), groupBy: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
+  skillAvatar: { count: vi.fn(), groupBy: vi.fn(), findUnique: vi.fn(), findUniqueOrThrow: vi.fn(), updateMany: vi.fn(), aggregate: vi.fn() },
+  skillEnrichment: { count: vi.fn() }, serverSetting: { findUnique: vi.fn() },
   $transaction: vi.fn(), $queryRaw: vi.fn(), ensure: vi.fn(), worker: vi.fn(), history: vi.fn(),
 }))
 vi.mock('../db.js', () => ({ db: mock }))
 vi.mock('../config.js', () => ({ config: { SKILL_AVATARS_ENABLED: true } }))
 vi.mock('../lib/skill-avatars.js', () => ({ ensureSkillAvatar: mock.ensure, runAvatarWorkerOnce: mock.worker,
+  avatarQuotaToday: vi.fn().mockResolvedValue({ used: 0, remaining: 200, limit: 200 }),
   avatarStage: (status: string): string => status === 'awaiting' || status === 'transferring' ? status : 'prompting',
   AvatarError: class extends Error { constructor(public readonly statusCode: number, message: string) { super(message) } } }))
 vi.mock('../lib/fal.js', () => ({ findSubmittedFalAvatar: mock.history, FalError: class extends Error {} }))
@@ -22,6 +24,11 @@ beforeEach(() => {
   mock.skill.findMany.mockResolvedValue([{ id: 'cloud-1', authorId: 'owner' }])
   mock.skillAvatar.findUnique.mockResolvedValue(null)
   mock.skillAvatar.updateMany.mockResolvedValue({ count: 1 })
+  mock.skillAvatar.findUniqueOrThrow.mockImplementation(async (args: unknown): Promise<unknown> => mock.skillAvatar.findUnique(args))
+  mock.skillAvatar.aggregate.mockResolvedValue({ _sum: { recoveryCount: 0 } })
+  mock.skillEnrichment.count.mockResolvedValue(0)
+  mock.serverSetting.findUnique.mockResolvedValue(null)
+  mock.$queryRaw.mockResolvedValue([])
 })
 
 describe('bounded avatar operations', () => {
@@ -50,7 +57,8 @@ describe('bounded avatar operations', () => {
     expect(mock.worker).not.toHaveBeenCalled()
   })
   it('never re-submits uncertain tasks and binds one unclaimed provider request with a state guard', async () => {
-    const task = { id: 'task', status: 'needs_review', requestId: null, prompt: 'saved', submittedAt: new Date(), skillId: 'cloud' }
+    const task = { id: 'task', ownerId: 'owner', source: 'generated', status: 'needs_review', requestId: null, prompt: 'saved',
+      submittedAt: new Date(), skillId: 'cloud', skill: { deletedAt: null } }
     mock.skillAvatar.findUnique.mockImplementation(async (args: { where: { id?: string } }): Promise<unknown> => args.where.id ? task : null)
     mock.history.mockResolvedValue(null)
     expect(await reconcileAvatar('task', true)).toBe('unresolved')

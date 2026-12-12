@@ -1,5 +1,8 @@
+import MotionPresence, { MotionSurface, useMotionPresence } from './MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
+import { useInspectorDismiss } from './InspectorPresence.js'
 import { useStore, type LocalSkill } from '../store/index.js'
 import {
   addQuickAccess, allTags, canonicalTagName, isInQuickAccess, removeQuickAccess, normalizeTagName, skillOrganizerKey, tagCoverage, tagKey, tagsForSkill, toggleTagOnSkills,
@@ -30,6 +33,9 @@ export function isImeKey(event: { nativeEvent: KeyboardEvent; keyCode: number })
 }
 
 export default function SkillTagPopover({ skills, anchor, onClose, returnFocus }: Props) {
+  const inspectorActive = useInspectorDismiss(onClose)
+  const present = useMotionPresence()
+  useI18n()
   const organizer = useStore((state) => state.organizer)
   const mutateOrganizer = useStore((state) => state.mutateOrganizer)
   const currentUserId = useStore((state) => state.currentUser?.id ?? null)
@@ -54,15 +60,17 @@ export default function SkillTagPopover({ skills, anchor, onClose, returnFocus }
   }
 
   useLayoutEffect(() => {
+    if (!present) return
     const panel = panelRef.current
     if (!panel) return
     const rect = panel.getBoundingClientRect()
     panel.style.left = `${Math.max(8, Math.min(anchor.x, window.innerWidth - rect.width - 8))}px`
     panel.style.top = `${Math.max(8, Math.min(anchor.y, window.innerHeight - rect.height - 8))}px`
     inputRef.current?.focus()
-  }, [anchor.x, anchor.y])
+  }, [anchor.x, anchor.y, present])
 
   useEffect(() => {
+    if (!present) return
     const outside = (event: PointerEvent): void => {
       if (panelRef.current && event.target instanceof Node && !panelRef.current.contains(event.target)) closeRef.current()
     }
@@ -70,7 +78,7 @@ export default function SkillTagPopover({ skills, anchor, onClose, returnFocus }
     document.addEventListener('pointerdown', outside, true)
     window.addEventListener('blur', blur)
     return () => { document.removeEventListener('pointerdown', outside, true); window.removeEventListener('blur', blur) }
-  }, [])
+  }, [present])
 
   const apply = (name: string, checked: boolean): boolean => {
     const problem = mutateOrganizer(state => toggleTagOnSkills(state, skillKeys, name, checked))
@@ -107,14 +115,15 @@ export default function SkillTagPopover({ skills, anchor, onClose, returnFocus }
   }
 
   const multiple = skills.length > 1
-  return createPortal(<div
+  if (!inspectorActive) return null
+  return createPortal(<MotionSurface><div
     ref={panelRef}
     className="skill-tag-popover"
     role="dialog"
     aria-modal="false"
     // An enclosing FocusTrapDialog (overlay Skill sheet) leaves focus, Tab and Escape to this popover.
     data-nested-popover
-    aria-label={multiple ? `为 ${skills.length} 个 Skill 设置目录` : '设置目录'}
+    aria-label={multiple ? t("Set folders for {length} Skills", { length: skills.length }) : t("Set folders")}
     data-skill-context-menu
     style={{ left: anchor.x, top: anchor.y }}
     onKeyDown={onKeyDown}
@@ -123,7 +132,7 @@ export default function SkillTagPopover({ skills, anchor, onClose, returnFocus }
   >
     <div className="skill-tag-popover-head">
       <Icon name="tag" size={14} />
-      <span>{multiple ? `为 ${skills.length} 个 Skill 设置目录` : '目录'}</span>
+      <span>{multiple ? t("Set folders for {length} Skills", { length: skills.length }) : t("Folders")}</span>
     </div>
     <input
       ref={inputRef}
@@ -131,15 +140,15 @@ export default function SkillTagPopover({ skills, anchor, onClose, returnFocus }
       type="text"
       value={draft}
       maxLength={64}
-      placeholder={tags.length > 0 ? '搜索或新建目录，回车确认' : '输入目录名，回车新建'}
-      aria-label="目录名"
+      placeholder={tags.length > 0 ? t("Search or create a folder, then press Enter") : t("Enter a folder name and press Enter")}
+      aria-label={t("Folder name")}
       aria-describedby={error ? 'skill-tag-popover-error' : undefined}
       aria-invalid={error ? true : undefined}
       onChange={(event) => { setDraft(event.target.value); setError(null) }}
       onKeyDown={(event) => { if (event.key === 'Enter' && !isImeKey(event)) { event.preventDefault(); submitDraft() } }}
     />
     {error && <p id="skill-tag-popover-error" className="skill-tag-popover-error" role="alert">{error}</p>}
-    {visibleTags.length > 0 && <ul className="skill-tag-popover-list" aria-label="已有目录">
+    {visibleTags.length > 0 && <ul className="skill-tag-popover-list" aria-label={t("Existing folders")}>
       {visibleTags.map((tag) => {
         const count = coverage.get(tag.key) ?? 0
         const checked = count > 0 && count === skillKeys.length
@@ -154,16 +163,16 @@ export default function SkillTagPopover({ skills, anchor, onClose, returnFocus }
               onChange={() => apply(tag.name, !checked)}
             />
             <span className="skill-tag-popover-name">{tag.name}</span>
-            <small aria-label={`${tag.count} 个 Skill`}>{tag.count}</small>
+            <small aria-label={t("{count} Skills", { count: tag.count })}>{tag.count}</small>
           </label>
         </li>
       })}
     </ul>}
     {query && !exact && <button type="button" className="skill-tag-popover-create" onClick={submitDraft}>
-      <Icon name="plus" size={13} /><span>新建目录「{draft.trim()}」</span>
+      <Icon name="plus" size={13} /><span>{t("Create folder “")}{draft.trim()}”</span>
     </button>}
-    <p className="skill-tag-popover-hint">每个 Skill 最多 {TAGS_PER_SKILL_MAX} 个目录，目录只有你自己能看到</p>
-  </div>, document.body)
+    <p className="skill-tag-popover-hint">{t("Each Skill can be in up to")} {TAGS_PER_SKILL_MAX} {t("folders. Only you can see your folders.")}</p>
+  </div></MotionSurface>, document.body)
 }
 
 /**
@@ -171,15 +180,16 @@ export default function SkillTagPopover({ skills, anchor, onClose, returnFocus }
  * the first tags and folds the rest into 「+N」 with the full list as its title.
  */
 export function SkillTagChips({ names, limit, onRemove }: { names: readonly string[]; limit?: number; onRemove?: (name: string) => void }) {
+  useI18n()
   if (names.length === 0) return null
   const shown = limit === undefined ? names : names.slice(0, limit)
   const hidden = names.length - shown.length
-  return <span className="skill-tag-chips" aria-label={`目录：${names.join('、')}`}>
+  return <span className="skill-tag-chips" aria-label={t("Folders: {value}", { value: names.join(', ') })}>
     {shown.map(name => <span key={name} className={`skill-tag-chip${onRemove ? ' removable' : ''}`}>
       <span className="skill-tag-chip-text" title={name}>{name}</span>
-      {onRemove && <button type="button" className="skill-tag-chip-remove" aria-label={`移出目录「${name}」`} title="移出目录" onClick={() => onRemove(name)}><Icon name="x" size={11} /></button>}
+      {onRemove && <button type="button" className="skill-tag-chip-remove" aria-label={t("Remove from folder “{name}”", { name: name })} title={t("Remove from folder")} onClick={() => onRemove(name)}><Icon name="x" size={11} /></button>}
     </span>)}
-    {hidden > 0 && <span className="skill-tag-chip more" title={names.slice(shown.length).join('、')}>+{hidden}</span>}
+    {hidden > 0 && <span className="skill-tag-chip more" title={names.slice(shown.length).join(', ')}>+{hidden}</span>}
   </span>
 }
 
@@ -189,8 +199,9 @@ export function SkillTagChips({ names, limit, onRemove }: { names: readonly stri
  * the two never share a line or need an AI / 我的 prefix.
  */
 export function SkillProfileLabels({ skill }: { skill: LocalSkill }) {
-  if (skill.labels.length === 0) return <>未分析</>
-  return <span className="profile-label-list" aria-label="AI 标签">
+  useI18n()
+  if (skill.labels.length === 0) return <>{t("Not analyzed")}</>
+  return <span className="profile-label-list" aria-label={t("AI labels")}>
     {skill.labels.map((label) => <i key={label}>{label}</i>)}
   </span>
 }
@@ -200,6 +211,7 @@ export function SkillProfileLabels({ skill }: { skill: LocalSkill }) {
  * Skill (brand chips, removable) with an 「添加目录」 button opening the popover.
  */
 export function SkillProfileCatalog({ skill }: { skill: LocalSkill }) {
+  useI18n()
   const organizer = useStore((state) => state.organizer)
   const mutateOrganizer = useStore((state) => state.mutateOrganizer)
   const currentUserId = useStore((state) => state.currentUser?.id ?? null)
@@ -228,9 +240,9 @@ export function SkillProfileCatalog({ skill }: { skill: LocalSkill }) {
           const rect = event.currentTarget.getBoundingClientRect()
           setAnchor(current => current ? null : { x: rect.left, y: rect.bottom + 6 })
         }}
-      ><Icon name="plus" size={12} />添加目录</button>
+      ><Icon name="plus" size={12} />{t("Add Collection")}</button>
     </div>
-    {anchor && <SkillTagPopover skills={[skill]} anchor={anchor} returnFocus={addRef.current} onClose={() => setAnchor(null)} />}
+    <MotionPresence>{anchor && <SkillTagPopover skills={[skill]} anchor={anchor} returnFocus={addRef.current} onClose={() => setAnchor(null)} />}</MotionPresence>
   </div>
 }
 
@@ -241,11 +253,12 @@ export function toggleSkillQuickAccess(skill: LocalSkill): void {
   const inside = isInQuickAccess(state.organizer, item)
   const problem = state.mutateOrganizer(organizer => inside ? removeQuickAccess(organizer, item) : addQuickAccess(organizer, item))
   if (problem) toast(problem, 'error')
-  else toast(inside ? '已移出快捷访问' : '已加入快捷访问')
+  else toast(inside ? t("Removed from Quick Access") : t("Added to Quick Access"))
 }
 
 /** Detail title button that pins or unpins the Skill in the sidebar quick access (#325). */
 export function SkillQuickAccessButton({ skill }: { skill: LocalSkill }) {
+  useI18n()
   const organizerReady = useStore((state) => Boolean(state.organizerAccount))
   const pinned = useStore((state) => isInQuickAccess(state.organizer, { kind: 'skill', ref: skillOrganizerKey(skill, state.currentUser?.id ?? null) }))
   return <button
@@ -253,8 +266,8 @@ export function SkillQuickAccessButton({ skill }: { skill: LocalSkill }) {
     className={`rawname sh-store-copy sh-quick-access${pinned ? ' pinned' : ''}`}
     disabled={!organizerReady}
     aria-pressed={pinned}
-    aria-label={pinned ? '移出快捷访问' : '加入快捷访问'}
-    title={pinned ? '移出快捷访问' : '加入左侧快捷访问'}
+    aria-label={pinned ? t("Remove from Quick Access") : t("Add to Quick Access")}
+    title={pinned ? t("Remove from Quick Access") : t("Add to Quick Access")}
     onClick={() => toggleSkillQuickAccess(skill)}
   ><Icon name="star" size={16} /></button>
 }

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const desktopRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const tauriClient = readFileSync(resolve(desktopRoot, 'src/lib/tauri.ts'), 'utf8')
-const nativeCommands = readFileSync(resolve(desktopRoot, 'src-tauri/src/commands.rs'), 'utf8')
+const nativeCommands = readFileSync(resolve(desktopRoot, 'src-tauri/crates/skillhub-core/src/commands.rs'), 'utf8')
 
 function readTypeBody(name: string): string {
   const match = tauriClient.match(new RegExp(`export type ${name} = \\{([\\s\\S]*?)\\n\\}`))
@@ -109,7 +109,7 @@ test('heavy import commands leave the Tauri main thread before filesystem work',
     assert.match(nativeCommands, new RegExp(`pub async fn ${command}\\(`))
   }
   assert.ok(
-    (nativeCommands.match(/tauri::async_runtime::spawn_blocking/g)?.length ?? 0) >= 8,
+    (nativeCommands.match(/tokio::task::spawn_blocking/g)?.length ?? 0) >= 8,
     'every heavy import command should use a blocking worker',
   )
 })

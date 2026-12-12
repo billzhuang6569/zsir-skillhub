@@ -15,6 +15,7 @@ SkillHub 把多个 Agent 的 Skills 放到统一的托管位置，管理版本�
 ## 快速开始
 
 - [下载安装](getting-started/install-app.md)
+- [Linux 独立 CLI 安装与卸载](getting-started/linux-cli-install.md)
 - [三种使用方式怎么选](getting-started/choose-mode.md)
 - [第一次打开 APP](getting-started/first-open.md)
 - [官方提供的服务](official/services.md)

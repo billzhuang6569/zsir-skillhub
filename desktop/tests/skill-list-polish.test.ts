@@ -36,45 +36,21 @@ test('kept local recovery entries survive managed filtering and remain counted',
 })
 
 test('local icon filters toggle by detected Agent key and offer generic only when needed', () => {
-  const start = page.indexOf('<div className="local-agent-filters"')
-  const jsx = page.slice(start, page.indexOf('</div> :', start) + 6)
-  const compiled = ts.transpileModule(`return (${jsx})`, { compilerOptions: { jsx: ts.JsxEmit.React, jsxFactory: 'createElement' } }).outputText
-  type Button = ReactElement<{ onClick: () => void; title: string; 'aria-label': string; 'aria-pressed': boolean }>
-  let selected = ''
-  const render = (generic: boolean): ReactElement<{ children: [Button[], Button | false] }> => new Function('createElement', 'AgentBrandIcon', 'Icon', 'detectedAgents', 'hasGenericSkills', 'localAgentFilter', 'setLocalAgentFilter', compiled)(createElement, () => null, () => null, [{ key: 'codex', name: 'Codex' }], generic, selected, (update: (current: string) => string) => { selected = update(selected) })
-  let tree = render(false)
-  assert.equal(tree.props.children[1], false)
-  const button = tree.props.children[0][0]
-  assert.equal(button.props.title, 'Codex')
-  assert.equal(button.props['aria-label'], 'Codex')
-  button.props.onClick()
-  assert.equal(selected, 'codex')
-  tree = render(true)
-  assert.equal(tree.props.children[0][0].props['aria-pressed'], true)
-  tree.props.children[0][0].props.onClick()
-  assert.equal(selected, '')
-  const generic = render(true).props.children[1] as Button
-  generic.props.onClick()
-  assert.equal(selected, 'generic')
-  ;(render(true).props.children[1] as Button).props.onClick()
-  assert.equal(selected, '')
-  assert.match(page, /skill.sources.some\(source => source.agentKey === localAgentFilter\)/)
+  assert.match(page, /setLocalAgentFilter\(\(current\) => current === agent\.key \? '' : agent\.key\)/)
+  assert.match(page, /hasGenericSkills &&/)
+  assert.match(page, /setLocalAgentFilter\(\(current\) => current === 'generic' \? '' : 'generic'\)/)
+  assert.match(read('lib/unmanaged.ts'), /skill\.sources\.some\(source => source\.agentKey === agent\)/)
 })
 
-test('empty and initial skill workspaces reserve the detail column; lists share name behavior', () => {
+test('closed skill workspaces reclaim the detail column; lists share name behavior', () => {
   const app = read('App.tsx')
   assert.match(app, /skillWorkspaceAvailable \|\| localSkillWorkspace \? ' skill-browser-open'/)
-  assert.match(app, /skillWorkspaceAvailable && !workspaceSkillSheet/)
-  assert.match(app, /选择一个 Skill 查看详情/)
-  for (const file of ['SkillLibraryList', 'UnmanagedSkillCard']) {
-    const source = read(`components/${file}.tsx`)
-    assert.match(source, /<SkillListName name=\{title.primary\}/)
-    assert.match(source, /UNANALYSED_SKILL_NAME|尚未分析技能名/)
-  }
+  assert.match(app, /workspaceSkillSheet \? ' inspector-open'/)
+  assert.doesNotMatch(app, /skill-detail-placeholder/)
+  assert.match(read('components/SkillLibraryList.tsx'), /skillListText\(skill, skillTitlePreference\)/)
+  assert.match(read('components/UnmanagedSkillCard.tsx'), /className="unm-slug mono" title=\{skill\.name\}/)
   assert.doesNotMatch(read('components/SkillLibraryList.tsx'), /inline-status checking.*未分析/)
-  assert.match(read('components/SkillDetailSheet.tsx'), /未分析/)
   assert.match(read('components/SkillListName.css'), /prefers-reduced-motion: no-preference/)
   assert.match(read('components/SkillListName.css'), /data-overflow="true"\]:hover/)
   assert.match(read('components/SkillCard.css'), /local-library-name-row \{[^}]*flex-wrap: nowrap/)
-  assert.match(read('styles/app.css'), /scrollbar-gutter: stable/)
 })

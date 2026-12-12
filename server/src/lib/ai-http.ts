@@ -2,9 +2,10 @@ import { lookup } from 'node:dns/promises'
 import { isIP, BlockList } from 'node:net'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
+import { parseRetryAfterMs } from '../utils/retry-after.js'
 
 export class AiServiceError extends Error {
-  constructor(readonly code: string, readonly statusCode = 400) {
+  constructor(readonly code: string, readonly statusCode = 400, readonly upstreamStatus?: number, readonly retryAfterMs?: number | null) {
     super(code)
   }
 }
@@ -100,7 +101,7 @@ export async function aiJsonRequest(url: URL, headers: Record<string, string>, b
       }, response => {
         if (!response.statusCode || response.statusCode < 200 || response.statusCode >= 300) {
           response.destroy()
-          fail(response.statusCode && response.statusCode >= 300 && response.statusCode < 400 ? 'AI_REDIRECT_BLOCKED' : 'AI_PROVIDER_ERROR')
+          reject(new AiServiceError(response.statusCode && response.statusCode >= 300 && response.statusCode < 400 ? 'AI_REDIRECT_BLOCKED' : 'AI_PROVIDER_ERROR', 502, response.statusCode, parseRetryAfterMs(response.headers?.['retry-after'])))
           return
         }
         const chunks: Buffer[] = []

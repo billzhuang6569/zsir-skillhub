@@ -6,7 +6,7 @@
   max-width: 100%;
   border-radius: 6px;
   background: var(--color-surface-sunken);
-  animation: skeleton-pulse 1.4s ease-in-out infinite;
+  animation: motionFade 200ms var(--ease-out);
 }
 @keyframes skeleton-pulse { 50% { opacity: .55; } }
 

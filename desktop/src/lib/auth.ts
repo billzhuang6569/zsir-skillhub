@@ -54,35 +54,35 @@ function validEmail(email: string): boolean {
 export function validateLoginFields(fields: LoginFields): AuthFieldErrors {
   const errors: AuthFieldErrors = {}
   const email = normalizeEmail(fields.email)
-  if (!email) errors.email = '请输入邮箱地址'
-  else if (!validEmail(email)) errors.email = '请输入有效的邮箱地址'
+  if (!email) errors.email = 'Enter your email address'
+  else if (!validEmail(email)) errors.email = 'Enter a valid email address'
 
-  if (!fields.password) errors.password = '请输入密码'
-  else if (fields.password.length < 6) errors.password = '密码至少需要 6 个字符'
-  else if (fields.password.length > 128) errors.password = '密码不能超过 128 个字符'
+  if (!fields.password) errors.password = 'Enter your password'
+  else if (fields.password.length < 6) errors.password = 'Password must be at least 6 characters'
+  else if (fields.password.length > 128) errors.password = 'Password must be at most 128 characters'
   return errors
 }
 
 export function validateRegisterFields(fields: RegisterFields): AuthFieldErrors {
   const errors = validateLoginFields(fields)
   const displayName = fields.displayName.trim()
-  if (!displayName) errors.displayName = '请输入显示名称'
-  else if (displayName.length > 50) errors.displayName = '显示名称不能超过 50 个字符'
+  if (!displayName) errors.displayName = 'Enter a display name'
+  else if (displayName.length > 50) errors.displayName = 'Display name must be at most 50 characters'
   return errors
 }
 
 export function authErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
-  if (message === 'Invalid invitation code') return '内测邀请码无效，请向邀请人确认'
-  if (message === 'Invalid email or password') return '邮箱或密码不正确'
-  if (message === 'Email already registered') return '该邮箱已经注册，请直接登录'
-  if (message === 'Unauthorized') return '登录状态已失效，请重新登录'
-  if (message === 'Too many attempts. Try again later.') return '尝试次数过多，请稍后再试'
-  if (message === 'Invalid registration data') return '注册信息不符合要求，请检查后重试'
-  if (message === 'Invalid login data') return '登录信息不符合要求，请检查后重试'
-  if (message === 'LEGACY_LOGIN_MIGRATION_ONLY' || message === 'Legacy login is limited to approved account migration') return '当前旧账号暂未开放迁移，请稍后再试'
-  if (message === 'LOCAL_REGISTRATION_DISABLED' || message === 'Local registration is disabled') return '新账号请在一探账号门户注册'
-  return message || '请求失败，请稍后再试'
+  if (message === 'Invalid invitation code') return 'Invalid invitation code. Check with your inviter.'
+  if (message === 'Invalid email or password') return 'Incorrect email or password'
+  if (message === 'Email already registered') return 'This email is already registered. Sign in instead.'
+  if (message === 'Unauthorized') return 'Your session has expired. Sign in again.'
+  if (message === 'Too many attempts. Try again later.') return 'Too many attempts. Try again later.'
+  if (message === 'Invalid registration data') return 'Check your registration details and try again'
+  if (message === 'Invalid login data') return 'Check your login details and try again'
+  if (message === 'LEGACY_LOGIN_MIGRATION_ONLY' || message === 'Legacy login is limited to approved account migration') return 'Migration is not yet available for this account. Try again later.'
+  if (message === 'LOCAL_REGISTRATION_DISABLED' || message === 'Local registration is disabled') return 'Create a new account in the Yitan account portal'
+  return message || 'Request failed. Try again later.'
 }
 
 export function userInitials(user: Pick<AuthUser, 'displayName' | 'email'>): string {

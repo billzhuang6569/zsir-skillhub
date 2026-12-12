@@ -1,4 +1,5 @@
 import type { ApiSkill, ApiTeam } from './api.ts'
+import { displayClassification, isClassification } from './taxonomy.ts'
 
 /**
  * Last team list and team Skill responses per space + account (#629), shown
@@ -45,6 +46,7 @@ function isTeam(value: unknown): value is ApiTeam {
 function isSkill(value: unknown): value is ApiSkill {
   return hasStringId(value) && isRecord(value) && typeof value.name === 'string' && typeof value.currentVersion === 'string'
     && Array.isArray(value.labels)
+    && (value.teamClassification === undefined || value.teamClassification === null || isClassification(value.teamClassification))
 }
 
 export function readTeamSharedCache(storage: CacheStorage | null, spaceId: string, userId: string): TeamSharedCache | null {
@@ -79,6 +81,7 @@ function displaySkill(skill: ApiSkill): ApiSkill {
     analysisStatus: skill.analysisStatus, enrichmentPending: skill.enrichmentPending, id: skill.id, name: skill.name,
     displayName: skill.displayName, avatarUrl: skill.avatarUrl, avatarStatus: skill.avatarStatus, description: skill.description,
     sourceUrl: skill.sourceUrl, category: skill.category, labels: skill.labels, triggerScenarios: skill.triggerScenarios,
+    teamClassification: skill.teamClassification ? displayClassification(skill.teamClassification) : skill.teamClassification,
     compatibleAgents: skill.compatibleAgents, envDependencies: skill.envDependencies, currentVersion: skill.currentVersion,
     teamVersionId: skill.teamVersionId, changelog: skill.changelog, installCount: skill.installCount, authorId: skill.authorId,
     visibility: skill.visibility, marketplaceStatus: skill.marketplaceStatus, createdAt: skill.createdAt, updatedAt: skill.updatedAt,
@@ -132,5 +135,5 @@ export function cacheUpdatedLabel(savedAt: number, now: number): string {
   const saved = new Date(savedAt)
   const today = new Date(now)
   const time = `${String(saved.getHours()).padStart(2, '0')}:${String(saved.getMinutes()).padStart(2, '0')}`
-  return saved.toDateString() === today.toDateString() ? time : `${saved.getMonth() + 1}月${saved.getDate()}日 ${time}`
+  return saved.toDateString() === today.toDateString() ? time : `${saved.getMonth() + 1}/${saved.getDate()} ${time}`
 }

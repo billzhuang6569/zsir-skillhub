@@ -1,0 +1,72 @@
+.shortcuts-modal-card {
+  width: min(420px, calc(100vw - 32px));
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border-radius: var(--radius-panel);
+}
+
+.shortcuts-list {
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.shortcuts-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-radius: var(--radius-control);
+  background: var(--color-shell);
+  border: 1px solid var(--color-line-whisper);
+  font-size: 13px;
+  color: var(--color-ink);
+}
+
+.shortcuts-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.window-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 180;
+  border-radius: var(--window-radius);
+  background: color-mix(in srgb, var(--color-shell) 86%, transparent);
+  backdrop-filter: blur(18px);
+  display: grid;
+  place-items: center;
+  padding: 32px;
+}
+
+.window-drop-frame {
+  width: min(460px, 100%);
+  padding: 36px 28px;
+  border-radius: var(--radius-panel);
+  border: 2px dashed var(--color-iris);
+  background: var(--color-surface);
+  box-shadow: var(--shadow-panel);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+}
+
+.window-drop-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: var(--radius-card);
+  background: var(--color-iris-tint);
+  color: var(--color-iris);
+  display: grid;
+  place-items: center;
+}
+
+.window-drop-frame h2 { font-size: 16px; font-weight: 700; color: var(--color-ink); }
+.window-drop-frame p { font-size: 12.5px; color: var(--color-ink-secondary); }

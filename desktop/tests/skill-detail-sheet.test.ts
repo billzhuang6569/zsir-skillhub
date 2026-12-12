@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
+import { readFileSync } from './helpers/english-ui-source.ts'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -46,31 +47,35 @@ test('env card focus leaves scrolling to the card and sheet scrolling respects r
   }
 })
 
-test('Skill detail uses the four approved product tabs, each with its icon (#289)', () => {
-  const profile = component.indexOf("{ key: 'profile', label: '概览', icon: 'info' }")
-  const details = component.indexOf("{ key: 'details', label: '详情', icon: 'doc' }")
-  const environment = component.indexOf("{ key: 'environment', label: '钥匙', icon: 'key-round' }")
-  const versions = component.indexOf("{ key: 'versions', label: '版本', icon: 'hist' }")
-  // 14px icon before the label; 钥匙 carries a count only when keys need attention.
-  assert.match(component, /<Icon name=\{item\.icon\} size=\{14\} \/><span>\{item\.label\}<\/span>/)
+test('Skill detail uses the approved v2 product tabs with gliding indicator', () => {
+  const profile = component.indexOf("{ key: 'profile', label: 'Overview', icon: 'info' }")
+  const details = component.indexOf("{ key: 'details', label: 'Files', icon: 'doc' }")
+  const environment = component.indexOf("{ key: 'environment', label: 'Keys', icon: 'key-round' }")
+  const versions = component.indexOf("{ key: 'versions', label: 'Versions', icon: 'hist' }")
+  const logs = component.indexOf("{ key: 'logs', label: 'Runs', icon: 'activity' }")
+  assert.match(component, /<span>\{item\.label\}<\/span>/)
+  assert.match(component, /className="sh-tab-glider"/)
   assert.match(component, /item\.key === 'environment' && keyAttention > 0 && <span className="sh-tab-count"/)
-  assert.match(component, /const keyAttention = skill\.isSystem \? 0 : envDepsNeedingAttention\(skill\.envDeps\.filter\(dependency => !dependency\.pending\)\)/)
+  assert.match(component, /const keyAttention = skill && !skill\.isSystem \? envDepsNeedingAttention\(skill\.envDeps\.filter\(dependency => !dependency\.pending\)\) : 0/)
 
   assert.ok(profile >= 0)
   assert.ok(details > profile)
   assert.ok(environment > details)
   assert.ok(versions > environment)
+  assert.ok(logs > versions)
   assert.doesNotMatch(component, /label: 'Profile'/)
 })
 
-test('managed Skill actions close naturally and Agent icons remain the only local install controls', () => {
-  assert.match(component, /const manageMenuRef = useRef<HTMLDetailsElement>\(null\)/)
+test('managed Skill actions close naturally and remote skills offer direct install', () => {
+  assert.match(component, /const \[manageMenuOpen, setManageMenuOpen\] = useState\(false\)/)
+  assert.match(component, /const manageBtnRef = useRef<HTMLButtonElement>\(null\)/)
+  assert.match(component, /const managePanelRef = useRef<HTMLDivElement>\(null\)/)
   assert.match(component, /document\.addEventListener\('pointerdown', closeManageMenuOutside\)/)
-  assert.match(component, /menu\?\.open && !menu\.contains\(event\.target as Node\)/)
+  assert.match(component, /!manageBtnRef\.current\?\.contains\(target\) && !managePanelRef\.current\?\.contains\(target\)/)
+  assert.match(component, /createPortal\(/)
   assert.doesNotMatch(component, />安装到工具</)
-  // #295 board 9: 「获取到本机」 is a 36px icon button; the store-replacement case keeps its text button.
-  assert.match(component, /!skill\.localPath && \(skill\.marketplaceReplacementLocalId\n\s*\? <button className="btn btn-primary btn-lg"/)
-  assert.match(component, /className="btn btn-primary sh-get-btn" aria-label="获取到本机" title="获取到本机" onClick=\{\(\) => void openInstall\(\)\}><Icon name="download"/)
+  assert.match(component, /: !skill\.localPath \? \(\s*<button type="button" className="btn btn-obsidian full" onClick=\{\(\) => void openInstall\(\)\}>/)
+  assert.match(component, /skill\.marketplaceReplacementLocalId \? 'Update to Store Version' : 'Install to Device'/)
   assert.doesNotMatch(component, /'下载并安装'/)
 })
 
@@ -83,7 +88,7 @@ test('adding one configuration dependency closes without immediately opening ano
 })
 
 test('version history explains the user flow without duplicate or technical actions', () => {
-  assert.match(component, /versionTaskBlocks\(versionTask\) \? '正在创建…' : skill.versionStatus/)
+  assert.match(component, /versionTaskBlocks\(versionTask\) \? 'Creating…' : skill.versionStatus/)
   assert.match(component, /const busy = dialogBusy \|\| versionTaskBlocks\(versionTask\)/)
   assert.doesNotMatch(component, /onCreatingChange|setVersionCreating|setCreating/)
   const save = component.slice(component.indexOf('const saveSnapshot ='), component.indexOf('const restore ='))
@@ -91,25 +96,23 @@ test('version history explains the user flow without duplicate or technical acti
   assert.match(save, /finally \{ setBusy\(false\) \}/)
   const restore = component.slice(component.indexOf('const restore ='), component.indexOf('const openSnapshot ='))
   assert.doesNotMatch(restore, /setCreating/)
-  assert.match(component, /当你的 Skill 发生变化时，SkillHub 可以保留旧版本/)
-  assert.match(component, /当前 Skill 内容有改动/)
-  assert.match(component, /个文件有变化/)
-  assert.match(component, /'查看区别并创建版本'/)
-  assert.match(component, /'查看待确认状态'/)
+  assert.match(component, /Track snapshots whenever this skill changes/)
+  assert.match(component, /Local edits detected/)
+  assert.match(component, /changed file/)
+  assert.match(component, /'Review & Save'/)
+  assert.match(component, /'Inspect Pending'/)
   assert.doesNotMatch(component, />创建新版本</)
   assert.doesNotMatch(component, /查看 Diff 并创建版本|当前 Hash/)
-  assert.match(component, />查看区别</)
-  assert.doesNotMatch(component, />Diff</)
-  assert.match(component, />补全本机记录</)
-  assert.match(component, /补全记录不会修改 Skill 文件/)
-  assert.match(styles, /\.working-copy-icon\s*\{[^}]*display:\s*grid;[^}]*place-items:\s*center;/s)
+  assert.match(component, />Review Diff</)
+  assert.match(component, />Backfill</)
+  assert.match(component, /Backfilling will not overwrite files\./)
   assert.doesNotMatch(styles, /\.working-copy-banner b,\.working-copy-banner span/)
 })
 
-test('header menus stack above body popovers while narrow headers retain container wrapping', () => {
-  assert.match(styles, /\.sh-head \{[^}]*container-type: inline-size;[^}]*position: relative;[^}]*z-index: 1;/)
-  assert.match(styles, /\.sh-body \{[^}]*position: relative;[^}]*z-index: 0;/)
-  assert.match(focusTrap, /createPortal\(dialog, document.body\)/)
+test('header and body sit cleanly in the floating inspector while modals escape via portal', () => {
+  assert.match(styles, /\.sh-head\s*\{[^}]*display: flex;[^}]*flex-direction: column;/s)
+  assert.match(styles, /\.sh-body\s*\{[^}]*flex: 1;[^}]*overflow-y: auto;/s)
+  assert.match(focusTrap, /createPortal\(<MotionSurface>\{dialog\}<\/MotionSurface>, document\.body\)/)
 })
 
 test('key rows show KEY, purpose, obtain link, one status badge and one primary action; author tools fold away', () => {
@@ -123,17 +126,17 @@ test('key rows show KEY, purpose, obtain link, one status badge and one primary 
   assert.ok(name >= 0 && badge > name && purpose > badge && action > purpose)
   assert.match(markup, /elements\.runtimeTag && <span className="key-req-tag">\{KEY_COPY\.runtimeRequest\}/)
   assert.match(markup, /openUrl\(elements\.obtainUrl!\)/)
-  for (const label of ['>填写<', '>选择<', '>授权<']) assert.ok(markup.includes(label), label)
+  for (const label of ['>Enter value<', '>Choose<', '>Allow<']) assert.ok(markup.includes(label), label)
   // No per-row delete, provenance guess, team popover or copy-from-Skill button.
   assert.doesNotMatch(markup, /删除|来自 |includes\('手动'\)|TeamValueMenu|使用「/)
   assert.doesNotMatch(component, /includes\('手动'\) \? '手动添加' : '自动检测'/)
-  // 手动添加 / 重新检测 / 写回 SKILL.md / 删除声明 sit in the canManage-only 「钥匙声明」 disclosure (#289).
+  // Add manually / Re-scan / Write to SKILL.md / Remove sit in the canManage-only declarations section (#289).
   const tools = component.indexOf('{section.authorTools && <section className="key-author-tools">')
   assert.ok(tools > 0)
   const toolsEnd = component.indexOf('</section>}', tools)
   const body = component.slice(tools, toolsEnd)
-  for (const label of ['手动添加', '重新检测', '删除声明', 'KEY_COPY.writeBack', 'KEY_COPY.declarationsTitle', '<DetectedKeyRow']) assert.ok(body.includes(label), label)
-  assert.ok(component.indexOf('重新检测') > tools, 'members never see 重新检测')
+  for (const label of ['Add manually', 'Re-scan', 'Remove', 'KEY_COPY.writeBack', 'KEY_COPY.declarationsTitle', '<DetectedKeyRow']) assert.ok(body.includes(label), label)
+  assert.ok(component.indexOf('Re-scan') > tools, 'members never see Re-scan')
   assert.doesNotMatch(component, /TODO\(#251\)|>作者工具</)
 })
 
@@ -155,20 +158,16 @@ test('team keys are shared on the 「钥匙」 page, not per variable or at shar
   assert.doesNotMatch(styles, /\.team-value-|\.share-env-choices/)
 })
 
-test('Profile presents the five user-facing fields without engineering status rows', () => {
-  assert.match(component, /<dt>可以帮你<\/dt>/)
-  assert.match(component, /<dt>什么时候会用<\/dt>/)
-  assert.match(component, /<dt>来源<\/dt>/)
-  assert.match(component, /<dt>版本<\/dt>/)
-  assert.match(component, /<dt>标签<\/dt>/)
+test('Profile presents compact v2 kv details without engineering status rows', () => {
+  assert.match(component, /<span className="kv-row-l"><Icon name=\{teamName \? 'users' : 'user'\} size=\{12\} \/>Origin<\/span>/)
+  assert.match(component, /<span className="kv-row-l"><Icon name="key-round" size=\{12\} \/>Keys<\/span>/)
+  assert.match(component, /<span className="kv-row-l"><Icon name="tag" size=\{12\} \/>Collections<\/span>/)
+  assert.match(component, /<span className="kv-row-l"><Icon name="git-branch" size=\{12\} \/>Source<\/span>/)
   assert.doesNotMatch(component, /<dt>触发场景<\/dt>|<dt>适用场景<\/dt>|<dt>不适用<\/dt>|<dt>云端状态<\/dt>/)
 })
 
 test('account reconnection notice keeps its action separate from the message', () => {
-  assert.match(styles, /\.account-link-banner\s*\{[^}]*grid-template-columns:\s*16px minmax\(0, 1fr\) max-content;/s)
-  assert.match(styles, /\.account-link-banner > div\s*\{\s*min-width:\s*0;/)
-  assert.match(styles, /\.account-link-banner > \.btn\s*\{[^}]*grid-column:\s*3;/s)
-  assert.match(component, /\{canRelink && <button className="btn btn-warn btn-sm"/)
+  assert.match(component, /<div className="banner banner-warn">[\s\S]*?Relink to sync with your account[\s\S]*?\{canRelink && <button type="button" className="btn btn-white btn-sm"/)
 })
 
 test('Skill detail no longer launches an Agent or embeds a terminal', () => {
@@ -189,7 +188,7 @@ test('Details tab renders a safe tree beside the full SKILL.md', () => {
   assert.match(component, /const copyText = viewingSkillMd \? source :/)
   assert.match(component, /navigator\.clipboard\.writeText\(copyText\)/)
   assert.match(component, /openSkillDir\(managedSkillId\)/)
-  assert.match(styles, /\.details-workspace\s*\{[^}]*grid-template-columns:\s*240px minmax\(0, 1fr\)/s)
+  assert.match(styles, /\.details-workspace\s*\{[^}]*display: flex;\s*flex-direction: column;/s)
 })
 
 test('key rows write through the resolved policy: fill to the vault or 仅此 Skill, choose a source, consent', () => {
@@ -207,14 +206,14 @@ test('key rows write through the resolved policy: fill to the vault or 仅此 Sk
   assert.match(keysComponent, /if \(inFlight\.current\) return/)
   for (const old of ['用户自建', '已选来源失效', '重新选择来源', '已有个人值']) assert.doesNotMatch(component + keysComponent, new RegExp(old))
 })
-test('team sharing shares the Skill only; the 勾选提供配置 window is gone', () => {
+test('team sharing shares the Skill only; the old per-key share window is gone', () => {
   assert.doesNotMatch(component, /shareOffer|availablePersonalKeys|provideSelectedTeamValues|重试未完成项|勾选后，团队成员也能使用/)
   assert.match(component, /const toggle = async \(teamId: string, shared: boolean\): Promise<void> =>/)
-  assert.match(component, /toast\(shared \? '已停止共享' : '已共享 Skill'\)/)
+  assert.match(component, /toast\(shared \? 'Stopped sharing' : 'Skill shared'\)/)
 })
 test('a remote-only team Skill asks for installation before reading local key state', () => {
   assert.match(component, /if \(!skill\.localPath\) return <div className="key-empty" id="skill-detail-env">/)
-  assert.match(component, /安装到本机后即可填写需要的钥匙/)
+  assert.match(component, /Install locally to configure required keys/)
   assert.match(keysComponent, /if \(authStatus === 'restoring' \|\| !skill\.localPath\) return/)
 })
 test('remote package installation preserves its complete team and catalog identity', () => {
@@ -269,7 +268,7 @@ test('public Marketplace details never fall through to private source, comment, 
   assert.match(component, /apiGetMarketplaceComments\(serverId, visibility/)
   assert.match(component, /apiPostMarketplaceComment/)
   assert.match(component, /if \(!remoteServerId\)/)
-  assert.match(component, /选择这条讨论对谁可见/)
+  assert.match(component, /Choose who can see this comment/)
 })
 
 test('read-only source and version requests require a current-account binding before calling Server', () => {
@@ -283,7 +282,7 @@ test('read-only source and version requests require a current-account binding be
 test('a detached downloaded Skill can be copied and linked to the current account', () => {
   assert.match(component, /const canRelink = capabilities.uploads && Boolean\(skill\.localPath && skill\.accountSyncRequired\)/)
   assert.match(component, /canRelink && <button[^>]*disabled=\{syncBusy\}[^>]*onClick=\{onRequestSync\}>/)
-  assert.match(component, /这个 Skill 需要重新连接你的账号/)
+  assert.match(component, /Relink to sync with your account/)
   assert.match(component, /setConfirmation\(null\); void syncToServer\(\)/)
 })
 
@@ -297,7 +296,7 @@ test('Team sharing automatically creates a current-account server asset when nee
 
 test('My Skills does not mount comments, and Team sharing tracks background work per Skill', () => {
   assert.match(component, /showDiscussion=\{view !== 'skills'\}/)
-  assert.match(component, /showDiscussion && <DiscussTab skill=\{skill\}/)
+  assert.match(component, /showDiscussion && \(\s*<DiscussTab skill=\{skill\}/)
   assert.match(component, /state\.teamShareJobs\[skill\.id\]/)
   assert.match(component, /setTeamShareJob\(skill\.id, job\)/)
   assert.match(component, /clearTeamShareJob\(skill\.id, job\.id\)/)
@@ -362,7 +361,7 @@ test('a failed automatic sync or Team share does not report a completed flow', a
     teamId: 'team-1',
     sync: async () => null,
     share: async () => undefined,
-  }), /尚未完成账号同步/)
+  }), /has not finished syncing to your account/)
   await assert.rejects(shareSkillWithServerSync({
     skill: { serverId: 'skill-1', serverOwnerId: 'user-1' },
     currentUserId: 'user-1',
@@ -411,7 +410,8 @@ test('local recycle is never blocked by a foreign or failed server deletion', as
 test('Skill cards ignore hidden Agent roots and read the shared, focus-refreshed detection', () => {
   assert.match(skillCard, /visibleAgentKeys\(installedAgents, skill\.agents\)/)
   assert.match(skillCard, /visibleAgentEntries[\s\S]*?filter\(\(\[key\]\) => visibleAgents\.has\(key\)\)/)
-  assert.match(skillCard, /const brokenAgents = visibleAgentEntries\.filter/)
+  assert.match(skillCard, /const issueSkill = \{ \.\.\.skill, agents: Object.fromEntries\(visibleAgentEntries\) \}/)
+  assert.match(skillCard, /issueForSkill\(issueSkill, envKeys/)
   assert.doesNotMatch(skillCard, /const brokenAgents = orderedAgentEntries\(skill\.agents\)\.filter/)
   // One App-level refresh replaces a native call and focus listener per card.
   assert.match(skillCard, /const installedAgents = useStore\(\(state\) => state\.agentCapabilities\)/)
@@ -440,44 +440,43 @@ test('Team share rows match the Marketplace row and 「共享钥匙给团队」 
 })
 
 test('Sharing exposes Marketplace above Team sharing without requiring login for local use', () => {
-  assert.match(component, /<h3>共享<\/h3>/)
-  const marketplace = component.indexOf('<b>Marketplace</b>')
-  const team = component.indexOf('<b>团队共享</b>')
+  assert.match(component, /<div className="insp-sec-title"><span>Sharing<\/span><\/div>/)
+  const marketplace = component.indexOf('<MarketplaceShareBlock')
+  const team = component.indexOf('<TeamShareTab')
   assert.ok(marketplace >= 0)
   assert.ok(team > marketplace)
-  assert.match(component, /本机安装、版本和使用仍然无需登录/)
+  assert.match(component, /Sign in to submit to the public catalog\./)
   assert.match(component, /apiGetMarketplaceState\(ownedServerId\)/)
   assert.match(component, /ensureCurrentAccountServerSkill\(\{/)
 })
 
-test('Marketplace submissions select a real remote version id and disclose exactly what becomes public', () => {
-  assert.match(component, /value=\{selectedVersionId\}/)
-  assert.match(component, /<option key=\{version\.id\} value=\{version\.id\}>/)
-  assert.match(component, /apiSubmitMarketplaceSkill\(actionServerId, \{\s*versionId: selectedVersionId,\s*note: submitterNote\.trim\(\)/s)
-  assert.match(component, /Profile、脱敏后的 SKILL\.md、所选版本安装包和需要的钥匙名称/)
-  assert.match(component, /不会公开任何钥匙的值或凭据/)
+test('Marketplace submissions use remote version IDs and the shared dialog without a privacy banner', () => {
+  assert.match(component, /versions=\{remoteVersions\} selectedVersionId=\{selectedVersionId\}/)
+  assert.match(component, /apiSubmitMarketplaceSkill\(actionServerId, \{\s*versionId: selectedVersionId,\s*note: submitterNote.trim\(\)/s)
+  assert.match(component, /onSubmit=\{submit\}/)
+  assert.doesNotMatch(component, /className="marketplace-disclosure"/)
 })
 
 test('Marketplace keeps listing and submission state independent', () => {
   assert.match(component, /const latestSubmission = marketplace\?\.latestSubmission \?\? null/)
   assert.match(component, /const listing = marketplace\?\.listing \?\? publicListing/)
   assert.match(component, /latestSubmission\.version\.version/)
-  assert.match(component, /当前上架版本继续公开/)
+  assert.match(component, /the live listing remains public\./)
   assert.match(component, /apiWithdrawMarketplaceSubmission\(latestSubmission\.id\)/)
   assert.match(component, /apiUnpublishMarketplaceSkill\(ownedServerId\)/)
   assert.match(component, /latestSubmission\.reviewNote/)
-  assert.match(component, /重新提交/)
-  assert.match(component, /已从 Marketplace 下架/)
+  assert.match(component, /Resubmit/)
+  assert.match(component, /Unpublished from Store/)
   assert.doesNotMatch(component, /审核已通过，正在上架/)
 })
 
 test('a non-author Marketplace source shows only public author and version identity', () => {
   assert.match(component, /if \(!canManage\)/)
-  assert.match(component, /Marketplace 公开来源/)
+  assert.match(component, /Published on Store/)
   assert.match(component, /const publicListing = isPublicMarketplaceSource\(skill\)/)
   assert.match(component, /skill\.marketplaceSkillMd !== undefined/)
   assert.match(component, /&& !skill\.teamSharedFrom/)
-  assert.match(component, /skill\.authorName \?\? 'Marketplace 作者'/)
+  assert.match(component, /skill\.authorName \?\? 'Store Author'/)
   assert.match(component, /\{listing\.version\}/)
 
   const marketplaceBlockStart = component.indexOf('function MarketplaceShareBlock')
@@ -489,18 +488,16 @@ test('a non-author Marketplace source shows only public author and version ident
   assert.doesNotMatch(component.slice(publicCardStart, ownerCardStart), /<button/)
 })
 
-test('Marketplace sharing has loading, error, focus, and compact responsive states', () => {
-  assert.match(component, /正在读取上架与审核状态/)
-  assert.match(component, /<b>\{loadFailedMessage\('Marketplace 状态'\)\}<\/b>/)
+test('Marketplace sharing has loading, error, and clean card layout states', () => {
+  assert.match(component, /Loading store status…/)
+  assert.match(component, /<b>\{loadFailedMessage\('Store status'\)\}<\/b>/)
   assert.match(component, /role="alert"/)
   assert.match(styles, /\.marketplace-share-card\s*\{/)
-  assert.match(styles, /\.marketplace-submit-form select:focus-visible/)
-  assert.match(styles, /@media \(max-width: 700px\)[\s\S]*\.marketplace-share-card/)
 })
 
 test('Skill sheet and nested dialogs trap focus, consume Escape, and restore the opener', () => {
   assert.match(component, /<FocusTrapDialog className="detail-sheet on pop-in"/)
-  assert.match(component, /aria-label="关闭 Skill 详情"/)
+  assert.match(component, /aria-label="Close inspector"/)
   assert.match(focusTrap, /event\.stopImmediatePropagation\(\)/)
   assert.match(focusTrap, /event\.key !== 'Tab'/)
   assert.match(focusTrap, /restoreFocus\.focus\(\{ preventScroll: true \}\)/)
@@ -509,21 +506,20 @@ test('Skill sheet and nested dialogs trap focus, consume Escape, and restore the
 
 test('Skill detail tabs expose automatic keyboard tab semantics', () => {
   assert.match(component, /className="sh-tabs" role="tablist"/)
-  assert.match(component, /role="tab" aria-selected=\{tab === item\.key\} aria-controls=/)
+  assert.match(component, /role="tab"[\s\S]*?aria-selected=\{tab === item\.key\}[\s\S]*?aria-controls=/)
   assert.match(component, /role="tabpanel" aria-labelledby=/)
   assert.match(component, /nextRovingIndex\(index, detailTabs\.length, event\.key, 'horizontal'\)/)
 })
 
 test('the bundled SkillHub Manager stays visible and read-only', () => {
   assert.match(component, /skill\?\.isSystem/)
-  assert.match(component, /系统自动维护/)
-  assert.match(component, /!skill\.isSystem && <SharingSection/)
+  assert.match(component, /System Managed/)
+  assert.match(component, /!skill\.isSystem && !isMarketplaceCatalogSource\(skill\) && \(\s*<SharingSection/)
   assert.match(component, /skill\.localPath && !skill\.isSystem/)
 })
 
-test('version hash copy failures are visible and comment actions appear on keyboard focus', () => {
-  assert.match(component, /Commit Hash 复制失败/)
-  assert.match(styles, /\.comment-list article:focus-within > \.comment-head \.comment-actions/)
+test('version hash copy failures are visible', () => {
+  assert.match(component, /Copy failed:/)
 })
 
 test('Details tab renders SKILL.md through the native inspector and previews listed files', () => {
@@ -540,36 +536,33 @@ test('Details tab renders SKILL.md through the native inspector and previews lis
   assert.match(component, /dangerouslySetInnerHTML=\{\{ __html: html \}\}/)
 })
 
-test('Narrow document headers wrap their actions instead of overflowing the panel', () => {
-  // A clipped header made the panel scroll sideways in packaged-UI acceptance.
-  assert.match(styles, /\.details-panel-head \{\s*display: flex;\s*flex-wrap: wrap;/)
-  assert.match(styles, /\.details-head-actions \{[^}]*flex-wrap: wrap;/)
-  assert.match(styles, /\.document-view-toggle button \{[^}]*white-space: nowrap;/)
+test('Narrow document headers stay clean inside the compact inspector', () => {
+  assert.match(styles, /\.details-panel-head\s*\{[^}]*display: flex;[^}]*align-items: center;[^}]*justify-content: space-between;/s)
+  assert.match(styles, /\.details-head-actions\s*\{[^}]*display: flex;[^}]*align-items: center;/s)
+  assert.match(styles, /\.document-view-toggle button\s*\{/)
 })
 
-test('header problem icon (#289): 28px red circle-alert with a non-modal 问题详情 popover, repair and diagnostics', () => {
-  assert.match(component, /<div className="sh-title-actions">[^]*?<SkillQuickAccessButton skill=\{skill\} \/>\}\s*\{problemButton\}/)
-  assert.match(component, /className="sh-problem-button" aria-label=\{`有 \$\{count\} 个问题，查看详情`\} aria-expanded=\{open\} aria-haspopup="dialog"/)
+test('header problem icon (#289): red circle-alert with a portaled non-modal issue details popover, repair and diagnostics', () => {
+  assert.match(component, /<div className="insp-actions">[\s\S]*?<SkillProblemButton skill=\{skill\} onRepair=\{\(brokenAgents\) => void openInstall\(brokenAgents\)\} \/>/)
+  assert.match(component, /className="sh-problem-button" aria-label=\{`\$\{count\} \$\{count === 1 \? 'issue' : 'issues'\}, view details`\} aria-expanded=\{open\} aria-haspopup="dialog"/)
   assert.match(component, /<Icon name="circle-alert" size=\{16\} \/>/)
-  assert.match(component, /className="sh-problem-popover" role="dialog" aria-modal="false" aria-label="问题详情">/)
-  assert.match(component, /'Agent 投影没有刷新'/)
-  assert.match(component, /投影的身份、权限、硬链接或 current 链接无效。为了安全，SkillHub 保留了原来的投影，没有覆盖。/)
-  // 重新修复 reuses the guarded install repair for every broken Agent; diagnostics go to the clipboard.
+  assert.match(component, /className="sh-problem-popover"\s+role="dialog"\s+aria-modal="false"\s+aria-label="Issue details"/)
+  assert.match(component, /'Projection not refreshed'/)
+  assert.match(component, /Projection identity, permissions, or link is invalid\. SkillHub preserved the existing folder without overwriting\./)
+  // Retry Repair reuses the guarded install repair for every broken Agent; diagnostics go to the clipboard.
   assert.match(component, /onRepair=\{\(brokenAgents\) => void openInstall\(brokenAgents\)\}/)
-  assert.match(component, /onClick=\{\(\) => \{ setOpen\(false\); onRepair\(broken\) \}\}><Icon name="wrench" size=\{13\} \/>重新修复<\/button>/)
+  assert.match(component, /onClick=\{\(\) => \{ setOpen\(false\); onRepair\(broken\) \}\}><Icon name="wrench" size=\{12\} \/>Retry Repair<\/button>/)
   assert.match(component, /listRunHistory\(localManagedSkillId\(skill\)/)
   assert.match(component, /navigator\.clipboard\.writeText\(`\$\{skillDiagnosticsText\(skill, lastRun\)\}/)
   // Escape (captured so the sheet stays open) and outside pointer close it; focus moves in, then back.
   assert.match(component, /document\.addEventListener\('keydown', closeOnEscape, true\)/)
   assert.match(component, /panelRef\.current\?\.querySelector<HTMLButtonElement>\('button'\)\?\.focus\(\)/)
   assert.match(component, /buttonRef\.current\?\.focus\(\)/)
-  assert.match(styles, /\.sh-problem-button \{[^}]*width: 28px; height: 28px;[^}]*color: var\(--color-danger\);/)
-  assert.match(styles, /@media \(prefers-reduced-motion: reduce\) \{ \.sh-problem-popover \{ animation: none; \} \}/)
+  assert.match(styles, /\.sh-problem-button\s*\{[^}]*width: 26px;\s*height: 26px;[^}]*color: var\(--color-warning\);/s)
 })
 
-test('origin line (#289): every Skill shows 来源 · 作者 <UserChip> · 更新于 under the meta tags', () => {
-  assert.match(component, /<SkillOriginLineView skill=\{skill\} \/>/)
+test('origin metadata is surfaced in the hero kicker and profile details', () => {
+  assert.match(component, /const heroOrigin = detailTeamName \?\?/)
   assert.match(component, /const line = skillOriginLine\(skill, \{ currentUserId, teamName, storeListing: isMarketplaceCatalogSource\(skill\) \}\)/)
-  assert.match(component, /<span className="sh-origin-updated">更新于 \{line\.updated\}<\/span>/)
-  assert.match(styles, /\.sh-origin \{[^}]*color: var\(--color-muted\);/)
+  assert.match(component, /<span className="sh-origin-updated">Updated \{line\.updated\}<\/span>/)
 })

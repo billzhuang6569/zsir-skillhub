@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { Component, type ErrorInfo, type ReactNode } from 'react'
 import { Icon } from './Icon.js'
 
@@ -19,9 +20,9 @@ export default class AppErrorBoundary extends Component<Props, State> {
     if (!this.state.error) return this.props.children
     return <main className="app-crash-recovery" role="alert">
       <span className="app-crash-icon"><Icon name="warn" size={22} /></span>
-      <h1>页面暂时无法显示</h1>
+      <h1>{t("Something went wrong")}</h1>
       <p>{this.state.error}</p>
-      <button className="btn btn-primary" onClick={() => window.location.reload()}><Icon name="refresh" size={14} />重新载入</button>
+      <button className="btn btn-obsidian" onClick={() => window.location.reload()}><Icon name="refresh" size={14} />{t("Reload")}</button>
     </main>
   }
 }

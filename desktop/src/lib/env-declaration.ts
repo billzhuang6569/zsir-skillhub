@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 // 发布 / 新版本前的钥匙声明确认清单（#251）。纯函数，便于 node:test 覆盖；
 // 界面在 SkillDetailSheet 的 EnvDeclarationReview。
 import type { EnvDeclaration, EnvDeclarationSnapshot, EnvSuggestion } from './tauri.js'
@@ -21,7 +22,7 @@ export type EnvReview = {
   declaredUndetected: EnvReviewRow[]
 }
 
-const AUTO_DESCRIPTIONS = new Set(['由 SkillHub 静态分析检测', '由 SkillHub 从本机 Skill 检测', '由用户手动添加', 'Agent 运行时发现需要'])
+const AUTO_DESCRIPTIONS = new Set(['\u7531 SkillHub \u9759\u6001\u5206\u6790\u68c0\u6d4b', '\u7531 SkillHub \u4ece\u672c\u673a Skill \u68c0\u6d4b', '\u7531\u7528\u6237\u624b\u52a8\u6dfb\u52a0', 'Agent \u8fd0\u884c\u65f6\u53d1\u73b0\u9700\u8981'])
 
 export function envDependenciesForSnapshot(snapshot: EnvDeclarationSnapshot, previous: readonly EnvDep[]): EnvDep[] {
   const declared = snapshot.entries.map(entry => ({ ...previous.find(old => old.key === entry.key), ...entry, description: entry.description, obtain: entry.obtain, configured: previous.find(old => old.key === entry.key)?.configured ?? false, sharePolicy: previous.find(old => old.key === entry.key)?.sharePolicy ?? 'none', origin: 'declared', pending: false } satisfies EnvDep))
@@ -36,10 +37,10 @@ export function authoredDescription(description: string | undefined | null): str
 
 /** 「重新检测」 pill: declared / high / medium / low → 声明 / 很可能 / 可能 / 线索 (#284). */
 export const ENV_CONFIDENCE_LABELS: Record<EnvSuggestion['confidence'], string> = {
-  declared: '声明',
-  high: '很可能',
-  medium: '可能',
-  low: '线索',
+  get declared() { return t("Declared") },
+  get high() { return t("Likely") },
+  get medium() { return t("Possible") },
+  get low() { return t("Clue") },
 }
 
 export function envConfidenceLabel(confidence: EnvSuggestion['confidence']): string {

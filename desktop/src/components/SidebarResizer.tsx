@@ -1,3 +1,4 @@
+import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import { useEffect, useMemo, useRef, type KeyboardEvent, type RefObject } from 'react'
 import { createSidebarResizeController, sidebarWidthForKey, type SidebarBounds } from '../lib/sidebar-width.js'
 
@@ -17,6 +18,7 @@ type SidebarResizerProps = {
  * persistence) once on release.
  */
 export default function SidebarResizer({ targetRef, width, bounds, onCommit }: SidebarResizerProps) {
+  useI18n()
   const separatorRef = useRef<HTMLDivElement>(null)
   const latest = useRef({ width, bounds, onCommit })
   latest.current = { width, bounds, onCommit }
@@ -30,7 +32,7 @@ export default function SidebarResizer({ targetRef, width, bounds, onCommit }: S
     },
     commit: (next) => latest.current.onCommit(next),
     onActiveChange: (active) => document.documentElement.classList.toggle('sidebar-resizing', active),
-  }), [targetRef])
+  }), [targetRef, currentLanguage()])
 
   useEffect(() => {
     const release = (): void => controller.cancel()
@@ -54,7 +56,7 @@ export default function SidebarResizer({ targetRef, width, bounds, onCommit }: S
       className="sidebar-resizer"
       role="separator"
       tabIndex={0}
-      aria-label="调整侧栏宽度"
+      aria-label={t("Resize sidebar")}
       aria-orientation="vertical"
       aria-valuenow={width}
       aria-valuemin={bounds.min}

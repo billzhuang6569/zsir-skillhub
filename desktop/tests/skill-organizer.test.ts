@@ -50,8 +50,8 @@ test('setSkillTags dedupes case-insensitively, reuses the account spelling and m
   state = ok(setSkillTags(state, 'local:b', ['DAILY']))
   assert.deepEqual(tagsForSkill(state, 'local:b'), ['Daily'])
   assert.deepEqual(state.sync.dirtyTagKeys, ['entry:a', 'local:b'])
-  assert.match(error(setSkillTags(state, 'entry:a', ['1', '2', '3', '4', '5', '6', '7', '8', '9'])), /最多 8 个/)
-  assert.match(error(setSkillTags(state, 'entry:a', [''])), /请输入/)
+  assert.match(error(setSkillTags(state, 'entry:a', ['1', '2', '3', '4', '5', '6', '7', '8', '9'])), /at most 8 folders/)
+  assert.match(error(setSkillTags(state, 'entry:a', [''])), /Enter a folder name/)
   // Clearing removes the key entirely.
   state = ok(setSkillTags(state, 'entry:a', []))
   assert.equal('entry:a' in state.tags, false)
@@ -65,7 +65,7 @@ test('the account is limited to 200 distinct tags', () => {
     state = ok(setSkillTags(state, `local:${index}`, Array.from({ length: 8 }, (_, tag) => `t${index * 8 + tag}`)))
   }
   assert.equal(allTags(state).length, 200)
-  assert.match(error(toggleTagOnSkills(state, ['local:new'], 'one more', true)), /最多 200 个/)
+  assert.match(error(toggleTagOnSkills(state, ['local:new'], 'one more', true)), /at most 200 folders/)
   // Reusing an existing tag is still fine at the limit.
   assert.deepEqual(tagsForSkill(ok(toggleTagOnSkills(state, ['local:new'], 'T0', true)), 'local:new'), ['t0'])
 })
@@ -82,7 +82,7 @@ test('batch toggle adds to every selected Skill, removes from all, and reports c
   // All-or-nothing when one selected Skill is full.
   let full = ok(setSkillTags(emptyOrganizerState(), 'entry:a', ['1', '2', '3', '4', '5', '6', '7', '8']))
   full = ok(setSkillTags(full, 'entry:b', []))
-  assert.match(error(toggleTagOnSkills(full, ['entry:a', 'entry:b'], 'new', true)), /已在 8 个目录中/)
+  assert.match(error(toggleTagOnSkills(full, ['entry:a', 'entry:b'], 'new', true)), /already in 8 folders/)
 })
 
 test('allTags counts Skills per tag, optionally only live ones, sorted by name', () => {
@@ -110,7 +110,7 @@ test('renameTag renames everywhere, merges into an existing tag and follows into
   const recased = ok(renameTag(state, '日报', 'DAILY'))
   const cased = ok(renameTag(recased, 'daily', 'Daily'))
   assert.deepEqual([tagsForSkill(cased, 'entry:a'), tagsForSkill(cased, 'entry:b')], [['写作', 'Daily'], ['Daily']])
-  assert.match(error(renameTag(state, '不存在', 'x')), /不存在/)
+  assert.match(error(renameTag(state, '不存在', 'x')), /Folder not found/)
 })
 
 test('deleteTag keeps the Skills, drops the tag, its quick-access item and collapse state', () => {
@@ -132,7 +132,7 @@ test('quick access adds once, removes, moves and caps at 100 items, marking itse
   let state = ok(setSkillTags(emptyOrganizerState(), 'entry:a', ['写作']))
   state = ok(addQuickAccess(state, { kind: 'tag', ref: '写作' }))
   assert.equal(ok(addQuickAccess(state, { kind: 'tag', ref: '写作 ' })), state)
-  assert.match(error(addQuickAccess(state, { kind: 'tag', ref: '没有' })), /不存在/)
+  assert.match(error(addQuickAccess(state, { kind: 'tag', ref: '没有' })), /Folder not found/)
   state = ok(addQuickAccess(state, { kind: 'skill', ref: 'entry:a' }))
   state = ok(addQuickAccess(state, { kind: 'skill', ref: 'local:b' }))
   assert.equal(state.sync.quickAccessDirty, true)
@@ -143,7 +143,7 @@ test('quick access adds once, removes, moves and caps at 100 items, marking itse
   assert.deepEqual(state.quickAccess.items.map(item => item.ref), ['写作', 'entry:a'])
   let many = emptyOrganizerState()
   for (let index = 0; index < 100; index += 1) many = ok(addQuickAccess(many, { kind: 'skill', ref: `local:${index}` }))
-  assert.match(error(addQuickAccess(many, { kind: 'skill', ref: 'local:x' })), /最多 100 项/)
+  assert.match(error(addQuickAccess(many, { kind: 'skill', ref: 'local:x' })), /at most 100 items/)
 })
 
 test('pruneQuickAccess auto-removes missing Skills and emptied tags and syncs the removal (#326)', () => {

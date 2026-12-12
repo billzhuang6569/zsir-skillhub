@@ -1,3 +1,4 @@
+import { t } from './i18n.ts'
 // 全部技能 (#209 phase 2): criteria, capability degradation and the lazy-loading
 // feed state machine. It mirrors the shipped web store (landing-page/src/marketplace/
 // list-state.ts, capabilities.ts, feed.ts) so both surfaces page, degrade and reset
@@ -9,13 +10,13 @@ export type CatalogSort = 'popular' | 'rising' | 'downloads' | 'users' | 'latest
 export type ApiKeyFilter = '' | 'none' | 'required'
 export type CatalogView = 'card' | 'list'
 
-/** Sort tabs in display order. Without a choice the catalog is 「最近上新」, like the server default. */
+/** Sort tabs in display order. Without a choice the catalog is 「Recently added」, like the server default. */
 export const CATALOG_SORTS: ReadonlyArray<{ id: CatalogSort; label: string }> = [
-  { id: 'popular', label: '推荐' },
-  { id: 'rising', label: '近期飙升' },
-  { id: 'downloads', label: '下载量' },
-  { id: 'users', label: '最多在用' },
-  { id: 'latest', label: '最近上新' },
+  { id: 'popular', get label() { return t("Recommended") } },
+  { id: 'rising', get label() { return t("Trending") } },
+  { id: 'downloads', get label() { return t("Downloads") } },
+  { id: 'users', get label() { return t("Most used") } },
+  { id: 'latest', get label() { return t("Recently added") } },
 ]
 export const DEFAULT_CATALOG_SORT: CatalogSort = 'latest'
 
@@ -23,7 +24,7 @@ export const DEFAULT_CATALOG_SORT: CatalogSort = 'latest'
 export const CATALOG_PAGE_SIZE = 24
 /** The public catalog accepts at most this many pages (MARKETPLACE_ABUSE_LIMITS.maxCatalogPage). */
 export const CATALOG_MAX_PAGE = 200
-/** Pages fetched automatically before 「加载更多」 takes over, so the end of the page stays reachable. */
+/** Pages fetched automatically before 「Load more」 takes over, so the end of the page stays reachable. */
 export const CATALOG_AUTO_PAGES = 5
 /** The sentinel prefetches the next page this far before it scrolls into view. */
 export const CATALOG_PREFETCH_MARGIN = 600
@@ -31,13 +32,13 @@ export const CATALOG_SEARCH_DEBOUNCE_MS = 250
 
 /**
  * Server contract (`apiKey` on GET /marketplace, #251): required = some env dependency
- * is required, none = no required one; the same rule as the row tag 「需配置 API Key」,
+ * is required, none = no required one; the same rule as the row tag 「API key required」,
  * so the filter uses the same words as the web store.
  */
 export const API_KEY_OPTIONS: ReadonlyArray<{ value: ApiKeyFilter; label: string }> = [
-  { value: '', label: '不限 API Key' },
-  { value: 'none', label: '无需 API Key' },
-  { value: 'required', label: '需配置 API Key' },
+  { value: '', get label() { return t("All API keys") } },
+  { value: 'none', get label() { return t("No API key required") } },
+  { value: 'required', get label() { return t("API key required") } },
 ]
 
 export type CatalogCriteria = {
@@ -143,7 +144,7 @@ export function rejectedFeatures(error: unknown, query: Pick<MarketplaceCatalogQ
  */
 export function guardApiKeyFilter<T extends Pick<ApiMarketplaceItem, 'envDependencies'>>(items: T[], filter: ApiKeyFilter): { items: T[]; ignoredByServer: boolean } {
   if (!filter) return { items, ignoredByServer: false }
-  // Same rule as the 「需配置 API Key」 badge and the server filter (#251): some key is required.
+  // Same rule as the 「API key required」 badge and the server filter (#251): some key is required.
   const kept = items.filter((item) => filter === 'none' ? !needsApiKey(item.envDependencies) : needsApiKey(item.envDependencies))
   return { items: kept, ignoredByServer: kept.length !== items.length }
 }
@@ -153,7 +154,7 @@ export function pageHasMore(page: number, total: number, receivedCount: number, 
   return receivedCount > 0 && page * pageSize < total && page < maxPage
 }
 
-/** 「查看全部」 from the ranking: 近期飙升 when the server supports it and the board is trending, else 推荐. */
+/** 「查看全部」 from the ranking: Trending when the server supports it and the board is trending, else Recommended. */
 export function rankingPresetSort(mode: 'trending' | 'popular' | undefined, capabilities: StoreCapabilities): CatalogSort {
   return mode !== 'popular' && capabilities.rising ? 'rising' : 'popular'
 }
@@ -250,7 +251,7 @@ export class FeedController<T> {
   }
 }
 
-/** Whether the sentinel still auto-loads: idle and below the auto-page cap; then 「加载更多」. */
+/** Whether the sentinel still auto-loads: idle and below the auto-page cap; then 「Load more」. */
 export function feedAutoLoads(snapshot: Pick<FeedSnapshot<unknown>, 'status' | 'pagesLoaded'>, autoPages = CATALOG_AUTO_PAGES): boolean {
   return snapshot.status === 'idle' && snapshot.pagesLoaded < autoPages
 }

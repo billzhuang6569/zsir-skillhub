@@ -1,13 +1,15 @@
-import { useRef, type KeyboardEvent, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { Icon, type IconName } from './Icon.js'
 import './SegmentedControl.css'
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect
 
 export type SegmentedOption<V extends string> = {
   value: V
   label: ReactNode
-  /** Lucide icon shown before the label (design: every segmented control carries icons). */
+  /** Lucide icon shown before the label. */
   icon?: IconName
-  /** Small muted count after the label, e.g. `个人 3`. */
+  /** Compact tabular counter after the label. */
   count?: number
   disabled?: boolean
 }
@@ -17,16 +19,15 @@ type SegmentedControlProps<V extends string> = {
   value: V
   onChange: (value: V) => void
   'aria-label': string
-  /** `tablist` when the control switches panels, `radiogroup` for a setting. */
+  /** `tablist` when switching panels, `radiogroup` for a setting. */
   mode?: 'tablist' | 'radiogroup'
   size?: 'md' | 'sm'
   className?: string
 }
 
 /**
- * Icon + label segmented control (#289). Replaces the page-local `.seg-ctrl`,
- * `.skills-scope-switch` and `.settings-segmented` variants. Arrow keys move
- * the selection; the selected segment is the only tab stop.
+ * Pearl & Obsidian v2 segmented control with physical gliding white pill indicator.
+ * Arrow keys rove selection; the selected segment is the single tab stop.
  */
 export function SegmentedControl<V extends string>({
   options,
@@ -38,7 +39,24 @@ export function SegmentedControl<V extends string>({
   ...aria
 }: SegmentedControlProps<V>) {
   const buttons = useRef<Array<HTMLButtonElement | null>>([])
+  const [glider, setGlider] = useState<{ left: number; width: number } | null>(null)
   const itemRole = mode === 'tablist' ? 'tab' : 'radio'
+  const activeIndex = options.findIndex((option) => option.value === value)
+
+  useIsomorphicLayoutEffect(() => {
+    const target = activeIndex >= 0 ? buttons.current[activeIndex] : null
+    if (!target || target.offsetWidth === 0) {
+      setGlider(null)
+      return
+    }
+    const update = () => setGlider({ left: target.offsetLeft, width: target.offsetWidth })
+    update()
+    // Counts and labels can change after an asynchronous library refresh.
+    // Observe all segments because an earlier segment can move the active one.
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(update)
+    buttons.current.forEach((button) => { if (button) observer?.observe(button) })
+    return () => observer?.disconnect()
+  }, [activeIndex, options.length, size])
 
   const move = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     const delta = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : event.key === 'ArrowLeft' || event.key === 'ArrowUp' ? -1 : 0
@@ -54,9 +72,16 @@ export function SegmentedControl<V extends string>({
     buttons.current[next]?.focus()
   }
 
-  const classes = ['ui-seg', size === 'sm' ? 'ui-seg-sm' : '', className].filter(Boolean).join(' ')
+  const classes = ['ui-seg', size === 'sm' ? 'ui-seg-sm' : '', glider ? 'ui-seg-gliding' : '', className].filter(Boolean).join(' ')
   return (
     <div className={classes} role={mode} aria-label={aria['aria-label']}>
+      {glider && (
+        <span
+          className="ui-seg-glider"
+          aria-hidden="true"
+          style={{ width: `${glider.width}px`, transform: `translateX(${glider.left - 3}px)` }}
+        />
+      )}
       {options.map((option, index) => {
         const selected = option.value === value
         return (

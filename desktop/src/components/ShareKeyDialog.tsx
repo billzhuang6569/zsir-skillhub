@@ -1,3 +1,5 @@
+import MotionPresence from './MotionPresence.js'
+import { t, useI18n } from '../lib/i18n.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import FocusTrapDialog from './FocusTrapDialog.js'
 import ConfirmModal from './ConfirmModal.js'
@@ -41,6 +43,7 @@ export default function ShareKeyDialog({ keyName, initialVariant = null, onClose
   initialVariant?: string | null
   onClose: () => void
 }) {
+  useI18n()
   const teams = useStore((state) => state.teams)
   const accountUserId = useStore((state) => state.currentUser?.id ?? null)
   const vaultKey = useStore((state) => primaryVaultKey(state.keyVault.keys, keyName))
@@ -81,7 +84,7 @@ export default function ShareKeyDialog({ keyName, initialVariant = null, onClose
   const share = async (): Promise<void> => {
     const space = readAuthSpace()
     if (inFlight.current || selected.size === 0) return
-    if (!space || !accountUserId) { toast('请重新登录后再试', 'error'); return }
+    if (!space || !accountUserId) { toast(t("Please sign in again and try again"), 'error'); return }
     inFlight.current = true
     setBusy(true)
     setErrors([])
@@ -117,7 +120,7 @@ export default function ShareKeyDialog({ keyName, initialVariant = null, onClose
     setBusy(true)
     try {
       await deleteTeamKey(target.id, keyName, accountUserId)
-      toast(`已停止向 ${target.name} 共享 ${keyName}`)
+      toast(t("Stopped sharing {keyName} with {name}", { keyName: keyName, name: target.name }))
       setStopping(null)
       await loadTeam(target.id)
     } catch (reason: unknown) {
@@ -129,11 +132,11 @@ export default function ShareKeyDialog({ keyName, initialVariant = null, onClose
   }
 
   return <>
-    <FocusTrapDialog className="modal-layer above-sheet" label={`共享 ${keyName} 给团队`} onEscape={onClose} escapeDisabled={busy || Boolean(stopping)}>
+    <FocusTrapDialog className="modal-layer above-sheet" label={t("Share {keyName} with teams", { keyName: keyName })} onEscape={onClose} escapeDisabled={busy || Boolean(stopping)}>
       <div className="modal-card share-key-dialog">
         <div className="modal-head">
-          <div><h2>共享 <code className="key-card-name">{keyName}</code> 给团队</h2></div>
-          <button type="button" className="ico-btn" onClick={onClose} disabled={busy} aria-label="关闭"><Icon name="x" size={16} /></button>
+          <div><h2>{t("Share")} <code className="key-card-name">{keyName}</code> {t("with teams")}</h2></div>
+          <button type="button" className="ico-btn" onClick={onClose} disabled={busy} aria-label={t("Close")}><Icon name="x" size={16} /></button>
         </div>
         <div className="share-key-body">
           <p>{SHARE_DIALOG_COPY.stored}</p>
@@ -164,7 +167,7 @@ export default function ShareKeyDialog({ keyName, initialVariant = null, onClose
               </div>
               const locked = state.kind === 'other' && !state.canManage
               const sub = state.kind === 'other'
-                ? state.canManage ? `${line} · 会替换 ${state.holder} 放的钥匙` : `已有 ${state.holder} 放的同名钥匙`
+                ? state.canManage ? t("{line} · Replaces the key added by {holder}", { line: line, holder: state.holder }) : t("A key with this name was added by {holder}", { holder: state.holder })
                 : line
               const checked = selected.has(team.id)
               return <label key={team.id} className={`share-key-team${checked ? ' is-selected' : ''}${locked ? ' is-disabled' : ''}`}>
@@ -175,27 +178,28 @@ export default function ShareKeyDialog({ keyName, initialVariant = null, onClose
             })}
           </fieldset>}
         <p className="share-key-note"><Icon name="info" size={14} /><span>{SHARE_DIALOG_COPY.footer}</span></p>
-        {errors.length > 0 && <div className="banner banner-error" role="alert"><Icon name="warn" size={14} /><span>{errors.join('；')}</span></div>}
+        {errors.length > 0 && <div className="banner banner-error" role="alert"><Icon name="warn" size={14} /><span>{errors.join('; ')}</span></div>}
         <div className="modal-actions">
           <button type="button" className="btn btn-ghost" disabled={busy} onClick={onClose}>{SHARE_DIALOG_COPY.cancel}</button>
-          <button type="button" className="btn btn-primary" disabled={busy || selected.size === 0} onClick={() => void share()}>{busy ? '共享中…' : shareButtonLabel(selected.size)}</button>
+          <button type="button" className="btn btn-primary" disabled={busy || selected.size === 0} onClick={() => void share()}>{busy ? t("Sharing…") : shareButtonLabel(selected.size)}</button>
         </div>
       </div>
     </FocusTrapDialog>
-    {stopping && <ConfirmModal eyebrow="团队钥匙" title={`停止向 ${stopping.name} 共享 ${keyName}？`} description="团队成员运行 Skill 时将不能再用到这把钥匙；你自己的钥匙不受影响。" confirmLabel={SHARE_DIALOG_COPY.stopSharing} destructive busy={busy} onCancel={() => setStopping(null)} onConfirm={() => void stopSharing()} />}
+    <MotionPresence>{stopping && <ConfirmModal eyebrow={t("Team keys")} title={t("Stop sharing {keyName} with {name}?", { keyName: keyName, name: stopping.name })} description={t("Team members will no longer be able to use this key when running Skills. Your own key is unaffected.")} confirmLabel={SHARE_DIALOG_COPY.stopSharing} destructive busy={busy} onCancel={() => setStopping(null)} onConfirm={() => void stopSharing()} />}</MotionPresence>
   </>
 }
 
 /**
- * 「共享给团队」 from a Skill's 钥匙 section: one personal key for this
+ * 「Share with teams」 from a Skill's Key section: one personal key for this
  * Skill opens the dialog straight away, several show a chooser first, none
- * falls back to `onFallback` (the 钥匙 page's 团队 tab).
+ * falls back to `onFallback` (the Key page's 团队 tab).
  */
 export function ShareKeyLauncher({ declaredKeys, onClose, onFallback }: {
   declaredKeys: readonly string[]
   onClose: () => void
   onFallback: () => void
 }) {
+  useI18n()
   const accountUserId = useStore((state) => state.currentUser?.id ?? null)
   const vault = useStore((state) => state.keyVault)
   const setKeyVault = useStore((state) => state.setKeyVault)
@@ -231,12 +235,12 @@ export function ShareKeyLauncher({ declaredKeys, onClose, onFallback }: {
   return <FocusTrapDialog className="modal-layer above-sheet" label={SHARE_DIALOG_COPY.chooserTitle} onEscape={onClose}>
     <div className="modal-card compact">
       <div className="modal-head">
-        <div><span className="eyebrow">共享给团队</span><h2>{SHARE_DIALOG_COPY.chooserTitle}</h2></div>
-        <button type="button" className="ico-btn" onClick={onClose} aria-label="关闭"><Icon name="x" size={16} /></button>
+        <div><span className="eyebrow">{t("Share with teams")}</span><h2>{SHARE_DIALOG_COPY.chooserTitle}</h2></div>
+        <button type="button" className="ico-btn" onClick={onClose} aria-label={t("Close")}><Icon name="x" size={16} /></button>
       </div>
       <p className="modal-copy">{SHARE_DIALOG_COPY.chooserHint}</p>
       <fieldset className="share-key-teams share-key-choices">
-        <legend className="sr-only">钥匙</legend>
+        <legend className="sr-only">{t("Key")}</legend>
         {candidates.map((key) => <label key={key} className={`share-key-team${pick === key ? ' is-selected' : ''}`}>
           <input type="radio" name="share-key-choice" checked={pick === key} onChange={() => setPick(key)} />
           <code className="key-card-name">{key}</code>
@@ -244,7 +248,7 @@ export function ShareKeyLauncher({ declaredKeys, onClose, onFallback }: {
       </fieldset>
       <div className="modal-actions">
         <button type="button" className="btn btn-ghost" onClick={onClose}>{SHARE_DIALOG_COPY.cancel}</button>
-        <button type="button" className="btn btn-primary" disabled={!pick} onClick={() => setChosen(pick)}>下一步</button>
+        <button type="button" className="btn btn-primary" disabled={!pick} onClick={() => setChosen(pick)}>{t("Next")}</button>
       </div>
     </div>
   </FocusTrapDialog>

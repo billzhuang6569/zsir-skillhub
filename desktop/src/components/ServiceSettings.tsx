@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useStore } from '../store/index.js'
 import { currentMediaSpace } from '../lib/tauri.js'
@@ -14,12 +15,13 @@ import DocHelp from './DocHelp.js'
 import { connectionHelpTopic } from '../lib/docs.js'
 
 export const SERVICE_CARDS = [
-  { profile: 'official', title: '一探官方', tags: ['省心', '推荐'], description: '用一探账号登录，AI、头像和图床由官方提供。' },
-  { profile: 'local', title: '仅本机', tags: [], description: '不连接服务器，只管理这台电脑上的 Skill。' },
-  { profile: 'selfhost', title: '自部署服务器', tags: ['高级'], description: '连接你自己的 SkillHub Server，可以在这台电脑或云服务器上。' },
+  { profile: 'official', get title() { return t("Yitan Cloud") }, get tags() { return [t("Recommended")] }, get description() { return t("Sign in with Yitan OIDC. Managed sync, AI metadata, and public store.") } },
+  { profile: 'local', get title() { return t("Local Only") }, tags: [], get description() { return t("No server connection. Manage local skills and keys on this machine.") } },
+  { profile: 'selfhost', get title() { return t("Self-Hosted") }, get tags() { return [t("Custom")] }, get description() { return t("Connect to your own SkillHub Server running locally or in your cloud.") } },
 ] as const
 
 export default function ServiceSettings({ onOpenInstance }: { onOpenInstance?: () => void }) {
+  useI18n()
   const caps = useSpaceCapabilities()
   const space = useStore(state => state.activeSpace)
   const admin = useStore(state => state.currentUser?.marketplaceRole === 'admin')
@@ -96,9 +98,9 @@ export default function ServiceSettings({ onOpenInstance }: { onOpenInstance?: (
 
   return (
     <>
-      <p className="settings-label">服务与账号 <DocHelp topic="modes" variant="section" label="三种方式的区别" /></p>
+      <p className="settings-label">{t("Service & Space")} <DocHelp topic="modes" variant="section" label={t("Compare spaces")} /></p>
       <section className="settings-group service-settings">
-        <div className="service-cards" aria-label="服务选择">
+        <div className="service-cards" aria-label={t("Space selection")}>
           {SERVICE_CARDS.map(card => (
             <button
               key={card.profile}
@@ -125,8 +127,8 @@ export default function ServiceSettings({ onOpenInstance }: { onOpenInstance?: (
         {selected === 'selfhost' && (
           <div className="service-connection">
             <div className="connection-label-row">
-              <label htmlFor="settings-server-address">服务器地址</label><DocHelp topic="connect" variant="inline" label="连接说明" />
-              <DeploymentHelp />
+              <label htmlFor="settings-server-address">{t("Server address")}</label>
+              <span className="connection-label-links"><DocHelp topic="connect" variant="inline" label={t("Connection help")} /><DeploymentHelp /></span>
             </div>
             <div className="connection-address">
               <input
@@ -143,23 +145,23 @@ export default function ServiceSettings({ onOpenInstance }: { onOpenInstance?: (
                 }}
               />
               <button type="button" className={`btn ${showConnectButton ? 'btn-ghost' : 'btn-primary'}`} disabled={testing || !address.trim()} onClick={() => void test(address)}>
-                {testing ? '测试中…' : '测试连接'}
+                {testing ? t("Testing…") : t("Test connection")}
               </button>
             </div>
-            <p className="connection-caption">可以是这台电脑上的 http://127.0.0.1:端口，也可以是云服务器的 HTTPS 域名。</p>
+            <p className="connection-caption">{t("Use http://127.0.0.1:port for this computer, or an HTTPS domain for a cloud server.")}</p>
             <ConnectionChecklist report={report} testing={testing} />
-            {(report?.error || error) && <div className="auth-dialog-alert connection-alert" role="alert">{error ?? report?.error?.message}<DocHelp topic={connectionHelpTopic(report?.error?.code)} label="查看解决办法" /></div>}
+            {(report?.error || error) && <div className="auth-dialog-alert connection-alert" role="alert">{error ?? report?.error?.message}<DocHelp topic={connectionHelpTopic(report?.error?.code)} label={t("View troubleshooting")} /></div>}
             {showConnectButton && (
               <div className="settings-row-actions">
-                <button type="button" className="btn btn-primary" onClick={() => setTarget(address)}>连接到这台服务器</button>
+                <button type="button" className="btn btn-primary" onClick={() => setTarget(address)}>{t("Connect to this server")}</button>
               </div>
             )}
           </div>
         )}
         {showCurrent && caps.profile !== 'local' && <AccountSettings />}
         {showCurrent && caps.profile === 'selfhost' && admin && <div className="settings-row">
-          <div className="settings-row-info"><b>本实例</b><span>{summary ?? '查看成员、注册与邀请、地址与证书、存储和用量。'}</span></div>
-          <button type="button" className="btn btn-primary" onClick={onOpenInstance}>打开实例管理</button>
+          <div className="settings-row-info"><b>{t("This instance")}</b><span>{summary ?? t("View members, registration and invitations, addresses and certificates, storage, and usage.")}</span></div>
+          <button type="button" className="btn btn-primary" onClick={onOpenInstance}>{t("Open instance management")}</button>
         </div>}
       </section>
     </>

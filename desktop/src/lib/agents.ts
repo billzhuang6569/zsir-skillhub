@@ -1,14 +1,16 @@
-export const AGENT_KEYS = ['claude', 'codex', 'workbuddy', 'workbuddy-ai', 'doubao', 'opencode', 'openclaw', 'gemini', 'trae'] as const
+import { t } from './i18n.ts'
+export const AGENT_KEYS = ['claude', 'codex', 'workbuddy', 'workbuddy-ai', 'doubao', 'cursor', 'opencode', 'openclaw', 'gemini', 'trae'] as const
 
 export const AGENT_NAMES: Record<string, string> = {
   claude: 'Claude Code',
   codex: 'ChatGPT',
   workbuddy: 'WorkBuddy',
   'workbuddy-ai': 'WorkBuddy AI',
-  doubao: '豆包工作',
+  doubao: 'Doubao',
+  cursor: 'Cursor',
   // Kept for previously stored server metadata; native clients no longer
   // expose this historical pseudo-Agent as an install target.
-  'agent-skills': '通用 Agent Skills',
+  'agent-skills': 'Universal Agent Skills',
   opencode: 'OpenCode',
   openclaw: 'OpenClaw',
   gemini: 'Gemini CLI',
@@ -78,24 +80,24 @@ type AgentDetectionView = {
   skillsStatus?: string
 }
 
-/** 设置页状态文案：只有原生检测给出的 `incomplete` 才显示「检测未完成」，不改变写入准入。 */
+/** Settings status label: only native `incomplete` shows Partial detection; write admission stays unchanged. */
 export function agentStateLabel(agent: AgentDetectionView): string {
-  if (!agent.detected) return agent.detectionState === 'incomplete' ? '检测未完成' : '未检测'
-  return agent.detectionSource === 'application' ? '已检测 APP' : '已检测 CLI'
+  if (!agent.detected) return agent.detectionState === 'incomplete' ? t("Partial detection") : t("Not detected")
+  return agent.detectionSource === 'application' ? t("App detected") : t("CLI detected")
 }
 
-/** 检测诊断只在本机悬停查看；没有问题时不加提示。 */
+/** Detection diagnostics shown on hover only when issues exist. */
 export function agentStateTitle(agent: AgentDetectionView): string | undefined {
   const issues = agent.detectionIssues ?? []
   if (issues.length === 0) return undefined
   const lead = !agent.detected
-    ? '部分检测来源读取失败，无法确认是否已安装：'
-    : agent.skillsStatus === 'unconfirmed' ? '已检测到，但需要注意：' : '已检测到，但部分来源读取失败：'
+    ? t("Some detection sources failed to read:")
+    : agent.skillsStatus === 'unconfirmed' ? t("Detected, with warnings:") : t("Detected, though some sources failed to read:")
   return [lead, ...issues].join('\n')
 }
 
-/** 原生端标为 `unconfirmed` 时的统一说明（设置页、安装与交回选择器共用）。 */
-export const UNCONFIRMED_SKILL_ROOT_HINT = 'Skill 目录未确认：设置了目录覆盖变量（如 CODEX_HOME），暂不写入默认目录'
+/** Shared hint when the native layer marks a skill root as `unconfirmed`. */
+export const UNCONFIRMED_SKILL_ROOT_HINT = 'Skill directory unconfirmed: custom directory override (such as CODEX_HOME) is set; default folder writes are disabled.'
 
 /** 与原生 `admits_skill_writes` 一致：已检测且 Skill 目录未被覆盖变量置为未确认。 */
 export function agentAcceptsSkillWrites(agent: { detected: boolean; skillsStatus?: string }): boolean {

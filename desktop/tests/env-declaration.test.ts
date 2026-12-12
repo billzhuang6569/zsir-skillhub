@@ -57,8 +57,8 @@ test('publish and new-version flows confirm declarations before packaging (#251)
   assert.match(tauri, /invoke<LocalSkill>\('write_env_declarations', \{ skillId, deps \}\)/)
 })
 
-test('「重新检测」 pills: declared / high / medium / low → 声明 / 很可能 / 可能 / 线索, evidence one per line (#284)', () => {
-  assert.deepEqual((['declared', 'high', 'medium', 'low'] as const).map(envConfidenceLabel), ['声明', '很可能', '可能', '线索'])
+test('「重新检测」 pills: declared / high / medium / low → Declared / Likely / Possible / Clue, evidence one per line (#284)', () => {
+  assert.deepEqual((['declared', 'high', 'medium', 'low'] as const).map(envConfidenceLabel), ['Declared', 'Likely', 'Possible', 'Clue'])
   assert.equal(envEvidenceText({ evidence: ['scripts/run.py:3', ' 依赖 fal_client（读取 FAL_KEY） ', ''] }), 'scripts/run.py:3\n依赖 fal_client（读取 FAL_KEY）')
   assert.equal(envEvidenceText({ evidence: [] }), '')
 })

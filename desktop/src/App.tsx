@@ -1,4 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import MotionPresence from './components/MotionPresence.js'
+import { t, useI18n, currentLanguage } from './lib/i18n.js'
+import './styles/app.css'
+import { useTabEntry } from './components/MotionPanel.js'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from 'react'
 import { useUnifiedKeySubscription } from './lib/use-unified-keys.js'
 import { Icon } from './components/Icon.js'
 import { useSpaceCapabilities } from './lib/use-space-capabilities.js'
@@ -8,17 +12,21 @@ import Onboarding from './components/Onboarding.js'
 import { SPACE_SWITCH_VIEW_KEY, testSpaceConnection } from './lib/spaces.js'
 import { setMediaContext } from './lib/media.js'
 import { listen } from '@tauri-apps/api/event'
-import { openUrl } from '@tauri-apps/plugin-opener'
-import { flushOrganizerSave, useStore } from './store/index.js'
+import { flushOrganizerSave, useStore, type View } from './store/index.js'
 import { useShallow } from 'zustand/react/shallow'
 import Sidebar from './components/Sidebar.js'
 import SkillsPage from './pages/SkillsPage.js'
+import AgentsPage from './pages/AgentsPage.js'
+import { refreshDeployments } from './lib/deployments.js'
 import TeamsPage from './pages/TeamsPage.js'
 import TeamSharedPage from './pages/TeamSharedPage.js'
 import MarketplacePage from './pages/MarketplacePage.js'
 import SettingsPage from './pages/SettingsPage.js'
 import KeyVaultPage from './pages/KeyVaultPage.js'
+import NotificationsPage from './pages/NotificationsPage.js'
 import SkillDetailSheet from './components/SkillDetailSheet.js'
+import InspectorPresence from './components/InspectorPresence.js'
+import ScrollStableWorkspace from './components/ScrollStableWorkspace.js'
 import CloudSkillPreview from './components/CloudSkillPreview.js'
 import { cloudLibrarySkills } from './lib/cloud-library.js'
 import { mergeApiSkill } from './lib/skills.js'
@@ -29,10 +37,19 @@ import AuthDialog from './components/AuthDialog.js'
 import TeamInviteDialog, { OtherServerInviteDialog } from './components/TeamInviteDialog.js'
 import LocalSkillPreviewPanel from './components/LocalSkillPreviewPanel.js'
 import FeedbackDialog from './components/FeedbackDialog.js'
+import DonateModal from './components/DonateModal.js'
+import UserProfileModal from './components/UserProfileModal.js'
+import SpaceSwitchModal from './components/SpaceSwitchModal.js'
+import GuestImportModal from './components/GuestImportModal.js'
+import { inspectGuestImportCandidates, reopenGuestImport, type GuestImportCandidates } from './lib/tauri.js'
+import CommandPalette from './components/CommandPalette.js'
+import ShortcutsModal from './components/ShortcutsModal.js'
+import WindowDropOverlay from './components/WindowDropOverlay.js'
 import AppUpdateDialog from './components/AppUpdateDialog.js'
 import KeyConsentDialog from './components/KeyConsentDialog.js'
 import KeyInstallGuide from './components/KeyInstallGuide.js'
 import ToastContainer, { toast } from './components/Toast.js'
+import { userMessage } from './lib/user-message.js'
 import {
   apiAcceptTeamInvite,
   apiGetNotifications,
@@ -50,7 +67,6 @@ import {
 import { deleteLegacyAuth } from './lib/auth.js'
 import { restoreNativeAuth, retryNativeAuthRestore, isRetryableRestoreError } from './lib/auth-restore.js'
 import { readAuthSpace } from './store/index.js'
-import { DONATION_PAGE_URL } from './lib/official-endpoints.js'
 import { settledError, settledValue } from './lib/ui-helpers.js'
 import {
   currentSpace,
@@ -89,14 +105,20 @@ import { browserCacheStorage, clearTeamSharedCache } from './lib/team-shared-cac
 import { checkForAppUpdate } from './lib/app-updater.js'
 import { applyThemePreference } from './lib/theme.js'
 import { useTheme } from './lib/use-theme.js'
-import './styles/app.css'
 import { MigrationProvider } from './components/MigrationActivity.js'
 
+/** Upper bound for the startup session restore before the UI settles instead of showing "Restoring". */
+const RESTORE_DEADLINE_MS = 15_000
+
 export default function App() {
+  useI18n()
   return <MigrationProvider><AppContent /></MigrationProvider>
 }
 
 function AppContent() {
+  useI18n()
+  const navigationIndex = useStore(state => ['skills', 'agents', 'team-skills', 'teams', 'marketplace', 'keys', 'notifications', 'settings'].indexOf(state.view))
+  const navigationEntry = useTabEntry(navigationIndex)
   useUnifiedKeySubscription()
   const {
     view,
@@ -132,6 +154,42 @@ function AppContent() {
   const activeSpace = useStore(state => state.activeSpace)
   const serverInfo = useStore(state => state.serverInfo)
   const spacePending = useStore(state => state.spacePending)
+  const deploymentAgentStatus = useStore(state => state.agentDetectionStatus)
+  useEffect(() => {
+    if (!activeSpace || spacePending) return
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    const refresh = (): void => { void refreshDeployments().catch(() => {}) }
+    refresh()
+    void listen<SpaceHandle>('deployments-changed', ({ payload }) => { if (!disposed && sameSpace(payload, useStore.getState().activeSpace)) refresh() }).then(stop => { if (disposed) stop(); else unlisten = stop }).catch(() => {})
+    window.addEventListener('skillhub:deployments-changed', refresh)
+    window.addEventListener(LIBRARY_ENTRIES_CHANGED_EVENT, refresh)
+    return () => { disposed = true; unlisten?.(); window.removeEventListener('skillhub:deployments-changed', refresh); window.removeEventListener(LIBRARY_ENTRIES_CHANGED_EVENT, refresh) }
+  }, [activeSpace?.spaceId, activeSpace?.generation, spacePending])
+  useEffect(() => {
+    if (activeSpace && !spacePending && deploymentAgentStatus === 'success') void refreshDeployments(true).catch(() => {})
+  }, [activeSpace?.spaceId, activeSpace?.generation, spacePending, deploymentAgentStatus])
+  const inspectorWidth = useStore(state => state.inspectorWidth)
+  const setInspectorWidth = useStore(state => state.setInspectorWidth)
+  const [inspectorResizing, setInspectorResizing] = useState(false)
+  const inspectorDragRef = useRef<{ startX: number; startWidth: number } | null>(null)
+  const startInspectorResize = useCallback((event: ReactPointerEvent<HTMLDivElement>): void => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    event.currentTarget.setPointerCapture(event.pointerId)
+    inspectorDragRef.current = { startX: event.clientX, startWidth: inspectorWidth }
+    setInspectorResizing(true)
+  }, [inspectorWidth])
+  const moveInspectorResize = useCallback((event: ReactPointerEvent<HTMLDivElement>): void => {
+    const drag = inspectorDragRef.current
+    if (!drag) return
+    setInspectorWidth(drag.startWidth + (drag.startX - event.clientX))
+  }, [setInspectorWidth])
+  const endInspectorResize = useCallback((): void => {
+    if (!inspectorDragRef.current) return
+    inspectorDragRef.current = null
+    setInspectorResizing(false)
+  }, [])
   const [selfhostAuth, setSelfhostAuth] = useState<{ target: string; report: Awaited<ReturnType<typeof testSpaceConnection>> | null; teamInvite?: boolean; migrationSource?: boolean } | null>(null)
   const spaceKey = JSON.stringify(activeSpace)
   const localWorkerQueue = useRef<Promise<void>>(Promise.resolve())
@@ -184,8 +242,14 @@ function AppContent() {
     return () => window.removeEventListener('skillhub-connect-server', connect)
   }, [])
   // Guests need the same instance image policy as signed-in views.
+  // Only a real space change drops the media policy. Clearing it on tab switches turned every
+  // avatar and Quick Access icon into a placeholder until the health probe returned.
+  const mediaSpaceKey = `${activeSpace?.spaceId ?? ''}:${activeSpace?.generation ?? ''}:${authSpace ? JSON.stringify(authSpace) : ''}:${spacePending}`
   useEffect(() => {
     setMediaContext(null)
+    return () => setMediaContext(null)
+  }, [mediaSpaceKey])
+  useEffect(() => {
     let cancelled = false
     const refresh = (): void => {
       if (spacePending || !activeSpace) return
@@ -200,7 +264,6 @@ function AppContent() {
     window.addEventListener('online', refresh)
     return () => {
       cancelled = true
-      setMediaContext(null)
       window.removeEventListener('focus', refresh)
       window.removeEventListener('online', refresh)
     }
@@ -209,6 +272,10 @@ function AppContent() {
   // prefers-color-scheme rules in design-tokens.css follow the OS live. useTheme also
   // subscribes to matchMedia so `resolved` stays current for code that needs it.
   const theme = useTheme()
+  const language = useStore(state => state.language)
+  useLayoutEffect(() => {
+    document.documentElement.lang = language
+  }, [language])
   useLayoutEffect(() => {
     applyThemePreference(document.documentElement, theme.preference)
   }, [theme.preference])
@@ -217,6 +284,9 @@ function AppContent() {
   const workspaceSkillSheet = sheet?.kind === 'skill' && skillWorkspaceAvailable ? sheet : null
   const overlaySkillSheet = sheet?.kind === 'skill' && view !== 'skills' && view !== 'team-skills' ? sheet : null
   const overlaySheetOpen = Boolean(overlaySkillSheet || sheet?.kind === 'team')
+  useLayoutEffect(() => {
+    if (!workspaceSkillSheet && !localSkillWorkspace) endInspectorResize()
+  }, [Boolean(workspaceSkillSheet), localSkillWorkspace, endInspectorResize])
 
   useEffect(() => {
     if (!currentUser) return
@@ -261,14 +331,52 @@ function AppContent() {
   const inviteSwitch = useRef<'idle' | 'connecting' | 'committed'>('idle')
   const acceptingInvites = useRef(new Set<string>())
   const [feedbackOpen, setFeedbackOpen] = useState(false)
+  const [donateOpen, setDonateOpen] = useState(false)
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [spaceOpen, setSpaceOpen] = useState(false)
+  const [guestImport, setGuestImport] = useState<GuestImportCandidates | null>(null)
+  useEffect(() => {
+    const switchSpace = (): void => setSpaceOpen(true)
+    const importGuest = (): void => {
+      const requested = useStore.getState().activeSpace
+      void reopenGuestImport().then(candidates => {
+        const current = useStore.getState().activeSpace
+        if (requested && current?.spaceId === requested.spaceId && current.generation === requested.generation) setGuestImport(candidates)
+      }).catch((error: unknown) => toast(userMessage(error), 'error'))
+    }
+    window.addEventListener('skillhub-open-space-switch', switchSpace)
+    window.addEventListener('skillhub-open-guest-import', importGuest)
+    return () => {
+      window.removeEventListener('skillhub-open-space-switch', switchSpace)
+      window.removeEventListener('skillhub-open-guest-import', importGuest)
+    }
+  }, [])
+  useEffect(() => {
+    setGuestImport(null)
+    if (!currentUser || spacePending) return
+    let cancelled = false
+    void inspectGuestImportCandidates().then(candidates => {
+      if (!cancelled && !candidates.handled && (candidates.skills.length > 0 || candidates.keyCount > 0)) setGuestImport(candidates)
+    }).catch(() => {})
+    return () => { cancelled = true }
+  }, [currentUser?.id, activeSpace?.spaceId, activeSpace?.generation, spacePending])
+  const [cmdkOpen, setCmdkOpen] = useState(false)
+  const [shortcutsOpen, setShortcutsOpen] = useState(false)
+  const [dropOverlayOpen, setDropOverlayOpen] = useState(false)
+  const sidebarCollapsed = useStore((s) => s.sidebarCollapsed)
+  const toggleSidebar = useStore((s) => s.toggleSidebar)
   const inspectingInviteTokens = useRef(new Set<string>())
   const seenInviteTokens = useRef(new Set<string>())
   const lastClipboardText = useRef<string | null>(null)
-  const marketplacePresenceSignature = skills
+  const openFeedback = useCallback(() => setFeedbackOpen(true), [])
+  const openDonate = useCallback(() => setDonateOpen(true), [])
+  const openProfile = useCallback(() => setProfileOpen(true), [])
+  const openCmdk = useCallback(() => setCmdkOpen(true), [])
+  const marketplacePresenceSignature = useMemo(() => skills
     .filter((skill) => Boolean(skill.localPath && skill.serverId))
     .flatMap((skill) => skill.serverId ? [skill.serverId] : [])
     .sort()
-    .join('|')
+    .join('|'), [skills, currentLanguage()])
   // A style switch can change settled local images without changing library inventory.
   // Keep its read-only polling alive when the settings panel closes; never ensure here.
   useEffect(() => {
@@ -288,7 +396,7 @@ function AppContent() {
       } catch {
         if (current(request)) {
           failures += 1
-          if (failures === 1) toast('头像状态暂未刷新，将自动重试', 'warn')
+          if (failures === 1) toast(t("Avatar status could not be refreshed; retrying automatically"), 'warn')
           timer = window.setTimeout(() => void refresh(request), Math.min(60_000, 15_000 * failures))
         }
       }
@@ -301,7 +409,7 @@ function AppContent() {
     return () => { controller?.abort(); window.clearTimeout(timer); window.removeEventListener(AVATAR_SELECTIONS_CHANGED_EVENT, changed) }
   }, [authStatus, currentUser?.id, authSpace])
 
-  const avatarInventory = skills.map(skill => skill.id + ':' + (skill.serverId ?? '')).sort().join('|')
+  const avatarInventory = useMemo(() => skills.map(skill => skill.id + ':' + (skill.serverId ?? '')).sort().join('|'), [skills, currentLanguage()])
   useEffect(() => {
     const space = readAuthSpace()
     if (authStatus !== 'authenticated' || !currentUser || !space) return
@@ -377,10 +485,10 @@ function AppContent() {
             return message ? { ...skill, cloudDownload: { ...skill.cloudDownload, phase: 'error', error: message } } : skill
           }))
           if (report && report.copiesCreated > 0) {
-            toast(`两台设备改了同一个 Skill，已把 ${report.copiesCreated} 份修改保存为名称带“副本”的 Skill，原有内容不会丢失`, 'warn')
+            toast(t("Two devices edited the same skill. Saved {copiesCreated} conflict {value2} so no work was lost.", { copiesCreated: report.copiesCreated, value2: report.copiesCreated === 1 ? t("copy") : t("copies") }), 'warn')
           }
           if (report && report.trashed > 0) {
-            toast(`${report.trashed} 个 Skill 已在账号中删除，已移入这台电脑的回收站`)
+            toast(t("{trashed} {value2} deleted from your account and moved to Trash on this device", { trashed: report.trashed, value2: report.trashed === 1 ? t("skill was") : t("skills were") }))
           }
         },
       })
@@ -466,7 +574,7 @@ function AppContent() {
   const commitAuthenticatedSession = useCallback(async (session: ApiAuthSession): Promise<void> => {
     const state = await authState()
     if (state.userId !== session.user.id || state.pending || !sameSpace(state, session.space)) {
-      throw new Error('账号状态已被新的操作取代')
+      throw new Error(t("Account state was superseded by a newer action"))
     }
     deleteLegacyAuth()
     setAuthSession(session.user, session.space)
@@ -477,7 +585,7 @@ function AppContent() {
     const current = readAuthSpace()
     if (current && !sameSpace(current, requestSpace)) return
     clearAuthSession()
-    promptForAuth({ reason: '登录状态已失效，请重新登录' })
+    promptForAuth({ reason: t("Session expired. Sign in again.") })
   }), [clearAuthSession, promptForAuth])
 
   const restorePersistedSession = useCallback(async (automatic = false, allowRenew = true): Promise<void> => {
@@ -486,13 +594,12 @@ function AppContent() {
     const isCurrent = restoreRetry.checkpoint()
     restoreInFlight.current = true
     setRestoreError(null)
-    let retrySpace: SpaceHandle | null = null
-    let retryUserId: string | null = null
-    try {
+    const retry: { space: SpaceHandle | null; userId: string | null } = { space: null, userId: null }
+    const work = async (): Promise<void> => {
       const native = await authState()
       if (!isCurrent() || native.pending) return
-      if (native.userId) retrySpace = { spaceId: native.spaceId, generation: native.generation }
-      retryUserId = native.userId
+      if (native.userId) retry.space = { spaceId: native.spaceId, generation: native.generation }
+      retry.userId = native.userId
       useStore.setState({ activeSpace: { spaceId: native.spaceId, generation: native.generation }, spacePending: false })
       const session = await restoreNativeAuth({ allowRenew })
       if (!sameSpace(await currentSpace(), session?.space ?? native) || !isCurrent()) return
@@ -503,10 +610,16 @@ function AppContent() {
         sessionStorage.removeItem(SPACE_SWITCH_VIEW_KEY)
         setView('settings')
       }
+    }
+    let deadline: number | undefined
+    try {
+      // Never leave authStatus 'restoring' forever: a hung native call or migration
+      // must still let the UI settle (guest) while the late result can still apply.
+      await Promise.race([work(), new Promise<never>((_, reject) => { deadline = window.setTimeout(() => reject(new ApiError('timeout', t("Request timed out"))), RESTORE_DEADLINE_MS) })])
     } catch (error: unknown) {
       if (!isCurrent()) return
-      if (retrySpace && retryUserId && isRetryableRestoreError(error)) {
-        restoreRetry.schedule(retrySpace, retryUserId, () => restorePersistedSession(true))
+      if (retry.space && retry.userId && (isRetryableRestoreError(error) || !(error instanceof ApiError))) {
+        restoreRetry.schedule(retry.space, retry.userId, () => restorePersistedSession(true))
       }
       if (error instanceof ApiError && error.code === 'LOCAL_SESSION_UNREADABLE') {
         clearAuthSession()
@@ -515,8 +628,16 @@ function AppContent() {
       }
       if (useStore.getState().authStatus !== 'restoring') return
       const message = error instanceof Error ? error.message : String(error)
-      setRestoreError(`暂时无法连接一探 SkillHub：${message === 'Request timed out' ? '连接服务超时' : message}`)
+      if (!retry.userId) {
+        // No persisted token to protect: failing to read or reach anything must not
+        // gate the whole app. Settle as guest so local Keys, Agents and Skills work.
+        console.warn(t("SkillHub session restore failed; continuing as guest: {message}", { message: message }))
+        setAuthGuest()
+        return
+      }
+      setRestoreError(t("Unable to connect to SkillHub: {value}", { value: message === 'Request timed out' ? 'Connection timed out' : message }))
     } finally {
+      window.clearTimeout(deadline)
       restoreInFlight.current = false
       // Renewal can itself emit space-changed; the queued restore only revalidates.
       if (restoreRequested.current) { restoreRequested.current = false; void restorePersistedSession(false, false) }
@@ -530,7 +651,10 @@ function AppContent() {
       void currentSpace().then(current => {
         if (disposed || !sameSpace(current, payload.space)) return
         const state = useStore.getState()
-        if (sameSpace(state.activeSpace, payload.space) && state.spacePending === payload.pending) return
+        if (sameSpace(state.activeSpace, payload.space) && state.spacePending === payload.pending) {
+          if (!payload.pending && (state.authStatus === 'restoring' || !state.currentUser)) void restorePersistedSession()
+          return
+        }
         restoreRetry.cancel()
         setMediaContext(null)
         resetSkillAvatarCache()
@@ -557,7 +681,7 @@ function AppContent() {
     void currentMediaSpace().then(async context => {
       const report = await testSpaceConnection(context.serverBase)
       if (!cancelled) { setSelfhostAuth({ target: context.serverBase, report, teamInvite: Boolean(sessionStorage.getItem(PENDING_INVITE_KEY)) }); dismissAuthPrompt() }
-    }).catch(() => { if (!cancelled) { toast('无法读取服务器连接，请到设置页重新测试', 'error'); dismissAuthPrompt() } })
+    }).catch(() => { if (!cancelled) { toast(t("Could not read server connection. Re-test in Settings."), 'error'); dismissAuthPrompt() } })
     return () => { cancelled = true }
   }, [authPrompt, capabilities.profile, selfhostAuth, dismissAuthPrompt])
 
@@ -636,10 +760,10 @@ function AppContent() {
           if (organizerPendingCount(useStore.getState().organizer) > 0) later(ORGANIZER_SYNC_DEBOUNCE_MS)
         }
         if (!outcome.ok) return
-        if (outcome.quickAccessConflict === 'merged') { toast('快捷访问已在其他设备更新，已合并', 'warn'); conflictToastShown = false }
-        if (pending && !conflictToastShown) { toast('快捷访问正在其他设备同时修改，本机修改已保留，稍后自动重试', 'warn'); conflictToastShown = true }
+        if (outcome.quickAccessConflict === 'merged') { toast(t("Quick Access was updated on another device and merged"), 'warn'); conflictToastShown = false }
+        if (pending && !conflictToastShown) { toast(t("Quick Access is being edited on another device; local changes kept and will retry"), 'warn'); conflictToastShown = true }
         if (outcome.quickAccessConflict === null) conflictToastShown = false
-        if (outcome.rejected.length > 0) toast(`部分目录未能同步：${outcome.rejected[0]}`, 'warn')
+        if (outcome.rejected.length > 0) toast(t("Some collections failed to sync: {value}", { value: outcome.rejected[0] }), 'warn')
       })
     }
     run()
@@ -699,8 +823,8 @@ function AppContent() {
 
       const teamsError = settledError(teamsResult)
       const notificationsError = settledError(notificationsResult)
-      if (teamsError) toast(`团队数据暂不可用：${teamsError}`, 'error')
-      if (notificationsError) toast(`通知数据暂不可用：${notificationsError}`, 'error')
+      if (teamsError) toast(t("Teams temporarily unavailable: {teamsError}", { teamsError: teamsError }), 'error')
+      if (notificationsError) toast(t("Notifications temporarily unavailable: {notificationsError}", { notificationsError: notificationsError }), 'error')
     })
   }, [authStatus, currentUser?.id, authSpace, capabilities.teams, setTeams, setNotifications])
 
@@ -748,8 +872,8 @@ function AppContent() {
         if (!sameSpace(state.activeSpace, context.space) || !sameSpace(context.space, useStore.getState().activeSpace)) return false
         sessionStorage.setItem(PENDING_INVITE_KEY, teamInviteDeepLink(token, server ?? context.serverBase.replace(/\/+$/, '')))
         setPendingInvite(null)
-        promptForAuth({ reason: '登录后即可接受团队邀请' })
-      } catch { toast('无法保存待接受的邀请，请重新打开邀请链接', 'error') }
+        promptForAuth({ reason: t("Sign in to accept this team invitation") })
+      } catch { toast(t("Could not save pending invitation. Re-open the invite link."), 'error') }
       return false
     }
     const expectedUserId = state.currentUser.id
@@ -773,12 +897,12 @@ function AppContent() {
       if (notificationsResult.status === 'fulfilled') setNotifications(notificationsResult.value)
       setActiveTeam(result.team.id)
       setPendingInvite(null)
-      toast(result.alreadyMember ? `你已经在「${result.team.name}」中` : `已加入「${result.team.name}」`)
+      toast(result.alreadyMember ? t("Already a member of \"{name}\"", { name: result.team.name }) : t("Joined \"{name}\"", { name: result.team.name }))
       return true
     } catch (error: unknown) {
       if (error instanceof ApiError && (error.status === 404 || error.status === 410)
         && savedInvite && sessionStorage.getItem(PENDING_INVITE_KEY) === savedInvite) sessionStorage.removeItem(PENDING_INVITE_KEY)
-      if (sameSpace(expectedSpace, useStore.getState().activeSpace)) toast(`无法加入团队：${error instanceof Error ? error.message : String(error)}`, 'error')
+      if (sameSpace(expectedSpace, useStore.getState().activeSpace)) toast(t("Could not join team: {value}", { value: error instanceof Error ? error.message : String(error) }), 'error')
       return false
     } finally {
       if (sameSpace(expectedSpace, useStore.getState().activeSpace)) setPendingInviteBusy(false)
@@ -802,7 +926,7 @@ function AppContent() {
     const expectedSpace = activeSpace
     void resumePendingTeamInvite(sessionStorage, async invite => sameSpace(expectedSpace, useStore.getState().activeSpace)
       && await matchesInviteSpace(invite), token => acceptInviteToken(token, expectedSpace))
-      .catch(() => toast('无法恢复团队邀请，请重新打开邀请链接', 'error'))
+      .catch(() => toast(t("Could not resume team invitation. Re-open the invite link."), 'error'))
   }, [authStatus, currentUser, spacePending, capabilities.teams, activeSpace, selfhostAuth, matchesInviteSpace, acceptInviteToken])
 
   const continueOtherServerInvite = async (): Promise<void> => {
@@ -823,7 +947,7 @@ function AppContent() {
       setSelfhostAuth({ target, report, teamInvite: true })
     } catch {
       inviteSwitch.current = 'idle'
-      toast('无法测试邀请服务器，请稍后重试', 'error')
+      toast(t("Could not test invite server. Try again shortly."), 'error')
     } finally { setInviteConnecting(false) }
   }
 
@@ -834,7 +958,7 @@ function AppContent() {
     if (!expectedSpace) return
     const parsed = await parseTeamInvite(raw)
     if (!parsed) {
-      if (explicit) toast('这个团队邀请无效或格式不正确', 'error')
+      if (explicit) toast(t("This team invitation is invalid or malformed"), 'error')
       return
     }
     if (!sameSpace(expectedSpace, useStore.getState().activeSpace) || useStore.getState().spacePending) return
@@ -866,7 +990,7 @@ function AppContent() {
       seenInviteTokens.current.add(inviteKey)
       setPendingInvite({ token: parsed.token, ...info, server: parsed.server, space: expectedSpace })
     } catch (error: unknown) {
-      if (explicit && sameSpace(expectedSpace, useStore.getState().activeSpace)) toast(`无法打开团队邀请：${error instanceof Error ? error.message : String(error)}`, 'error')
+      if (explicit && sameSpace(expectedSpace, useStore.getState().activeSpace)) toast(t("Could not open team invitation: {value}", { value: error instanceof Error ? error.message : String(error) }), 'error')
     } finally {
       inspectingInviteTokens.current.delete(inviteKey)
     }
@@ -899,7 +1023,7 @@ function AppContent() {
         if (!currentUser) {
           if (teamSkillLoginRequested.current !== pendingTeamSkillLink) {
             teamSkillLoginRequested.current = pendingTeamSkillLink
-            promptForAuth({ reason: '登录后打开团队共享 Skill' })
+            promptForAuth({ reason: t("Sign in to open team shared skill") })
           }
           return
         }
@@ -912,7 +1036,7 @@ function AppContent() {
           && await isTeamSkillServer(pendingTeamSkillLink.server, context.serverBase, baseUrls)
         if (!stillCurrent()) return
         if (!matchesServer) {
-          toast(`这个链接来自另一个 SkillHub 服务器（${new URL(pendingTeamSkillLink.server).host}）`, 'error')
+          toast(t("This link is from another SkillHub server ({host})", { host: new URL(pendingTeamSkillLink.server).host }), 'error')
           updatePendingTeamSkillLink(null)
           return
         }
@@ -1015,52 +1139,198 @@ function AppContent() {
     }
   }, [authStatus, setView, view])
 
-  // Close sheet on Escape
+  // Global Power-UX shortcuts (Design System v2 §7.3): ⌘K, ⌘\/[, ?, 1–7, and strict Escape stack.
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || !sheet || workspaceSkillSheet || e.defaultPrevented) return
-      // A nested modal owns the current interaction. Closing the whole sheet
-      // would hide in-flight installs, uploads, or credential operations.
+    const isTypingTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false
+      return Boolean(target.closest('input, textarea, select, [contenteditable="true"]'))
+    }
+    const handler = (event: KeyboardEvent): void => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        setCmdkOpen((open) => !open)
+        return
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key === '\\') {
+        event.preventDefault()
+        toggleSidebar()
+        return
+      }
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        if (cmdkOpen) { setCmdkOpen(false); return }
+        if (dropOverlayOpen) { setDropOverlayOpen(false); return }
+        if (shortcutsOpen) { setShortcutsOpen(false); return }
+        if (sheet && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
+          closeSheet()
+        }
+        return
+      }
+      if (isTypingTarget(event.target) || event.metaKey || event.ctrlKey || event.altKey) return
       if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
-      closeSheet()
+      if (event.key === '[') {
+        event.preventDefault()
+        toggleSidebar()
+        return
+      }
+      if (event.key === '?') {
+        event.preventDefault()
+        setShortcutsOpen(true)
+        return
+      }
+      const viewOrder: View[] = ['skills', 'agents', 'team-skills', 'teams', 'marketplace', 'keys', 'notifications', 'settings']
+      const idx = Number.parseInt(event.key, 10) - 1
+      if (idx >= 0 && idx < viewOrder.length) {
+        const nextView = viewOrder[idx]
+        if ((nextView === 'team-skills' || nextView === 'teams') && (!capabilities.teams || authStatus !== 'authenticated')) return
+        event.preventDefault()
+        closeSheet()
+        setView(nextView)
+      }
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [sheet, closeSheet, workspaceSkillSheet])
+  }, [sheet, closeSheet, workspaceSkillSheet, cmdkOpen, dropOverlayOpen, shortcutsOpen, toggleSidebar, capabilities.teams, authStatus, setView])
+
+  useEffect(() => {
+    let depth = 0
+    const hasFiles = (event: DragEvent): boolean => Boolean(event.dataTransfer?.types?.includes('Files'))
+    const onDragEnter = (event: DragEvent): void => {
+      if (!hasFiles(event)) return
+      event.preventDefault()
+      depth += 1
+      setDropOverlayOpen(true)
+    }
+    const onDragOver = (event: DragEvent): void => {
+      if (!hasFiles(event)) return
+      event.preventDefault()
+    }
+    const onDragLeave = (event: DragEvent): void => {
+      if (!hasFiles(event)) return
+      depth = Math.max(0, depth - 1)
+      if (depth === 0) setDropOverlayOpen(false)
+    }
+    const onDrop = (event: DragEvent): void => {
+      if (!hasFiles(event)) return
+      event.preventDefault()
+      depth = 0
+      setDropOverlayOpen(false)
+      setView('skills')
+      window.dispatchEvent(new Event('skillhub:open-import-modal'))
+    }
+    window.addEventListener('dragenter', onDragEnter)
+    window.addEventListener('dragover', onDragOver)
+    window.addEventListener('dragleave', onDragLeave)
+    window.addEventListener('drop', onDrop)
+    return () => {
+      window.removeEventListener('dragenter', onDragEnter)
+      window.removeEventListener('dragover', onDragOver)
+      window.removeEventListener('dragleave', onDragLeave)
+      window.removeEventListener('drop', onDrop)
+    }
+  }, [setView])
 
   return (
     <div className="app-shell">
       <Onboarding />
-      <a className="skip-link" href="#main-content" onClick={(event) => { event.preventDefault(); document.getElementById('main-content')?.focus() }}>跳到主要内容</a>
-      <Sidebar onFeedback={() => setFeedbackOpen(true)} onDonate={() => {
-        void openUrl(DONATION_PAGE_URL).catch(() => toast('无法打开捐款页，请稍后重试', 'error'))
-      }} />
-      <div className={`app-workspace${skillWorkspaceAvailable || localSkillWorkspace ? ' skill-browser-open' : ''}`}>
-        <main className="app-main" id="main-content" tabIndex={-1}>
-          {spacePending ? <div className="loading-block space-switch-loading" role="status"><span className="spin-icon" aria-hidden="true" /><p>正在切换空间…</p></div> : <>
-          {view === 'skills'      && <SkillsPage key={`skills:${spaceKey}`} />}
-          {view === 'team-skills' && capabilities.teams && <TeamSharedPage key={`team-skills:${spaceKey}`} />}
-          {view === 'teams'       && capabilities.teams && <TeamsPage key={`teams:${spaceKey}`} />}
-          {view === 'marketplace' && <MarketplacePage key={`marketplace:${spaceKey}`} />}
-          {view === 'keys'        && <KeyVaultPage key={`keys:${spaceKey}`} />}
-          {view === 'settings'    && <SettingsPage key={`settings:${spaceKey}`} />}
+      <a className="skip-link" href="#main-content" onClick={(event) => { event.preventDefault(); document.getElementById('main-content')?.focus() }}>{t("Skip to main content")}</a>
+      <Sidebar
+        onFeedback={openFeedback}
+        onDonate={openDonate}
+        onProfile={openProfile}
+        onOpenCmdk={openCmdk}
+      />
+      {sidebarCollapsed && (
+        <button
+          type="button"
+          className="sidebar-expand-fab"
+          aria-label={t("Expand sidebar")}
+          title={t("Expand sidebar (⌘\\)")}
+          onClick={() => toggleSidebar(false)}
+        >
+          <Icon name="panel-left" size={15} />
+        </button>
+      )}
+      <ScrollStableWorkspace
+        layoutKey={`${view}:${Boolean(workspaceSkillSheet)}:${inspectorWidth}`}
+        selectedSkillId={workspaceSkillSheet?.skillId}
+        className={`app-workspace${skillWorkspaceAvailable || localSkillWorkspace ? ' skill-browser-open' : ''}${workspaceSkillSheet ? ' inspector-open' : ''}${localSkillWorkspace ? ' local-preview-workspace' : ''}${inspectorResizing ? ' inspector-resizing' : ''}`}
+        style={{ '--inspector-width': `${inspectorWidth}px` } as CSSProperties}
+      >
+        <main key={`${view}:${spaceKey}:${spacePending}`} data-motion-phase={navigationEntry.phase} className={`app-main view-enter ${navigationEntry.className}`} id="main-content" tabIndex={-1}>
+          {spacePending ? <div className="loading-block space-switch-loading" role="status"><span className="spin-icon" aria-hidden="true" /><p>{t("Switching space…")}</p></div> : <>
+          {view === 'skills'        && <SkillsPage key={`skills:${spaceKey}`} />}
+          {view === 'agents'        && <AgentsPage key={`agents:${spaceKey}`} />}
+          {view === 'team-skills'   && capabilities.teams && <TeamSharedPage key={`team-skills:${spaceKey}`} />}
+          {view === 'teams'         && capabilities.teams && <TeamsPage key={`teams:${spaceKey}`} />}
+          {view === 'marketplace'   && <MarketplacePage key={`marketplace:${spaceKey}`} />}
+          {view === 'keys'          && <KeyVaultPage key={`keys:${spaceKey}`} />}
+          {view === 'notifications' && <NotificationsPage key={`notifications:${spaceKey}`} />}
+          {view === 'settings'      && <SettingsPage key={`settings:${spaceKey}`} />}
           </>}
         </main>
 
-        {workspaceSkillSheet && (
-          skills.find(skill => skill.id === workspaceSkillSheet.skillId)?.cloudDownload
-          ? <CloudSkillPreview skill={skills.find(skill => skill.id === workspaceSkillSheet.skillId)!} />
-          :
-          <SkillDetailSheet
-            mode="workspace"
-            skillId={workspaceSkillSheet.skillId}
-            tab={workspaceSkillSheet.tab}
-            focus={workspaceSkillSheet.focus}
+        {!localSkillWorkspace && <InspectorPresence open={Boolean(workspaceSkillSheet)} resizer={workspaceSkillSheet && (
+          <div
+            className={`inspector-resizer${inspectorResizing ? ' dragging' : ''}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("Resize inspector")}
+            aria-valuenow={inspectorWidth}
+            aria-valuemin={276}
+            aria-valuemax={440}
+            tabIndex={0}
+            title={t("Drag to resize · Double-click to reset")}
+            onPointerDown={startInspectorResize}
+            onPointerMove={moveInspectorResize}
+            onPointerUp={endInspectorResize}
+            onPointerCancel={endInspectorResize}
+            onDoubleClick={() => setInspectorWidth(340)}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowLeft') { event.preventDefault(); setInspectorWidth(inspectorWidth + 16) }
+              if (event.key === 'ArrowRight') { event.preventDefault(); setInspectorWidth(inspectorWidth - 16) }
+              if (event.key === 'Home') { event.preventDefault(); setInspectorWidth(340) }
+            }}
+          />
+        )}>
+          {workspaceSkillSheet && (
+            skills.find(skill => skill.id === workspaceSkillSheet.skillId)?.cloudDownload
+            ? <CloudSkillPreview skill={skills.find(skill => skill.id === workspaceSkillSheet.skillId)!} />
+            :
+            <SkillDetailSheet
+              mode="workspace"
+              skillId={workspaceSkillSheet.skillId}
+              tab={workspaceSkillSheet.tab}
+              focus={workspaceSkillSheet.focus}
+            />
+          )}
+        </InspectorPresence>}
+
+        {localSkillWorkspace && (
+          <div
+            className={`inspector-resizer${inspectorResizing ? ' dragging' : ''}`}
+            role="separator"
+            aria-orientation="vertical"
+            aria-label={t("Resize inspector")}
+            aria-valuenow={inspectorWidth}
+            aria-valuemin={276}
+            aria-valuemax={440}
+            tabIndex={0}
+            title={t("Drag to resize · Double-click to reset")}
+            onPointerDown={startInspectorResize}
+            onPointerMove={moveInspectorResize}
+            onPointerUp={endInspectorResize}
+            onPointerCancel={endInspectorResize}
+            onDoubleClick={() => setInspectorWidth(340)}
+            onKeyDown={(event) => {
+              if (event.key === 'ArrowLeft') { event.preventDefault(); setInspectorWidth(inspectorWidth + 16) }
+              if (event.key === 'ArrowRight') { event.preventDefault(); setInspectorWidth(inspectorWidth - 16) }
+              if (event.key === 'Home') { event.preventDefault(); setInspectorWidth(340) }
+            }}
           />
         )}
-        {localSkillWorkspace && <LocalSkillPreviewPanel />}
-        {skillWorkspaceAvailable && !workspaceSkillSheet && <section className="skill-detail-placeholder" aria-label="Skill 详情"><Icon name="skills" size={32} /><p>选择一个 Skill 查看详情</p></section>}
-      </div>
+
+        <MotionPresence duration={220}>{localSkillWorkspace && <LocalSkillPreviewPanel />}</MotionPresence>
+      </ScrollStableWorkspace>
 
       <div
         className={`scrim${overlaySheetOpen ? ' on' : ''}`}
@@ -1068,12 +1338,12 @@ function AppContent() {
         aria-hidden="true"
       />
 
-      {overlaySkillSheet && (
+      <MotionPresence duration={220}>{overlaySkillSheet && (
         <SkillDetailSheet skillId={overlaySkillSheet.skillId} tab={overlaySkillSheet.tab} focus={overlaySkillSheet.focus} />
-      )}
-      {sheet?.kind === 'team' && <TeamDetailSheet teamId={sheet.teamId} />}
+      )}</MotionPresence>
+      <MotionPresence duration={220}>{sheet?.kind === 'team' && <TeamDetailSheet teamId={sheet.teamId} />}</MotionPresence>
 
-      {authPrompt && capabilities.profile === 'official' && <AuthDialog
+      <MotionPresence>{authPrompt && capabilities.profile === 'official' && <AuthDialog
         reason={authPrompt.reason}
         restoring={authStatus === 'restoring'}
         restoreError={restoreError}
@@ -1089,16 +1359,16 @@ function AppContent() {
             clearAuthSession()
           } catch (error: unknown) {
             const message = error instanceof Error ? error.message : String(error)
-            setRestoreError(`暂时无法安全切换账号：${message}`)
+            setRestoreError(t("Unable to switch account safely: {message}", { message: message }))
           }
         }}
         onAuthenticated={commitAuthenticatedSession}
         onClose={cancelTeamSkillLogin}
-      />}
+      />}</MotionPresence>
 
-      {otherServerInvite && <OtherServerInviteDialog server={otherServerInvite.server} busy={inviteConnecting}
-        onCancel={() => setOtherServerInvite(null)} onContinue={() => void continueOtherServerInvite()} />}
-      {selfhostAuth && <ConnectServerDialog target={selfhostAuth.target} initialReport={selfhostAuth.report} teamInvite={selfhostAuth.teamInvite} migrationSource={selfhostAuth.migrationSource} lockAddress={inviteSwitch.current === 'connecting'} onConnected={() => {
+      <MotionPresence>{otherServerInvite && <OtherServerInviteDialog server={otherServerInvite.server} busy={inviteConnecting}
+        onCancel={() => setOtherServerInvite(null)} onContinue={() => void continueOtherServerInvite()} />}</MotionPresence>
+      <MotionPresence>{selfhostAuth && <ConnectServerDialog target={selfhostAuth.target} initialReport={selfhostAuth.report} teamInvite={selfhostAuth.teamInvite} migrationSource={selfhostAuth.migrationSource} lockAddress={inviteSwitch.current === 'connecting'} onConnected={() => {
         if (inviteSwitch.current === 'connecting') inviteSwitch.current = 'committed'
       }} onClose={() => {
         cancelTeamSkillLogin()
@@ -1106,19 +1376,35 @@ function AppContent() {
         inviteSwitch.current = 'idle'
         setSelfhostAuth(null)
         window.dispatchEvent(new Event('skillhub-connect-closed'))
-      }} />}
+      }} />}</MotionPresence>
 
-      {capabilities.teams && pendingInvite && <TeamInviteDialog
+      <MotionPresence>{capabilities.teams && pendingInvite && <TeamInviteDialog
         invite={pendingInvite}
         authenticated={authStatus === 'authenticated'}
         busy={pendingInviteBusy}
         onCancel={() => setPendingInvite(null)}
         onAccept={() => void acceptInviteToken(pendingInvite.token, pendingInvite.space, pendingInvite.server)}
-      />}
-      {feedbackOpen && <FeedbackDialog defaultContact={currentUser?.email} onClose={() => setFeedbackOpen(false)} />}
+      />}</MotionPresence>
+      <MotionPresence>{feedbackOpen && <FeedbackDialog defaultContact={currentUser?.email} onClose={() => setFeedbackOpen(false)} />}</MotionPresence>
+      <MotionPresence>{donateOpen && <DonateModal onClose={() => setDonateOpen(false)} />}</MotionPresence>
+      <MotionPresence>{profileOpen && <UserProfileModal onClose={() => setProfileOpen(false)} />}</MotionPresence>
+      <MotionPresence>{spaceOpen && <SpaceSwitchModal onClose={() => setSpaceOpen(false)} />}</MotionPresence>
+      <MotionPresence>{guestImport && <GuestImportModal candidates={guestImport} onClose={() => { setGuestImport(null); window.dispatchEvent(new Event('skillhub-space-refresh')) }} />}</MotionPresence>
+      {cmdkOpen && (
+        <CommandPalette
+          onClose={() => setCmdkOpen(false)}
+          onOpenProfile={() => setProfileOpen(true)}
+          onOpenDonate={() => setDonateOpen(true)}
+          onOpenFeedback={() => setFeedbackOpen(true)}
+          onOpenSpace={() => setSpaceOpen(true)}
+          onOpenShortcuts={() => setShortcutsOpen(true)}
+        />
+      )}
+      <MotionPresence>{shortcutsOpen && <ShortcutsModal onClose={() => setShortcutsOpen(false)} />}</MotionPresence>
+      <MotionPresence>{dropOverlayOpen && <WindowDropOverlay onCancel={() => setDropOverlayOpen(false)} />}</MotionPresence>
       <AppUpdateDialog />
       <KeyInstallGuide />
-      {!spacePending && <KeyConsentDialog key={`consent:${spaceKey}`} />}
+      <MotionPresence>{!spacePending && <KeyConsentDialog key={`consent:${spaceKey}`} />}</MotionPresence>
 
       <ToastContainer />
     </div>

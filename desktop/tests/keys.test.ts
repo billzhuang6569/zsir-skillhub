@@ -79,10 +79,10 @@ test('vault rows summarise purpose, usage and differing overrides without values
   assert.equal(row.purpose, 'fal.ai API Key')
   assert.deepEqual(row.usedBy, ['Alpha', 'Beta'])
   assert.equal(row.allowedCount, 1)
-  assert.equal(row.notice, '有 1 个 Skill 使用不同的 FAL_KEY')
-  assert.equal(row.lastUsed, '尚未使用')
-  assert.equal(formatLastUsed(1_000, 1_000 + 5 * 60_000), '5 分钟前使用')
-  assert.equal(formatLastUsed(1_000, 1_000 + 3 * 3_600_000), '3 小时前使用')
+  assert.equal(row.notice, '1 Skills use a different FAL_KEY')
+  assert.equal(row.lastUsed, 'Never used')
+  assert.equal(formatLastUsed(1_000, 1_000 + 5 * 60_000), 'Used 5 min ago')
+  assert.equal(formatLastUsed(1_000, 1_000 + 3 * 3_600_000), 'Used 3 hr ago')
   assert.doesNotMatch(JSON.stringify(row), /value/i)
 })
 
@@ -106,7 +106,7 @@ test('loading the vault keeps the account it was read for and fails closed', asy
 })
 
 test('consent choices map to allow, once and deny without storing a denial', async () => {
-  assert.equal(consentDialogTitle(request()), 'Store Image 想使用你的 FAL_KEY')
+  assert.equal(consentDialogTitle(request()), 'Store Image wants to use your FAL_KEY')
 
   const allow = recorder()
   await applyConsentChoice(request({ keys: ['FAL_KEY', 'OPENAI_API_KEY'] }), 'allow', false, 'user-a', allow.writer)
@@ -138,7 +138,7 @@ test('the Skill env tab no longer offers copying another Skill value', () => {
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8')
   assert.match(app, /<KeyConsentDialog key=\{`consent:\$\{spaceKey\}`\} \/>/)
   const dialog = readFileSync(new URL('../src/components/KeyConsentDialog.tsx', import.meta.url), 'utf8')
-  for (const label of ['允许', '仅这次', '拒绝', '以后不再询问，有能用的就用']) assert.ok(dialog.includes(label), label)
+  for (const label of ['Allow', 'Just once', 'Deny', 'Don’t ask again; use available keys']) assert.ok(dialog.includes(label), label)
 })
 
 // ── Team key vault (#254) ──
@@ -167,14 +167,14 @@ test('team key cards name the holder and revision; in-scope Skills are on, exclu
   }), now)
   assert.equal(view.holder, '小王')
   assert.equal(view.holderId, 'user-a')
-  assert.equal(view.revision, '第 2 版')
-  assert.equal(view.lastUsed, '3 小时前')
+  assert.equal(view.revision, 'Version 2')
+  assert.equal(view.lastUsed, '3 hr ago')
   assert.deepEqual(view.aliases, ['FAL_API_KEY'])
-  assert.equal(view.summary, '2 个 Skill 会用到，1 个启用')
-  assert.deepEqual(view.chips.map((chip) => [chip.name, chip.enabled, chip.sub]), [['生图', true, '以 FAL_API_KEY 注入'], ['翻译', false, '']])
+  assert.equal(view.summary, '2 Skills use this key, 1 enabled')
+  assert.deepEqual(view.chips.map((chip) => [chip.name, chip.enabled, chip.sub]), [['生图', true, 'Injected as FAL_API_KEY'], ['翻译', false, '']])
   assert.doesNotMatch(JSON.stringify(view), /"value"|ciphertext/i)
-  assert.equal(teamKeyCardView(teamKey({ inScopeSkills: [] })).summary, '0 个 Skill 会用到，0 个启用')
-  assert.equal(teamKeyCardView(teamKey()).lastUsed, '从未使用')
+  assert.equal(teamKeyCardView(teamKey({ inScopeSkills: [] })).summary, '0 Skills use this key, 0 enabled')
+  assert.equal(teamKeyCardView(teamKey()).lastUsed, 'Never used')
 })
 
 test('loading team keys is bound to the account and team it was read for', async () => {
@@ -202,10 +202,10 @@ test('「放进团队」 offers personal vault keys the team does not hold; 团�
 
 test('usage rows read as who, through which Skill, how often', () => {
   const now = Date.parse('2026-10-05T00:10:00.000Z')
-  assert.equal(usageRowText({ actor: { id: 'u', displayName: '小李' }, skill: { id: 's', name: '生图' }, count: 4, lastAt: '2026-10-05T00:00:00.000Z' }, now), '小李 通过「生图」使用 4 次 · 10 分钟前')
-  assert.equal(usageRowText({ actor: null, skill: null, count: 1, lastAt: '2026-10-05T00:10:00.000Z' }, now), '已注销账号 通过「已删除的 Skill」使用 1 次 · 刚刚')
-  assert.deepEqual(usageRowView({ actor: { id: 'u', displayName: '小李' }, skill: { id: 's', name: '生图' }, count: 4, lastAt: '2026-10-05T00:00:00.000Z' }, now), { actor: '小李', skill: '通过「生图」', count: '4 次', when: '10 分钟前' })
-  assert.equal(usageRowView({ actor: null, skill: null, count: 1, lastAt: '2026-10-05T00:10:00.000Z' }, now).actor, '已注销账号')
+  assert.equal(usageRowText({ actor: { id: 'u', displayName: '小李' }, skill: { id: 's', name: '生图' }, count: 4, lastAt: '2026-10-05T00:00:00.000Z' }, now), '小李 used 生图 4 times · Used 10 min ago')
+  assert.equal(usageRowText({ actor: null, skill: null, count: 1, lastAt: '2026-10-05T00:10:00.000Z' }, now), 'Deleted account used Deleted Skill 1 times · Used just now')
+  assert.deepEqual(usageRowView({ actor: { id: 'u', displayName: '小李' }, skill: { id: 's', name: '生图' }, count: 4, lastAt: '2026-10-05T00:00:00.000Z' }, now), { actor: '小李', skill: 'via 生图', count: '4 times', when: '10 min ago' })
+  assert.equal(usageRowView({ actor: null, skill: null, count: 1, lastAt: '2026-10-05T00:10:00.000Z' }, now).actor, 'Deleted account')
 })
 
 test('the team key slice resets on every account change and lives on the 钥匙 page, not in 设置', () => {
@@ -246,11 +246,11 @@ test('alias helpers merge once, remove cleanly and tolerate an older native list
   assert.deepEqual(removeAlias(mergeAlias(before, 'FAL_API_KEY'), 'FAL_API_KEY'), before)
 })
 
-test('a Skill served through an alias reads 「以 X 注入」; a direct match stays plain', () => {
-  assert.equal(injectedAsNote('FAL_API_KEY', 'FAL_KEY'), '以 FAL_API_KEY 注入')
+test('a Skill served through an alias reads Injected as X; a direct match stays plain', () => {
+  assert.equal(injectedAsNote('FAL_API_KEY', 'FAL_KEY'), 'Injected as FAL_API_KEY')
   assert.equal(injectedAsNote('FAL_KEY', 'FAL_KEY'), null)
   assert.equal(injectedAsNote(undefined, 'FAL_KEY'), null)
-  assert.equal(skillUsageLabel({ name: 'Beta', declaredKey: 'FAL_API_KEY' }, 'FAL_KEY'), 'Beta（以 FAL_API_KEY 注入）')
+  assert.equal(skillUsageLabel({ name: 'Beta', declaredKey: 'FAL_API_KEY' }, 'FAL_KEY'), 'Beta (Injected as FAL_API_KEY)')
 })
 
 test('alias tags render as bare mono tags after the main name, never with 「也叫」', () => {
@@ -264,7 +264,7 @@ test('alias tags render as bare mono tags after the main name, never with 「也
   const css = readFileSync(new URL('../src/components/KeyCard.css', import.meta.url), 'utf8')
   assert.match(css, /\.key-card-names \{[^}]*flex-wrap: wrap;/s)
   const global = readFileSync(new URL('../src/styles/global.css', import.meta.url), 'utf8')
-  assert.match(global, /\.key-alias-tag \{[^}]*var\(--font-code\)/s)
+  assert.match(global, /\.key-alias-tag \{[^}]*var\(--font-mono\)/s)
 })
 
 test('alias commands are typed wrappers that send names only', () => {

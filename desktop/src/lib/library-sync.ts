@@ -307,14 +307,14 @@ export function deleteScopeFor(input: {
   const { libraryAccountId, libraryEntryId } = input.skill
   const synced = Boolean(libraryAccountId && libraryEntryId)
   if (syncedToAccount(input.skill, input.signedInUserId)) {
-    if (!input.syncEnabled) return { kind: 'account', available: false, reason: '当前服务暂未开启账号同步，暂时不能删除这个 Skill' }
-    if (!input.online) return { kind: 'account', available: false, reason: '需要联网才能从账号删除' }
+    if (!input.syncEnabled) return { kind: 'account', available: false, reason: 'Account sync is unavailable on this server, so this Skill cannot be removed yet' }
+    if (!input.online) return { kind: 'account', available: false, reason: 'Connect to the internet to remove it from your account' }
     return { kind: 'account', available: true }
   }
   if (synced) {
-    return { kind: 'device', note: '移入本机回收站，可以恢复。它仍在所属账号的同步库中，该账号之后在这台电脑上同步时会重新下载。' }
+    return { kind: 'device', note: 'Move it to this device’s trash, where it can be restored. It remains in the account library and will be downloaded again when that account syncs on this device.' }
   }
-  return { kind: 'device', note: '移入本机回收站，可以恢复。这个 Skill 不在账号中，其他设备不受影响。' }
+  return { kind: 'device', note: 'Move it to this device’s trash, where it can be restored. This Skill is not in your account; other devices are unaffected.' }
 }
 
 /**
@@ -344,22 +344,22 @@ export function accountDeleteResult(displayName: string, outcome: AccountDeleteO
   message: string
 } {
   if (outcome.account === 'kept') {
-    const reason = outcome.accountMessage ? `：${outcome.accountMessage}` : ''
-    return { kind: 'kept', message: `没有从账号删除，账号中仍保留「${displayName}」${reason}` }
+    const reason = outcome.accountMessage ? `: ${outcome.accountMessage}` : ''
+    return { kind: 'kept', message: `“${displayName}” was not removed and remains in your account${reason}` }
   }
   if (outcome.account === 'unconfirmed') {
-    const reason = outcome.accountMessage ? `（${outcome.accountMessage}）` : ''
+    const reason = outcome.accountMessage ? ` (${outcome.accountMessage})` : ''
     return {
       kind: 'unconfirmed',
-      message: `「${displayName}」的账号删除结果暂无法确认${reason}。这台电脑上的副本和同步记录都已保留；联网后同步会自动确认，也可以稍后再次点「删除」`,
+      message: `Could not confirm whether “${displayName}” was removed from your account${reason}. The local copy and sync record are intact. Sync will check again when online, or you can retry Delete later.`,
     }
   }
   if (outcome.localCleaned) {
-    return { kind: 'done', message: `「${displayName}」已从账号删除，其他设备会移入回收站；可在账号回收站恢复` }
+    return { kind: 'done', message: `“${displayName}” was removed from your account and will be moved to trash on other devices. You can restore it from account trash.` }
   }
-  const reason = outcome.localError ? `（${outcome.localError}）` : ''
+  const reason = outcome.localError ? ` (${outcome.localError})` : ''
   return {
     kind: 'local-pending',
-    message: `「${displayName}」已从账号删除，其他设备会移入回收站；这台电脑上的副本还没移入回收站${reason}。下次同步会自动处理，也可以再次点「删除」重试`,
+    message: `“${displayName}” was removed from your account and will be moved to trash on other devices. The local copy has not been moved to trash${reason}. The next sync will handle it, or you can retry Delete.`,
   }
 }

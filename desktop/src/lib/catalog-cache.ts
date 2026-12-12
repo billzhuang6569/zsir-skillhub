@@ -8,11 +8,11 @@ export const subscribeCatalog = (listener: () => void): (() => void) => {
   listeners.add(listener)
   return () => { listeners.delete(listener) }
 }
-export const CATALOG_INSTALL_OFFLINE = '连接官方商店后才能安装'
+export const CATALOG_INSTALL_OFFLINE = 'Connect to the official Store to install'
 export function catalogOfflineMessage(time: number): string {
   const date = new Date(time)
   const pad = (n: number): string => String(n).padStart(2, '0')
-  return `无法连接官方商店，显示 ${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())} 的缓存`
+  return `Cannot connect to the official Store. Showing cached data from ${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
 }
 
 /** Only callers of public GET endpoints may use this cache. Never cache user data. */

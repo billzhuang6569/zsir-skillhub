@@ -1,3 +1,4 @@
+import { t, useI18n } from '../lib/i18n.js'
 import { useRef, useState } from 'react'
 import FocusTrapDialog from './FocusTrapDialog.js'
 import { Icon } from './Icon.js'
@@ -10,7 +11,7 @@ export type KeyVariantDialogMode = 'add' | 'rename' | 'convert'
  * Labelled variants of one key name (#306):
  * - `add`: 「添加另一把（带标签）」, label + value;
  * - `rename`: 「重命名标签」, label only;
- * - `convert`: 「转成一把带标签的钥匙」 for one Skill's own value, label only.
+ * - `convert`: 「转成一把带标签的Key」 for one Skill's own value, label only.
  *
  * The label is checked here (non-empty, ≤ 24 characters, unique for the
  * name); the native side has the final say and its Chinese message shows
@@ -28,6 +29,7 @@ export default function KeyVariantDialog({ mode, keyName, existingLabels, initia
   onSubmit: (label: string, value: string) => Promise<void>
   onClose: () => void
 }) {
+  useI18n()
   const [label, setLabel] = useState(initialLabel ?? '')
   const [value, setValue] = useState('')
   const [error, setError] = useState<string | null>(null)
@@ -43,7 +45,7 @@ export default function KeyVariantDialog({ mode, keyName, existingLabels, initia
     if (inFlight.current) return
     const problem = validateVariantLabel(label, existingLabels, mode === 'rename' ? initialLabel : null)
     if (problem) { setError(problem); return }
-    if (withValue && !value) { setError('请粘贴钥匙的值'); return }
+    if (withValue && !value) { setError(t("Paste the key value")); return }
     inFlight.current = true
     setSaving(true)
     setError(null)
@@ -59,13 +61,13 @@ export default function KeyVariantDialog({ mode, keyName, existingLabels, initia
     }
   }
 
-  return <FocusTrapDialog className="modal-layer above-sheet" label={`${title}：${keyName}`} onEscape={onClose} escapeDisabled={saving}>
+  return <FocusTrapDialog className="modal-layer above-sheet" label={`${title}: ${keyName}`} onEscape={onClose} escapeDisabled={saving}>
     <form className="modal-card compact key-variant-dialog" onSubmit={(event) => { event.preventDefault(); void submit() }}>
       <div className="modal-head">
         <div><span className="eyebrow">{title}</span><h2><code className="key-card-name">{variantDisplayName(keyName, trimmed || null)}</code></h2></div>
-        <button type="button" className="ico-btn" onClick={onClose} disabled={saving} aria-label="关闭"><Icon name="x" size={16} /></button>
+        <button type="button" className="ico-btn" onClick={onClose} disabled={saving} aria-label={t("Close")}><Icon name="x" size={16} /></button>
       </div>
-      {hint && <p className="modal-copy">{mode === 'convert' && skillName ? `「${skillName}」：${hint}` : hint}</p>}
+      {hint && <p className="modal-copy">{mode === 'convert' && skillName ? `"${skillName}": ${hint}` : hint}</p>}
       <div className="key-variant-form">
         <label className="secret-input-label">
           <span>{KEYS_PAGE_COPY.variantLabelField}</span>
@@ -86,14 +88,14 @@ export default function KeyVariantDialog({ mode, keyName, existingLabels, initia
         {withValue && <label className="secret-input-label">
           <span>{KEYS_PAGE_COPY.variantValueField}</span>
           <input type="password" autoComplete="off" spellCheck={false} value={value} disabled={saving}
-            placeholder="粘贴钥匙后保存"
+            placeholder={t("Paste the key value")}
             onChange={(event) => { setValue(event.target.value); setError(null) }} />
         </label>}
       </div>
       {error && <div className="banner banner-error" role="alert" id="key-variant-error"><Icon name="warn" size={14} />{error}</div>}
       <div className="modal-actions">
-        <button type="button" className="btn btn-ghost" disabled={saving} onClick={onClose}>取消</button>
-        <button type="submit" className="btn btn-primary" disabled={saving || !trimmed || unchanged || (withValue && !value)}>{saving ? '保存中…' : '保存'}</button>
+        <button type="button" className="btn btn-ghost" disabled={saving} onClick={onClose}>{t("Cancel")}</button>
+        <button type="submit" className="btn btn-primary" disabled={saving || !trimmed || unchanged || (withValue && !value)}>{saving ? t("Saving…") : t("Save")}</button>
       </div>
     </form>
   </FocusTrapDialog>

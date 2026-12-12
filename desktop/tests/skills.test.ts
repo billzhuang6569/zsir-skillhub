@@ -161,7 +161,7 @@ test('Marketplace metadata hydrates local state without reusing Team or personal
   assert.equal(remote.serverId, item.id)
   assert.equal(remote.isOwn, false)
   assert.equal(remote.acquisitionSource, 'marketplace')
-  assert.deepEqual(remote.sources, ['Skill 商店'])
+  assert.deepEqual(remote.sources, ['Skill Store'])
   assert.equal(remote.installCount, 18)
   assert.equal(remote.marketplaceSkillMd, item.skillMd)
   assert.equal(remote.authorName, '一探团队')
@@ -186,7 +186,7 @@ test('Marketplace metadata hydrates local state without reusing Team or personal
   assert.equal(hydrated.isOwn, false)
   assert.equal(hydrated.marketplaceVersionId, 'version-1')
   assert.equal(hydrated.acquisitionSource, 'marketplace')
-  assert.deepEqual(hydrated.sources, ['Skill 商店'])
+  assert.deepEqual(hydrated.sources, ['Skill Store'])
 })
 
 test('Marketplace retains real local identity and Agent states independently of package reuse', () => {
@@ -337,7 +337,7 @@ test('Marketplace package hydration keeps store and sidecar provenance separate 
 
   const hydrated = hydrateDownloadedSkill(remote, imported)
   assert.equal(hydrated.acquisitionSource, 'marketplace')
-  assert.deepEqual(hydrated.sources, ['Skill 商店'])
+  assert.deepEqual(hydrated.sources, ['Skill Store'])
   assert.equal(hydrated.isOwn, false)
   assert.equal(hydrated.teamSharedFrom, undefined)
 })
@@ -675,7 +675,7 @@ test('owned and team merges keep the account-library binding, so delete and hand
     [{ ...bound, libraryAccountId: 'bbbbbbbb-0000-4000-8000-0000000000bb' }], [owned], context,
   )
   const decision = scope(otherAccount)
-  assert.ok(decision.kind === 'device' && decision.note.includes('重新下载'))
+  assert.ok(decision.kind === 'device' && decision.note.includes('downloaded again'))
   assert.equal(syncedToAccount(otherAccount, account), false)
 })
 
