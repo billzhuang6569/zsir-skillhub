@@ -7,6 +7,11 @@ import type { LocalSkill } from '../store/index.js'
  */
 export const ENV_READINESS_CHANGED_EVENT = 'skillhub:env-readiness-changed'
 export const UNIFIED_KEY_CONTEXT_CHANGED_EVENT = 'skillhub:key-context-changed'
+export const UNIFIED_KEY_SYNC_EVENT = 'skillhub:key-sync'
+export type UnifiedKeySyncChange = { space: { spaceId: string; generation: number }; accountUserId: string; syncing: boolean; syncError: string | null; lastSyncedAt?: number }
+export function notifyUnifiedKeySync(change: UnifiedKeySyncChange): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') window.dispatchEvent(new CustomEvent(UNIFIED_KEY_SYNC_EVENT, { detail: change }))
+}
 export function refreshUnifiedKeyContext(): void {
   if (typeof window !== 'undefined') window.dispatchEvent(new Event(UNIFIED_KEY_CONTEXT_CHANGED_EVENT))
 }

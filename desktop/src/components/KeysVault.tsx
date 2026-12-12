@@ -29,7 +29,7 @@ import {
   maskedValueLabel,
   type KeyGraphTarget,
 } from '../lib/key-graph.js'
-import { keyError } from '../lib/unified-keys.js'
+import { keyError, keysForTeam } from '../lib/unified-keys.js'
 import { notifyEnvReadinessChanged } from '../lib/env-readiness.js'
 import { KeySelectionDialog, openKeySkill } from './UnifiedKeys.js'
 import { KeyNewVariableCard, keyContextCurrent, removeKeyDeclaration } from './KeyValuePanel.js'
@@ -45,6 +45,7 @@ export type KeysVaultProps = {
   targets: KeyGraphTarget[]
   search: string
   source: string
+  teamId?: string
   disabled: boolean
   onRefresh: () => void
   onRetry: () => void
@@ -97,6 +98,7 @@ export function KeysVault({
   targets,
   search,
   source,
+  teamId,
   disabled,
   onRefresh,
   onAdd,
@@ -143,6 +145,7 @@ export function KeysVault({
   useEffect(() => {
     if (selectedKeyId && !selectedKey) setSelectedKeyId(null)
   }, [selectedKeyId, selectedKey])
+  useEffect(() => { setSelectedKeyId(null) }, [teamId])
 
   useEffect(() => {
     setReplaceOpen(false)
@@ -166,7 +169,8 @@ export function KeysVault({
 
   // Bidirectional filtering: first apply scope filter via groupKeyValues, then filter by key/team/linked-skill search.
   const groups = useMemo(() => {
-    const baseGroups = groupKeyValues(allKeys, targets.flatMap((target) => target.envNames), '', source)
+    const filteredKeys = teamId ? keysForTeam(allKeys, teamId) : allKeys
+    const baseGroups = groupKeyValues(filteredKeys, teamId ? [] : targets.flatMap((target) => target.envNames), '', source)
     const q = search.trim().toLocaleLowerCase()
     if (!q) return baseGroups
     return baseGroups.flatMap((group) => {
@@ -180,7 +184,7 @@ export function KeysVault({
       if (envMatch || declaringSkillMatch) return [group]
       return []
     })
-  }, [allKeys, targets, source, search, teamNamesById])
+  }, [allKeys, targets, source, search, teamNamesById, teamId])
 
   const openInspector = (keyId: string, tab: InspectorTab): void => {
     setSelectedKeyId(keyId)

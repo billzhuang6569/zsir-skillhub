@@ -64,13 +64,13 @@ test('Settings groups are surface cards with a hairline and the About version ro
   assert.match(settingsCss, /\.settings-row-info\s*\{[^}]*flex: 1;/s)
 })
 
-test('unified key page exposes single-column vault and team views with .val-cap flex-none guardrail', () => {
+test('unified key page uses one vault with a clearable exact team filter', () => {
   const page = source('src/pages/KeysPage.tsx')
-  assert.match(page, /value: 'all', label: 'All Keys'/)
-  assert.match(page, /value: 'team', label: 'By Team'/)
+  assert.match(page, /<KeysVault/)
+  assert.doesNotMatch(page, /By Team|view === 'team'/)
   assert.match(page, /uniqueKeys\(context\.keys\)/)
-  assert.match(page, /keysForTeam\(all, team\.id\)/)
-  assert.match(page, /Add & Share to Team/)
+  assert.match(page, /teamId=\{selectedTeam === 'all' \? undefined : selectedTeam\}/)
+  assert.match(page, /Clear team filter/)
   assert.match(keys.KEYS_PAGE_COPY.personalSubtitle, /encrypted local cache/)
   assert.doesNotMatch(keys.KEYS_PAGE_COPY.personalSubtitle, /后续界面/)
   const css = source('src/components/UnifiedKeys.css')

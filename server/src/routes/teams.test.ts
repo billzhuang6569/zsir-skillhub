@@ -3,6 +3,7 @@ import sensible from '@fastify/sensible'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockDb = vi.hoisted(() => ({
+  keyGrant: { findMany: vi.fn().mockResolvedValue([]) },
   team: {
     create: vi.fn(),
     findUnique: vi.fn(),
@@ -76,6 +77,8 @@ describe('teams routes', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    mockDb.keyGrant.findMany.mockResolvedValue([])
+    mockDb.$transaction.mockImplementation(async (callback: (tx: typeof mockDb) => Promise<unknown>): Promise<unknown> => callback(mockDb))
   })
 
   afterEach(async () => {
@@ -179,7 +182,7 @@ describe('teams routes', () => {
               select: {
                 members: true,
                 skillShares: true,
-                credentials: { where: { status: 'active', currentRevision: { gt: 0 } } },
+                credentials: { where: { status: 'active', switchedAt: null, currentRevision: { gt: 0 } } },
               },
             },
           },
@@ -288,7 +291,7 @@ describe('teams routes', () => {
         _count: {
           select: {
             skillShares: true,
-            credentials: { where: { status: 'active', currentRevision: { gt: 0 } } },
+            credentials: { where: { status: 'active', switchedAt: null, currentRevision: { gt: 0 } } },
           },
         },
       },

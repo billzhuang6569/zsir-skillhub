@@ -3,8 +3,9 @@ import { useStore } from '../store/index.js'
 import { unifiedKeyContext, type UnifiedKeyContext } from './tauri.js'
 import { ENV_READINESS_CHANGED_EVENT, UNIFIED_KEY_CONTEXT_CHANGED_EVENT, refreshUnifiedKeyContext, notifyEnvReadinessChanged } from './env-readiness.js'
 import { EMPTY_UNIFIED_KEYS_STATE, keyError, keyRelationsRevision } from './unified-keys.js'
+import { UNIFIED_KEY_SYNC_EVENT, type UnifiedKeySyncChange } from './env-readiness.js'
 
-export function useUnifiedKeys(): { context: UnifiedKeyContext | null; loading: boolean; error: string | null; reload: () => void } {
+export function useUnifiedKeys(): import('./unified-keys.js').UnifiedKeysState & { reload: () => void } {
   const state = useStore(s => s.unifiedKeys)
   const owner = useStore(s => JSON.stringify([s.activeSpace?.spaceId, s.activeSpace?.generation, s.currentUser?.id, s.spacePending, s.authStatus]))
   return { ...(state.identity === owner ? state : EMPTY_UNIFIED_KEYS_STATE), reload: refreshUnifiedKeyContext }
@@ -37,7 +38,7 @@ export function subscribeUnifiedKeys(): () => void {
       if (!active || currentIdentity() !== owner) return
       const previous = useStore.getState().unifiedKeys.context
       const changed = previous && keyRelationsRevision(previous) !== keyRelationsRevision(value)
-      useStore.setState({ unifiedKeys: { identity: owner, context: previous && JSON.stringify(previous) === JSON.stringify(value) ? previous : value, loading: false, error: null } })
+      useStore.setState(s => ({ unifiedKeys: { ...s.unifiedKeys, identity: owner, context: previous && JSON.stringify(previous) === JSON.stringify(value) ? previous : value, loading: false, error: null } }))
       if (changed) { notifying = true; notifyEnvReadinessChanged(); notifying = false }
     } catch (e: unknown) {
       if (active && currentIdentity() === owner) useStore.setState(s => ({ unifiedKeys: { ...s.unifiedKeys, loading: false, error: keyError(e) } }))
@@ -48,11 +49,17 @@ export function subscribeUnifiedKeys(): () => void {
   }
   const refresh = (): void => { if (!notifying) void read(true) }
   const focus = (): void => { void read() }
+  const syncStatus = (event: Event): void => {
+    const { space: target, accountUserId, ...status } = (event as CustomEvent<UnifiedKeySyncChange>).detail
+    if (!active || currentIdentity() !== owner || target.spaceId !== space.spaceId || target.generation !== space.generation || accountUserId !== useStore.getState().currentUser?.id) return
+    useStore.setState(s => ({ unifiedKeys: { ...s.unifiedKeys, ...status } }))
+  }
   void read()
   window.addEventListener(ENV_READINESS_CHANGED_EVENT, refresh)
   window.addEventListener(UNIFIED_KEY_CONTEXT_CHANGED_EVENT, refresh)
   window.addEventListener('focus', focus)
-  return () => { active = false; window.removeEventListener(ENV_READINESS_CHANGED_EVENT, refresh); window.removeEventListener(UNIFIED_KEY_CONTEXT_CHANGED_EVENT, refresh); window.removeEventListener('focus', focus) }
+  window.addEventListener(UNIFIED_KEY_SYNC_EVENT, syncStatus)
+  return () => { active = false; window.removeEventListener(ENV_READINESS_CHANGED_EVENT, refresh); window.removeEventListener(UNIFIED_KEY_CONTEXT_CHANGED_EVENT, refresh); window.removeEventListener('focus', focus); window.removeEventListener(UNIFIED_KEY_SYNC_EVENT, syncStatus) }
 }
 function currentIdentity(): string {
   const s = useStore.getState()

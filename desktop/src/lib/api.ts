@@ -707,6 +707,8 @@ export const apiPutQuickAccess = (baseRevision: number, items: ApiQuickAccessIte
   apiFetch('/library/quick-access', { ...scope, method: 'PUT', body: { baseRevision, items } })
 
 export const apiGetTeams = (space?: SpaceHandle): Promise<ApiTeam[]> => apiFetch('/teams', { space })
+export type ApiTeamKey = { kind: 'unified' | 'legacy'; id: string; envName: string; note: string; status: string; owner: { id: string; displayName: string } | null }
+export const apiGetTeamKeys = (teamId: string, space: SpaceHandle): Promise<{ teamId: string; keys: ApiTeamKey[]; total: number }> => apiFetch(`/teams/${encodeURIComponent(teamId)}/keys`, { space })
 export const apiCreateTeam = (data: { name: string; description?: string; color?: string }): Promise<ApiTeam> =>
   apiFetch('/teams', { method: 'POST', body: data })
 export const apiGetTeam = (teamId: string): Promise<ApiTeamDetail> => apiFetch(`/teams/${encodeURIComponent(teamId)}`)

@@ -14,6 +14,7 @@ import { deliverKeyNotices, revokeUnifiedTeamAccess } from '../lib/unified-keys.
 import { authMiddleware } from '../middleware/auth.js'
 import { authorizeMediaUrl, publicImageUrl } from '../lib/media.js'
 import { recordTeamActivity } from '../lib/team-activity.js'
+import { activeLegacyTeamKey, teamKeySnapshot, unifiedTeamKeyCounts } from '../lib/team-key-snapshot.js'
 
 const TeamAvatarUrlSchema = z.string().trim().max(2048).refine((value) => {
   try {
@@ -56,7 +57,7 @@ type TeamSummarySource = {
 
 // A team key counts once it holds a value (#293): active and revision > 0.
 const ACTIVE_TEAM_CREDENTIAL_COUNT = {
-  where: { status: 'active', currentRevision: { gt: 0 } },
+  where: activeLegacyTeamKey,
 } as const
 
 const ActivityQuery = z.object({
@@ -83,8 +84,8 @@ async function lockActiveTeam(
   return team && !team.dissolvedAt ? team : null
 }
 
-async function hasActiveTeamMembership(teamId: string, userId: string): Promise<boolean> {
-  const membership = await db.teamMember.findUnique({
+async function hasActiveTeamMembership(teamId: string, userId: string, tx: Prisma.TransactionClient = db): Promise<boolean> {
+  const membership = await tx.teamMember.findUnique({
     where: { teamId_userId: { teamId, userId } },
     include: { team: { select: { dissolvedAt: true } } },
   })
@@ -105,7 +106,7 @@ async function revokeAuthoredTeamAssets(
   await closeChangeProposals(transaction, { teamId, OR: [{ proposerId: authorId }, { skill: { authorId } }] })
 }
 
-function toTeamSummary(team: TeamSummarySource, role: 'owner' | 'member') {
+function toTeamSummary(team: TeamSummarySource, role: 'owner' | 'member', unifiedCount = 0) {
   return {
     id: team.id,
     name: team.name,
@@ -115,7 +116,7 @@ function toTeamSummary(team: TeamSummarySource, role: 'owner' | 'member') {
     role,
     memberCount: team._count.members,
     sharedCount: team._count.skillShares,
-    credentialCount: team._count.credentials ?? 0,
+    credentialCount: (team._count.credentials ?? 0) + unifiedCount,
     dissolvedAt: team.dissolvedAt,
   }
 }
@@ -127,23 +128,26 @@ export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
 
   // GET /api/teams — my teams (joined + owned)
   fastify.get('/', async (req) => {
-    const userId = req.user.id
-    const memberships = await db.teamMember.findMany({
-      where: { userId, team: { dissolvedAt: null } },
-      orderBy: { joinedAt: 'desc' },
-      include: {
-        team: {
-          include: {
-            _count: {
-              select: { members: true, skillShares: true, credentials: ACTIVE_TEAM_CREDENTIAL_COUNT },
+    return db.$transaction(async tx => {
+      const userId = req.user.id
+      const memberships = await tx.teamMember.findMany({
+        where: { userId, team: { dissolvedAt: null } },
+        orderBy: { joinedAt: 'desc' },
+        include: {
+          team: {
+            include: {
+              _count: {
+                select: { members: true, skillShares: true, credentials: ACTIVE_TEAM_CREDENTIAL_COUNT },
+              },
             },
           },
         },
-      },
-    })
-    return memberships.map((membership) =>
-      toTeamSummary(membership.team, membership.team.ownerId === userId ? 'owner' : 'member')
-    )
+      })
+      const counts = await unifiedTeamKeyCounts(tx, memberships.map(member => member.team.id))
+      return memberships.map((membership) =>
+        toTeamSummary(membership.team, membership.team.ownerId === userId ? 'owner' : 'member', counts.get(membership.team.id))
+      )
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
   })
 
   // POST /api/teams — create team
@@ -181,22 +185,37 @@ export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
 
   // GET /api/teams/:id
   fastify.get<{ Params: { id: string } }>('/:id', async (req, reply) => {
-    const activeMember = await hasActiveTeamMembership(req.params.id, req.user.id)
-    if (!activeMember) return reply.forbidden('Active team membership required')
-    const team = await db.team.findUnique({
-      where: { id: req.params.id },
-      include: {
-        owner: { select: { id: true, displayName: true, avatarUrl: true, email: true } },
-        members: {
-          include: {
-            user: { select: { id: true, displayName: true, avatarUrl: true, email: true } },
+    const result = await db.$transaction(async tx => {
+      const activeMember = await hasActiveTeamMembership(req.params.id, req.user.id, tx)
+      if (!activeMember) return { status: 'forbidden' as const }
+      const team = await tx.team.findUnique({
+        where: { id: req.params.id },
+        include: {
+          owner: { select: { id: true, displayName: true, avatarUrl: true, email: true } },
+          members: {
+            include: {
+              user: { select: { id: true, displayName: true, avatarUrl: true, email: true } },
+            },
           },
+          _count: { select: { skillShares: true, credentials: ACTIVE_TEAM_CREDENTIAL_COUNT } },
         },
-        _count: { select: { skillShares: true, credentials: ACTIVE_TEAM_CREDENTIAL_COUNT } },
-      },
-    })
-    if (!team || team.dissolvedAt) return reply.notFound('Active team not found')
-    return reply.send({ ...team, credentialCount: team._count.credentials })
+      })
+      if (!team || team.dissolvedAt) return { status: 'missing' as const }
+      const counts = await unifiedTeamKeyCounts(tx, [team.id])
+      return { status: 'ready' as const, team: { ...team, credentialCount: team._count.credentials + (counts.get(team.id) ?? 0) } }
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+    if (result.status === 'forbidden') return reply.forbidden('Active team membership required')
+    if (result.status === 'missing') return reply.notFound('Active team not found')
+    return reply.send(result.team)
+  })
+
+  fastify.get<{ Params: { id: string } }>('/:id/keys', async (req, reply: FastifyReply): Promise<FastifyReply> => {
+    const snapshot = await db.$transaction(async tx => {
+      if (!await tx.teamMember.findFirst({ where: { teamId: req.params.id, userId: req.user.id, team: { dissolvedAt: null } }, select: { userId: true } })) return null
+      return teamKeySnapshot(tx, req.params.id)
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+    if (!snapshot) return reply.forbidden('Active team membership required')
+    return reply.send(snapshot)
   })
 
   // GET /api/teams/:id/activity — team activity feed, newest first (active members only)

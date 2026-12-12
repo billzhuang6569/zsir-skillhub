@@ -1,7 +1,13 @@
 import type { LocalSkill } from '../store/index.ts'
 import { apiDownloadSkillPackage } from './api.ts'
-import { currentSpace, importSkillPackage, type SpaceHandle } from './tauri.ts'
+import { currentSpace, importSkillPackage, syncUnifiedKeys, type SpaceHandle } from './tauri.ts'
 import { hydrateDownloadedSkill, remoteManagedSkillId } from './skills.ts'
+
+export function refreshTeamSkillKeys(skill: LocalSkill, space: SpaceHandle | null, userId?: string): void {
+  if (skill.teamSharedFrom && userId && space) {
+    void syncUnifiedKeys(space, userId).catch(() => { /* surfaced in Keys */ })
+  }
+}
 
 /** Download into SkillHub only. Agent projection remains an explicit separate action. */
 export async function acquireTeamSkill(skill: LocalSkill, userId: string, teamId: string, space?: SpaceHandle): Promise<LocalSkill> {
@@ -22,5 +28,6 @@ export async function acquireTeamSkill(skill: LocalSkill, userId: string, teamId
     triggerScenarios: skill.fitScenarios ?? [], compatibleAgents: skill.compatibleAgents,
     envDependencies: skill.envDeps.map(dependency => ({ ...dependency, sharedTeams: dependency.sharedTeams ?? [] })),
   }, expectedSpace)
+  void syncUnifiedKeys(expectedSpace, userId).catch(() => { /* visible in the unified keys state; acquisition remains successful */ })
   return hydrateDownloadedSkill({ ...skill, teamSharedFrom: teamId }, imported)
 }

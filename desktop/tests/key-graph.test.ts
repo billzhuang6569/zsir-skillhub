@@ -751,7 +751,8 @@ test('team view reports incomplete relations with non-blocking retry and always 
     const input = { context: context(), contextError: null, refresh: () => { if (failure === 'refresh') throw new Error('fake refresh failure') } }
     h.render(h.Parent, input); h.flush(); await tick()
     const tree = h.render(h.Parent, input)
-    const notice = tree.find(node => node.props.role === 'status' && Children.toArray(node.props.children as ReactNode).some(child => typeof child === 'string' && child.includes('Some skill key relations could not be loaded')))!
+    const header = tree.find(node => typeof node.type === 'function' && node.type.name === 'KeysVault')!.props.headerSlot as ReactNode
+    const notice = elements(header).find(node => node.props.role === 'status' && Children.toArray(node.props.children as ReactNode).some(child => typeof child === 'string' && child.includes('Some skill key relations could not be loaded')))!
     assert.ok(notice)
     const retry = elements(notice).find(node => node.type === 'button')!
     assert.equal(retry.props.disabled, false)

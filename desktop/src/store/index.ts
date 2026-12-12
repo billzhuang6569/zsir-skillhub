@@ -51,7 +51,7 @@ export type SkillDetailTab = 'profile' | 'details' | 'environment' | 'versions' 
 export type SkillDetailFocus = 'env' | `env:${string}` | 'share' | 'discuss' | 'install' | 'delete' | 'sync' | `install:${string}` | `comment:${string}` | `share:${string}` | `run:${number}`
 
 /** One-shot hint for the 钥匙 page: open a tab (and later a key) when it mounts (#289). */
-export type KeysPageIntent = { tab: 'personal' | 'team'; key?: string }
+export type KeysPageIntent = { tab: 'personal' | 'team'; teamId?: string; key?: string }
 
 export type PendingCommentNavigation = {
   tab?: SkillDetailTab

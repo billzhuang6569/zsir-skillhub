@@ -506,7 +506,7 @@ function TeamSharedPage() {
             <button type="button" className={`tp-stat-tile has-updates${availabilityFilter === 'updates' ? ' active' : ''}`} aria-pressed={availabilityFilter === 'updates'} onClick={() => setAvailabilityFilter(value => value === 'updates' ? 'all' : 'updates')}><span className="tp-stat-top"><b>{updateCount}</b><Icon name="arrow-up" size={15} /></span><span>{t("Pending updates")}</span></button>
             <div className="tp-stat-tile-wrap">
               <button type="button" className={`tp-stat-tile${keysOnly ? ' active' : ''}`} aria-pressed={keysOnly} onClick={() => setKeysOnly(value => !value)}><span className="tp-stat-top"><b>{activeTeam.credentialCount ?? 0}</b><Icon name="key-round" size={15} /></span><span>{t("Team Keys")}</span></button>
-              <button type="button" className="tp-stat-ext-btn ico-btn sm" aria-label={t("Open Team Keys")} onClick={() => setView('keys')}><Icon name="external-link" size={12} /></button>
+              <button type="button" className="tp-stat-ext-btn ico-btn sm" aria-label={t("Open Team Keys")} onClick={() => { useStore.getState().setKeysPageIntent({ tab: 'team', teamId: activeTeam.id }); setView('keys') }}><Icon name="external-link" size={12} /></button>
             </div>
           </div>}
 

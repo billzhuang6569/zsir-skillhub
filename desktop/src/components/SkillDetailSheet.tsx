@@ -23,7 +23,7 @@ import { currentSpace, getSkillSourceDiff, saveSkillAsPersonal, discardSkillSour
 import { sourceModificationLabel, sourceUpdateBlockReason } from '../lib/skill-library.js'
 import { marketplaceAction } from '../lib/marketplace-state.js'
 import { acquireMarketplaceSkill } from '../lib/marketplace-acquisition.js'
-import { acquireTeamSkill } from '../lib/team-skill-acquisition.js'
+import { acquireTeamSkill, refreshTeamSkillKeys } from '../lib/team-skill-acquisition.js'
 import { OFFICIAL_ENDPOINTS } from '../lib/official-endpoints.js'
 import { userMessage } from '../lib/user-message.js'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
@@ -901,6 +901,7 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
         planDigest: plan.planDigest,
       })
       const refreshed = await localSkill(localId)
+      refreshTeamSkillKeys(currentAsset, installSpace, currentUser?.id)
       if (refreshed) replaceSkillInStore(localId, reconcileLocalSkillRefresh(currentAsset, refreshed), true)
       setInstallStep('done')
       if (marketplaceIntentId) void apiFinishMarketplaceInstallIntent(marketplaceIntentId, 'completed').catch(() => undefined)
@@ -1338,6 +1339,7 @@ function ProfileTab({ skill, installedAgents, agentsLoading, keyAttention, onOpe
     setBusyAgent(agent)
     try {
       await (enabled ? disableSkill(managedSkillId, agent) : enableSkill(managedSkillId, agent))
+      if (!enabled) refreshTeamSkillKeys(skill, useStore.getState().activeSpace, currentUser?.id)
       await onRefresh()
       const sharedWith = sharedProjectionAgents(agent, installedAgents)
       toast(enabled ? disabledToastMessage(agentDisplayName(agent), sharedWith) : t("{value} · On", { value: agentDisplayName(agent) }), 'default', enabled ? async () => { await enableSkill(managedSkillId, agent); await onRefresh() } : undefined)

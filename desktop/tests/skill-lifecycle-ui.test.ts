@@ -39,7 +39,7 @@ test('single-Agent disable runs directly, stays busy through the read-back and o
   // Sheet: installed → disable directly via Switch; broken → repair; busy covers the state read-back; undo re-enables.
   assert.match(sheet, /onChange=\{\(\) => void toggleAgent\(agent, checked\)\}/)
   assert.match(sheet, /onClick=\{\(\) => onRepairAgent\(agent\)\}/)
-  assert.match(sheet, /await \(enabled \? disableSkill\(managedSkillId, agent\) : enableSkill\(managedSkillId, agent\)\)\s*\n\s*await onRefresh\(\)/)
+  assert.match(sheet, /await \(enabled \? disableSkill\(managedSkillId, agent\) : enableSkill\(managedSkillId, agent\)\)\s*\n\s*if \(!enabled\) refreshTeamSkillKeys[^\n]*\n\s*await onRefresh\(\)/)
   assert.match(sheet, /onRefresh: \(\) => Promise<void>/)
   assert.match(sheet, /onRefresh=\{\(\) => refreshLocal\(\)\}/)
   assert.match(sheet, /enabled \? async \(\) => \{ await enableSkill\(managedSkillId, agent\); await onRefresh\(\) \} : undefined/)

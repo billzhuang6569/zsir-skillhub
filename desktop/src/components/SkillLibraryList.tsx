@@ -20,7 +20,7 @@ import { envKeyIssue, isRowIssueIcon, isTeamSharedSkill, issueForSkill, skillIss
 import IssuePopover from './IssuePopover.js'
 import { openSkillDir, currentMediaSpace, type LastRunRecord } from '../lib/tauri.js'
 import { apiGetTeamSkillLink, sameSpace } from '../lib/api.js'
-import { acquireTeamSkill } from '../lib/team-skill-acquisition.js'
+import { acquireTeamSkill, refreshTeamSkillKeys } from '../lib/team-skill-acquisition.js'
 import { teamSkillAppLink } from '../lib/team-skill-link.js'
 import { teamSkillMenuState } from '../lib/team-skill-menu.js'
 import { requestLibrarySync } from '../lib/library-sync.js'
@@ -288,6 +288,7 @@ function SkillLibraryList({
     setBusyAgent(`${skill.id}:${agent}`)
     try {
       await (skill.agents[agent] === 'on' ? disableSkill(skill.marketplaceLocalId ?? skill.id, agent) : enableSkill(skill.marketplaceLocalId ?? skill.id, agent))
+      if (skill.agents[agent] !== 'on') refreshTeamSkillKeys(skill, useStore.getState().activeSpace, useStore.getState().currentUser?.id)
       await refreshSkill(skill)
     } catch (error: unknown) {
       const code = projectionErrorCode(error)

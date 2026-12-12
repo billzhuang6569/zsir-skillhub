@@ -9,7 +9,7 @@ import { isEnvKey } from '../lib/credential-lifecycle.js'
 import { decodeCredentialKekKeyring, decryptCredentialValue, decryptKeyValue, destroyCredentialKekKeyring, encryptKeyValue } from '../lib/credential-crypto.js'
 import { getInstanceIdentity } from '../lib/instance-identity.js'
 import { accessibleKeys, checkKeyRate, checkKeyRunRate, deliverKeyNotices, KeyError,
-  keyAudit, keyDto, keyMetadataFor, keyMetadataSelect, lockKeyRequest,
+  keyAudit, keyDto, keyMetadataFor, keyMetadataSelect, keySources, lockKeyRequest,
   notifyLostKeyAccess, prepareSkillDeclaration, requireKey, verifySkillContext,
   type KeyDto, type KeyUserDto,
 } from '../lib/unified-keys.js'
@@ -26,7 +26,7 @@ const skillContext = z.union([
   z.object({ serverSkillId: uuid, versionId: uuid, sourceTeamId: uuid.optional() }).strict(),
   z.object({ localSkill: z.literal(true) }).strict(),
 ])
-const runBody = z.object({ runId: uuid, envName: env, expectedRevision: z.number().int().positive().optional(), skill: skillContext }).strict()
+const runBody = z.object({ runId: uuid, envName: env, expectedRevision: z.number().int().positive().optional(), requiredTeamId: uuid.optional(), skill: skillContext }).strict()
 const selectionBody = z.object({ skill: skillContext, envName: env, keyId: uuid }).strict()
 const usageQuery = z.object({ days: z.coerce.number().int().min(1).max(90).default(30), cursor: z.string().max(2048).optional() }).strict()
 const grantBody = z.union([z.object({ userId: uuid }).strict(), z.object({ teamId: uuid }).strict()])
@@ -271,6 +271,8 @@ export const keysRoutes: FastifyPluginAsync = async (fastify): Promise<void> => 
     const result = await db.$transaction(async (tx): Promise<{ ok: true; revision: number }> => {
       await lockKeyRequest(tx, request, body.skill, [keyId])
       const key = await requireKey(tx, keyId, request.user.id)
+      // A source-team default cannot fall back to ownership or a different grant.
+      if (body.requiredTeamId && !keySources(key, request.user.id).some(source => source.kind === 'team' && source.teamId === body.requiredTeamId)) throw new KeyError(403, 'KEY_ACCESS_DENIED')
       if (body.expectedRevision !== undefined && body.expectedRevision !== key.revision) throw new KeyError(409, 'KEY_REVISION_CHANGED')
       if (body.envName !== key.envName) throw new KeyError(409, 'DECLARATION_MISMATCH')
       const skill = await verifySkillContext(tx, request.user.id, body.skill, body.envName, prepared)

@@ -69,6 +69,7 @@
   "instance.base-urls": {"method": "GET", "path": "/api/instance/base-urls", "auth": true, "query": []},
   "teams.create": {"method": "POST", "path": "/api/teams", "auth": true, "query": []},
   "teams.get": {"method": "GET", "path": "/api/teams/:teamId", "auth": true, "query": []},
+  "teams.keys": {"method": "GET", "path": "/api/teams/:teamId/keys", "auth": true, "query": []},
   "teams.update": {"method": "PATCH", "path": "/api/teams/:teamId", "auth": true, "query": []},
   "teams.notifications": {"method": "GET", "path": "/api/teams/:teamId/notifications", "auth": true, "query": []},
   "teams.activity": {"method": "GET", "path": "/api/teams/:teamId/activity", "auth": true, "query": ["limit", "before"]},

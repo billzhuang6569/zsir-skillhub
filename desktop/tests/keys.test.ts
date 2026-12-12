@@ -215,8 +215,8 @@ test('the team key slice resets on every account change and lives on the 钥匙 
   const settings = readFileSync(new URL('../src/pages/SettingsPage.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(settings, /TeamKeyList|settings-label">团队钥匙/)
   const page = readFileSync(new URL('../src/pages/KeysPage.tsx', import.meta.url), 'utf8')
-  assert.match(page, /keysForTeam\(all, team\.id\)/)
-  assert.match(page, /<UnifiedKeyTag/)
+  assert.match(page, /<KeysVault/)
+  assert.match(readFileSync(new URL('../src/components/KeysVault.tsx', import.meta.url), 'utf8'), /keysForTeam\(allKeys, teamId\)/)
   const tauri = readFileSync(new URL('../src/lib/tauri.ts', import.meta.url), 'utf8')
   for (const command of ['list_team_keys', 'put_team_key', 'delete_team_key', 'set_team_key_exclusion', 'team_key_usage', 'provide_personal_env_to_team']) {
     assert.match(tauri, new RegExp(`invoke(<[A-Za-z]+>)?\\('${command}'`), command)
@@ -277,11 +277,11 @@ test('alias commands are typed wrappers that send names only', () => {
 
 test('「共享给团队」 hands the 钥匙 page a one-shot keysPageIntent that opens 团队 and is cleared (#289)', () => {
   const store = readFileSync(new URL('../src/store/index.ts', import.meta.url), 'utf8')
-  assert.match(store, /export type KeysPageIntent = \{ tab: 'personal' \| 'team'; key\?: string \}/)
+  assert.match(store, /export type KeysPageIntent = \{ tab: 'personal' \| 'team'; teamId\?: string; key\?: string \}/)
   assert.match(store, /keysPageIntent: KeysPageIntent \| null\n\s+setKeysPageIntent: \(intent: KeysPageIntent \| null\) => void/)
   assert.match(store, /keysPageIntent: null,\n\s+setKeysPageIntent: \(keysPageIntent\) => set\(\{ keysPageIntent \}\),/)
   const page = readFileSync(new URL('../src/pages/KeysPage.tsx', import.meta.url), 'utf8')
-  assert.match(page, /state\.keysPageIntent\?\.tab === 'team'/)
+  assert.match(page, /setSelectedTeam\(intent.teamId \?\? 'all'\)/)
   assert.match(page, /state\.setKeysPageIntent\(null\)/)
   // The auto-allow checkbox moved to 设置 › 通用 as a Switch.
   const vault = readFileSync(new URL('../src/pages/KeyVaultPage.tsx', import.meta.url), 'utf8')

@@ -6,18 +6,17 @@ import { useStore, type LocalSkill } from '../store/index.js'
 import { PageHeading } from '../components/PageHeading.js'
 import { SegmentedControl } from '../components/SegmentedControl.js'
 import { EmptyState, LoadError, SkeletonBlock } from '../components/StateViews.js'
-import { KeyDeleteDialog, KeyDialog, KeyShareDialog, KeyValueDialog, ServerUpgradeAction, UnifiedKeyTag, openKeySkill } from '../components/UnifiedKeys.js'
+import { KeyDeleteDialog, KeyDialog, KeyShareDialog, KeyValueDialog, ServerUpgradeAction, openKeySkill } from '../components/UnifiedKeys.js'
 import { BlankDragSpacer } from '../components/WindowDragRegion.js'
 import { KeysVault } from '../components/KeysVault.js'
 import { VaultKeyReplaceForm } from '../components/SkillKeys.js'
-import InfoRows from '../components/InfoRows.js'
 import { Icon } from '../components/Icon.js'
 import { apiGetTeamSkills } from '../lib/api.js'
 import { mergeApiSkill } from '../lib/skills.js'
-import { getSkillEnvSourcePolicy, readSkillEnvDeclaration, listTeamKeys, syncUnifiedKeys, type TeamKey, type KeyResolution, type UnifiedKey, type UnifiedKeyContext, type VaultKey } from '../lib/tauri.js'
+import { getSkillEnvSourcePolicy, readSkillEnvDeclaration, syncUnifiedKeys, type KeyResolution, type UnifiedKey, type UnifiedKeyContext, type VaultKey } from '../lib/tauri.js'
 import { canReadKeyRelations, declaredGraphVariables, emptyKeyRelationError, graphSkillId, type KeyGraphTarget } from '../lib/key-graph.js'
 import { useUnifiedKeys } from '../lib/use-unified-keys.js'
-import { matchesKeyFilter, affectedKeySkills, keyError, keyErrorCode, keyRelationsRevision, keysForTeam, keySkillRefs, uniqueKeys } from '../lib/unified-keys.js'
+import { matchesKeyFilter, affectedKeySkills, keyError, keyErrorCode, keyRelationsRevision, keySkillRefs, uniqueKeys } from '../lib/unified-keys.js'
 import { envReadinessSignature } from '../lib/env-readiness.js'
 import { notifyEnvReadinessChanged } from '../lib/env-readiness.js'
 import { LOADING_COPY, RETRY_LABEL } from '../lib/state-copy.js'
@@ -28,7 +27,7 @@ type KeysPageProps = { keys: readonly VaultKey[]; autoAllow: boolean; reload: ()
 export default function KeysPage(props: KeysPageProps) {
   useI18n()
   const vault = useUnifiedKeys()
-  if (vault.context?.enabled) return <UnifiedKeysPage key={`${vault.context.space.spaceId}:${vault.context.accountUserId}`} context={vault.context} refresh={vault.reload} contextError={vault.error} />
+  if (vault.context?.enabled) return <UnifiedKeysPage key={`${vault.context.space.spaceId}:${vault.context.accountUserId}`} context={vault.context} refresh={vault.reload} contextError={vault.error} syncError={vault.syncError} cloudSyncing={vault.syncing} />
   return <><PageHeading title={t("Keys")} /><div className="page-body">{vault.error && <LoadError message={vault.error} onRetry={vault.reload} />}{vault.context ? <LegacyKeys {...props} reason={vault.context.migrationError} /> : !vault.error && <SkeletonBlock layout="cards" count={3} label={LOADING_COPY.keys} />}</div></>
 
 }
@@ -59,16 +58,15 @@ export async function loadKeyGraphTarget(skill: LocalSkill, account: string): Pr
   }
 }
 
-export function UnifiedKeysPage({ context, refresh, contextError }: { context: UnifiedKeyContext; refresh: () => void; contextError: string | null }) {
+export function UnifiedKeysPage({ context, refresh, contextError, syncError, cloudSyncing }: { context: UnifiedKeyContext; refresh: () => void; contextError: string | null; syncError?: string | null; cloudSyncing?: boolean }) {
   useI18n()
   const state = useStore(useShallow(s => ({ keysPageIntent: s.keysPageIntent, setKeysPageIntent: s.setKeysPageIntent, serverInfo: s.serverInfo, currentUser: s.currentUser, skills: s.skills, teamSkills: s.teamSkills, teams: s.teams })))
-  const [view, setView] = useState<'all' | 'team'>(() => state.keysPageIntent?.tab === 'team' ? 'team' : 'all')
   const [search, setSearch] = useState('')
   const [source, setSource] = useState('all')
   const [selectedTeam, setSelectedTeam] = useState('all')
-  const [dialog, setDialog] = useState<{ kind: 'team-add' | 'update' | 'share' | 'delete'; keyId?: string; teamId?: string; item?: UnifiedKey } | null>(null)
+  const [dialog, setDialog] = useState<{ kind: 'update' | 'share' | 'delete'; keyId?: string; teamId?: string; item?: UnifiedKey } | null>(null)
   const [newVariables, setNewVariables] = useState<string[]>([])
-  const addVariable = (): void => { setView('all'); setSearch(''); setSource('all'); setNewVariables(current => [...current, crypto.randomUUID()]) }
+  const addVariable = (): void => { setSearch(''); setSource('all'); setNewVariables(current => [...current, crypto.randomUUID()]) }
   const [error, setError] = useState<string | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [resolutions, setResolutions] = useState<Record<string, KeyResolution[]>>({})
@@ -80,8 +78,6 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
   const [focusKeyId, setFocusKeyId] = useState<string | null>(null)
   const [deletedKey, setDeletedKey] = useState<string | null>(null)
   const [teamSkills, setTeamSkills] = useState<Record<string, LocalSkill[]>>({})
-  const [legacyTeams, setLegacyTeams] = useState<Record<string, TeamKey[]>>({})
-  const [legacyError, setLegacyError] = useState<string | null>(null)
   const [relationRetry, setRelationRetry] = useState(0)
   const [teamRetry, setTeamRetry] = useState(0)
   const instance = state.serverInfo?.instance?.id ?? context.instanceId ?? ''
@@ -97,7 +93,6 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
   const refSkills = [...new Map([...state.skills, ...targets.map(target => target.skill)].map(skill => [graphSkillId(skill), skill])).values()]
   const currentRefs = current ? keySkillRefs(current, refSkills, state.teams, teamSkills, resolutions) : []
   const reloadRelations = (): void => { refresh(); setRelationRetry(value => value + 1) }
-  const matches = (key: UnifiedKey): boolean => matchesKeyFilter(key, search, view === 'team' ? 'all' : source)
   const sync = async (): Promise<void> => { if (syncing) return; setSyncing(true); setError(null); try { await syncUnifiedKeys(context.space, context.accountUserId); reloadRelations() } catch (e: unknown) { setError(keyError(e)); reloadRelations() } finally { setSyncing(false) } }
   useEffect(() => {
     let active = true
@@ -117,35 +112,35 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
     if (context.local || !state.currentUser) return
     let active = true
     void Promise.allSettled(state.teams.map(async (team): Promise<[string, LocalSkill[]]> => { const skills = await apiGetTeamSkills(team.id, context.space); return [team.id, skills.map(remote => mergeApiSkill(remote, undefined, team.id, context.accountUserId))] })).then(results => { if (active) { setTeamSkills(Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))); setTeamSkillsError(results.some(r => r.status === 'rejected') ? t("Some team Skills could not be loaded, so available labels may be incomplete. Please retry.") : null) } })
-    void Promise.allSettled(state.teams.map(async (team): Promise<[string, TeamKey[]]> => [team.id, (await listTeamKeys(team.id, context.accountUserId)).credentials])).then(results => { if (active) { setLegacyTeams(Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))); setLegacyError(results.some(r => r.status === 'rejected') ? t("Some legacy team credentials could not be loaded. Their absence cannot be confirmed.") : null) } })
     return () => { active = false }
   }, [context.space.spaceId, context.space.generation, context.local, context.accountUserId, teamInventory, Boolean(state.currentUser), teamRetry])
   useEffect(() => {
     const intent = state.keysPageIntent
     if (!intent) return
-    setView(intent.tab === 'team' ? 'team' : 'all')
-    if (intent.key && all.some(k => k.keyId === intent.key)) { setView('all'); setSearch(''); setSource('all'); setFocusKeyId(intent.key); setUnavailableKey(null) }
+    setSelectedTeam(intent.teamId ?? 'all')
+    setSource(intent.tab === 'team' && !intent.teamId ? 'team' : 'all')
+    setSearch('')
+    if (intent.key && all.some(k => k.keyId === intent.key)) { setSearch(''); setSource('all'); setFocusKeyId(intent.key); setUnavailableKey(null) }
     else if (intent.key) setUnavailableKey(intent.key)
     state.setKeysPageIntent(null)
   }, [state.keysPageIntent, state.setKeysPageIntent])
   useEffect(() => {
-    if (!focusKeyId || view !== 'all' || search || source !== 'all') return
+    if (!focusKeyId || search || source !== 'all') return
     const element = document.getElementById(`key-${focusKeyId}`)
     if (element) { element.focus(); element.scrollIntoView?.({ block: 'nearest' }); setFocusKeyId(null) }
     else if (!all.some(k => k.keyId === focusKeyId)) { setUnavailableKey(focusKeyId); setFocusKeyId(null) }
-  }, [focusKeyId, view, search, source, all])
-  const tag = (key: UnifiedKey, teamId?: string): ReactNode => <UnifiedKeyTag onRefresh={refresh} key={key.keyId} domId={teamId ? `key-${teamId}-${key.keyId}` : undefined} item={key} context={context} refs={keySkillRefs(key, state.skills, state.teams, teamSkills, resolutions)} onUpdate={() => setDialog({ kind: 'update', keyId: key.keyId, item: key })} onShare={() => setDialog({ kind: 'share', keyId: key.keyId, item: key })} onDelete={() => setDialog({ kind: 'delete', keyId: key.keyId, item: key })} />
+  }, [focusKeyId, search, source, all])
   const mineCount = all.filter((k) => k.isOwner).length
-  const teamCount = all.filter((k) => !k.isOwner).length
+  const teamCount = all.filter(k => matchesKeyFilter(k, '', 'team')).length
 
   return (
     <div className="keys-page-shell">
-      {view === 'all' ? (
         <KeysVault
           context={context}
           targets={targets}
           search={search}
           source={source}
+          teamId={selectedTeam === 'all' ? undefined : selectedTeam}
           disabled={!canAdd || syncing}
           onRefresh={reloadRelations}
           onRetry={() => setRelationRetry(value => value + 1)}
@@ -160,10 +155,12 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
                 actions={<>
                   <BlankDragSpacer />
                   <div className="head-actions">
+                    {cloudSyncing && <span className="chip" role="status">{t("Syncing")}</span>}
+                    {selectedTeam !== 'all' && <button type="button" className="btn btn-white btn-sm" onClick={() => setSelectedTeam('all')} aria-label={t("Clear team filter")}>{state.teams.find(team => team.id === selectedTeam)?.name ?? t("Team")}<Icon name="x" size={12} /></button>}
                     <SegmentedControl
                       aria-label={t("Key scope")}
                       value={source}
-                      onChange={(next) => { setView('all'); setSource(next) }}
+                      onChange={(next) => { setSource(next) }}
                       options={[
                         { value: 'all', label: t("All"), icon: 'key-round', count: all.length },
                         { value: 'owner', label: t("Mine"), icon: 'user', count: mineCount },
@@ -190,10 +187,13 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
                   </button>
                 )}
               </label>
+              {teamSkillsError && <LoadError message={teamSkillsError} onRetry={() => setTeamRetry(value => value + 1)} />}
+              {(relationFailure || targets.some(target => Boolean(target.error))) && <div className="banner banner-warn" role="status">{t("Some skill key relations could not be loaded; usage counts may be incomplete.")}<button type="button" className="btn btn-white btn-sm" disabled={relationsLoading} onClick={() => setRelationRetry(value => value + 1)}>{RETRY_LABEL}</button></div>}
               {contextError && <LoadError message={contextError} onRetry={refresh} />}
+              {syncError && <LoadError message={syncError} onRetry={() => void sync()} retrying={syncing} />}
               {context.migrationError && <div className="banner banner-warn">{keyError(context.migrationError)}</div>}
               {!context.local && state.serverInfo && !capable && <ServerUpgradeAction instanceId={instance} />}
-              {error && <LoadError message={error} onRetry={() => void sync()} retrying={syncing} />}
+              {error && error !== syncError && <LoadError message={error} onRetry={() => void sync()} retrying={syncing} />}
               {unavailableKey && (
                 <section className="banner banner-warn" aria-label={t("Key unavailable")}>
                   <span>{t("Key is no longer accessible. Choose another value in the skill's Keys tab.")}</span>
@@ -207,57 +207,6 @@ export function UnifiedKeysPage({ context, refresh, contextError }: { context: U
             </>
           }
         />
-      ) : (
-        <div className="v2-page">
-          <PageHeading
-            title={t("Keys")}
-            actions={<>
-              <BlankDragSpacer />
-              <div className="head-actions">
-                <SegmentedControl
-                  aria-label={t("Keys view")}
-                  value={view}
-                  onChange={setView}
-                  options={[
-                    { value: 'all', label: t("All Keys"), icon: 'key-round', count: all.length },
-                    { value: 'team', label: t("By Team"), icon: 'users', count: state.teams.length },
-                  ]}
-                />
-                <button type="button" id="unified-add-key" className="btn btn-obsidian btn-sm" disabled={!canAdd} onClick={addVariable}>
-                  <Icon name="plus" size={13} />{t("Add Key")}
-                </button>
-              </div>
-            </>}
-          />
-          <div className="list-scroll">
-            <div className="store-stack">
-              {(relationFailure || targets.some(target => Boolean(target.error))) && (
-                <div className="banner banner-warn" role="status">
-                  {t("Some skill key relations could not be loaded; usage counts may be incomplete.")}
-                  <button type="button" className="btn btn-white btn-sm" disabled={relationsLoading} onClick={() => setRelationRetry(value => value + 1)}>{RETRY_LABEL}</button>
-                </div>
-              )}
-              {teamSkillsError && <LoadError message={teamSkillsError} onRetry={() => setTeamRetry(value => value + 1)} />}
-              {legacyError && <LoadError message={legacyError} onRetry={() => setTeamRetry(value => value + 1)} />}
-              {state.teams.filter(t => selectedTeam === 'all' || t.id === selectedTeam).map(team => (
-                <section key={team.id} className="unified-team-group">
-                  <div className="unified-actions">
-                    <h2>{team.name}</h2>
-                    <span className="chip">{keysForTeam(all, team.id).length} {t("keys")}</span>
-                    <button type="button" className="btn btn-white btn-sm" disabled={!canAdd || !capable} onClick={() => setDialog({ kind: 'team-add', teamId: team.id })}>{t("Add & Share to Team")}</button>
-                  </div>
-                  <div className="unified-key-grid">
-                    {keysForTeam(all, team.id).filter(matches).map(key => tag(key, team.id))}
-                    {!keysForTeam(all, team.id).filter(matches).length && <EmptyState compact copy={{ title: t("No shared keys in this team"), hint: t("Keys added here are owned by you and shared with this team.") }} />}
-                  </div>
-                </section>
-              ))}
-              {!state.teams.length && <EmptyState copy={{ title: t("Not in any team yet"), hint: t("Manage your personal keys under All Keys.") }} />}
-            </div>
-          </div>
-        </div>
-      )}
-      <MotionPresence>{dialog?.kind === 'team-add' && <KeyValueDialog context={context} teamId={dialog.teamId} onClose={() => setDialog(null)} onDone={() => { setDialog(null); refresh() }} onRefresh={refresh} />}</MotionPresence>
       <MotionPresence>{current && dialog?.kind === 'update' && <KeyValueDialog context={context} unavailable={unavailable} current={current} affected={currentRefs.filter(r => r.selected)} onClose={() => setDialog(null)} onDone={() => { setDialog(null); refresh() }} onRefresh={refresh} />}</MotionPresence>
       <MotionPresence>{current && dialog?.kind === 'share' && <KeyShareDialog context={context} unavailable={unavailable} item={current} onClose={() => setDialog(null)} onDone={refresh} />}</MotionPresence>
       <MotionPresence>{current && dialog?.kind === 'delete' && <KeyDeleteDialog context={context} unavailable={unavailable} item={current} refs={currentRefs} onClose={() => setDialog(null)} onDone={() => { setDeletedKey(current.keyId); setDialog(null); refresh() }} />}</MotionPresence>

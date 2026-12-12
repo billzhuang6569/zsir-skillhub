@@ -97,6 +97,7 @@ function Sidebar({
       return
     }
     closeSheet()
+    if (item.view === 'keys') useStore.getState().setKeysPageIntent({ tab: 'personal' })
     setView(item.view)
     if (item.view === 'team-skills') window.dispatchEvent(new CustomEvent('skillhub:refresh-team-shares', { detail: { reason: 'navigation' } }))
     if (item.view === 'marketplace') window.dispatchEvent(new Event('skillhub:refresh-marketplace'))

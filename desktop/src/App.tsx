@@ -419,7 +419,8 @@ function AppContent() {
     const refresh = (): void => {
       if (!active || running || document.visibilityState !== 'visible') return
       running = true
-      void syncUnifiedKeys(space, account).catch(() => undefined).finally(() => { running = false })
+      // syncUnifiedKeys preserves the cache and publishes failures for Keys retry.
+      void syncUnifiedKeys(space, account).catch(() => { /* surfaced by unifiedKeys.syncError */ }).finally(() => { running = false })
     }
     refresh()
     const timer = window.setInterval(refresh, ORGANIZER_SYNC_INTERVAL_MS)

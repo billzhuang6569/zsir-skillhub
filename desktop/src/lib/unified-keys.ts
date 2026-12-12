@@ -1,7 +1,7 @@
 import { t } from './i18n.ts'
 import type { KeyResolution, UnifiedKey, UnifiedKeyContext } from './tauri.ts'
 import type { LocalSkill, Team } from '../store/index.ts'
-export type UnifiedKeysState = { identity: string | null; context: UnifiedKeyContext | null; loading: boolean; error: string | null }
+export type UnifiedKeysState = { identity: string | null; context: UnifiedKeyContext | null; loading: boolean; error: string | null; syncError?: string | null; syncing?: boolean; lastSyncedAt?: number }
 export const EMPTY_UNIFIED_KEYS_STATE: UnifiedKeysState = { identity: null, context: null, loading: true, error: null }
 export function keyRelationsRevision(context: UnifiedKeyContext): string { return JSON.stringify([context.epoch, context.instanceId, context.keys.map(k => k.keyId).sort()]) }
 

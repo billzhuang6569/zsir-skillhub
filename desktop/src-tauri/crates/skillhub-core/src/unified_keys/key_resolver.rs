@@ -221,8 +221,19 @@ impl SkillContext {
             .library_entry_id
             .as_deref()
             .filter(|_| profile.library_account_id.as_deref() == Some(user));
-        let version = crate::env_declaration::runtime_source_version(profile);
-        if !crate::env_declaration::editable(profile) && version.is_none() {
+        let source_team_id = profile
+            .team_shared_from
+            .clone()
+            .filter(|_| profile.acquisition_source != Some(crate::AcquisitionSource::Marketplace));
+        // Even an author-owned team acquisition must authorize its team version,
+        // rather than use the editable personal/localSkill authorization path.
+        let version = source_team_id
+            .as_ref()
+            .and(profile.source_version_id.as_deref())
+            .or_else(|| crate::env_declaration::runtime_source_version(profile));
+        if (source_team_id.is_some() || !crate::env_declaration::editable(profile))
+            && version.is_none()
+        {
             return Err(
                 "KEY_SKILL_SYNC_REQUIRED: 缺少实际运行版本，请联网同步 Skill 后重试".into(),
             );
@@ -234,15 +245,20 @@ impl SkillContext {
         ))
         .map_err(|_| "Skill 身份无效")?;
         let cloud_context = if let Some(entry) = entry {
-            serde_json::json!({"librarySkillId": entry, "versionId":version,"sourceTeamId":profile.team_shared_from})
+            serde_json::json!({"librarySkillId": entry, "versionId":version,"sourceTeamId":source_team_id})
         } else if let (Some(id), Some(version)) = (
             runtime_env::profile_server_id_for_runtime(profile, user),
             version,
         ) {
-            serde_json::json!({"serverSkillId":id,"versionId":version,"sourceTeamId":profile.team_shared_from})
+            serde_json::json!({"serverSkillId":id,"versionId":version,"sourceTeamId":source_team_id})
         } else {
             serde_json::json!({"localSkill":true})
         };
+        if source_team_id.is_some() && cloud_context.get("localSkill").is_some() {
+            return Err(
+                "KEY_SKILL_SYNC_REQUIRED: 团队 Skill 缺少云端来源，请联网同步后重试".into(),
+            );
+        }
         let mut cloud_context = cloud_context;
         if let Some(object) = cloud_context.as_object_mut() {
             object.retain(|_, v| !v.is_null());
@@ -251,14 +267,14 @@ impl SkillContext {
             .get("localSkill")
             .is_none()
             .then(|| cloud_context.clone());
-        let server = if crate::env_declaration::editable(profile) {
+        let server = if source_team_id.is_none() && crate::env_declaration::editable(profile) {
             serde_json::json!({"localSkill":true})
         } else {
             cloud_context
         };
         Ok(Self {
             session_binding: None,
-            source_team_id: profile.team_shared_from.clone(),
+            source_team_id,
             version_id: version.map(str::to_string),
             identity,
             local_id: local.into(),
@@ -295,7 +311,20 @@ pub(crate) fn selection_record<'a>(
 pub(crate) fn selection<'a>(store: &'a Store, skill: &SkillContext, env: &str) -> Option<&'a str> {
     selection_record(store, skill, env).map(|s| s.key_id.as_str())
 }
+fn from_source_team(store: &Store, skill: &SkillContext, id: &str) -> bool {
+    skill.source_team_id.as_ref().is_some_and(|team| {
+        store.records.get(id).is_some_and(|record| {
+            let metadata = record.pending.as_ref().unwrap_or(&record.metadata);
+            metadata
+                .sources
+                .iter()
+                .any(|source| matches!(source, Source::Team { team_id, .. } if team_id == team))
+        })
+    })
+}
 pub(crate) fn permitted(store: &Store, skill: &SkillContext, id: &str) -> bool {
+    // Human review installs a legacy blocked sentinel for older clients; its
+    // explicit session-bound decision must be evaluated before that sentinel.
     if let Some(permission) = store
         .human_permissions
         .get(&skill.identity)
@@ -310,6 +339,11 @@ pub(crate) fn permitted(store: &Store, skill: &SkillContext, id: &str) -> bool {
         .is_some_and(|s| s.contains(&skill.identity) || old.is_some_and(|s0| s.contains(s0)));
     if blocked {
         return false;
+    }
+    // A team-source Skill may use that team's existing grant. Runtime still
+    // authorizes every shared use online; this never creates a personal grant.
+    if from_source_team(store, skill, id) {
+        return true;
     }
     if !skill.requires_consent {
         return true;
@@ -529,16 +563,33 @@ pub(crate) fn calculate(
         .entries
         .iter()
         .map(|d| {
+            let preferred: Vec<_> = all
+                .iter()
+                .filter(|candidate| {
+                    candidate.env_name == d.key && from_source_team(store, skill, &candidate.key_id)
+                })
+                .cloned()
+                .collect();
+            let choices = if selection(store, skill, &d.key).is_none() && !preferred.is_empty() {
+                &preferred
+            } else {
+                &all
+            };
             let mut result = compute(
                 &d.key,
                 d.required,
                 selection(store, skill, &d.key),
-                &all,
+                choices,
                 complete,
                 &allowed,
                 &failures,
                 &skill.local_id,
             );
+            result.available_candidates = all
+                .iter()
+                .filter(|candidate| candidate.env_name == d.key)
+                .cloned()
+                .collect();
             result.app_location["teamId"] = serde_json::json!(skill.source_team_id);
             result.app_location["versionId"] = serde_json::json!(skill.version_id);
             if readiness.upgrade_required && matches!(result.state, State::Syncing) {
@@ -1192,7 +1243,11 @@ pub(crate) async fn authorize(
     if !accept_health(service.health().await?, &ctx.session, &mut ctx.store)? {
         return Err(UPGRADE.into());
     }
-    let revision=service.authorize(&c.key_id,&serde_json::json!({"runId":run_id,"envName":c.env_name,"expectedRevision":c.revision,"skill":skill.server})).await?;
+    let mut body = serde_json::json!({"runId":run_id,"envName":c.env_name,"expectedRevision":c.revision,"skill":skill.server});
+    if from_source_team(&ctx.store, skill, &c.key_id) {
+        body["requiredTeamId"] = serde_json::json!(skill.source_team_id);
+    }
+    let revision = service.authorize(&c.key_id, &body).await?;
     if revision != c.revision {
         return Err("KEY_REVISION_CHANGED".into());
     }
@@ -1207,7 +1262,8 @@ pub(crate) async fn revalidate(
 ) -> Result<BTreeMap<String, String>, String> {
     let mut failures = BTreeMap::new();
     for c in used {
-        if c.owner || c.source == "legacy_team" {
+        if (c.owner && !from_source_team(&ctx.store, skill, &c.key_id)) || c.source == "legacy_team"
+        {
             continue;
         }
         let mut result = authorize(ctx, service, skill, c, run_id).await;
@@ -1404,7 +1460,7 @@ pub async fn run_at(
     }
     let mut failures = if session.auth_token().is_none() {
         used.iter()
-            .filter(|c| !c.owner)
+            .filter(|c| !c.owner || from_source_team(&ctx.store, &skill, &c.key_id))
             .map(|c| {
                 (
                     c.key_id.clone(),
@@ -1412,12 +1468,14 @@ pub async fn run_at(
                 )
             })
             .collect()
-    } else if used.iter().any(|c| !c.owner && c.source != "legacy_team") {
+    } else if used.iter().any(|c| {
+        (!c.owner || from_source_team(&ctx.store, &skill, &c.key_id)) && c.source != "legacy_team"
+    }) {
         match SessionService::for_session(home, session).await {
             Ok(service) => revalidate(&mut ctx, &service, &skill, &mut used, run_id).await?,
             Err(_) => used
                 .iter()
-                .filter(|c| !c.owner)
+                .filter(|c| !c.owner || from_source_team(&ctx.store, &skill, &c.key_id))
                 .map(|c| (c.key_id.clone(), "需登录并联网确认共享权限".into()))
                 .collect(),
         }

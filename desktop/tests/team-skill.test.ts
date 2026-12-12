@@ -26,6 +26,7 @@ Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAU
       return url.href.replace(/\/+$/, '')
     }
     if (command === 'current_space') return space
+    if (command === 'sync_unified_keys') return []
     if (command === 'server_request') {
       assert.deepEqual(args.request.space, space)
       if (args.request.route === 'teams.skill-link') return { status: 200, body: { kind: 'json', value: { landingPageUrl: 'https://instance.test/link' } } }
@@ -79,7 +80,8 @@ test('team acquisition imports without any Agent command, retains provenance and
   const count = calls.length
   assert.equal(await acquireTeamSkill(local, 'member', team, space), local)
   assert.equal(calls.length, count)
-  assert.ok(calls.every(command => ['current_space', 'server_request', 'import_skill_package'].includes(command)))
+  assert.ok(calls.every(command => ['current_space', 'server_request', 'import_skill_package', 'sync_unified_keys'].includes(command)))
+  assert.ok(calls.includes('sync_unified_keys'))
   failDownload = true
   await assert.rejects(acquireTeamSkill(remote, 'member', team, space), /offline/)
   failDownload = false

@@ -14,13 +14,13 @@ import { UserChip } from './UserChip.js'
 import { useStore } from '../store/index.js'
 import {
   apiApproveJoinRequest, apiDissolveTeam, apiGetJoinRequests, apiGetNotifications,
-  apiGetTeam, apiGetTeamSkills, apiGetTeams, apiKickMember,
+  apiGetTeam, apiGetTeamKeys, apiGetTeamSkills, apiGetTeams, apiKickMember,
   apiLeaveTeam, apiRejectJoinRequest, apiUnshareSkill, sameSpace,
 } from '../lib/api.js'
 import type {
-  ApiJoinRequest, ApiSkill, ApiTeamDetail, ApiUser,
+  ApiJoinRequest, ApiSkill, ApiTeamDetail, ApiTeamKey, ApiUser,
 } from '../lib/api.js'
-import { listTeamKeys, syncUnifiedKeys, unifiedKeyLeaveImpact, type TeamKey, type UnifiedKey } from '../lib/tauri.js'
+import { syncUnifiedKeys, unifiedKeyLeaveImpact, type UnifiedKey } from '../lib/tauri.js'
 import { readAuthSpace } from '../store/index.js'
 import { toast } from './Toast.js'
 import ConfirmModal from './ConfirmModal.js'
@@ -47,7 +47,7 @@ type TeamDetailTab = 'members' | 'skills' | 'keys' | 'activity'
 
 type TeamKeysState =
   | { status: 'idle' | 'loading' }
-  | { status: 'ready'; keys: TeamKey[] }
+  | { status: 'ready'; keys: ApiTeamKey[] }
   | { status: 'error'; error: string }
 
 function displayText(value: string | null | undefined, fallback: string): string {
@@ -119,6 +119,7 @@ export default function TeamDetailSheet({ teamId, mode = 'overlay', onClose }: {
   const [leaveError, setLeaveError] = useState<string | null>(null)
   const [leaveRetry, setLeaveRetry] = useState(0)
   const [teamKeys, setTeamKeys] = useState<TeamKeysState>({ status: 'idle' })
+  const keyRequest = useRef(0)
   const moreRef = useRef<HTMLDivElement>(null)
   const moreButtonRef = useRef<HTMLButtonElement>(null)
 
@@ -157,6 +158,7 @@ export default function TeamDetailSheet({ teamId, mode = 'overlay', onClose }: {
   }, [currentUser?.id, teamId])
 
   useEffect(() => {
+    keyRequest.current += 1
     setDetail(null)
     setSkills([])
     setRequests([])
@@ -166,6 +168,7 @@ export default function TeamDetailSheet({ teamId, mode = 'overlay', onClose }: {
     setTeamKeys({ status: 'idle' })
     setMoreOpen(false)
     void load()
+    return () => { keyRequest.current += 1 }
   }, [load])
 
   const loadTeamKeys = useCallback(async (): Promise<void> => {
@@ -176,12 +179,16 @@ export default function TeamDetailSheet({ teamId, mode = 'overlay', onClose }: {
       return
     }
     setTeamKeys({ status: 'loading' })
+    const request = ++keyRequest.current
     try {
-      const list = await listTeamKeys(teamId, accountUserId)
-      if (useStore.getState().currentUser?.id !== accountUserId || readAuthSpace() !== space) return
-      setTeamKeys({ status: 'ready', keys: list.credentials })
+      const list = await apiGetTeamKeys(teamId, space)
+      if (keyRequest.current !== request || useStore.getState().currentUser?.id !== accountUserId || !sameSpace(readAuthSpace(), space)) return
+      setTeamKeys({ status: 'ready', keys: list.keys })
+      // Publish the same server snapshot to the list and every count in the detail.
+      useStore.setState(state => ({ teams: state.teams.map(team => team.id === teamId ? { ...team, credentialCount: list.total } : team) }))
+      setDetail(previous => previous ? { ...previous, credentialCount: list.total } : previous)
     } catch (reason: unknown) {
-      setTeamKeys({ status: 'error', error: teamErrorMessage(reason) })
+      if (keyRequest.current === request) setTeamKeys({ status: 'error', error: teamErrorMessage(reason) })
     }
   }, [currentUser?.id, teamId])
 
@@ -316,8 +323,9 @@ export default function TeamDetailSheet({ teamId, mode = 'overlay', onClose }: {
 
   const manageKeys = (): void => {
     setActiveTeam(teamId)
-    setKeysPageIntent({ tab: 'team' })
+    setKeysPageIntent({ tab: 'team', teamId })
     setView('keys')
+    closeSheet()
   }
 
   const copyTeamId = async (): Promise<void> => {
@@ -595,13 +603,13 @@ export default function TeamDetailSheet({ teamId, mode = 'overlay', onClose }: {
                 ) : (
                   <ul className="team-key-list">
                     {teamKeys.keys.map((key) => (
-                      <li key={key.key} className="team-key-row">
-                        <code className="team-key-name">{key.key}</code>
+                      <li key={`${key.kind}:${key.id}`} className="team-key-row">
+                        <code className="team-key-name">{key.envName}</code>
                         <span className="team-key-holder">
-                          {key.holder ? <>{t("by")} <UserChip name={displayText(key.holder.displayName, 'Member')} me={key.holder.id === currentUser?.id} /></> : null}
+                          {key.owner ? <>{t("by")} <UserChip name={displayText(key.owner.displayName, 'Member')} me={key.owner.id === currentUser?.id} /></> : null}
                         </span>
                         <span className="team-key-usage">
-                          {key.inScopeSkills.length > 0 ? t("{length} linked", { length: key.inScopeSkills.length }) : t("Unused")}
+                          {key.note || (key.kind === 'legacy' ? t("Legacy key") : t("Shared"))}
                         </span>
                       </li>
                     ))}

@@ -193,7 +193,7 @@ export default function NotificationCenter({ entries, filter = 'all', onClose }:
     if (notification.type === 'team_key_scope_added') {
       onClose()
       closeSheet()
-      setKeysPageIntent({ tab: 'team' })
+      setKeysPageIntent({ tab: 'team', teamId: payloadText(notification.payload, 'teamId') ?? undefined })
       setView('keys')
       if (!notification.read) void markRead(notification.id)
       return

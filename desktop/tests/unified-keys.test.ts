@@ -30,6 +30,7 @@ const { KeyValueDialog, KeySelectionDialog, KeyProvider, openKeySkill } = await 
 const { default: NotificationCenter } = await import('../src/components/NotificationCenter.tsx')
 const { UnifiedKeysPage } = await import('../src/pages/KeysPage.tsx')
 const { subscribeUnifiedKeys } = await import('../src/lib/use-unified-keys.ts')
+const { syncUnifiedKeys } = await import('../src/lib/tauri.ts')
 hooks.deregister()
 
 const key = (keyId: string, patch: Partial<UnifiedKey> = {}): UnifiedKey => ({ keyId, envName: 'API_KEY', note: keyId, revision: 1, owner: { id: 'owner', displayName: '提供者' }, isOwner: true, sources: [{ kind: 'owner' }], grants: [], syncState: 'synced', valueReady: true, ...patch })
@@ -167,6 +168,41 @@ test('one subscription coalesces focus reads, retains context on error and disca
   } finally { stop(); useStore.setState(previous); if(previousWindow) Object.defineProperty(globalThis,'window',previousWindow); else Reflect.deleteProperty(globalThis,'window') }
 })
 
+test('cloud sync failure survives successful metadata reads, preserves cache and clears on retry only for the same identity', async () => {
+  const previous = useStore.getState(), previousWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  let fail = true
+  const windowMock = Object.assign(new EventTarget(), { __TAURI_INTERNALS__: { invoke: async (command: string) => {
+    if (command === 'unified_key_ui_context') return context()
+    assert.equal(command, 'sync_unified_keys')
+    if (fail) throw new Error('503 KEY_SERVICE_UNAVAILABLE')
+    return context().keys
+  } } })
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: windowMock })
+  let stop = (): void => {}
+  const tick = async (): Promise<void> => { await new Promise<void>(done => setImmediate(done)) }
+  try {
+    useStore.setState({ activeSpace: context().space, spacePending: false, currentUser: { id: 'owner', displayName: 'Owner', email: 'owner@example.invalid' }, authStatus: 'authenticated' })
+    stop = subscribeUnifiedKeys(); await tick()
+    await assert.rejects(syncUnifiedKeys(context().space, 'owner'))
+    await tick()
+    assert.equal(useStore.getState().unifiedKeys.context?.keys.length, 1)
+    assert.equal(useStore.getState().unifiedKeys.error, null)
+    assert.match(useStore.getState().unifiedKeys.syncError ?? '', /service is unavailable/)
+    assert.equal(useStore.getState().unifiedKeys.syncing, false)
+    fail = false
+    await syncUnifiedKeys(context().space, 'owner'); await tick()
+    assert.equal(useStore.getState().unifiedKeys.syncError, null)
+    assert.ok(useStore.getState().unifiedKeys.lastSyncedAt)
+    useStore.setState({ activeSpace: { ...context().space, generation: 2 } })
+    fail = true
+    await assert.rejects(syncUnifiedKeys(context().space, 'owner')); await tick()
+    assert.equal(useStore.getState().unifiedKeys.syncError, null)
+  } finally {
+    stop(); useStore.setState(previous)
+    if (previousWindow) Object.defineProperty(globalThis, 'window', previousWindow); else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
+
 test('recovery warnings survive the unified empty page and unavailable capability does not invite creation', () => {
   const value = {...context(),keys:[],migrationError:'游客旧钥匙尚未恢复：旧文件损坏'}
     const markup = renderToStaticMarkup(createElement(UnifiedKeysPage,{ context:value,contextError:'暂未刷新',refresh:():void=>{} }))
@@ -277,11 +313,10 @@ test('team loss, deletion and owner departure notices preserve their different c
 test('notification focus reveals an existing key before using DOM presence, and preview pages never bind', () => {
   const page = read('pages/KeysPage.tsx')
   assert.match(page, /intent\.key && all\.some\(k => k\.keyId === intent\.key\)/)
-  assert.match(page, /setView\('all'\); setSearch\(''\); setSource\('all'\); setFocusKeyId/)
+  assert.match(page, /setSearch\(''\); setSource\('all'\); setFocusKeyId/)
   assert.match(page, /affectedKeySkills\(unavailableKey/)
   assert.match(page, /state\.serverInfo && !capable/)
-  assert.match(page, /listTeamKeys\(team\.id, context\.accountUserId\)/)
-  assert.match(page, /legacyTeams/)
+  assert.doesNotMatch(page, /listTeamKeys|legacyTeams|By Team/)
   assert.match(read('components/KeyInstallGuide.tsx'), /envDeps: skill\.envDeps\.slice\(page \* 2, page \* 2 \+ 2\)/)
   assert.match(read('pages/TeamSharedPage.tsx'), /pendingCommentNavigation\.tab === 'environment'/)
 })

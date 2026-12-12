@@ -30,9 +30,10 @@ export async function discardSkillSourceChanges(skillId: string): Promise<LocalS
 import type { ApiAuthSession } from './api.js'
 import type { AcquisitionSource, LocalSkill } from '../store/index.js'
 import type { AccountDeleteOutcome, LibraryEntryList, LibrarySyncReport, LibrarySyncStatus } from './library-sync.js'
-import { notifyEnvReadinessChanged, refreshUnifiedKeyContext } from './env-readiness.ts'
+import { notifyEnvReadinessChanged, refreshUnifiedKeyContext, notifyUnifiedKeySync } from './env-readiness.ts'
 import type serverRoutes from './server-routes.json'
 import type { OrganizerState } from './skill-organizer.js'
+import { keyError } from './unified-keys.ts'
 
 export type SpaceHandle = { spaceId: string; generation: number }
 export type UnifiedKeyPerson = { id: string; displayName: string }
@@ -75,7 +76,17 @@ export async function listUnifiedKeys(space: SpaceHandle, accountUserId: string)
   return invoke('list_unified_keys', { space, accountUserId })
 }
 export async function syncUnifiedKeys(space: SpaceHandle, accountUserId: string): Promise<UnifiedKey[]> {
-  try { return await invoke<UnifiedKey[]>('sync_unified_keys', { space, accountUserId }) }
+  const publish = (patch: { syncing: boolean; syncError: string | null; lastSyncedAt?: number }): void => {
+    notifyUnifiedKeySync({ space, accountUserId, ...patch })
+  }
+  publish({ syncing: true, syncError: null })
+  try {
+    const keys = await invoke<UnifiedKey[]>('sync_unified_keys', { space, accountUserId })
+    publish({ syncing: false, syncError: null, lastSyncedAt: Date.now() })
+    notifyEnvReadinessChanged()
+    return keys
+  }
+  catch (error: unknown) { publish({ syncing: false, syncError: keyError(error) }); throw error }
   finally { refreshUnifiedKeyContext() }
 }
 export async function createUnifiedKey(space: SpaceHandle, accountUserId: string, input: { operationId: string; envName: string; note: string; value: string }): Promise<UnifiedKey> {

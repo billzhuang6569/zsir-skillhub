@@ -122,6 +122,23 @@ describe.skipIf(!url).each(['selfhost', 'yitan-official'] as const)('unified key
     expect(await prisma.keyUsageEvent.count({ where: { keyId: id, runId } })).toBe(1)
   })
 
+  it('source-team run authorization checks that exact live team grant even for the key owner', async () => {
+    const id = await create()
+    const authorize = async (requiredTeamId?: string): Promise<number> => {
+      const response = await app.inject({ method: 'POST', url: `/api/keys/${id}/authorize-run`, headers: headers(owner), payload: { runId: randomUUID(), envName: 'API_KEY', expectedRevision: 1, skill: { localSkill: true }, ...(requiredTeamId ? { requiredTeamId } : {}) } })
+      return response.statusCode
+    }
+    const grant = await prisma.keyGrant.create({ data: { keyId: id, teamId } })
+    expect(await authorize(teamId)).toBe(200)
+    await prisma.keyGrant.delete({ where: { id: grant.id } })
+    expect(await authorize(teamId)).toBe(403)
+    expect(await authorize()).toBe(200) // Existing personal/old-client contract is unchanged.
+    await prisma.keyGrant.create({ data: { keyId: id, teamId } })
+    await prisma.teamMember.delete({ where: { teamId_userId: { teamId, userId: owner } } })
+    expect(await authorize(teamId)).toBe(403)
+    expect(await prisma.key.count({ where: { id, ownerId: owner, status: 'active' } })).toBe(1)
+  })
+
   it('a leave transaction prevents in-flight sharing from reviving a grant; rejoining does not restore it', async () => {
     const id = await create()
     await prisma.keyGrant.create({ data: { keyId: id, teamId } })
@@ -229,6 +246,17 @@ describe.skipIf(!url).each(['selfhost', 'yitan-official'] as const)('unified key
   })
 
   it('migration and old writes share the Team lock; confirmation uses the last version writer, aliases split and legacy reads/writes cannot restore it', async () => {
+    const expectTeamKeys = async (total: number): Promise<void> => {
+      const list = await app.inject({ method: 'GET', url: '/api/teams', headers: headers(member) })
+      expect(list.json().find((team: { id: string }) => team.id === teamId).credentialCount).toBe(total)
+      const detail = await app.inject({ method: 'GET', url: `/api/teams/${teamId}`, headers: headers(member) })
+      expect(detail.json().credentialCount).toBe(total)
+      const keys = await app.inject({ method: 'GET', url: `/api/teams/${teamId}/keys`, headers: headers(member) })
+      expect(keys.statusCode).toBe(200)
+      expect(keys.json().total).toBe(total)
+      expect(keys.json().keys).toHaveLength(total)
+      expect(keys.body).not.toMatch(/ciphertext|fake-legacy-value|wrappedDek/)
+    }
     const credentialId = randomUUID(), operationId = randomUUID()
     legacyIds.push(credentialId)
     await prisma.teamCredential.create({ data: { id: credentialId, teamId, envKey: 'API_KEY', currentRevision: 1, createdById: leader,
@@ -236,6 +264,7 @@ describe.skipIf(!url).each(['selfhost', 'yitan-official'] as const)('unified key
       aliases: { create: { teamId, envKey: 'ALIAS_KEY', createdById: owner } },
     } })
     const url = `/api/keys/legacy-team-credentials/${credentialId}/claim`
+    await expectTeamKeys(1)
     expect((await app.inject({ method: 'POST', url, headers: headers(leader), payload: { operationId, acceptScopeChange: true } })).statusCode).toBe(403)
     const locked = deferred(), release = deferred()
     const blocker = prisma.$transaction(async tx => { await lockTeamMutation(tx, teamId); locked.resolve(); await release.promise }, { timeout: 10000 })
@@ -248,6 +277,7 @@ describe.skipIf(!url).each(['selfhost', 'yitan-official'] as const)('unified key
     expect(migration.confirmedById).toBe(owner)
     expect(await prisma.key.count({ where: { ownerId: owner } })).toBe(2)
     expect(await prisma.keyGrant.count({ where: { teamId } })).toBe(2)
+    await expectTeamKeys(2) // Each migrated alias is a real asset; the old row is excluded.
     const retry = await app.inject({ method: 'POST', url, headers: headers(owner), payload: { operationId, acceptScopeChange: true } })
     expect(retry.statusCode).toBe(200)
     for (const method of ['PUT', 'DELETE'] as const) {
@@ -256,6 +286,15 @@ describe.skipIf(!url).each(['selfhost', 'yitan-official'] as const)('unified key
     }
     const values = await app.inject({ method: 'POST', url: '/api/keys/values', headers: headers(member), payload: [{ keyId: migration.keyId, revision: 1 }] })
     expect(values.json().values[0].value).toBe('fake-legacy-value')
+    const fresh = await create()
+    const grant = await prisma.keyGrant.create({ data: { keyId: fresh, teamId } })
+    await expectTeamKeys(3)
+    await prisma.keyGrant.delete({ where: { id: grant.id } })
+    await expectTeamKeys(2)
+    await prisma.key.update({ where: { id: migration.keyId }, data: { status: 'deleted', deletedAt: new Date() } })
+    await expectTeamKeys(1)
+    const outsider = await app.inject({ method: 'GET', url: `/api/teams/${teamId}/keys`, headers: headers(randomUUID()) })
+    expect([401, 403]).toContain(outsider.statusCode)
   })
 
   it('stopping a legacy asset permanently blocks old main/alias writes and reports an upgrade at runtime', async () => {

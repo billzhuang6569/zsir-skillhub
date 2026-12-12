@@ -853,6 +853,88 @@ pub(crate) fn first_zero_one_many_exact_names_and_path_union() {
         Some(A)
     );
 }
+
+#[test]
+fn source_team_defaults_are_scoped_and_explicit_choices_and_denials_win() {
+    let f = Fixture::new();
+    f.key(A, false, "fake-team");
+    f.key(B, true, "fake-personal");
+    let (_, mut skill, declaration) = f.skill("alpha", A, true);
+    skill.source_team_id = Some(INSTANCE.into());
+    let mut store = load(&f.home, USER).unwrap();
+    let record = store.records.get_mut(A).unwrap();
+    record.metadata.sources = vec![Source::Team {
+        team_id: INSTANCE.into(),
+        team_name: "Origin".into(),
+        shared_by: record.metadata.owner.clone(),
+    }];
+    let resolve = |store: &Store, skill: &SkillContext| {
+        calculate(
+            store,
+            skill,
+            &declaration,
+            &[],
+            Readiness {
+                unified_complete: true,
+                legacy_complete: true,
+                upgrade_required: false,
+            },
+            &BTreeMap::new(),
+        )
+        .remove(0)
+    };
+    // One source-team key wins over a same-name personal key, without consent.
+    assert_eq!(resolve(&store, &skill).configured_id(), Some(A));
+    store.records.remove(B);
+    assert_eq!(resolve(&store, &skill).configured_id(), Some(A));
+    // Marketplace/personal copies and other teams keep the ordinary consent gate.
+    let mut foreign = skill.clone();
+    foreign.source_team_id = None;
+    assert!(matches!(
+        resolve(&store, &foreign).state,
+        State::NeedsConsent { .. }
+    ));
+    foreign.source_team_id = Some(B.into());
+    assert!(matches!(
+        resolve(&store, &foreign).state,
+        State::NeedsConsent { .. }
+    ));
+    // Multiple keys within the source team remain a visible choice.
+    let mut duplicate = store.records[A].clone();
+    duplicate.metadata.key_id = B.into();
+    store.records.insert(B.into(), duplicate);
+    assert!(
+        matches!(resolve(&store, &skill).state, State::NeedsChoice { candidates } if candidates.len() == 2)
+    );
+    store.records.remove(B);
+    f.key(B, true, "fake-personal");
+    let personal = load(&f.home, USER).unwrap().records.remove(B).unwrap();
+    store.records.insert(B.into(), personal);
+    persist_selection(&mut store, &skill, "API_KEY", B);
+    persist_permission(&mut store, &skill, B, "always");
+    assert_eq!(resolve(&store, &skill).configured_id(), Some(B));
+    store.records.remove(B);
+    assert!(matches!(
+        resolve(&store, &skill).state,
+        State::SelectionInvalid { .. }
+    ));
+    persist_selection(&mut store, &skill, "API_KEY", A);
+    store
+        .blocked
+        .entry(A.into())
+        .or_default()
+        .insert(skill.identity.clone());
+    assert!(matches!(
+        resolve(&store, &skill).state,
+        State::SelectionInvalid { .. }
+    ));
+    // Revocation/leave removes the candidate: no silent replacement.
+    store.records.remove(A);
+    assert!(matches!(
+        resolve(&store, &skill).state,
+        State::SelectionInvalid { .. }
+    ));
+}
 #[test]
 pub(crate) fn invalid_selection_never_falls_back_even_with_one_remaining() {
     let result = decision(Some(A), &[candidate(B, true)], true);
@@ -1033,10 +1115,16 @@ pub(crate) fn status_is_readonly_and_skill_uuid_rename_and_team_context_are_stab
     assert_eq!(renamed.identity, skill.identity);
     let mut team = profile;
     team.team_shared_from = Some(B.into());
-    assert_ne!(
-        SkillContext::new(&team, "alpha", USER).unwrap().identity,
-        skill.identity
-    );
+    assert!(SkillContext::new(&team, "alpha", USER).is_err());
+    team.source_version_id = Some(B.into());
+    team.server_id = Some(A.into());
+    team.server_owner_id = Some(USER.into());
+    team.acquisition_source = Some(crate::AcquisitionSource::Team);
+    let team_context = SkillContext::new(&team, "alpha", USER).unwrap();
+    assert_eq!(team_context.server["sourceTeamId"], B);
+    assert_eq!(team_context.server["versionId"], B);
+    assert!(team_context.server.get("localSkill").is_none());
+    assert_ne!(team_context.identity, skill.identity);
 }
 #[test]
 pub(crate) fn old_global_consent_cannot_allow_a_new_shared_record_and_once_expires() {
@@ -1587,6 +1675,78 @@ pub(crate) fn service(keys: Vec<KeyMetadata>) -> Service {
         fail_value_for: None,
         calls: Mutex::new(vec![]),
     }
+}
+
+#[tokio::test]
+async fn source_team_default_still_authorizes_online_and_cannot_survive_runtime_denial() {
+    for owner in [false, true] {
+        for denial in [
+            "403 KEY_REVOKED",
+            "403 KEY_ACCESS_DENIED",
+            "409 KEY_RUN_CONFLICT",
+        ] {
+            let f = Fixture::new();
+            f.key(A, owner, "fake-team");
+            let (_, mut skill, declaration) = f.skill("alpha", A, true);
+            skill.source_team_id = Some(INSTANCE.into());
+            skill.server =
+                serde_json::json!({"serverSkillId": A, "versionId": B, "sourceTeamId": INSTANCE});
+            let mut ctx = f.context();
+            let record = ctx.store.records.get_mut(A).unwrap();
+            record.metadata.sources = vec![Source::Team {
+                team_id: INSTANCE.into(),
+                team_name: "Origin".into(),
+                shared_by: record.metadata.owner.clone(),
+            }];
+            let mut svc = service(vec![record.metadata.clone()]);
+            assert_eq!(
+                calculate(
+                    &ctx.store,
+                    &skill,
+                    &declaration,
+                    &[],
+                    READY,
+                    &BTreeMap::new()
+                )[0]
+                .configured_id(),
+                Some(A)
+            );
+            persist_selection(&mut ctx.store, &skill, "API_KEY", A);
+            commit(&f.home, &mut ctx.store).unwrap();
+            let mut used = candidates(&ctx.store);
+            assert!(revalidate(&mut ctx, &svc, &skill, &mut used, B)
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                svc.calls.lock().unwrap()[0]["skill"]["sourceTeamId"],
+                INSTANCE
+            );
+            assert_eq!(svc.calls.lock().unwrap()[0]["requiredTeamId"], INSTANCE);
+            svc.error = Some(denial);
+            let failures = revalidate(&mut ctx, &svc, &skill, &mut used, B)
+                .await
+                .unwrap();
+            assert!(
+                calculate(&ctx.store, &skill, &declaration, &[], READY, &failures)[0]
+                    .configured_id()
+                    .is_none()
+            );
+            assert_eq!(svc.calls.lock().unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn marketplace_provenance_never_inherits_source_team_defaults() {
+    let f = Fixture::new();
+    let (mut profile, _, _) = f.skill("marketplace", A, true);
+    profile.acquisition_source = Some(crate::AcquisitionSource::Marketplace);
+    profile.team_shared_from = Some(INSTANCE.into());
+    assert!(SkillContext::new(&profile, "marketplace", USER)
+        .unwrap()
+        .source_team_id
+        .is_none());
 }
 #[tokio::test]
 pub(crate) async fn fresh_complete_snapshot_counts_new_undownloaded_candidate_and_partial_does_not_bind(
