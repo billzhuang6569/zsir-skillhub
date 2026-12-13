@@ -1,6 +1,7 @@
 import { importLegacyAuth } from './auth.ts'
 import { apiGetMe, apiRenewSession, ApiError, sameSpace, type ApiAuthUser } from './api.ts'
 import { authState, type SpaceHandle } from './tauri.ts'
+import { isWorkspaceBusy } from './user-message.ts'
 
 export function shouldRenewSession({ issuedAt, expiresAt, now }: { issuedAt?: string; expiresAt?: string; now: number }): boolean {
   if (!issuedAt || !expiresAt) return false
@@ -36,15 +37,19 @@ export function retryNativeAuthRestore(options: RestoreRetryOptions = {}) {
     timer = (run, delay) => { const id = setTimeout(run, delay); return () => clearTimeout(id) },
   } = options
   let attempt = 0
+  let busyAttempt = 0
   let generation = 0
   let cleanup = (): void => {}
-  const cancel = (): void => { generation++; attempt = 0; cleanup() }
+  const cancel = (): void => { generation++; attempt = 0; busyAttempt = 0; cleanup() }
   const checkpoint = (): (() => boolean) => {
     const current = generation
     return () => current === generation
   }
-  const schedule = (space: SpaceHandle, userId: string, restore: () => Promise<void>): void => {
+  const schedule = (space: SpaceHandle | null, userId: string | null, restore: () => Promise<void>): void => {
     cleanup()
+    // A busy native read may not have returned an identity yet. Retry the full
+    // restore without that prerequisite, with a finite automatic retry budget.
+    if (userId === null && busyAttempt++ >= 3) return
     const current = checkpoint()
     let waiting = true
     let stopTimer = (): void => {}
@@ -52,11 +57,12 @@ export function retryNativeAuthRestore(options: RestoreRetryOptions = {}) {
       if (!waiting || !current()) return
       cleanup()
       if (immediate) attempt = 0
+      if (userId === null) { void restore().catch(() => {}); return }
       void readState().then(state => {
         if (!current()) return
-        if (state.pending || state.userId !== userId || !sameSpace(state, space)) { cancel(); return }
+        if (!space || state.pending || state.userId !== userId || !sameSpace(state, space)) { cancel(); return }
         return restore()
-      }).catch(() => {})
+      }).catch((error: unknown) => { if (current() && isWorkspaceBusy(error)) schedule(null, null, restore) })
     }
     const wake = (): void => run(true)
     const visible = (): void => { if (visibility?.visibilityState === 'visible') wake() }
@@ -72,7 +78,8 @@ export function retryNativeAuthRestore(options: RestoreRetryOptions = {}) {
     visibility?.addEventListener('visibilitychange', visible)
     stopTimer = timer(() => run(false), nextRestoreDelay(attempt++, random))
   }
-  return { schedule, cancel, checkpoint }
+  const scheduleBusy = (restore: () => Promise<void>): void => schedule(null, null, restore)
+  return { schedule, scheduleBusy, cancel, checkpoint }
 }
 
 export async function restoreNativeAuth({ allowRenew = true }: { allowRenew?: boolean } = {}): Promise<{ user: ApiAuthUser; space: SpaceHandle } | null> {

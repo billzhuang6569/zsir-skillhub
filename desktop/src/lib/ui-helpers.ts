@@ -118,8 +118,10 @@ export function visibleAgentKeys(
   agents: { key: string; detected: boolean }[],
   skillAgents: Record<string, unknown>
 ): string[] {
+  const supported = new Set(agents.map(agent => agent.key))
   const detected = new Set(agents.filter((agent) => agent.detected).map((agent) => agent.key))
-  return Object.keys(skillAgents).filter((key) => detected.has(key))
+  return Object.keys(skillAgents).filter(key => supported.has(key)
+    && (detected.has(key) || skillAgents[key] === 'on' || skillAgents[key] === 'broken'))
 }
 
 export function detectedAgentOptions<T extends { detected: boolean }>(agents: T[]): T[] {

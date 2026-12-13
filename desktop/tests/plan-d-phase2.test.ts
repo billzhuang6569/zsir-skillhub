@@ -24,10 +24,31 @@ const { deploymentBatchScope, filteredDeployments, acceptDeployments } = await i
 const { useStore } = await import('../src/store/index.ts')
 const { DefaultAgentsCard } = await import('../src/components/DefaultAgents.tsx')
 const { default: AgentsPage } = await import('../src/pages/AgentsPage.tsx')
+const { default: SkillLibraryList } = await import('../src/components/SkillLibraryList.tsx')
+const { ProfileTab } = await import('../src/components/SkillDetailSheet.tsx')
+const { withDeploymentStates } = await import('../src/lib/deployment-skills.ts')
+import type { LocalSkill } from '../src/store/index.ts'
 import type { DeploymentRow, DeploymentSnapshot } from '../src/lib/deployments.ts'
 
 const row = (skillId: string, state: DeploymentRow['state'] = 'off', agentKey = 'claude'): DeploymentRow => ({ assetKey: `entry:${skillId}`, skillId, slot: skillId, agentKey, intent: state === 'off' ? 'disabled' : 'enabled', state, error: null })
 const snapshot = (rows: DeploymentRow[]): DeploymentSnapshot => ({ generation: 2, devicePolicy: { autoEnableMode: 'default_agents', defaultAgents: ['claude'] }, rows })
+
+test('list icons and actual inspector active count/switch share deployment observations', () => {
+  const agents = [{ key: 'claude', name: 'Claude Code', detected: true, dir: '/fixture', detectionSource: 'cli' as const, skillsStatus: 'ready' as const }]
+  const raw: LocalSkill = { id: 'demo', name: 'demo', displayName: 'Demo', description: '', version: '1', localPath: '/fixture/demo', agents: { claude: 'on', codex: 'off' }, envDeps: [], sharedTo: {}, versions: [], labels: [], sources: [], installed: true, isOwn: false, acquisitionSource: 'local', installCount: 0 }
+  const initial = { ...useStore.getInitialState() }
+  try {
+    for (const enabled of [false, true]) {
+      const skill = withDeploymentStates([raw], snapshot([{ ...row('demo', enabled ? 'active' : 'off'), assetKey: 'local:demo' }]))[0]
+      Object.assign(useStore.getInitialState(), { ...useStore.getState(), currentUser: null, authStatus: 'guest', activeSpace: { spaceId: 'local', generation: 2 }, agentCapabilities: agents, skills: [skill] })
+      const list = renderToStaticMarkup(createElement(SkillLibraryList, { skills: [skill] }))
+      const detail = renderToStaticMarkup(createElement(ProfileTab, { skill, installedAgents: agents, agentsLoading: false, keyAttention: 0, onOpenKeys: () => {}, replaceSkill: () => {}, onRefresh: async () => {}, onRepairAgent: () => {}, onSync: async () => null, onRequestSync: () => {}, syncBusy: false, onDelete: () => {}, showDiscussion: false }))
+      assert.equal((list.match(/data-row-agent="claude"/g) ?? []).length, enabled ? 1 : 0)
+      assert.match(detail, new RegExp(`${enabled ? 1 : 0} active`))
+      assert.match(detail, new RegExp(`aria-checked="${enabled}"`))
+    }
+  } finally { Object.assign(useStore.getInitialState(), initial) }
+})
 
 test('any subset and filtered batches exclude hidden selections, other Agents and off-filter rows', () => {
   const all = [row('visible-a'), row('visible-b'), row('hidden'), row('visible-c', 'active', 'codex')]

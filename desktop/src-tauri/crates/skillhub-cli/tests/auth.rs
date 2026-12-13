@@ -255,6 +255,38 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         self.worker.take().unwrap().join().unwrap();
+        // Successful Manager bootstrap now leaves its protected assets in this
+        // isolated CLI home. Unlock only those known fixture paths to clean up.
+        let manager = self
+            .home
+            .join(".skillhub/system-skills/yitan-skillhub-manager");
+        for path in skillhub_core::system_skill::files()
+            .into_iter()
+            .map(|(name, _)| manager.join(name))
+            .chain([
+                manager.join(".skillhub.json"),
+                manager.join("references"),
+                manager.clone(),
+            ])
+        {
+            if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+                if metadata.file_type().is_symlink() {
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+                #[cfg(windows)]
+                {
+                    let mut permissions = metadata.permissions();
+                    permissions.set_readonly(false);
+                    std::fs::set_permissions(&path, permissions).unwrap();
+                }
+            }
+        }
         std::fs::remove_dir_all(&self.home).unwrap();
     }
 }

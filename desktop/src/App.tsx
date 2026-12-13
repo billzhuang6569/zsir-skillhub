@@ -49,7 +49,7 @@ import AppUpdateDialog from './components/AppUpdateDialog.js'
 import KeyConsentDialog from './components/KeyConsentDialog.js'
 import KeyInstallGuide from './components/KeyInstallGuide.js'
 import ToastContainer, { toast } from './components/Toast.js'
-import { userMessage } from './lib/user-message.js'
+import { isWorkspaceBusy, userMessage } from './lib/user-message.js'
 import {
   apiAcceptTeamInvite,
   apiGetNotifications,
@@ -619,6 +619,18 @@ function AppContent() {
       await Promise.race([work(), new Promise<never>((_, reject) => { deadline = window.setTimeout(() => reject(new ApiError('timeout', t("Request timed out"))), RESTORE_DEADLINE_MS) })])
     } catch (error: unknown) {
       if (!isCurrent()) return
+      if (isWorkspaceBusy(error)) {
+        setRestoreError(userMessage(error))
+        const state = useStore.getState()
+        const space = retry.space ?? state.activeSpace
+        if (state.authStatus === 'restoring' || state.currentUser || retry.userId) {
+          restoreRetry.scheduleBusy(async () => {
+            if (space && !sameSpace(useStore.getState().activeSpace, space)) return
+            await restorePersistedSession(true)
+          })
+        }
+        return
+      }
       if (retry.space && retry.userId && (isRetryableRestoreError(error) || !(error instanceof ApiError))) {
         restoreRetry.schedule(retry.space, retry.userId, () => restorePersistedSession(true))
       }

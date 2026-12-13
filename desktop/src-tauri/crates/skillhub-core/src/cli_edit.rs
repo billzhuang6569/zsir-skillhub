@@ -8,6 +8,7 @@ pub(crate) const PREPARE_COMMAND: &str = "skill prepare-edit";
 pub(crate) const FINISH_COMMAND: &str = "skill finish-edit";
 pub(crate) const MAX_LEGACY_OUTPUT_BYTES: usize = 32 * 1024;
 pub(crate) const MAX_PATH_BYTES: usize = 4_096;
+pub(crate) const MANAGER_MAINTENANCE_FAILED: &str = "SkillHub Manager maintenance failed";
 
 pub const EDIT_USAGE: &str = concat!(
     "用法：\n",
@@ -60,6 +61,8 @@ pub struct LegacyFinishOutput {
     skill_id: String,
     changed: bool,
     promoted_to_personal: bool,
+    #[serde(rename = "sourceKept")]
+    source_kept: bool,
     version: String,
     #[serde(rename = "workingCopyPath")]
     _working_copy_path: String,
@@ -74,6 +77,8 @@ pub struct PublicFinishOutput {
     skill_id: String,
     changed: bool,
     promoted_to_personal: bool,
+    #[serde(rename = "sourceKept")]
+    source_kept: bool,
     version: String,
 }
 
@@ -365,6 +370,7 @@ pub(crate) fn parse_finish_output(
         skill_id: legacy.skill_id,
         changed: legacy.changed,
         promoted_to_personal: legacy.promoted_to_personal,
+        source_kept: legacy.source_kept,
         version: legacy.version,
     })
 }
@@ -385,6 +391,13 @@ pub(crate) fn usage_failure(command: &'static str) -> CliCommandOutput {
 }
 
 pub(crate) fn prepare_failure(private_error: &str) -> CliCommandOutput {
+    if private_error == MANAGER_MAINTENANCE_FAILED {
+        return internal_failure(
+            PREPARE_COMMAND,
+            "SkillHub Manager 前置维护失败，未建立 Skill 编辑会话",
+            vec!["请在 SkillHub APP 中检查系统 Manager 与 Agent 投影状态".into()],
+        );
+    }
     let lowercase = private_error.to_ascii_lowercase();
     let (code, message, exit_code) = if lowercase.contains("not found")
         || lowercase.contains("no such file")
@@ -653,11 +666,12 @@ mod tests {
     #[test]
     fn finish_output_allows_only_the_public_result_fields() {
         let raw = format!(
-            r#"{{"sessionId":"{SESSION_ID}","skillId":"sample","changed":true,"promotedToPersonal":true,"version":"v1.1.0-personal.1","workingCopyPath":"/private/managed/sample","projectionPath":"/private/projection/sample"}}"#
+            r#"{{"sessionId":"{SESSION_ID}","skillId":"sample","changed":true,"promotedToPersonal":true,"sourceKept":true,"version":"v1.1.0-personal.1","workingCopyPath":"/private/managed/sample","projectionPath":"/private/projection/sample"}}"#
         );
         let public = parse_finish_output(&raw, SESSION_ID).expect("parse legacy finish output");
         let rendered = serde_json::to_string(&public).expect("serialize public finish output");
         assert!(rendered.contains("promotedToPersonal"));
+        assert!(rendered.contains("\"sourceKept\":true"));
         assert!(!rendered.contains("workingCopyPath"));
         assert!(!rendered.contains("projectionPath"));
         assert!(!rendered.contains("/private/"));

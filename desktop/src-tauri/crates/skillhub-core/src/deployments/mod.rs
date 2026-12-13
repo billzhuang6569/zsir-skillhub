@@ -393,13 +393,9 @@ pub(crate) fn profiles(
     Ok(result)
 }
 
-pub fn load_at(
-    home: &Path,
-    user_home: &Path,
-    session: &RuntimeSession,
-) -> Result<Deployments, String> {
+fn read_ledger_at(home: &Path, session: &RuntimeSession) -> Result<Deployments, String> {
     let file = path(home, session);
-    let mut state = if fs::symlink_metadata(&file).is_ok() {
+    let state = if fs::symlink_metadata(&file).is_ok() {
         let state: Deployments = runtime_env::read_private_json(&file)?;
         if state.version != 2 || state.scope != SidecarScope::for_session(session) {
             return Err("Invalid deployment identity".into());
@@ -414,6 +410,15 @@ pub fn load_at(
             managed_links: vec![],
         }
     };
+    Ok(state)
+}
+
+pub fn load_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+) -> Result<Deployments, String> {
+    let mut state = read_ledger_at(home, session)?;
     // The ledger is observation evidence, never an authority to remove a path.
     state.managed_links.clear();
     for (id, profile) in profiles(home, session)? {
@@ -503,6 +508,50 @@ pub fn load_at(
         }
     }
     Ok(state)
+}
+
+/// The list DTO uses the same observation rules as deployment snapshots, without
+/// repairing links or scanning unrelated Skills. None means not inventoried yet.
+pub(crate) fn skill_agent_states_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+    id: &str,
+) -> Result<Option<std::collections::HashMap<String, Option<String>>>, String> {
+    if !path(home, session).exists() {
+        return Ok(None);
+    }
+    let mut state = read_ledger_at(home, session)?;
+    if !state.assets.values().any(|asset| asset.skill_id == id) {
+        return Ok(None);
+    }
+    let targets = crate::known_agents()
+        .iter()
+        .map(|(key, _, _)| (id.to_string(), key.to_string()))
+        .collect();
+    let rows = reconcile_scoped_at(
+        home,
+        user_home,
+        session,
+        &[],
+        &mut state,
+        true,
+        Some(&targets),
+    )?;
+    Ok(Some(
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.agent_key,
+                    match row.state {
+                        Observation::Active => Some("on".into()),
+                        Observation::ProjectionBroken => Some("broken".into()),
+                        _ => None,
+                    },
+                )
+            })
+            .collect(),
+    ))
 }
 
 pub fn save_at(home: &Path, session: &RuntimeSession, state: &Deployments) -> Result<(), String> {
@@ -719,8 +768,20 @@ pub(crate) fn reconcile_scoped_at(
         }
     }
     let mut rows = Vec::new();
-    let mut links = Vec::new();
+    let mut links: Vec<ManagedLink> = state
+        .managed_links
+        .iter()
+        .filter(|link| {
+            targets.is_some_and(|targets| {
+                !targets.contains(&(link.skill_id.clone(), link.agent_key.clone()))
+            })
+        })
+        .cloned()
+        .collect();
     for (key, asset) in &state.assets {
+        if targets.is_some_and(|targets| !targets.iter().any(|(id, _)| id == &asset.skill_id)) {
+            continue;
+        }
         if asset.skill_id == crate::system_skill::SYSTEM_MANAGER_ID {
             continue;
         }
@@ -734,12 +795,24 @@ pub(crate) fn reconcile_scoped_at(
             )
         };
         let profile = profile_for_session(home, &asset.skill_id, session).ok();
+        if targets.is_some()
+            && profile
+                .as_ref()
+                .is_some_and(|profile| asset_key(&asset.skill_id, profile) != *key)
+        {
+            continue;
+        }
         let valid = profile.as_ref().is_some_and(|p| {
             !p.is_system
                 && crate::ownership::require_profile(p, session).is_ok()
                 && asset_key(&asset.skill_id, p) == *key
         });
         for (agent, _, _) in crate::known_agents() {
+            if targets.is_some_and(|targets| {
+                !targets.contains(&(asset.skill_id.clone(), agent.to_string()))
+            }) {
+                continue;
+            }
             let intent = asset.agents.get(agent).copied().unwrap_or_default();
             let slot = agent_slot(user_home, agent, &asset.slot)?;
             let observed = commands::managed_skill_agent_projection_state_at(
@@ -761,10 +834,10 @@ pub(crate) fn reconcile_scoped_at(
                     Observation::UnmanagedConflict
                 } else if !valid {
                     Observation::PendingDownload
-                } else if !writable {
-                    Observation::WaitingForAgent
                 } else if installed {
                     Observation::Active
+                } else if !writable {
+                    Observation::WaitingForAgent
                 } else {
                     Observation::MissingLink
                 }
@@ -855,50 +928,53 @@ pub(crate) fn create_link(target: &Path, link: &Path) -> Result<(), String> {
     result.map_err(|e| e.to_string())
 }
 
-/// The first-run workspace migration can hold the account locks for a couple of
-/// minutes; deployment reads wait for it (bounded) instead of surfacing "busy".
-pub(crate) const READ_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(240);
 pub(crate) const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub(crate) fn lock_with_wait(
     home: &Path,
     wait: std::time::Duration,
-    busy: &str,
+    _busy: &str,
 ) -> Result<crate::runtime_env::SessionLease, String> {
-    let deadline = std::time::Instant::now() + wait;
-    let mut delay = std::time::Duration::from_millis(25);
-    loop {
-        if let Some(lock) = crate::spaces::try_lock(home, "deployments.lock")? {
-            return Ok(lock);
-        }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            return Err(busy.into());
-        }
-        std::thread::sleep(delay.min(deadline - now));
-        delay = (delay * 2).min(std::time::Duration::from_millis(500));
-    }
+    crate::workspace_busy::wait(
+        crate::workspace_busy::WorkspaceBusy::Deployments,
+        wait,
+        || false,
+        || crate::spaces::try_lock(home, "deployments.lock"),
+    )
 }
 
 pub fn current(dry_run: bool) -> Result<Snapshot, String> {
     let home = crate::skillhub_dir();
     let user_home = crate::user_home_dir().ok_or("Cannot find home directory")?;
     let session = runtime_env::runtime_session_snapshot_at(&home)?;
-    let _lease = runtime_env::acquire_current_session_lease_at(&home, &session)?
-        .ok_or(crate::spaces::STALE)?;
-    let _lock = lock_with_wait(&home, READ_LOCK_WAIT, "Deployments busy; try again")?;
-    let mut state = load_at(&home, &user_home, &session)?;
-    let rows = reconcile_at(
-        &home,
-        &user_home,
-        &session,
-        &crate::detect_agents(),
-        &mut state,
-        dry_run,
+    let agents = crate::detect_agents();
+    current_at(&home, &user_home, &session, &agents, dry_run)
+}
+
+pub(crate) fn current_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+    agents: &[crate::AgentInfo],
+    dry_run: bool,
+) -> Result<Snapshot, String> {
+    // Never queue for deployments while holding the session barrier. Try both
+    // in the established session -> deployments order, release on contention.
+    let (_lease, _lock) = crate::workspace_busy::wait(
+        crate::workspace_busy::WorkspaceBusy::Deployments,
+        crate::workspace_busy::WAIT,
+        || false,
+        || {
+            let lease = runtime_env::acquire_current_session_lease_at(home, session)?
+                .ok_or(crate::spaces::STALE)?;
+            Ok(crate::spaces::try_lock(home, "deployments.lock")?.map(|lock| (lease, lock)))
+        },
     )?;
+    let mut state = load_at(home, user_home, session)?;
+    let rows = reconcile_at(home, user_home, session, agents, &mut state, dry_run)?;
     Ok(Snapshot {
         generation: session.generation(),
-        device_policy: policy_at(&home)?,
+        device_policy: policy_at(home)?,
         rows,
     })
 }
@@ -1010,36 +1086,97 @@ pub(crate) fn batch_impl(
     {
         return Err(crate::spaces::STALE.into());
     }
-    let _lease = runtime_env::acquire_current_session_lease_at(&home, &session)?
-        .ok_or(crate::spaces::STALE)?;
-    let _lock = lock_with_wait(&home, WRITE_LOCK_WAIT, "Deployments busy; try again")?;
-    let mut state = load_at(&home, &user_home, &session)?;
+    let detected = crate::detect_agents();
+    batch_at(
+        &home, &user_home, &session, &detected, skill_ids, agents, enabled,
+    )
+}
+
+pub(crate) fn batch_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+    detected: &[AgentInfo],
+    skill_ids: Vec<String>,
+    agents: Vec<String>,
+    enabled: bool,
+) -> Result<Snapshot, String> {
+    let (_lease, _lock) = crate::workspace_busy::wait(
+        crate::workspace_busy::WorkspaceBusy::Deployments,
+        crate::workspace_busy::WAIT,
+        || false,
+        || {
+            let lease = runtime_env::acquire_current_session_lease_at(home, session)?
+                .ok_or(crate::spaces::STALE)?;
+            Ok(crate::spaces::try_lock(home, "deployments.lock")?.map(|lock| (lease, lock)))
+        },
+    )?;
+    let mut state = if path(home, session).exists() {
+        read_ledger_at(home, session)?
+    } else {
+        load_at(home, user_home, session)?
+    };
+    // Hydrate only the selected assets. Ordinary toggles never inventory every
+    // Skill or every unrelated Agent directory (the first bootstrap still can).
+    for id in &skill_ids {
+        commands::validate_skill_id_for_lock(id)?;
+        if let Ok(profile) = profile_for_session(home, id, session) {
+            crate::ownership::require_profile(&profile, session)?;
+            let key = asset_key(id, &profile);
+            if !state.assets.contains_key(&key) {
+                let asset = state
+                    .assets
+                    .remove(&format!("local:{id}"))
+                    .unwrap_or(Asset {
+                        skill_id: id.clone(),
+                        slot: commands::projection_name_from_profile(id, &profile)?,
+                        agents: BTreeMap::new(),
+                    });
+                state.assets.insert(key.clone(), asset);
+            }
+            let asset = state
+                .assets
+                .get_mut(&key)
+                .ok_or(crate::ownership::UNKNOWN)?;
+            asset.skill_id = id.clone();
+            asset.slot = commands::projection_name_from_profile(id, &profile)?;
+        }
+    }
     for agent in &agents {
-        agent_slot(&user_home, agent, "validation")?;
+        agent_slot(user_home, agent, "validation")?;
     }
     let targets = skill_ids
         .iter()
         .flat_map(|id| agents.iter().map(move |agent| (id.clone(), agent.clone())))
         .collect();
     for id in skill_ids {
+        let key = if let Ok(profile) = profile_for_session(home, &id, session) {
+            asset_key(&id, &profile)
+        } else {
+            state
+                .assets
+                .iter()
+                .find(|(_, asset)| asset.skill_id == id)
+                .map(|(key, _)| key.clone())
+                .ok_or(crate::ownership::UNKNOWN)?
+        };
         let asset = state
             .assets
-            .values_mut()
-            .find(|asset| asset.skill_id == id)
+            .get_mut(&key)
             .ok_or(crate::ownership::UNKNOWN)?;
         if id == crate::system_skill::SYSTEM_MANAGER_ID {
             return Err("System Manager is not an account deployment".into());
         }
         match fs::symlink_metadata(
-            crate::workspace::WorkspacePaths::new(&home, &session)?
+            crate::workspace::WorkspacePaths::new(home, session)?
                 .skills()
                 .join(&id),
         ) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.to_string()),
             Ok(_) => crate::ownership::require_profile(
-                &profile_for_session(&home, &id, &session)?,
-                &session,
+                &profile_for_session(home, &id, session)?,
+                session,
             )?,
         }
         for agent in &agents {
@@ -1054,19 +1191,19 @@ pub(crate) fn batch_impl(
         }
     }
     // Persist intent first, so interrupted enabling/disabling is replayable.
-    save_at(&home, &session, &state)?;
+    save_at(home, session, &state)?;
     let rows = reconcile_scoped_at(
-        &home,
-        &user_home,
-        &session,
-        &crate::detect_agents(),
+        home,
+        user_home,
+        session,
+        detected,
         &mut state,
         false,
         Some(&targets),
     )?;
     Ok(Snapshot {
         generation: session.generation(),
-        device_policy: policy_at(&home)?,
+        device_policy: policy_at(home)?,
         rows,
     })
 }

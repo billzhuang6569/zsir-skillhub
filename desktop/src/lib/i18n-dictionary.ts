@@ -1,5 +1,8 @@
 // Source-English keys keep copy reviewable at each call site. Never pass user content here.
 export const en = {
+  "Agent could not be enabled. Check the deployment status and retry.": "Agent could not be enabled. Check the deployment status and retry.",
+  "Agent could not be disabled. Check the deployment status and retry.": "Agent could not be disabled. Check the deployment status and retry.",
+  "Workspace is finishing another operation. Please retry in a moment.": "Workspace is finishing another operation. Please retry in a moment.",
   "Account or team changed.": "Account or team changed.",
   "Store submission succeeded. Some keys could not be shared: {details}": "Store submission succeeded. Some keys could not be shared: {details}",
   "Review required": "Review required",
@@ -3215,6 +3218,9 @@ export const en = {
 export type MessageKey = keyof typeof en
 
 export const zhCN = {
+  "Agent could not be enabled. Check the deployment status and retry.": "未能启用此 Agent，请检查部署状态后重试。",
+  "Agent could not be disabled. Check the deployment status and retry.": "未能停用此 Agent，请检查部署状态后重试。",
+  "Workspace is finishing another operation. Please retry in a moment.": "工作区正在完成上一项操作，请稍候重试",
   "Account or team changed.": "账号或团队已更改。",
   "Store submission succeeded. Some keys could not be shared: {details}": "商店提交成功，部分钥匙未能共享：{details}",
   "Review required": "待审核",

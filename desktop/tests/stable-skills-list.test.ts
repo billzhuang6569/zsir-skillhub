@@ -41,6 +41,16 @@ const selectedId = (): string | null => {
   const sheet = useStore.getState().sheet
   return sheet?.kind === 'skill' ? sheet.skillId : null
 }
+
+test('single-Skill refresh cannot replace a committed deployment observation with stale scan fields', () => {
+  login()
+  const local = skill({ id: 'local-folder', libraryEntryId: 'e', localPath: '/fixture/local-folder', agents: { claude: 'off' } })
+  useStore.getState().setSkills([local])
+  acceptDeployments({ ...deployment('active'), rows: deployment('active').rows.map(row => ({ ...row, skillId: local.id, assetKey: 'entry:e' })) }, useStore.getState().activeSpace)
+  assert.equal(useStore.getState().skills[0].agents.claude, 'on')
+  useStore.getState().replaceSkill(local.id, local)
+  assert.equal(useStore.getState().skills[0].agents.claude, 'on')
+})
 const list: LibraryEntryList = { space, userId: 'A', entries: [{ entryId: 'e', name: 'same-name', displayName: '展示名', revision: 1, deleted: false, localSkillId: null, serverSkillId: 's' }] }
 
 const deployment = (state: DeploymentSnapshot['rows'][number]['state'] = 'active'): DeploymentSnapshot => ({
@@ -99,7 +109,7 @@ test('Agent filtering uses enabled ledger rows, stable entry identity, multi-sel
   assert.deepEqual(visible([]), ['library:e', 'other', 'unconfirmed'])
   assert.deepEqual(visible(['cursor']), [])
   assert.deepEqual(visible(['claude'], { ...deployment(), rows: deployment().rows.map(row => ({ ...row, state: 'off', intent: 'disabled' })) }), [])
-  assert.deepEqual(visible(['claude'], deployment('waiting_for_agent')), ['library:e'])
+  assert.deepEqual(visible(['claude'], deployment('waiting_for_agent')), [])
   assert.equal(issueForSkill(skill({ agents: {} }), undefined, false, true, null), null)
   assert.equal(issueForSkill(skill({ agents: { claude: null } }), undefined, false, true, null), null)
 })

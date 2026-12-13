@@ -131,8 +131,8 @@ pub async fn force_rebuild_skill_projection(skill_id: String) -> Result<String, 
 }
 
 #[tauri::command]
-pub fn disable_skill(skill_id: String, agent: String) -> Result<(), ProjectionError> {
-    skillhub_core::commands::disable_skill(skill_id, agent)
+pub async fn disable_skill(skill_id: String, agent: String) -> Result<(), ProjectionError> {
+    skillhub_core::commands::disable_skill_async(skill_id, agent).await
 }
 
 #[tauri::command]

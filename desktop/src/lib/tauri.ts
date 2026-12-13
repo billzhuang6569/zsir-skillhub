@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { t } from './i18n.ts'
 export type StorageSizes = { sources: number; projections: number; trash: number; backups: number; other: number }
 export type StorageAccount = { id: string; label: string; status: 'in_use' | 'cleanable' | 'protected' | 'guest'; bytes: number; sizes: StorageSizes; reasons: string[]; digest: string | null; verifiedAt: number | null }
 export type StorageQuarantine = { id: string; userId: string; spaceId: string; createdAt: number; retainUntil: number; bytes: number; status: string }
@@ -383,6 +384,7 @@ export async function enableSkill(skillId: string, agent: string): Promise<void>
   const row = result.rows.find(item => item.skillId === skillId && item.agentKey === agent)
   if (row?.state === 'unmanaged_conflict') throw { code: 'UNMANAGED_CONFLICT', message: 'An existing Agent skill needs confirmation before replacement.' }
   if (row?.state === 'projection_broken') throw { code: 'PROJECTION_BROKEN', message: 'Back up and rebuild this projection.' }
+  if (!row || row.state !== 'active' || row.error) throw new Error(row?.error || t('Agent could not be enabled. Check the deployment status and retry.'))
 }
 export async function forceRebuildSkillProjection(skillId: string): Promise<string> {
   return invoke('force_rebuild_skill_projection', { skillId })
@@ -403,7 +405,9 @@ export async function importGuestWorkspace(request: { skillIds: string[]; import
 
 export async function disableSkill(skillId: string, agent: string): Promise<void> {
   const { batchDeployments } = await import('./deployments.js')
-  await batchDeployments([skillId], [agent], false)
+  const result = await batchDeployments([skillId], [agent], false)
+  const row = result.rows.find(item => item.skillId === skillId && item.agentKey === agent)
+  if (!row || row.error || !['off', 'unmanaged_only'].includes(row.state)) throw new Error(row?.error || t('Agent could not be disabled. Check the deployment status and retry.'))
 }
 
 export async function preflightImportSkill(

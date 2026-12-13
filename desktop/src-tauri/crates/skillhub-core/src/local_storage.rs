@@ -748,7 +748,12 @@ pub(crate) fn move_cache(
     if runtime::guest_identity_matches_at(&target.storage_root(home), target.user_id()) {
         return Err("Local guest workspace is protected".into());
     }
-    let _switch = crate::spaces::try_lock(home, "switch.lock")?.ok_or("Workspace is busy")?;
+    let _switch = crate::workspace_busy::wait(
+        crate::workspace_busy::WorkspaceBusy::Switch,
+        crate::workspace_busy::WAIT,
+        || false,
+        || crate::spaces::try_lock(home, "switch.lock"),
+    )?;
     let _lease = crate::identity_switch::lease_at(home)?;
     let observed = runtime::read_session_for_recovery_at(home)?;
     if observed != *current || crate::identity_switch::pending(home) {
@@ -833,7 +838,12 @@ pub(crate) fn operate_quarantine(
     id: &str,
     free: bool,
 ) -> Result<(), String> {
-    let _switch = crate::spaces::try_lock(home, "switch.lock")?.ok_or("Workspace is busy")?;
+    let _switch = crate::workspace_busy::wait(
+        crate::workspace_busy::WorkspaceBusy::Switch,
+        crate::workspace_busy::WAIT,
+        || false,
+        || crate::spaces::try_lock(home, "switch.lock"),
+    )?;
     let _lease = crate::identity_switch::lease_at(home)?;
     if runtime::read_session_for_recovery_at(home)? != *current
         || crate::identity_switch::pending(home)

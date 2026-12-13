@@ -2999,4 +2999,5 @@ function AvatarStatusRow({ skill }: { skill: LocalSkill }) {
   return null
 }
 
+export { ProfileTab }
 export default memo(SkillDetailSheet)

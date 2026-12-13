@@ -158,6 +158,7 @@ test('Skill detail only shows Agent tools detected on this machine', () => {
     { key: 'opencode', detected: true },
   ]
   assert.deepEqual(visibleAgentKeys(detected, { codex: 'on', claude: 'off', opencode: null }), ['codex', 'opencode'])
+  assert.deepEqual(visibleAgentKeys(detected, { claude: 'on', unsupported: 'on' }), ['claude'])
   assert.deepEqual(detectedAgentOptions(detected).map((agent) => agent.key), ['codex', 'opencode'])
 })
 

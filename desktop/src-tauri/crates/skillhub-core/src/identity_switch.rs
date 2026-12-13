@@ -70,13 +70,20 @@ pub fn same_identity(a: &RuntimeSession, b: &RuntimeSession) -> bool {
 }
 
 pub fn lease_at(home: &Path) -> Result<runtime_env::ExclusiveSessionLease, String> {
-    for _ in 0..3 {
-        if let Some(lease) = runtime_env::try_exclusive_session_lease_at(home)? {
-            return Ok(lease);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    Err("Workspace is busy. Wait for current operations and retry switching.".into())
+    lease_with_budget_at(home, crate::workspace_busy::WAIT, || false)
+}
+
+pub fn lease_with_budget_at(
+    home: &Path,
+    budget: std::time::Duration,
+    cancelled: impl Fn() -> bool,
+) -> Result<runtime_env::ExclusiveSessionLease, String> {
+    crate::workspace_busy::wait(
+        crate::workspace_busy::WorkspaceBusy::Session,
+        budget,
+        cancelled,
+        || runtime_env::try_exclusive_session_lease_at(home),
+    )
 }
 
 pub fn prepare(
@@ -277,6 +284,53 @@ pub(crate) fn finish_with_migration_at(
 mod tests {
     use super::*;
     use crate::deployments::{tests::Fixture, Intent};
+
+    #[test]
+    fn session_writer_waits_for_normal_readers_and_times_out_without_mutation() {
+        use std::time::{Duration, Instant};
+        for hold_ms in [200, 500] {
+            let f = Fixture::new();
+            let reader = runtime_env::acquire_current_session_lease_at(&f.root, &f.session)
+                .unwrap()
+                .unwrap();
+            let root = f.root.clone();
+            let (started, ready) = std::sync::mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let now = Instant::now();
+                let lease = lease_at(&root).unwrap();
+                (lease, now.elapsed())
+            });
+            ready.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(hold_ms));
+            drop(reader);
+            let (lease, elapsed) = writer.join().unwrap();
+            assert!(elapsed >= Duration::from_millis(hold_ms - 25));
+            drop(lease);
+        }
+        let f = Fixture::new();
+        let before = fs::read(f.root.join("runtime/session.json")).unwrap();
+        let _reader = runtime_env::acquire_current_session_lease_at(&f.root, &f.session)
+            .unwrap()
+            .unwrap();
+        let error = lease_with_budget_at(&f.root, Duration::from_millis(250), || false)
+            .err()
+            .unwrap();
+        assert_eq!(
+            crate::workspace_busy::WorkspaceBusy::classify(&error),
+            Some(crate::workspace_busy::WorkspaceBusy::Session)
+        );
+        assert_eq!(
+            fs::read(f.root.join("runtime/session.json")).unwrap(),
+            before
+        );
+        assert_eq!(
+            lease_with_budget_at(&f.root, Duration::from_secs(5), || true)
+                .err()
+                .unwrap(),
+            "Workspace operation canceled"
+        );
+    }
 
     fn target(f: &Fixture) -> RuntimeSession {
         runtime_env::new_space_session_at(

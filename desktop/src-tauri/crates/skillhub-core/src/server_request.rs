@@ -1345,6 +1345,59 @@ pub fn cancel_space_switch(state: &SpaceRegistry, space: SpaceHandle) -> Result<
 }
 
 pub(crate) static MIGRATION_DONE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+type MigrationResult = Option<Result<(), String>>;
+static MIGRATION_FLIGHTS: std::sync::LazyLock<
+    Mutex<HashMap<String, watch::Receiver<MigrationResult>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+async fn migrate_auth_identity(root: PathBuf, identity: String) -> Result<(), String> {
+    let mut receiver = {
+        let mut flights = MIGRATION_FLIGHTS
+            .lock()
+            .map_err(|_| "Workspace migration unavailable")?;
+        if MIGRATION_DONE
+            .lock()
+            .map_err(|_| "Workspace migration unavailable")?
+            .as_ref()
+            == Some(&identity)
+        {
+            return Ok(());
+        }
+        if let Some(receiver) = flights.get(&identity) {
+            receiver.clone()
+        } else {
+            let (sender, receiver) = watch::channel(None);
+            flights.insert(identity.clone(), receiver.clone());
+            // Own the operation independently of any auth_state caller's lifetime.
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::workspace_migration::initialize_current(&root)
+                })
+                .await
+                .unwrap_or_else(|_| Err("Workspace migration was interrupted".into()));
+                if result.is_ok() {
+                    if let Ok(mut done) = MIGRATION_DONE.lock() {
+                        *done = Some(identity.clone());
+                    }
+                }
+                sender.send_replace(Some(result));
+                if let Ok(mut flights) = MIGRATION_FLIGHTS.lock() {
+                    flights.remove(&identity);
+                }
+            });
+            receiver
+        }
+    };
+    loop {
+        if let Some(result) = receiver.borrow_and_update().clone() {
+            return result;
+        }
+        receiver
+            .changed()
+            .await
+            .map_err(|_| "Workspace migration was interrupted")?;
+    }
+}
 
 pub async fn auth_state(state: &SpaceRegistry) -> Result<AuthState, String> {
     if matches!(state.snapshot(true).await, Ok(None)) {
@@ -1353,7 +1406,7 @@ pub async fn auth_state(state: &SpaceRegistry) -> Result<AuthState, String> {
             .await
             .map_err(|_| "本机 skillhub 命令同步失败：无法创建游客会话")??;
     }
-    let (session, error) = match state.snapshot(true).await {
+    let (mut session, error) = match state.snapshot(true).await {
         Ok(session) => (session, None),
         Err(_) => {
             let root = state.runtime_root.clone();
@@ -1385,27 +1438,16 @@ pub async fn auth_state(state: &SpaceRegistry) -> Result<AuthState, String> {
             session.user_id(),
             SpaceRegistry::handle(Some(session))
         );
-        let done = MIGRATION_DONE
-            .lock()
-            .map(|done| done.as_deref() == Some(&identity))
-            .unwrap_or(false);
-        if !done {
-            let root = state.runtime_root.clone();
-            match tokio::task::spawn_blocking(move || {
-                crate::workspace_migration::initialize_current(&root)
-            })
-            .await
-            .map_err(|_| "Workspace migration was interrupted")?
-            {
-                Ok(()) => {
-                    if let Ok(mut done) = MIGRATION_DONE.lock() {
-                        *done = Some(identity);
-                    }
-                }
-                Err(error) if error == "Workspace is busy" => {}
-                Err(error) => return Err(error),
-            }
+        match migrate_auth_identity(state.runtime_root.clone(), identity).await {
+            Ok(()) => {}
+            Err(error) if crate::workspace_busy::WorkspaceBusy::classify(&error).is_some() => {}
+            Err(error) => return Err(error),
         }
+    }
+    // Migration may have waited while another process switched accounts.
+    // Return the current generation rather than the pre-wait identity.
+    if session.is_some() {
+        session = state.snapshot(true).await?;
     }
     let pending = state
         .transitions
@@ -1582,6 +1624,79 @@ pub fn cancel_server_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn auth_busy_flights_share_timeout_for_both_switch_and_session_barriers() {
+        for switch_busy in [false, true] {
+            let root = TestRoot::new();
+            let user = uuid::Uuid::new_v4().to_string();
+            test_sessions::sign_in(&root.0, &user);
+            let session = runtime_session_snapshot_at(&root.0).unwrap();
+            let _reader = (!switch_busy).then(|| {
+                crate::runtime_env::acquire_current_session_lease_at(&root.0, &session)
+                    .unwrap()
+                    .unwrap()
+            });
+            let _switch = switch_busy.then(|| {
+                crate::spaces::try_lock(&root.0, "switch.lock")
+                    .unwrap()
+                    .unwrap()
+            });
+            let registry = Arc::new(
+                SpaceRegistry::new(Url::parse("http://127.0.0.1:1").unwrap(), root.0.clone())
+                    .unwrap(),
+            );
+            let mut tasks = Vec::new();
+            for _ in 0..16 {
+                let registry = registry.clone();
+                tasks.push(tokio::spawn(async move { auth_state(&registry).await }));
+            }
+            tokio::time::timeout(Duration::from_secs(8), async {
+                for task in tasks {
+                    let state = task.await.unwrap().unwrap();
+                    assert_eq!(state.user_id.as_deref(), Some(user.as_str()));
+                    assert!(state.error.is_none());
+                }
+            })
+            .await
+            .expect("one shared timeout, not one timeout per auth_state caller");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_auth_restore_waits_for_reader_without_guest_or_busy_errors() {
+        let root = TestRoot::new();
+        let user = uuid::Uuid::new_v4().to_string();
+        test_sessions::sign_in(&root.0, &user);
+        let registry = Arc::new(
+            SpaceRegistry::new(Url::parse("http://127.0.0.1:1").unwrap(), root.0.clone()).unwrap(),
+        );
+        let session = runtime_session_snapshot_at(&root.0).unwrap();
+        let reader = crate::runtime_env::acquire_current_session_lease_at(&root.0, &session)
+            .unwrap()
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            drop(reader);
+        });
+        let mut tasks = Vec::new();
+        for _ in 0..24 {
+            let registry = registry.clone();
+            tasks.push(tokio::spawn(async move { auth_state(&registry).await }));
+        }
+        for task in tasks {
+            let state = task.await.unwrap().unwrap();
+            assert_eq!(state.user_id.as_deref(), Some(user.as_str()));
+            assert!(state.error.is_none());
+        }
+        release.join().unwrap();
+        let paths = crate::workspace::WorkspacePaths::new(&root.0, &session).unwrap();
+        assert!(paths.root().join("migration-state.json").exists());
+        // A corrupt journal must remain visible, unlike normal lock contention.
+        *MIGRATION_DONE.lock().unwrap() = None;
+        std::fs::write(paths.root().join("migration-state.json"), "invalid journal").unwrap();
+        assert!(auth_state(&registry).await.is_err());
+    }
 
     #[tokio::test]
     async fn switching_cancels_departed_work_but_never_the_committing_request_or_a_renewal() {

@@ -510,6 +510,13 @@ pub(crate) fn write_expected_private_file(path: &Path, contents: &str) -> Result
 
 pub(crate) fn ensure_system_manager_files_at(managed_root: &Path) -> Result<PathBuf, String> {
     crate::manager::verify_source(managed_root)?;
+    // The channel root must already be established by the runtime/Manager lock.
+    // Check it before the private-directory helper, which can create parents.
+    validate_real_directory(
+        managed_root.parent().ok_or("Manager 缺少渠道根目录")?,
+        "SkillHub 根目录",
+    )?;
+    crate::runtime_env::ensure_private_directory(managed_root)?;
     let destination = managed_root.join(crate::system_skill::SYSTEM_MANAGER_ID);
     let mut root = destination.clone();
     let mut staged = false;
@@ -689,8 +696,19 @@ pub(crate) fn repair_system_manager_at(
             .join(relative)
             .join(crate::system_skill::SYSTEM_MANAGER_ID);
         let legacy = crate::workspace::WorkspacePaths::legacy_skills(skillhub_root);
+        let legacy_current =
+            projection_root_at(skillhub_root, crate::system_skill::SYSTEM_MANAGER_ID)
+                .join("current");
         if managed_root == crate::workspace::WorkspacePaths::system_skills(skillhub_root)
-            && system_manager_files_are_current_at(&legacy)
+            // Historical ownership and current bundled bytes are independent:
+            // an old read-only Manager must migrate without being rewritten.
+            && crate::manager::verify_source(&legacy).is_ok()
+            && read_profile_at_path(&legacy.join(crate::system_skill::SYSTEM_MANAGER_ID))
+                .is_ok_and(|profile| profile.is_system
+                    && profile.id.as_deref() == Some(crate::system_skill::SYSTEM_MANAGER_ID)
+                    && profile.name.as_deref() == Some(crate::system_skill::SYSTEM_MANAGER_ID))
+            && declared_link_target_from(&link, &home.join(relative)).is_some_and(|target|
+                target == legacy_current || target == legacy.join(crate::system_skill::SYSTEM_MANAGER_ID))
             && managed_skill_agent_projection_state_at(
                 &link,
                 skillhub_root,
@@ -727,6 +745,9 @@ pub(crate) fn repair_system_manager_at(
 
 pub fn repair_system_manager() -> Result<(), String> {
     let home = crate::user_home_dir().ok_or("Cannot find home dir")?;
+    crate::manager::verify_source(&crate::workspace::WorkspacePaths::system_skills(
+        &skillhub_dir(),
+    ))?;
     crate::manager::recover(&home, &skillhub_dir())?;
     let _manager_lock = crate::spaces::try_lock(&skillhub_dir(), "manager.lock")?
         .ok_or("Manager 正被另一个进程维护")?;
@@ -5462,6 +5483,9 @@ pub(crate) fn resolve_edit_skill_at(
     }
     if let Some(skill_id) = skill_id {
         validate_skill_id(skill_id)?;
+        // System assets live outside the account library; deny the known ID
+        // before looking for it in that library and incorrectly saying absent.
+        reject_system_skill_mutation(skill_id)?;
         let canonical = managed_root.join(skill_id);
         validate_real_directory(&canonical, "Skill 工作副本")?;
         return Ok((skill_id.to_string(), canonical));
@@ -5744,7 +5768,10 @@ pub fn execute_skill_management_cli(args: &[String]) -> Option<Result<String, St
     let result = (|| -> Result<String, String> {
         match args.get(1).map(String::as_str) {
             Some("prepare-edit") => {
-                repair_system_manager()?;
+                // Never let target lookup's substring classifier consume a
+                // prerequisite maintenance error (including ENOENT).
+                repair_system_manager()
+                    .map_err(|_| crate::cli_edit::MANAGER_MAINTENANCE_FAILED.to_string())?;
                 let skill_id = cli_option_value(args, "--skill-id")?;
                 let skill_path_value = cli_option_value(args, "--skill-path")?;
                 let output = prepare_skill_edit_at(
@@ -5884,25 +5911,41 @@ pub(crate) fn build_local_skill_with(
     // Installation ownership is derived, not stored in sidecars or markers.
     // #548 reassigns old .workbuddy-ai links on every read without moving them.
     let home = crate::user_home_dir().unwrap_or_default();
-    let agents: HashMap<String, Option<String>> = crate::known_agents()
-        .iter()
-        .map(|(key, _, rel_dir)| {
-            let link = home.join(rel_dir).join(&projection_name);
-            let status = match managed_skill_agent_projection_state_at(
-                &link,
-                &skillhub_dir(),
-                &managed_root_for_skill(skill_id),
-                skill_id,
-            ) {
-                Ok(ManagedSkillAgentProjectionState::Missing) => None,
-                Ok(ManagedSkillAgentProjectionState::Installed) => Some("on".to_string()),
-                Ok(ManagedSkillAgentProjectionState::Occupied) | Err(_) => {
-                    Some("broken".to_string())
-                }
-            };
-            (key.to_string(), status)
-        })
-        .collect();
+    let agents: HashMap<String, Option<String>> =
+        crate::runtime_env::read_session_for_recovery_at(&skillhub_dir())
+            .ok()
+            .and_then(|session| {
+                crate::deployments::skill_agent_states_at(
+                    &skillhub_dir(),
+                    &home,
+                    &session,
+                    skill_id,
+                )
+                .unwrap_or(Some(HashMap::new()))
+            })
+            .unwrap_or_else(|| {
+                crate::known_agents()
+                    .iter()
+                    .map(|(key, _, rel_dir)| {
+                        let link = home.join(rel_dir).join(&projection_name);
+                        let status = match managed_skill_agent_projection_state_at(
+                            &link,
+                            &skillhub_dir(),
+                            &managed_root_for_skill(skill_id),
+                            skill_id,
+                        ) {
+                            Ok(ManagedSkillAgentProjectionState::Missing) => None,
+                            Ok(ManagedSkillAgentProjectionState::Installed) => {
+                                Some("on".to_string())
+                            }
+                            Ok(ManagedSkillAgentProjectionState::Occupied) | Err(_) => {
+                                Some("broken".to_string())
+                            }
+                        };
+                        (key.to_string(), status)
+                    })
+                    .collect()
+            });
 
     let installed = agents
         .values()
@@ -7996,6 +8039,12 @@ pub fn disable_skill(skill_id: String, agent: String) -> Result<(), ProjectionEr
     crate::deployments::batch_current(vec![skill_id], vec![agent], false)
         .map(|_| ())
         .map_err(ProjectionError::operation)
+}
+
+pub async fn disable_skill_async(skill_id: String, agent: String) -> Result<(), ProjectionError> {
+    tokio::task::spawn_blocking(move || disable_skill(skill_id, agent))
+        .await
+        .map_err(|error| ProjectionError::operation(error.to_string()))?
 }
 
 /// Import a skill from a local directory or zip
@@ -19144,6 +19193,429 @@ labels: [验收, Mac, SkillHub]
         drop(head);
         drop(repo);
         fs::remove_dir_all(home).expect("remove edit fixture");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod safe_edit_upgrade_tests {
+    use super::*;
+    use crate::cli_edit::{execute_edit_cli, parse_finish_output};
+    use crate::system_skill::SYSTEM_MANAGER_ID;
+    use serde_json::Value;
+
+    // Each public-dispatch test gets its own process and test-only home. No
+    // process-wide account/Agent state can race the rest of the core suite.
+    fn in_isolated_process(name: &str) -> bool {
+        const CHILD: &str = "SKILLHUB_SAFE_EDIT_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(name) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("commands::safe_edit_upgrade_tests::{name}"),
+                "--nocapture",
+            ])
+            .env(CHILD, name)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        false
+    }
+
+    struct Fixture {
+        home: PathBuf,
+        root: PathBuf,
+    }
+    impl Fixture {
+        fn new() -> Self {
+            let home = crate::user_home_dir().unwrap();
+            let root = crate::skillhub_dir();
+            crate::runtime_env::test_sessions::sign_in(
+                &root,
+                "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            );
+            fs::create_dir_all(home.join(".claude/skills")).unwrap();
+            let bin = home.join(".local/bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join("claude"), "#!/bin/sh\nexit 0\n").unwrap();
+            fs::set_permissions(bin.join("claude"), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(crate::ready_detected_agent_keys().contains("claude"));
+            Self { home, root }
+        }
+        fn skill(&self, id: &str) -> PathBuf {
+            let path = crate::skills_dir().join(id);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("SKILL.md"),
+                "---\nname: demo\ndescription: sample\n---\n# Original\n",
+            )
+            .unwrap();
+            write_profile_at_path(
+                &path,
+                &SkillHubProfile {
+                    id: Some(uuid::Uuid::new_v4().to_string()),
+                    library_entry_id: Some(uuid::Uuid::new_v4().to_string()),
+                    name: Some("demo".into()),
+                    version: "1.0.0".into(),
+                    scope: Some(crate::spaces::SidecarScope::for_session(
+                        &crate::runtime_env::runtime_session_snapshot().unwrap(),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            create_skill_snapshot_at_path(&path, "1.0.0").unwrap();
+            refresh_skill_projection_at(&self.root, &crate::skills_dir(), id).unwrap();
+            path
+        }
+        fn link(&self) -> PathBuf {
+            self.home.join(".claude/skills").join(SYSTEM_MANAGER_ID)
+        }
+        fn legacy_manager(&self) -> PathBuf {
+            let legacy = self.root.join("skills");
+            let path = legacy.join(SYSTEM_MANAGER_ID);
+            fs::create_dir_all(&path).unwrap();
+            fs::write(
+                path.join("SKILL.md"),
+                "# SkillHub Manager v0.35.1\n旧版安全编辑协议\n",
+            )
+            .unwrap();
+            let mut profile = system_manager_profile();
+            profile.version = "v0.35.1".into();
+            profile.system_version = Some("v0.35.1".into());
+            write_profile_at_path(&path, &profile).unwrap();
+            let old = refresh_skill_projection_at(&self.root, &legacy, SYSTEM_MANAGER_ID).unwrap();
+            // v0.35.1 used marker v2/header v4 and had no Plan D origin.
+            let (_, generation) =
+                current_projection_at(&self.root, &legacy, SYSTEM_MANAGER_ID).unwrap();
+            let marker_path = generation.join(PROJECTION_MARKER_NAME);
+            let mut marker: Value =
+                serde_json::from_slice(&fs::read(&marker_path).unwrap()).unwrap();
+            marker.as_object_mut().unwrap().remove("origin");
+            marker["headerVersion"] = 4.into();
+            write_private_file(&marker_path, &marker.to_string()).unwrap();
+            unix_fs::symlink(old, self.link()).unwrap();
+            for name in ["SKILL.md", ".skillhub.json"] {
+                fs::set_permissions(path.join(name), fs::Permissions::from_mode(0o400)).unwrap();
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+            path
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // Restore read-only fixture permissions without following links.
+            for entry in WalkDir::new(&self.home)
+                .follow_links(false)
+                .into_iter()
+                .flatten()
+            {
+                if !entry.file_type().is_symlink() {
+                    let _ = fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700));
+                }
+            }
+            let _ = fs::remove_dir_all(&self.home);
+        }
+    }
+    fn public(args: &[&str], expected_exit: i32) -> Value {
+        let output =
+            execute_edit_cli(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert_eq!(output.exit_code(), expected_exit, "{}", output.json());
+        serde_json::from_str(output.json()).unwrap()
+    }
+
+    #[test]
+    fn old_manager_upgrade_completes_public_safe_edit() {
+        if !in_isolated_process("old_manager_upgrade_completes_public_safe_edit") {
+            return;
+        }
+        let f = Fixture::new();
+        let original = f.skill("demo");
+        let copy = f.skill("demo-copy");
+        let copy_before = fingerprint_hex(&copy).unwrap();
+        let copy_sidecar = fs::read(copy.join(".skillhub.json")).unwrap();
+        let copy_head = crate::version_policy::head(&copy);
+        let profile_before = read_profile_at_path(&original).unwrap();
+        let baseline = crate::version_policy::head(&original).unwrap();
+        let legacy = f.legacy_manager();
+        let legacy_before = fs::read(legacy.join(".skillhub.json")).unwrap();
+        let system = crate::workspace::WorkspacePaths::system_skills(&f.root);
+        assert!(!system.exists());
+        assert!(!f.root.join("runtime/manager-install.json").exists());
+        let prepared = public(
+            &["skill", "prepare-edit", "--skill-id", "demo", "--json"],
+            0,
+        );
+        assert_eq!(prepared["ok"], true);
+        assert_eq!(
+            system.symlink_metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert!(system_manager_files_are_current_at(&system));
+        assert_eq!(
+            declared_symlink_target(&f.link()).unwrap(),
+            system
+                .join("projections")
+                .join(SYSTEM_MANAGER_ID)
+                .join("current")
+        );
+        assert_eq!(
+            prepared["data"]["workingCopyPath"],
+            fs::canonicalize(&original).unwrap().to_str().unwrap()
+        );
+        let session = prepared["data"]["sessionId"].as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(session).is_ok());
+        fs::write(
+            original.join("SKILL.md"),
+            "---\nname: demo\ndescription: sample\n---\n# Edited\n",
+        )
+        .unwrap();
+        let finished = public(
+            &[
+                "skill",
+                "finish-edit",
+                session,
+                "--title",
+                "内容更新",
+                "--feature",
+                "新增内容",
+                "--json",
+            ],
+            0,
+        );
+        assert_eq!(finished["ok"], true);
+        assert_eq!(finished["data"]["sourceKept"], true);
+        assert_eq!(finished["data"]["changed"], true);
+        assert_eq!(finished["data"]["version"], "1.0.1");
+        let after = read_profile_at_path(&original).unwrap();
+        assert_eq!(after.id, profile_before.id);
+        assert_eq!(after.library_entry_id, profile_before.library_entry_id);
+        assert_eq!(after.scope, profile_before.scope);
+        let repo = git2::Repository::open(&original).unwrap();
+        let mut walk = repo.revwalk().unwrap();
+        walk.push_head().unwrap();
+        let history = walk.map(|result| result.unwrap()).collect::<Vec<_>>();
+        assert!(history.iter().any(|id| id.to_string() == baseline));
+        assert_eq!(history.len(), 2);
+        let output = crate::cli_local::execute_local_cli(
+            &["skill", "history", "--skill-id", "demo", "--json"].map(String::from),
+        )
+        .unwrap();
+        assert_eq!(output.exit_code(), 0);
+        let history: Value = serde_json::from_str(output.json()).unwrap();
+        let versions = history["data"]["versions"].as_array().unwrap();
+        assert_eq!(versions.len(), 2);
+        assert!(versions.iter().any(|row| row["hash"] == baseline));
+        assert_eq!(fingerprint_hex(&copy).unwrap(), copy_before);
+        assert_eq!(fs::read(copy.join(".skillhub.json")).unwrap(), copy_sidecar);
+        assert_eq!(crate::version_policy::head(&copy), copy_head);
+        assert!(!edit_sessions_dir_at(&f.root)
+            .join(format!("{session}.json"))
+            .exists());
+        assert_eq!(
+            fs::read(legacy.join(".skillhub.json")).unwrap(),
+            legacy_before
+        );
+        assert_eq!(
+            fs::metadata(&legacy).unwrap().permissions().mode() & 0o777,
+            0o500
+        );
+        assert!(!crate::skills_dir().join(SYSTEM_MANAGER_ID).exists());
+        assert!(!f.root.join("skills/demo").exists());
+        // Missing target and system protection remain distinct after repair.
+        let missing = public(
+            &["skill", "prepare-edit", "--skill-id", "missing", "--json"],
+            2,
+        );
+        assert_eq!(missing["error"]["code"], "NOT_FOUND");
+        let system_result = public(
+            &[
+                "skill",
+                "prepare-edit",
+                "--skill-id",
+                SYSTEM_MANAGER_ID,
+                "--json",
+            ],
+            1,
+        );
+        assert_eq!(system_result["error"]["code"], "PERMISSION_DENIED");
+    }
+
+    #[test]
+    fn unsafe_manager_roots_and_agent_slots_are_preserved() {
+        if !in_isolated_process("unsafe_manager_roots_and_agent_slots_are_preserved") {
+            return;
+        }
+        let f = Fixture::new();
+        f.skill("demo");
+        let external = f.home.join("external");
+        fs::create_dir(&external).unwrap();
+        fs::write(external.join("mine"), "preserve").unwrap();
+        let system = crate::workspace::WorkspacePaths::system_skills(&f.root);
+        for file in [false, true] {
+            if file {
+                fs::write(&system, "preserve").unwrap();
+            } else {
+                unix_fs::symlink(&external, &system).unwrap();
+            }
+            let output = public(
+                &["skill", "prepare-edit", "--skill-id", "demo", "--json"],
+                1,
+            );
+            assert_eq!(output["error"]["code"], "INTERNAL_ERROR");
+            assert!(!output.to_string().contains(f.root.to_str().unwrap()));
+            assert_eq!(
+                fs::read_to_string(external.join("mine")).unwrap(),
+                "preserve"
+            );
+            assert_eq!(fs::read_dir(&external).unwrap().count(), 1);
+            if file {
+                assert_eq!(fs::read_to_string(&system).unwrap(), "preserve");
+            }
+            fs::remove_file(&system).unwrap();
+        }
+        // Reject a redirected channel root before recovery or lock creation.
+        let saved = f.home.join("saved-channel");
+        fs::rename(&f.root, &saved).unwrap();
+        for file in [false, true] {
+            if file {
+                fs::write(&f.root, "preserve").unwrap();
+            } else {
+                unix_fs::symlink(&external, &f.root).unwrap();
+            }
+            let output = public(
+                &["skill", "prepare-edit", "--skill-id", "demo", "--json"],
+                1,
+            );
+            assert_eq!(output["error"]["code"], "INTERNAL_ERROR");
+            assert_eq!(fs::read_dir(&external).unwrap().count(), 1);
+            fs::remove_file(&f.root).unwrap();
+        }
+        fs::rename(saved, &f.root).unwrap();
+        f.legacy_manager();
+        fs::remove_file(f.link()).unwrap();
+        for directory in [false, true] {
+            if directory {
+                fs::create_dir(f.link()).unwrap();
+                fs::write(f.link().join("mine"), "preserve").unwrap();
+            } else {
+                unix_fs::symlink(&external, f.link()).unwrap();
+            }
+            let failure = repair_system_manager_at(
+                &f.home,
+                &f.root,
+                &system,
+                &HashSet::from(["claude".into()]),
+            )
+            .unwrap_err();
+            assert!(failure.contains("Refusing to overwrite non-SkillHub item"));
+            let output = public(
+                &["skill", "prepare-edit", "--skill-id", "demo", "--json"],
+                1,
+            );
+            assert_eq!(output["error"]["code"], "INTERNAL_ERROR");
+            assert_eq!(
+                fs::read_to_string(f.link().join("mine")).unwrap(),
+                "preserve"
+            );
+            if directory {
+                fs::remove_dir_all(f.link()).unwrap();
+            } else {
+                fs::remove_file(f.link()).unwrap();
+            }
+        }
+        assert!(!edit_sessions_dir_at(&f.root).exists());
+    }
+
+    #[test]
+    fn public_edit_rejects_stale_sessions_and_corrupt_projection() {
+        if !in_isolated_process("public_edit_rejects_stale_sessions_and_corrupt_projection") {
+            return;
+        }
+        let f = Fixture::new();
+        let original = f.skill("demo");
+        let baseline = crate::version_policy::head(&original);
+        for corrupt in [false, true] {
+            let prepared = public(
+                &["skill", "prepare-edit", "--skill-id", "demo", "--json"],
+                0,
+            );
+            let session = prepared["data"]["sessionId"].as_str().unwrap();
+            let path = edit_sessions_dir_at(&f.root).join(format!("{session}.json"));
+            if corrupt {
+                write_private_file(&path, "broken session").unwrap();
+            } else {
+                let mut value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+                value["createdAt"] = 0.into();
+                write_private_file(&path, &value.to_string()).unwrap();
+            }
+            let failed = public(&["skill", "finish-edit", session, "--json"], 4);
+            assert_eq!(failed["error"]["code"], "PLAN_STALE");
+            assert_eq!(crate::version_policy::head(&original), baseline);
+        }
+        let missing = public(
+            &[
+                "skill",
+                "finish-edit",
+                &uuid::Uuid::new_v4().to_string(),
+                "--json",
+            ],
+            1,
+        );
+        assert_eq!(missing["error"]["code"], "OPERATION_OUTCOME_UNKNOWN");
+        let prepared = public(
+            &["skill", "prepare-edit", "--skill-id", "demo", "--json"],
+            0,
+        );
+        let session = prepared["data"]["sessionId"].as_str().unwrap();
+        let (_, generation) = current_projection_at(&f.root, &crate::skills_dir(), "demo").unwrap();
+        write_private_file(&generation.join(PROJECTION_MARKER_NAME), "broken marker").unwrap();
+        let projected = generation.join("SKILL.md");
+        let failed = public(
+            &[
+                "skill",
+                "prepare-edit",
+                "--skill-path",
+                projected.to_str().unwrap(),
+                "--json",
+            ],
+            1,
+        );
+        assert_eq!(failed["ok"], false);
+        crate::runtime_env::test_sessions::sign_in(&f.root, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
+        let failed = public(&["skill", "finish-edit", session, "--json"], 1);
+        assert_eq!(failed["ok"], false);
+        assert_eq!(crate::version_policy::head(&original), baseline);
+        assert!(!crate::skills_dir().join("demo").exists());
+        assert!(!f.root.join("skills/demo").exists());
+    }
+
+    #[test]
+    fn real_finish_serialization_passes_strict_public_parser() {
+        let session = uuid::Uuid::new_v4().to_string();
+        let finished = FinishSkillEditOutput {
+            session_id: session.clone(),
+            skill_id: "demo".into(),
+            changed: true,
+            promoted_to_personal: false,
+            source_kept: true,
+            version: "1.0.1".into(),
+            working_copy_path: "/isolated/source".into(),
+            projection_path: "/isolated/projection".into(),
+        };
+        let raw = serde_json::to_string(&finished).unwrap();
+        let parsed = parse_finish_output(&raw, &session).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap()["sourceKept"], true);
+        let mut injected = serde_json::to_value(&finished).unwrap();
+        injected["unexpected"] = true.into();
+        assert!(parse_finish_output(&injected.to_string(), &session).is_err());
     }
 }
 

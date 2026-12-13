@@ -32,6 +32,96 @@ use std::fs;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+#[test]
+fn slow_http_network_phases_allow_switch_and_discard_late_local_results() {
+    use std::io::Write;
+    use std::time::Duration;
+    // The same consuming boundary is used by delete, sharing preview and author
+    // publication. Each method exercises a real delayed loopback HTTP exchange.
+    for method in ["DELETE", "GET", "POST"] {
+        let f = crate::deployments::tests::Fixture::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (received, request_received) = std::sync::mpsc::channel();
+        let (respond, response_ready) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = [0; 4096];
+            let count = stream.read(&mut request).unwrap();
+            assert!(std::str::from_utf8(&request[..count])
+                .unwrap()
+                .starts_with(method));
+            received.send(()).unwrap();
+            response_ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK")
+                .unwrap();
+        });
+        let root = f.root.clone();
+        let session = f.session.clone();
+        let worker = std::thread::spawn(move || {
+            let skill = crate::skill_lock::lock_skill_dir_at(&root, "demo").unwrap();
+            let lease = crate::runtime_env::acquire_current_session_lease_at(&root, &session)
+                .unwrap()
+                .unwrap();
+            let body = super::network_phase(lease, Some(skill), || {
+                super::block_on(async {
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .timeout(Duration::from_secs(5))
+                        .build()
+                        .unwrap()
+                        .request(
+                            reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+                            format!("http://{address}/operation"),
+                        )
+                        .send()
+                        .await
+                        .unwrap()
+                        .text()
+                        .await
+                        .unwrap()
+                })
+            })
+            .unwrap();
+            assert_eq!(body, "OK");
+            let _skill = crate::skill_lock::lock_skill_dir_at(&root, "demo").unwrap();
+            let lease =
+                crate::runtime_env::acquire_current_session_lease_at(&root, &session).unwrap();
+            if lease.is_some() {
+                fs::write(root.join("late-result"), body).unwrap();
+            }
+            lease.is_some()
+        });
+        request_received
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let lease =
+            crate::identity_switch::lease_with_budget_at(&f.root, Duration::from_secs(1), || false)
+                .unwrap();
+        let skill = crate::skill_lock::try_lock_skill_dir_at(&f.root, "demo")
+            .unwrap()
+            .unwrap();
+        let next = crate::runtime_env::new_space_session_at(
+            &f.root,
+            crate::spaces::Deployment::Official,
+            Some(("next.fixture", &uuid::Uuid::new_v4().to_string())),
+            f.session.generation(),
+        )
+        .unwrap();
+        crate::runtime_env::write_space_session_at(&f.root, &next).unwrap();
+        drop(skill);
+        drop(lease);
+        respond.send(()).unwrap();
+        assert!(!worker.join().unwrap());
+        server.join().unwrap();
+        assert!(!f.root.join("late-result").exists());
+    }
+}
+
 // ── Fake server ─────────────────────────────────────────────────────────────
 
 #[derive(Clone)]

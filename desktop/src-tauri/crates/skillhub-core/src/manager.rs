@@ -40,10 +40,47 @@ fn receipt(root: &Path) -> Result<Option<Installation>, String> {
     }
 }
 
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // Junctions and other reparse points must be rejected before chmod,
+        // ACL changes, lock creation, or writes through their target.
+        if metadata.file_attributes() & 0x00000400 != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+fn is_owned_directory(metadata: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.uid() != crate::platform_fs::current_uid() || metadata.mode() & 0o022 != 0 {
+            return false;
+        }
+    }
+    metadata.is_dir() && !is_link(metadata)
+}
+
 /// Verify ownership before touching canonical contents or projection generations.
 pub fn verify_source(managed: &Path) -> Result<(), String> {
+    if managed
+        .file_name()
+        .is_some_and(|name| name == "system-skills")
+    {
+        let parent = managed.parent().ok_or("Manager 缺少渠道根目录")?;
+        match fs::symlink_metadata(parent) {
+            Ok(m) if !is_owned_directory(&m) => {
+                return Err("SkillHub 根目录不是普通目录，已阻止写入".into())
+            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
+            _ => (),
+        }
+    }
     match fs::symlink_metadata(managed) {
-        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+        Ok(m) if !is_owned_directory(&m) => {
             return Err("系统 Skill 根目录不是普通目录，已阻止写入".into())
         }
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.to_string()),
@@ -52,7 +89,7 @@ pub fn verify_source(managed: &Path) -> Result<(), String> {
     let root = managed.join(SYSTEM_MANAGER_ID);
     match fs::symlink_metadata(&root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => (),
+        Ok(m) if is_owned_directory(&m) => (),
         _ => return Err("Manager 源码位置存在非受管项目，已保留原文件".into()),
     }
     let profile = commands::read_profile_at_path(&root)?;
@@ -78,7 +115,7 @@ pub fn verify_source(managed: &Path) -> Result<(), String> {
         for component in Path::new(relative).components() {
             at.push(component);
             match fs::symlink_metadata(&at) {
-                Ok(m) if m.file_type().is_symlink() => {
+                Ok(m) if is_link(&m) => {
                     return Err(format!("Manager 文件是外部链接，已保留：{}", at.display()))
                 }
                 Ok(m) if at == root.join(relative) && !m.is_file() => {
@@ -161,6 +198,7 @@ fn targets(home: &Path, root: &Path, saved: Option<&Installation>) -> BTreeSet<S
 }
 
 fn apply(home: &Path, root: &Path, keys: BTreeSet<String>, owner: &str) -> Result<(), String> {
+    verify_source(&source(root))?;
     let _lock =
         crate::spaces::try_lock(root, "manager.lock")?.ok_or("Manager 正被另一个进程维护")?;
     verify_source(&source(root))?;
@@ -174,7 +212,6 @@ fn apply(home: &Path, root: &Path, keys: BTreeSet<String>, owner: &str) -> Resul
         pending: true,
     };
     runtime_env::write_private_json(&root.join(RECEIPT), &installation)?;
-    fs::create_dir_all(source(root)).map_err(|e| e.to_string())?;
     // Install source before creating selected roots; never create unselected roots.
     commands::ensure_system_manager_files_at(&source(root))?;
     for (_, _, relative) in crate::known_agents()

@@ -674,6 +674,18 @@ pub(crate) fn bound_entry(session: &RuntimeSession, skill_id: &str) -> Result<St
     }
 }
 
+/// Consume the local guards before entering HTTP. The account sync run lock
+/// stays with the caller; every local commit must reacquire and validate session.
+fn network_phase<T>(
+    lease: crate::runtime_env::CurrentSessionLease,
+    skill: Option<crate::skill_lock::SkillDirLock>,
+    request: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    drop(lease);
+    drop(skill);
+    request()
+}
+
 pub(crate) fn api_message(error: ApiError) -> String {
     error.message()
 }
@@ -824,14 +836,15 @@ pub async fn library_delete_from_account(
             .transpose()?;
         let _lease = acquire_current_session_lease(&session)?.ok_or("删除期间账号已切换")?;
         let api = HttpLibraryApi::new(&session)?;
-        let (account, message) =
-            match block_on(delete_account_entry(&api, &entry_id, &device_label()))? {
-                AccountDeleteResult::Deleted => (AccountDeleteState::Deleted, None),
-                AccountDeleteResult::Kept(message) => (AccountDeleteState::Kept, Some(message)),
-                AccountDeleteResult::Unconfirmed(message) => {
-                    (AccountDeleteState::Unconfirmed, Some(message))
-                }
-            };
+        let (account, message) = match network_phase(_lease, _skill_lock, || {
+            block_on(delete_account_entry(&api, &entry_id, &device_label()))
+        })? {
+            AccountDeleteResult::Deleted => (AccountDeleteState::Deleted, None),
+            AccountDeleteResult::Kept(message) => (AccountDeleteState::Kept, Some(message)),
+            AccountDeleteResult::Unconfirmed(message) => {
+                (AccountDeleteState::Unconfirmed, Some(message))
+            }
+        };
         if account != AccountDeleteState::Deleted {
             // Copy and index stay untouched: a retry or the next pass settles it.
             return Ok(AccountDeleteOutcome {
@@ -842,6 +855,12 @@ pub async fn library_delete_from_account(
             });
         }
         let local = (|| -> Result<(), String> {
+            let _skill_lock = local_id
+                .as_deref()
+                .map(|id| lock_skill_dir_at(&crate::skillhub_dir(), id))
+                .transpose()?;
+            let _lease = acquire_current_session_lease(&session)?
+                .ok_or("删除期间账号已切换；远端删除已完成，本机结果未应用")?;
             let Some(skill_id) = local_id else {
                 let mut index = load_index(&root, session.user_id())?;
                 index.entries.remove(&entry_id);
@@ -897,18 +916,29 @@ pub async fn library_share_preflight(
         let _lease = acquire_current_session_lease(&session)?.ok_or("账号已切换")?;
         let entry_id = bound_entry(&session, &skill_id)?;
         let api = HttpLibraryApi::new(&session)?;
-        let entries = block_on(api.list())?.map_err(api_message)?;
-        let remote = entries
-            .iter()
-            .find(|entry| entry.id == entry_id && !entry.deleted)
-            .ok_or("账号条目已删除")?;
-        let Some(server_id) = remote.author_skill_id.as_deref() else {
+        let remote = network_phase(_lease, Some(_lock), || {
+            let entries = block_on(api.list())?.map_err(api_message)?;
+            let remote = entries
+                .iter()
+                .find(|entry| entry.id == entry_id && !entry.deleted)
+                .ok_or("账号条目已删除")?;
+            let Some(server_id) = remote.author_skill_id.as_deref() else {
+                return Ok(None);
+            };
+            let (current, versions) =
+                block_on(api.author_share_state(server_id, session.user_id()))?
+                    .map_err(api_message)?;
+            let identity =
+                block_on(api.author_version_identity(server_id, &current))?.map_err(api_message)?;
+            let formal =
+                block_on(api.formal_version_by_label(server_id, &current))?.map_err(api_message)?;
+            Ok(Some((remote.clone(), current, versions, identity, formal)))
+        })?;
+        let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
+        let _lease = acquire_current_session_lease(&session)?.ok_or("账号已切换")?;
+        let Some((remote, current, versions, identity, formal)) = remote else {
             return Ok("将准备作者资产并共享已保存内容".into());
         };
-        let (current, versions) =
-            block_on(api.author_share_state(server_id, session.user_id()))?.map_err(api_message)?;
-        let identity =
-            block_on(api.author_version_identity(server_id, &current))?.map_err(api_message)?;
         let index = load_index(&root, session.user_id())?;
         let baseline = index
             .entries
@@ -916,8 +946,6 @@ pub async fn library_share_preflight(
             .map(|entry| entry.baseline.content.executable_paths.as_slice());
         let skill_root = crate::skills_dir().join(&skill_id);
         let (local, _) = content::local_identity(&skill_root, baseline)?;
-        let formal =
-            block_on(api.formal_version_by_label(server_id, &current))?.map_err(api_message)?;
         if identity == local && formal_content_matches(&remote.version_state, &formal.id) {
             return Ok(format!("共享已发布版本 {current}"));
         }
@@ -962,9 +990,7 @@ pub async fn library_author_asset(skill_id: String) -> Result<LibraryAuthorAsset
             Err(error) => return Err(error.message()),
         }
         let session = signed_in_session().map_err(|error| error.message())?;
-        if session.user_id() != starting_session.user_id()
-            || session.auth_token() != starting_session.auth_token()
-        {
+        if session != starting_session {
             return Err("发布期间账号已切换".into());
         }
         let root = session.storage_root(&crate::skillhub_dir());
@@ -989,52 +1015,61 @@ pub async fn library_author_asset(skill_id: String) -> Result<LibraryAuthorAsset
             .copy_origin
             .as_ref()
             .and_then(|origin| origin.server_skill_id.as_deref());
-        let mut asset =
-            block_on(api.author_asset(&entry_id, inherit_from))?.map_err(api_message)?;
-        let formal =
-            block_on(api.formal_version_by_label(&asset.skill.id, &asset.skill.current_version))?
+        let (asset, formal, published_identity) = network_phase(_lease, Some(_lock), || {
+            let mut asset =
+                block_on(api.author_asset(&entry_id, inherit_from))?.map_err(api_message)?;
+            let formal = block_on(
+                api.formal_version_by_label(&asset.skill.id, &asset.skill.current_version),
+            )?
+            .map_err(api_message)?;
+            let published_identity = block_on(
+                api.card_meta(
+                    formal
+                        .package_sha256
+                        .as_deref()
+                        .ok_or("正式版本没有内容包")?,
+                ),
+            )?
+            .map_err(api_message)?
+            .ok_or("正式版本内容无法核验")?
+            .identity();
+            if asset.entry.card.as_ref().map(|card| card.identity()) != Some(identity.clone()) {
+                return Err("账号内容在准备期间发生变化，请重新核验后共享".into());
+            }
+            // The remote writes use the captured account and are never replayed.
+            // Local content and generation are checked only after all HTTP completes.
+            if published_identity == identity
+                && asset.entry.version_state.version_policy == Some(1)
+                && !formal_content_matches(&asset.entry.version_state, &formal.id)
+            {
+                asset.entry = block_on(api.update_entry(
+                    &entry_id,
+                    &api::UpdateEntry {
+                        base_revision: asset.entry.revision,
+                        source: None,
+                        profile: None,
+                        device: device_label(),
+                        source_url_synced: false,
+                        clear_source_url: false,
+                        version_intent: Some(crate::version_policy::VersionIntent::Formal {
+                            version_id: formal.id.clone(),
+                        }),
+                    },
+                ))?
                 .map_err(api_message)?;
-        let published_identity = block_on(
-            api.card_meta(
-                formal
-                    .package_sha256
-                    .as_deref()
-                    .ok_or("正式版本没有内容包")?,
-            ),
-        )?
-        .map_err(api_message)?
-        .ok_or("正式版本内容无法核验")?
-        .identity();
-        if asset.entry.card.as_ref().map(|card| card.identity()) != Some(identity.clone()) {
-            return Err("账号内容在准备期间发生变化，请重新核验后共享".into());
-        }
+                if !formal_content_matches(&asset.entry.version_state, &formal.id) {
+                    return Err("作者资产的正式版本身份尚未确认，请重试".into());
+                }
+            }
+            Ok((asset, formal, published_identity))
+        })?;
+        let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
+        let _lease = acquire_current_session_lease(&session)?
+            .ok_or("发布期间账号已切换；远端结果已保留，本机结果未应用")?;
         if content::local_identity(&skill_root, Some(&entry.baseline.content.executable_paths))?.0
             != identity
         {
             return Err("本机内容在准备期间发生变化，请重新确认共享".into());
-        }
-        if published_identity == identity
-            && asset.entry.version_state.version_policy == Some(1)
-            && !formal_content_matches(&asset.entry.version_state, &formal.id)
-        {
-            asset.entry = block_on(api.update_entry(
-                &entry_id,
-                &api::UpdateEntry {
-                    base_revision: asset.entry.revision,
-                    source: None,
-                    profile: None,
-                    device: device_label(),
-                    source_url_synced: false,
-                    clear_source_url: false,
-                    version_intent: Some(crate::version_policy::VersionIntent::Formal {
-                        version_id: formal.id.clone(),
-                    }),
-                },
-            ))?
-            .map_err(api_message)?;
-            if !formal_content_matches(&asset.entry.version_state, &formal.id) {
-                return Err("作者资产的正式版本身份尚未确认，请重试".into());
-            }
         }
         let mut sidecar = library_read_profile(&skill_root)?;
         sidecar.server_id = Some(asset.skill.id.clone());
@@ -1140,7 +1175,7 @@ pub async fn record_skill_formal_version(
             }
         }
         let session = signed_in_session().map_err(|e| e.message())?;
-        if session.user_id() != initial.user_id() || session.auth_token() != initial.auth_token() {
+        if session != initial {
             return Err("正式版本记录期间账号已切换".into());
         }
         let root = session.storage_root(&crate::skillhub_dir());
@@ -1176,6 +1211,9 @@ pub async fn record_skill_formal_version(
             })
             .ok_or("Skill 未关联正式资产")?;
         let api = HttpLibraryApi::new(&session)?;
+        let before = fs::read(path.join(".skillhub.json")).map_err(|e| e.to_string())?;
+        drop(_lease);
+        drop(_lock);
         let formal = block_on(api.formal_version(server_id, &version_id))?.map_err(api_message)?;
         if crate::version_policy::ordinal(&formal.version).is_none() {
             return Err("VERSION_LABEL_MIGRATION_REQUIRED: 来源版本待规范化".into());
@@ -1190,6 +1228,11 @@ pub async fn record_skill_formal_version(
         )?
         .map_err(api_message)?
         .ok_or("正式版本内容未获授权")?;
+        let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
+        let _lease = acquire_current_session_lease(&session)?.ok_or("账号已切换")?;
+        if fs::read(path.join(".skillhub.json")).map_err(|e| e.to_string())? != before {
+            return Err("本机记录已变化，请重新核验正式版本".into());
+        }
         if git_hash.is_none() {
             let current =
                 content::local_identity(&path, Some(&card.identity().executable_paths))?.0;
@@ -1229,12 +1272,15 @@ pub async fn record_skill_formal_version(
         crate::version_policy::normalize_history(&path, &mut sidecar.version_metadata)?;
         crate::version_policy::remember_receipts(&mut sidecar.version_metadata);
         let entry_id = sidecar.library_entry_id.clone();
+        let before = fs::read(path.join(".skillhub.json")).map_err(|e| e.to_string())?;
+        drop(_lease);
+        drop(_lock);
         let supported = block_on(api.capabilities())?
             .map_err(api_message)?
             .iter()
             .any(|c| c == crate::version_policy::CAPABILITY);
         let mut receipt = None;
-        if let Some(entry_id) = entry_id.filter(|_| supported) {
+        let updated = if let Some(entry_id) = entry_id.filter(|_| supported) {
             let entries = block_on(api.list())?.map_err(api_message)?;
             let entry = entries
                 .iter()
@@ -1263,6 +1309,17 @@ pub async fn record_skill_formal_version(
             if receipt.is_none() {
                 return Err("正式绑定缺少准确版本收据".into());
             }
+            Some((entry_id, updated))
+        } else {
+            None
+        };
+        let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
+        let _lease = acquire_current_session_lease(&session)?
+            .ok_or("账号已切换；远端结果已保留，本机结果未应用")?;
+        if fs::read(path.join(".skillhub.json")).map_err(|e| e.to_string())? != before {
+            return Err("本机记录已变化，请重新核验正式版本".into());
+        }
+        if let Some((entry_id, updated)) = updated {
             crate::version_policy::accept(
                 &path,
                 &mut sidecar.version_metadata,

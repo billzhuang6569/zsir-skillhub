@@ -1,6 +1,13 @@
 import { t } from './i18n.ts'
 import type { ApiError } from './api.ts'
 
+export function isWorkspaceBusy(error: unknown): boolean {
+  const values = typeof error === 'object' && error !== null
+    ? ['message', 'code', 'kind', 'name'].map(key => key in error ? (error as Record<string, unknown>)[key] : undefined)
+    : [error]
+  return values.some(value => typeof value === 'string' && /WORKSPACE_BUSY|WorkspaceBusy|workspace is busy|deployments busy/i.test(value))
+}
+
 function asApiError(error: unknown): ApiError | null {
   return error instanceof Error && error.name === 'ApiError' && 'kind' in error ? error as ApiError : null
 }
@@ -66,6 +73,7 @@ function translateNativeMessage(text: string): string {
 
 /** Translate known transport/native failures into concise English. */
 export function userMessage(error: unknown): string {
+  if (isWorkspaceBusy(error)) return t("Workspace is finishing another operation. Please retry in a moment.")
   const apiError = asApiError(error)
   const translated = apiError ? apiErrorMessage(apiError) : null
   if (translated) return translated

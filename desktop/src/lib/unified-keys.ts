@@ -1,4 +1,5 @@
 import { t } from './i18n.ts'
+import { isWorkspaceBusy, userMessage } from './user-message.ts'
 import type { KeyResolution, UnifiedKey, UnifiedKeyContext } from './tauri.ts'
 import type { LocalSkill, Team } from '../store/index.ts'
 export type UnifiedKeysState = { identity: string | null; context: UnifiedKeyContext | null; loading: boolean; error: string | null; syncError?: string | null; syncing?: boolean; lastSyncedAt?: number }
@@ -64,6 +65,7 @@ export function keySkillRefs(key: UnifiedKey, skills: readonly LocalSkill[], tea
   return [...refs.values()]
 }
 export function keyError(error: unknown): string {
+  if (isWorkspaceBusy(error)) return userMessage(error)
   const text = (error instanceof Error ? error.message : String(error)).replace(/^Error:\s*/, '').trim()
   const messages: Record<string, string> = {
     KEY_DELETED: 'This key has been deleted.', KEY_REVOKED: 'This key is no longer shared. Pick another.',

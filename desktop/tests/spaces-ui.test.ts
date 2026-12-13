@@ -443,7 +443,7 @@ test('restore retry cancellation is wired to manual retry, success, space/sessio
   assert.match(app, /state.spacePending === payload.pending\) \{[\s\S]*?state.authStatus === 'restoring'[\s\S]*?restorePersistedSession\(\)[\s\S]*?restoreRetry.cancel\(\)/)
   assert.match(app, /state.authStatus !== previous.authStatus/)
   assert.match(app, /return \(\) => \{ unsubscribe\(\); restored.current = false; restoreRequested.current = false; restoreRetry.cancel\(\) \}/)
-  assert.match(app, /if \(!isCurrent\(\)\) return\s+if \(retry\.space && retry\.userId && \(isRetryableRestoreError/)
+  assert.match(app, /if \(!isCurrent\(\)\) return[\s\S]*?if \(retry\.space && retry\.userId && \(isRetryableRestoreError/)
   assert.match(app, /if \(!retry\.userId\) \{[\s\S]*?setAuthGuest\(\)/)
   assert.match(app, /Promise\.race\(\[work\(\)/)
 })
@@ -486,7 +486,78 @@ test('App queued space-change restore revalidates without renewing again', async
   assert.equal(restore.result().accepted.generation, 2)
 })
 
-test('App session restore settles as guest when the native read fails or hangs without a token', async () => {
+test('busy restore retries are finite and cancel invalidates queued callbacks', async () => {
+  const { timers, retry } = restoreRetryFixture()
+  let runs = 0
+  const restore = async (): Promise<void> => { runs++; retry.scheduleBusy(restore) }
+  retry.scheduleBusy(restore)
+  for (let index = 0; index < 3; index++) {
+    assert.equal(timers[index].delay, [5_000, 10_000, 20_000][index])
+    timers[index].run()
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  assert.equal(runs, 3)
+  assert.equal(timers.length, 3)
+  retry.cancel()
+  retry.scheduleBusy(restore)
+  assert.equal(timers[3].delay, 5_000)
+  retry.cancel()
+  timers[3].run()
+  assert.equal(runs, 3)
+})
+
+test('App automatically heals busy restore before or after native identity is known, preserving cached login', async () => {
+  const app = source('App.tsx')
+  const start = app.indexOf('  const restorePersistedSession = useCallback')
+  const restoreCode = app.slice(start, app.indexOf('\n  useEffect(', start))
+  for (const status of ['restoring', 'authenticated']) {
+    for (const phase of ['authState', 'restoreNativeAuth']) {
+      const { timers, retry } = restoreRetryFixture()
+      const make = new Function('restoreRetry', 'initialStatus', 'phase', ts.transpileModule(`
+        const restoreInFlight = { current: false }, restoreRequested = { current: false };
+        const native = { spaceId: 'test', generation: 1, pending: false, userId: 'user' };
+        const cached = { id: 'user' }, skills = ['cached'];
+        const initialUser = initialStatus === 'restoring' && phase === 'authState' ? null : cached;
+        const state = { authStatus: initialStatus, activeSpace: phase === 'authState' ? null : native, currentUser: initialUser, skills };
+        let error = null, busy = true, guests = 0;
+        const window = { setTimeout, clearTimeout }, RESTORE_DEADLINE_MS = 15000;
+        class ApiError extends Error { constructor(kind, message) { super(message); this.kind = kind } }
+        const useCallback = fn => fn, t = value => value;
+        const useStore = { getState: () => state, setState: value => Object.assign(state, value) };
+        const authState = async () => { if (busy && phase === 'authState') throw new Error('Workspace is busy'); return native };
+        const currentSpace = async () => native;
+        const restoreNativeAuth = async () => { if (busy) throw new Error('Workspace is busy'); return { user: cached, space: native } };
+        const isRetryableRestoreError = () => false, isWorkspaceBusy = error => /Workspace is busy/.test(String(error)), userMessage = () => 'Please retry in a moment.';
+        const sameSpace = (a, b) => a?.spaceId === b?.spaceId && a?.generation === b?.generation;
+        const setRestoreError = value => { error = value }, setAuthSession = (user, space) => Object.assign(state, { authStatus: 'authenticated', currentUser: user, activeSpace: space });
+        const setAuthGuest = () => { guests++; state.currentUser = null }, clearAuthSession = () => { state.currentUser = null }, promptForAuth = () => {}, setView = () => {};
+        const sessionStorage = { getItem() { return null } }, SPACE_SWITCH_VIEW_KEY = 'view';
+        ${restoreCode}
+        return { run: restorePersistedSession, release: () => { busy = false }, inspect: () => ({ state, error, guests, cached, initialUser, preserved: state.skills === skills }) };
+      `, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } }).outputText)
+      const restore = make(retry, status, phase)
+      await restore.run()
+      assert.equal(restore.inspect().preserved, true)
+      assert.strictEqual(restore.inspect().state.currentUser, restore.inspect().initialUser)
+      assert.equal(restore.inspect().state.authStatus, status)
+      assert.equal(restore.inspect().guests, 0)
+      assert.equal(restore.inspect().error, 'Please retry in a moment.')
+      assert.equal(timers.length, 1)
+      restore.release()
+      timers[0].run()
+      await new Promise(resolve => setImmediate(resolve))
+      assert.equal(restore.inspect().state.authStatus, 'authenticated')
+      assert.strictEqual(restore.inspect().state.currentUser, restore.inspect().cached)
+      assert.equal(restore.inspect().error, null)
+      assert.equal(restore.inspect().preserved, true)
+      assert.equal(restore.inspect().guests, 0)
+      assert.ok(timers.every(timer => timer.cancelled))
+      retry.cancel()
+    }
+  }
+})
+
+test('App preserves cached identity on workspace contention and settles other missing-token failures', async () => {
   const app = source('App.tsx')
   const start = app.indexOf('  const restorePersistedSession = useCallback')
   const restoreCode = app.slice(start, app.indexOf('\n  useEffect(', start))
@@ -499,6 +570,7 @@ test('App session restore settles as guest when the native read fails or hangs w
     const useStore = { setState() {}, getState() { return { authStatus: 'restoring' } } };
     const authState = ${authState}, currentSpace = async () => ({ spaceId: 't', generation: 1 });
     const restoreNativeAuth = async () => null, isRetryableRestoreError = () => false;
+    const isWorkspaceBusy = error => /Workspace is busy/.test(String(error)), userMessage = String;
     const sameSpace = () => true;
     const setRestoreError = () => {}, setAuthSession = () => {}, setAuthGuest = () => { guests++ };
     const clearAuthSession = () => {}, promptForAuth = () => {}, setView = () => {};
@@ -507,9 +579,14 @@ test('App session restore settles as guest when the native read fails or hangs w
     return { run: restorePersistedSession, guests: () => guests };
   `, { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.ESNext } }).outputText) as
     (retry: ReturnType<typeof retryNativeAuthRestore>, warn: () => void) => { run: () => Promise<void>; guests: () => number }
-  const rejects = build(`async () => { throw new Error('Workspace is busy') }`, 15000)(retryNativeAuthRestore(), () => {})
+  const busyRetry = restoreRetryFixture().retry
+  const rejects = build(`async () => { throw new Error('Workspace is busy') }`, 15000)(busyRetry, () => {})
   await rejects.run()
-  assert.equal(rejects.guests(), 1)
+  assert.equal(rejects.guests(), 0)
+  busyRetry.cancel()
+  const broken = build(`async () => { throw new Error('read failed') }`, 15000)(retryNativeAuthRestore(), () => {})
+  await broken.run()
+  assert.equal(broken.guests(), 1)
   const hangs = build(`() => new Promise(() => {})`, 20)(retryNativeAuthRestore(), () => {})
   await hangs.run()
   assert.equal(hangs.guests(), 1)

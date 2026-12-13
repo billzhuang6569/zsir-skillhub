@@ -15,6 +15,7 @@ pub const RETENTION_SECONDS: u64 = 14 * 24 * 60 * 60;
 thread_local! {
     static TEST_AVAILABLE_BYTES: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
     static TEST_FAIL_PHASE: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static TEST_AFTER_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 pub(crate) fn checkpoint(phase: &str) -> Result<(), String> {
@@ -463,7 +464,29 @@ pub fn initialize_current(home: &Path) -> Result<(), String> {
     if !home.join("runtime/session.json").exists() {
         return Ok(());
     }
-    let _switch = crate::spaces::try_lock(home, "switch.lock")?.ok_or("Workspace is busy")?;
+    // A stale/pending snapshot cannot prove the fast path. Let the original
+    // exclusive path reread the recovery session and report any real errors.
+    if let Ok(current) = runtime::runtime_session_snapshot_at(home) {
+        #[cfg(test)]
+        TEST_AFTER_SNAPSHOT.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().take() {
+                hook();
+            }
+        });
+        if !current.is_sync_pending() {
+            if let Ok(Some(_lease)) = runtime::acquire_current_session_lease_at(home, &current) {
+                if completed_without_pending_sources(home, &current)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    let _switch = crate::workspace_busy::wait(
+        crate::workspace_busy::WorkspaceBusy::Switch,
+        crate::workspace_busy::WAIT,
+        || false,
+        || crate::spaces::try_lock(home, "switch.lock"),
+    )?;
     let _lease = crate::identity_switch::lease_at(home)?;
     let current = runtime::read_session_for_recovery_at(home)?;
     if crate::identity_switch::pending(home) {
@@ -474,6 +497,63 @@ pub fn initialize_current(home: &Path) -> Result<(), String> {
         &crate::user_home_dir().ok_or("Cannot find home directory")?,
         &current,
     )
+}
+
+/// No fingerprint/copy or exclusive lock in the steady state. Revalidate the
+/// per-account journal and scan legacy object metadata on every CLI process;
+/// a new object, interrupted journal, or switch recovery always takes the slow path.
+fn completed_without_pending_sources(
+    home: &Path,
+    session: &RuntimeSession,
+) -> Result<bool, String> {
+    if crate::identity_switch::pending(home) {
+        return Ok(false);
+    }
+    let paths = WorkspacePaths::new(home, session)?;
+    let journal_path = paths.root().join("migration-state.json");
+    if !journal_path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(false);
+    }
+    let journal: Journal = runtime::read_private_json(&journal_path)?;
+    if journal.version != 3 || journal.scope != crate::spaces::SidecarScope::for_session(session) {
+        return Err("Invalid workspace migration identity".into());
+    }
+    if !journal.completed
+        || journal
+            .items
+            .values()
+            .chain(journal.trash_items.values())
+            .any(|item| !item.archived)
+        || has_owned_legacy_sources(home, session)?
+    {
+        return Ok(false);
+    }
+    // Trash is a separate legacy pool and can receive new owned objects too.
+    let entries = match fs::read_dir(home.join("trash")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(e.to_string()),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
+        let manifest = entry.path().join("recovery-manifest.json");
+        if !manifest.try_exists().map_err(|e| e.to_string())? {
+            continue;
+        }
+        let manifest: serde_json::Value = runtime::read_private_json(&manifest)?;
+        if let Some(id) = manifest["skillId"].as_str() {
+            if manifest["kind"] == "managed_asset"
+                && crate::commands::validate_skill_id_for_lock(id).is_ok()
+                && owns(home, session, id, &entry.path().join("skill"))
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn migrate_inner(
@@ -980,6 +1060,93 @@ pub fn rollback_at(home: &Path, user_home: &Path, session: &RuntimeSession) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fast_path_snapshot_switch_race_initializes_the_latest_identity() {
+        let f = Fixture::new();
+        f.migrate().unwrap();
+        let next = runtime::new_space_session_at(
+            &f.root,
+            crate::spaces::Deployment::Official,
+            Some(("next.fixture", &uuid::Uuid::new_v4().to_string())),
+            f.session.generation(),
+        )
+        .unwrap();
+        f.skill(
+            "next-owned",
+            Some(crate::spaces::SidecarScope::for_session(&next)),
+        );
+        let root = f.root.clone();
+        let switched = next.clone();
+        TEST_AFTER_SNAPSHOT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                let _lease = crate::identity_switch::lease_at(&root).unwrap();
+                runtime::write_space_session_at(&root, &switched).unwrap();
+            }))
+        });
+        initialize_current(&f.root).unwrap();
+        assert_eq!(runtime::runtime_session_snapshot_at(&f.root).unwrap(), next);
+        let paths = WorkspacePaths::new(&f.root, &next).unwrap();
+        assert!(paths.skills().join("next-owned/SKILL.md").is_file());
+        assert!(!f.paths().skills().join("next-owned").exists());
+        let journal: Journal =
+            runtime::read_private_json(&paths.root().join("migration-state.json")).unwrap();
+        assert!(journal.completed);
+        assert_eq!(
+            journal.scope,
+            crate::spaces::SidecarScope::for_session(&next)
+        );
+    }
+
+    #[test]
+    fn completed_cli_fast_path_skips_exclusive_locks_but_detects_recovery_and_increments() {
+        let f = Fixture::new();
+        f.migrate().unwrap();
+        let _switch = crate::spaces::try_lock(&f.root, "switch.lock")
+            .unwrap()
+            .unwrap();
+        let _reader = runtime::acquire_current_session_lease_at(&f.root, &f.session)
+            .unwrap()
+            .unwrap();
+        for _ in 0..8 {
+            initialize_current(&f.root).unwrap();
+        }
+        let journal_path = f.paths().root().join("migration-state.json");
+        let mut journal: Journal = runtime::read_private_json(&journal_path).unwrap();
+        journal.completed = false;
+        runtime::write_private_json(&journal_path, &journal).unwrap();
+        assert!(!completed_without_pending_sources(&f.root, &f.session).unwrap());
+        journal.completed = true;
+        runtime::write_private_json(&journal_path, &journal).unwrap();
+        f.skill(
+            "increment",
+            Some(crate::spaces::SidecarScope::for_session(&f.session)),
+        );
+        assert!(!completed_without_pending_sources(&f.root, &f.session).unwrap());
+        drop(_reader);
+        drop(_switch);
+        initialize_current(&f.root).unwrap();
+        assert!(f.paths().skills().join("increment/SKILL.md").is_file());
+        let trash = f.root.join("trash/new-owned");
+        runtime::ensure_private_directory(&trash).unwrap();
+        copy_verified(&f.paths().skills().join("increment"), &trash.join("skill")).unwrap();
+        runtime::write_private_json(
+            &trash.join("recovery-manifest.json"),
+            &serde_json::json!({"kind":"managed_asset", "skillId":"increment"}),
+        )
+        .unwrap();
+        assert!(!completed_without_pending_sources(&f.root, &f.session).unwrap());
+        initialize_current(&f.root).unwrap();
+        assert!(f.paths().trash().join("new-owned/skill/SKILL.md").is_file());
+        fs::write(crate::identity_switch::path(&f.root), "pending recovery").unwrap();
+        assert!(!completed_without_pending_sources(&f.root, &f.session).unwrap());
+        fs::remove_file(crate::identity_switch::path(&f.root)).unwrap();
+        let other = RuntimeSession::migration_identity(
+            crate::spaces::Deployment::Official,
+            &uuid::Uuid::new_v4().to_string(),
+        );
+        assert!(!completed_without_pending_sources(&f.root, &other).unwrap());
+    }
     use crate::{
         deployments::{Asset, Deployments, DevicePolicy, Intent},
         spaces::SidecarScope,

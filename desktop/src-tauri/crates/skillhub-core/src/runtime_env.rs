@@ -282,6 +282,30 @@ pub enum SessionLockMode {
 
 pub struct SessionLease {
     _file: File,
+    observed: Option<(&'static str, Instant)>,
+}
+
+impl SessionLease {
+    fn new(file: File, name: &str) -> Self {
+        let name = match name {
+            "session.lock" => Some("session.lock"),
+            "switch.lock" => Some("switch.lock"),
+            "deployments.lock" => Some("deployments.lock"),
+            _ => None,
+        };
+        Self {
+            _file: file,
+            observed: name.map(|name| (name, Instant::now())),
+        }
+    }
+}
+
+impl Drop for SessionLease {
+    fn drop(&mut self) {
+        if let Some((name, started)) = self.observed {
+            crate::workspace_busy::slow(name, "hold", started.elapsed());
+        }
+    }
 }
 
 /// Holds a shared Runtime Session lease after proving the session still
@@ -1299,6 +1323,7 @@ pub(crate) fn acquire_named_lock_at(
     mode: SessionLockMode,
     nonblocking: bool,
 ) -> Result<Option<SessionLease>, String> {
+    let wait_started = Instant::now();
     #[cfg(windows)]
     use windows_sys::Win32::Foundation::{
         ERROR_IO_PENDING, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
@@ -1477,7 +1502,11 @@ pub(crate) fn acquire_named_lock_at(
             drop(file);
             continue;
         }
-        return Ok(Some(SessionLease { _file: file }));
+        let lease = SessionLease::new(file, name);
+        if let Some((name, _)) = lease.observed {
+            crate::workspace_busy::slow(name, "wait", wait_started.elapsed());
+        }
+        return Ok(Some(lease));
     }
     Err("SkillHub 运行时登录锁在取得期间被替换，请重试".into())
 }
@@ -10106,7 +10135,7 @@ mod session_lock_semantics_tests {
                 0
             );
             drop(lease);
-            super::SessionLease { _file: duplicate }
+            super::SessionLease::new(duplicate, "switch.lock")
         }
         #[cfg(windows)]
         {
@@ -10301,7 +10330,7 @@ mod session_lock_semantics_tests {
             .share_mode(FILE_SHARE_READ)
             .open(super::runtime_dir_at(root).join("switch.lock"))
             .unwrap();
-        super::SessionLease { _file: file }
+        super::SessionLease::new(file, "switch.lock")
     }
 
     #[cfg(windows)]

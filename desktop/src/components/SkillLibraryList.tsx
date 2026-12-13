@@ -131,8 +131,7 @@ const SkillLibraryRow = memo(function SkillLibraryRow({
   const sourceLabel = sourceModificationLabel(skill)
   const sharerName = skill.sharedBy?.displayName?.trim() || skill.authorName?.trim() || ''
   const agentEntries = orderedAgentEntries(skill.agents)
-    .filter(([agentKey]) => supportedAgentKeys.has(agentKey))
-    .slice(0, 5)
+    .filter(([agentKey, status]) => supportedAgentKeys.has(agentKey) && status === 'on')
   const pct = fraction !== null ? Math.round(fraction * 100) : null
   const setOptionRef = useCallback((element: HTMLDivElement | null) => handlers.registerRef(skill.id, element), [handlers, skill.id])
   return (

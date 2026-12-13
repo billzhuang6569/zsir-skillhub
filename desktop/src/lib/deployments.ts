@@ -25,20 +25,60 @@ export function deploymentBatchScope(visible: DeploymentRow[], selected: Readonl
 export function acceptDeployments(snapshot: DeploymentSnapshot, expectedSpace: ReturnType<typeof useStore.getState>['activeSpace']): void {
   const state = useStore.getState()
   if (state.activeSpace !== expectedSpace || state.spacePending || (expectedSpace && expectedSpace.generation !== snapshot.generation)) return
-  useStore.setState({ deployments: snapshot, skills: withDeploymentStates(state.skills, snapshot) })
+  useStore.setState({ deployments: snapshot, skills: withDeploymentStates(state.skills, snapshot),
+    teamSkills: Object.fromEntries(Object.entries(state.teamSkills ?? {}).map(([id, skills]) => [id, withDeploymentStates(skills, snapshot)])),
+    marketplaceSkills: withDeploymentStates(state.marketplaceSkills ?? [], snapshot),
+  })
 }
-export async function refreshDeployments(repair = false): Promise<void> {
+const snapshots = new Map<string, Promise<void>>()
+let revision = 0
+let writing = 0
+let writeTail: Promise<unknown> = Promise.resolve()
+function writeDeployment<T>(operation: () => Promise<T>): Promise<T> {
+  writing++
+  revision++
+  snapshots.clear()
+  const request = writeTail.catch(() => {}).then(operation).finally(() => {
+    writing--
+    revision++
+    snapshots.clear()
+  })
+  writeTail = request
+  return request
+}
+export function refreshDeployments(repair = false): Promise<void> {
+  if (repair) {
+    const space = useStore.getState().activeSpace
+    return writeDeployment(async () => {
+      if (useStore.getState().activeSpace !== space) return
+      acceptDeployments(await invoke<DeploymentSnapshot>('deployment_reconcile', { dryRun: false }), space)
+    })
+  }
+  if (writing) return writeTail.catch(() => {}).then(() => refreshDeployments())
+  const started = revision
   const space = useStore.getState().activeSpace
-  const snapshot = await invoke<DeploymentSnapshot>(repair ? 'deployment_reconcile' : 'deployment_snapshot', repair ? { dryRun: false } : {})
-  acceptDeployments(snapshot, space)
+  const identity = JSON.stringify([space?.spaceId, space?.generation, useStore.getState().currentUser?.id])
+  const pending = snapshots.get(identity)
+  if (pending) return pending
+  const request = invoke<DeploymentSnapshot>('deployment_snapshot', {})
+    .then(snapshot => { if (started === revision && !writing) acceptDeployments(snapshot, space) })
+    .finally(() => { if (snapshots.get(identity) === request) snapshots.delete(identity) })
+  snapshots.set(identity, request)
+  return request
 }
 export async function batchDeployments(skillIds: string[], agents: string[], enabled: boolean): Promise<DeploymentSnapshot> {
   const space = useStore.getState().activeSpace
   if (!space) throw new Error('Workspace is not ready. Try again.')
-  const snapshot = await invoke<DeploymentSnapshot>('deployment_batch', { space, skillIds, agents, enabled })
-  if (useStore.getState().activeSpace !== space || useStore.getState().spacePending || snapshot.generation !== space.generation) throw new Error('Workspace changed. Result discarded.')
-  acceptDeployments(snapshot, space)
-  return snapshot
+  return writeDeployment(async () => {
+    if (useStore.getState().activeSpace !== space || useStore.getState().spacePending) throw new Error('Workspace changed. Result discarded.')
+    const snapshot = await invoke<DeploymentSnapshot>('deployment_batch', { space, skillIds, agents, enabled })
+    if (useStore.getState().activeSpace !== space || useStore.getState().spacePending || snapshot.generation !== space.generation) throw new Error('Workspace changed. Result discarded.')
+    // A batch returns only the pairs it reconciled; retain unrelated observations.
+    const changed = new Set(snapshot.rows.map(row => JSON.stringify([row.skillId, row.agentKey])))
+    const previous = useStore.getState().deployments
+    acceptDeployments({ ...snapshot, rows: [...(previous?.rows ?? []).filter(row => !changed.has(JSON.stringify([row.skillId, row.agentKey]))), ...snapshot.rows] }, space)
+    return snapshot
+  })
 }
 export async function setDevicePolicy(policy: DevicePolicy): Promise<void> {
   await invoke<DevicePolicy>('deployment_set_policy', { policy })

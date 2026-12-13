@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core'
+import { isWorkspaceBusy, userMessage } from './user-message.ts'
 export const AUTH_TOKEN_STORAGE_KEY = 'yitan-skillhub.auth-token.v1'
 
 export type AuthUser = {
@@ -72,6 +73,7 @@ export function validateRegisterFields(fields: RegisterFields): AuthFieldErrors 
 }
 
 export function authErrorMessage(error: unknown): string {
+  if (isWorkspaceBusy(error)) return userMessage(error)
   const message = error instanceof Error ? error.message : String(error)
   if (message === 'Invalid invitation code') return 'Invalid invitation code. Check with your inviter.'
   if (message === 'Invalid email or password') return 'Incorrect email or password'

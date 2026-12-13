@@ -64,6 +64,7 @@ pub mod version_note;
 pub mod version_policy;
 pub mod windows_agent_discovery;
 pub mod workspace;
+pub mod workspace_busy;
 pub mod workspace_migration;
 pub use commands::*;
 
@@ -1808,6 +1809,7 @@ pub(crate) fn cli_startup_at(
 }
 
 pub fn run_cli(args: &[String]) -> i32 {
+    workspace_busy::mark_cli_process();
     if let Some(help) = cli_help(args) {
         println!("{help}");
         println!("控制面命令默认输出 JSON；--json 可省略。--help 与 --version 输出纯文本。");

@@ -5,12 +5,13 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { localStorageOverview, clearStorageCache, operateStorageQuarantine, type StorageAccount, type StorageOverview } from '../lib/tauri.js'
 import { useStore } from '../store/index.js'
 import { formatBytes } from '../lib/env-backups.js'
-import { userMessage } from '../lib/user-message.js'
+import { isWorkspaceBusy, userMessage } from '../lib/user-message.js'
 import ConfirmModal from './ConfirmModal.js'
 import { Icon } from './Icon.js'
 import './LocalStorage.css'
 
 function storageMessage(error: unknown): string {
+  if (isWorkspaceBusy(error)) return userMessage(error)
   const message = userMessage(error)
   return /[\u3400-\u9fff]/.test(message) ? t("Storage could not be verified. Your files were kept.") : message
 }

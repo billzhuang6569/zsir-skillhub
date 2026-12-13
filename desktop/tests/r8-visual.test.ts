@@ -74,9 +74,9 @@ test('R8 centered bubbles flip above the lower edge and clamp at either horizont
   } finally { if (previous) Object.defineProperty(globalThis, 'window', previous); else Reflect.deleteProperty(globalThis, 'window') }
 })
 
-test('R8 Agent filter and quick state follow entry ledger identity, enabled intent and conflicts', () => {
+test('R8 Agent filter and quick state follow entry ledger identity, active observation and conflicts', () => {
   const a = skill('a'), b = skill('b')
-  assert.equal(matchesDeploymentAgents(a, ['claude'], snapshot('waiting_for_agent')), true)
+  assert.equal(matchesDeploymentAgents(a, ['claude'], snapshot('waiting_for_agent')), false)
   assert.equal(matchesDeploymentAgents({ ...a, agents: { claude: 'on' } }, ['claude'], snapshot('off', 'disabled')), false)
   assert.deepEqual(agentToggleState([a, b], 'claude', snapshot('active')), { checked: false, mixed: true, blocked: false })
   assert.deepEqual(agentToggleState([a], 'claude', snapshot('active')), { checked: true, mixed: false, blocked: false })

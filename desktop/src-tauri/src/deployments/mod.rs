@@ -21,18 +21,24 @@ pub async fn deployment_reconcile(dry_run: bool) -> Result<Snapshot, String> {
 }
 
 #[tauri::command]
-pub fn deployment_batch(
+pub async fn deployment_batch(
     space: crate::server_request::SpaceHandle,
     skill_ids: Vec<String>,
     agents: Vec<String>,
     enabled: bool,
 ) -> Result<Snapshot, String> {
-    skillhub_core::deployments::deployment_batch(space, skill_ids, agents, enabled)
+    tokio::task::spawn_blocking(move || {
+        skillhub_core::deployments::deployment_batch(space, skill_ids, agents, enabled)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
-pub fn deployment_set_policy(policy: DevicePolicy) -> Result<DevicePolicy, String> {
-    skillhub_core::deployments::deployment_set_policy(policy)
+pub async fn deployment_set_policy(policy: DevicePolicy) -> Result<DevicePolicy, String> {
+    tokio::task::spawn_blocking(move || skillhub_core::deployments::deployment_set_policy(policy))
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 pub fn observe(app: tauri::AppHandle) {

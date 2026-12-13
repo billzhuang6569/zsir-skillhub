@@ -1,6 +1,113 @@
 use super::*;
 
 #[test]
+fn targeted_toggle_observations_and_list_dto_agree_without_locking_other_skills() {
+    let f = Fixture::new();
+    f.skill("other", &f.session, Some("other-entry"));
+    save_at(&f.root, &f.session, &f.state()).unwrap();
+    let _unrelated = crate::skill_lock::lock_skill_dir_at(&f.root, "other").unwrap();
+    for enabled in [true, false, true] {
+        let snapshot = batch_at(
+            &f.root,
+            &f.home,
+            &f.session,
+            &f.agents,
+            vec!["demo".into()],
+            vec!["claude".into()],
+            enabled,
+        )
+        .unwrap();
+        assert_eq!(snapshot.rows.len(), 1);
+        assert_eq!(snapshot.rows[0].asset_key, "entry:entry-demo");
+        assert_eq!(
+            snapshot.rows[0].state,
+            if enabled {
+                Observation::Active
+            } else {
+                Observation::Off
+            }
+        );
+        assert_eq!(
+            fs::symlink_metadata(f.slot("claude", "demo")).is_ok(),
+            enabled
+        );
+        let list = skill_agent_states_at(&f.root, &f.home, &f.session, "demo")
+            .unwrap()
+            .unwrap();
+        assert_eq!(list["claude"].as_deref(), enabled.then_some("on"));
+        let current = current_at(&f.root, &f.home, &f.session, &f.agents, true).unwrap();
+        assert_eq!(
+            current
+                .rows
+                .iter()
+                .find(|row| row.skill_id == "demo" && row.agent_key == "claude")
+                .unwrap()
+                .state,
+            snapshot.rows[0].state
+        );
+        assert_eq!(
+            read_ledger_at(&f.root, &f.session).unwrap().assets["entry:entry-demo"].agents
+                ["claude"],
+            if enabled {
+                Intent::Enabled
+            } else {
+                Intent::Disabled
+            }
+        );
+    }
+    let next = runtime_env::new_space_session_at(
+        &f.root,
+        crate::spaces::Deployment::Official,
+        Some(("next.fixture", &uuid::Uuid::new_v4().to_string())),
+        f.session.generation(),
+    )
+    .unwrap();
+    runtime_env::write_space_session_at(&f.root, &next).unwrap();
+    assert!(batch_at(
+        &f.root,
+        &f.home,
+        &f.session,
+        &f.agents,
+        vec!["demo".into()],
+        vec!["claude".into()],
+        false
+    )
+    .is_err());
+}
+
+#[test]
+fn queued_snapshot_releases_session_barrier_and_rejects_changed_generation() {
+    let f = Fixture::new();
+    let held = crate::spaces::try_lock(&f.root, "deployments.lock")
+        .unwrap()
+        .unwrap();
+    let root = f.root.clone();
+    let home = f.home.clone();
+    let session = f.session.clone();
+    let worker = std::thread::spawn(move || current_at(&root, &home, &session, &[], true));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let started = std::time::Instant::now();
+    let lease = crate::identity_switch::lease_with_budget_at(
+        &f.root,
+        std::time::Duration::from_secs(1),
+        || false,
+    )
+    .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    let next = runtime_env::new_space_session_at(
+        &f.root,
+        crate::spaces::Deployment::Official,
+        Some(("fixture.next", f.session.user_id())),
+        f.session.generation(),
+    )
+    .unwrap();
+    runtime_env::write_space_session_at(&f.root, &next).unwrap();
+    drop(lease);
+    drop(held);
+    assert_eq!(worker.join().unwrap().err().unwrap(), crate::spaces::STALE);
+}
+
+#[test]
 pub(crate) fn empty_existing_ledger_recovers_verified_links_without_overwriting_disabled_intent() {
     let f = Fixture::new();
     let empty = Deployments {
@@ -595,6 +702,6 @@ pub(crate) fn deployment_lock_wait_outlasts_a_short_holder_and_times_out_when_he
         .unwrap();
     assert_eq!(
         lock_with_wait(&f.root, std::time::Duration::from_millis(100), "busy").err(),
-        Some("busy".into())
+        Some(crate::workspace_busy::WorkspaceBusy::Deployments.message())
     );
 }

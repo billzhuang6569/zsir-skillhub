@@ -852,16 +852,17 @@ export const useStore = create<SkillHubStore>((set, get) => ({
   setTeamSkills: (teamId, skills, error) => set(state => {
     if (skills === undefined) return { teamListErrors: { ...state.teamListErrors, [teamId]: error } }
     const previous = state.teamSkills[teamId] ?? []
-    const next = reconcileSkillList(previous, skills)
+    const next = reconcileSkillList(previous, withDeploymentStates(skills, state.deployments))
     const teamSkills = next === state.teamSkills[teamId] ? state.teamSkills : { ...state.teamSkills, [teamId]: next }
     return { teamSkills,
       listSelections: reconcileListSelections(state.listSelections, previous, next),
       sheet: state.view === 'team-skills' && state.activeTeamId === teamId ? reconcileListSheet(state.sheet, previous, next) : state.sheet,
       teamListErrors: state.teamListErrors[teamId] === error ? state.teamListErrors : { ...state.teamListErrors, [teamId]: error } }
   }),
-  setMarketplaceSkills: (marketplaceSkills) => set({ marketplaceSkills }),
+  setMarketplaceSkills: (marketplaceSkills) => set(state => ({ marketplaceSkills: withDeploymentStates(marketplaceSkills, state.deployments) })),
   replaceSkill: (currentId, updated, localFilesChanged = false) => {
     set((state) => {
+      updated = withDeploymentStates([updated], state.deployments)[0]
       const replacement = replaceSkillAcrossSources(state.skills, state.marketplaceSkills, currentId, updated)
       return {
         skills: reconcileSkillList(state.skills, replacement.skills),
