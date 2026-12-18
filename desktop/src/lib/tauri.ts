@@ -247,8 +247,8 @@ export async function readClipboardText(): Promise<string | null> {
   return invoke<string | null>('read_clipboard_text')
 }
 
-export async function takePendingDeepLinks(): Promise<string[]> {
-  return invoke<string[]>('take_pending_deep_links')
+export async function takePendingDeepLinks(space: SpaceHandle, allowUnbound = false, requestId?: string): Promise<string[]> {
+  return invoke<string[]>('take_pending_deep_links', { space, allowUnbound, requestId: requestId ?? null })
 }
 
 export async function normalizeInviteServer(value: string): Promise<string> {
@@ -256,13 +256,13 @@ export async function normalizeInviteServer(value: string): Promise<string> {
 }
 
 // ---- Local skill management ----
-export async function getLocalSkills(): Promise<LocalSkill[]> {
-  return invoke<LocalSkill[]>('get_local_skills')
+export async function getLocalSkills(space: SpaceHandle): Promise<LocalSkill[]> {
+  return invoke<LocalSkill[]>('get_local_skills', { space })
 }
 
 /** One managed Skill by its folder id, read like the list reads it; `null` when the folder is gone. */
-export async function getLocalSkill(skillId: string): Promise<LocalSkill | null> {
-  return invoke<LocalSkill | null>('get_local_skill', { skillId })
+export async function getLocalSkill(skillId: string, space?: SpaceHandle): Promise<LocalSkill | null> {
+  return invoke<LocalSkill | null>('get_local_skill', { skillId, space: space ?? null })
 }
 
 export type AgentSkillSource = {
@@ -345,25 +345,27 @@ export async function openAgentSkillConflict(agent: string, skillName: string): 
   return invoke('open_agent_skill_conflict', { agent, skillName })
 }
 
-export async function preflightInstallSkill(skillId: string, agents: string[]): Promise<ImportSkillPreflight> {
-  return invoke<ImportSkillPreflight>('preflight_install_skill', { skillId, agents })
+export async function preflightInstallSkill(skillId: string, agents: string[], space?: SpaceHandle): Promise<ImportSkillPreflight> {
+  return invoke<ImportSkillPreflight>('preflight_install_skill', { skillId, agents, space: space ?? null })
 }
 
 export async function installSkill(
   skillId: string,
   agents: string[],
   options: InstallSkillOptions = {},
+  space?: SpaceHandle,
 ): Promise<void> {
   return invoke('install_skill', {
     skillId,
     agents,
     replaceConflicts: options.replaceConflicts ?? null,
     planDigest: options.planDigest ?? null,
+    space: space ?? null,
   })
 }
 
-export async function uninstallSkill(skillId: string): Promise<void> {
-  return invoke('uninstall_skill', { skillId })
+export async function uninstallSkill(skillId: string, space?: SpaceHandle): Promise<void> {
+  return invoke('uninstall_skill', { skillId, space: space ?? null })
 }
 
 export type UnmanagePlan = { destinations: string[]; affectedAgents: string[]; planDigest: string }
@@ -378,9 +380,9 @@ export async function deleteManagedSkill(skillId: string): Promise<string> {
   return invoke<string>('delete_managed_skill', { skillId })
 }
 
-export async function enableSkill(skillId: string, agent: string): Promise<void> {
+export async function enableSkill(skillId: string, agent: string, scope?: import('./session-scope.js').SessionScope): Promise<void> {
   const { batchDeployments } = await import('./deployments.js')
-  const result = await batchDeployments([skillId], [agent], true)
+  const result = await batchDeployments([skillId], [agent], true, scope)
   const row = result.rows.find(item => item.skillId === skillId && item.agentKey === agent)
   if (row?.state === 'unmanaged_conflict') throw { code: 'UNMANAGED_CONFLICT', message: 'An existing Agent skill needs confirmation before replacement.' }
   if (row?.state === 'projection_broken') throw { code: 'PROJECTION_BROKEN', message: 'Back up and rebuild this projection.' }
@@ -403,9 +405,9 @@ export async function importGuestWorkspace(request: { skillIds: string[]; import
   return invoke('import_guest_workspace_to_current_account', { space: await currentSpace(), request })
 }
 
-export async function disableSkill(skillId: string, agent: string): Promise<void> {
+export async function disableSkill(skillId: string, agent: string, scope?: import('./session-scope.js').SessionScope): Promise<void> {
   const { batchDeployments } = await import('./deployments.js')
-  const result = await batchDeployments([skillId], [agent], false)
+  const result = await batchDeployments([skillId], [agent], false, scope)
   const row = result.rows.find(item => item.skillId === skillId && item.agentKey === agent)
   if (!row || row.error || !['off', 'unmanaged_only'].includes(row.state)) throw new Error(row?.error || t('Agent could not be disabled. Check the deployment status and retry.'))
 }
@@ -434,12 +436,12 @@ export async function openSkillDir(skillId: string): Promise<void> {
   return invoke('open_skill_dir', { skillId })
 }
 
-export async function listTrashItems(): Promise<TrashItem[]> {
-  return invoke<TrashItem[]>('list_trash_items_async')
+export async function listTrashItems(space: SpaceHandle): Promise<TrashItem[]> {
+  return invoke<TrashItem[]>('list_trash_items_async', { space })
 }
 
-export async function restoreTrashItem(id: string): Promise<void> {
-  return invoke('restore_trash_item', { id })
+export async function restoreTrashItem(id: string, space: SpaceHandle): Promise<void> {
+  return invoke('restore_trash_item', { id, space })
 }
 
 export async function openTrashItem(id: string): Promise<void> {
@@ -447,8 +449,8 @@ export async function openTrashItem(id: string): Promise<void> {
 }
 
 // ---- Version management ----
-export async function getSkillVersions(skillId: string) {
-  return invoke<LocalSkill['versions']>('get_skill_versions', { skillId })
+export async function getSkillVersions(skillId: string, space: SpaceHandle) {
+  return invoke<LocalSkill['versions']>('get_skill_versions', { skillId, space })
 }
 
 export type SkillVersionReceipt = {
@@ -468,34 +470,34 @@ export type SkillVersionState = {
   pendingLabel?: string | null
 }
 
-export async function getSkillVersionState(skillId: string): Promise<SkillVersionState> {
-  return invoke('get_skill_version_state', { skillId })
+export async function getSkillVersionState(skillId: string, space: SpaceHandle): Promise<SkillVersionState> {
+  return invoke('get_skill_version_state', { skillId, space })
 }
 
 export async function createSkillSnapshot(skillId: string, message: string, version?: string, allocation: 'auto' | 'manual' = 'auto'): Promise<void> {
   return invoke('create_skill_snapshot_with_version', { skillId, message, version, allocation })
 }
 
-export async function recordSkillFormalVersion(skillId: string, versionId: string, gitHash?: string, frozenToken?: string): Promise<void> {
-  return invoke('record_skill_formal_version', { skillId, versionId, gitHash, ...(frozenToken ? { frozenToken } : {}) })
+export async function recordSkillFormalVersion(skillId: string, versionId: string, space: SpaceHandle, gitHash?: string, frozenToken?: string): Promise<void> {
+  return invoke('record_skill_formal_version', { space, skillId, versionId, gitHash, ...(frozenToken ? { frozenToken } : {}) })
 }
 
-export async function freezeSkillVersion(skillId: string, message: string, version: string): Promise<string> {
-  return invoke('freeze_skill_version', { skillId, message, version })
+export async function freezeSkillVersion(skillId: string, message: string, version: string, space: SpaceHandle): Promise<string> {
+  return invoke('freeze_skill_version', { space, skillId, message, version })
 }
 export type FrozenVersionPackage = { package: SkillPackage; skillMd: string; envDependencies: EnvDeclaration[] }
-export async function packageFrozenSkillVersion(skillId: string, snapshotId: string): Promise<FrozenVersionPackage> {
-  return invoke('package_frozen_skill_version', { skillId, snapshotId })
+export async function packageFrozenSkillVersion(skillId: string, snapshotId: string, space: SpaceHandle): Promise<FrozenVersionPackage> {
+  return invoke('package_frozen_skill_version', { space, skillId, snapshotId })
 }
-export async function saveFrozenSkillVersion(skillId: string, snapshotId: string, version: string, allocation: 'auto' | 'manual'): Promise<void> {
-  return invoke('save_frozen_skill_version', { skillId, snapshotId, version, allocation })
+export async function saveFrozenSkillVersion(skillId: string, snapshotId: string, version: string, allocation: 'auto' | 'manual', space: SpaceHandle): Promise<void> {
+  return invoke('save_frozen_skill_version', { space, skillId, snapshotId, version, allocation })
 }
-export async function releaseFrozenSkillVersion(snapshotId: string): Promise<void> {
-  return invoke('release_frozen_skill_version', { snapshotId })
+export async function releaseFrozenSkillVersion(snapshotId: string, space: SpaceHandle): Promise<void> {
+  return invoke('release_frozen_skill_version', { space, snapshotId })
 }
 
-export async function restoreSkillVersion(skillId: string, hash: string, receiptId?: string): Promise<void> {
-  return invoke('restore_skill_version', { skillId, hash, receiptId })
+export async function restoreSkillVersion(skillId: string, hash: string, receiptId: string | undefined, space: SpaceHandle): Promise<void> {
+  return invoke('restore_skill_version', { skillId, hash, receiptId, space })
 }
 
 export type SkillDiffLine = { kind: 'add' | 'del' | 'ctx'; content: string }
@@ -1183,8 +1185,8 @@ export async function importSkillPackage(data: {
   })
 }
 
-export async function rollbackMarketplaceReplacement(recoveryId: string): Promise<void> {
-  return invoke('rollback_marketplace_replacement', { recoveryId })
+export async function rollbackMarketplaceReplacement(recoveryId: string, space?: SpaceHandle): Promise<void> {
+  return invoke('rollback_marketplace_replacement', { recoveryId, space: space ?? null })
 }
 
 // ---- Account library sync ----
@@ -1213,12 +1215,12 @@ export async function libraryDeleteFromAccount(skillId: string | null, accountId
 }
 
 /** Account entries with this device's state; fails rather than returning an empty list. */
-export async function libraryListEntries(): Promise<LibraryEntryList> {
-  return invoke<LibraryEntryList>('library_list_entries')
+export async function libraryListEntries(space: SpaceHandle): Promise<LibraryEntryList> {
+  return invoke<LibraryEntryList>('library_list_entries', { space })
 }
 
-export async function libraryRestoreEntry(entryId: string): Promise<LibrarySyncReport> {
-  return invoke<LibrarySyncReport>('library_restore_entry', { entryId })
+export async function libraryRestoreEntry(entryId: string, space: SpaceHandle): Promise<LibrarySyncReport> {
+  return invoke<LibrarySyncReport>('library_restore_entry', { entryId, space })
 }
 
 export type LibraryAuthorAsset = {

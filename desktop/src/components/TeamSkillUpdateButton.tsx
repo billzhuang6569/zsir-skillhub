@@ -56,7 +56,7 @@ export default function TeamSkillUpdateButton({ skill, compact = false, full = f
         compatibleAgents: skill.compatibleAgents, envDependencies: (skill.teamEnvDeps ?? skill.envDeps).map(dep => ({ ...dep, sharedTeams: dep.sharedTeams ?? [] })),
       }, activeSpace)
       if (!sameSpace(activeSpace, useStore.getState().activeSpace)) return
-      const local = await getLocalSkills()
+      const local = await getLocalSkills(activeSpace)
       if (!sameSpace(activeSpace, useStore.getState().activeSpace) || currentUser.id !== useStore.getState().currentUser?.id) return
       const state = useStore.getState()
       const known = new Map(state.skills.map(item => [item.id, item]))

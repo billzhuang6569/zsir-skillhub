@@ -1,4 +1,5 @@
-import MotionPresence, { MotionSurface } from './MotionPresence.js'
+import MotionPresence, { MotionSurface, useMotionPresence } from './MotionPresence.js'
+import { captureSessionScope, sessionScopeMatches, sessionSpaceMatches, requireSessionSpace, type SessionScope } from '../lib/session-scope.js'
 import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import { useCatalogOffline } from '../lib/use-catalog-offline.js'
 import { projectionErrorCode } from '../lib/projection-errors.js'
@@ -551,16 +552,18 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
     return requested
   }
   const agentLoadGenerationRef = useRef(0)
-  const installIntentRef = useRef<Promise<string | undefined> | null>(null)
-  const ensureMarketplaceInstallIntent = (): Promise<string | undefined> => {
-    if (!skill || !isMarketplaceCatalogSource(skill) || !skill.serverId) return Promise.resolve(undefined)
-    if (!installIntentRef.current) {
-      installIntentRef.current = apiCreateMarketplaceInstallIntent(
+  const installIntentRef = useRef<{ scope: SessionScope; promise: Promise<string | undefined> } | null>(null)
+  const ensureMarketplaceInstallIntent = async (scope: SessionScope = captureSessionScope()): Promise<string | undefined> => {
+    const expectedSpace = await requireSessionSpace(scope)
+    if (!skill || !isMarketplaceCatalogSource(skill) || !skill.serverId) return undefined
+    if (!installIntentRef.current || !sessionScopeMatches(installIntentRef.current.scope)) {
+      installIntentRef.current = { scope, promise: apiCreateMarketplaceInstallIntent(
         skill.serverId,
         `app:${crypto.randomUUID()}`,
-      ).then((intent) => intent?.id).catch(() => undefined)
+        'app', 'agent', expectedSpace,
+      ).then((intent) => intent?.id).catch(() => undefined) }
     }
-    return installIntentRef.current
+    return installIntentRef.current.promise
   }
   const onTabKeyDown = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number): void => {
     const nextIndex = nextRovingIndex(index, detailTabs.length, event.key, 'horizontal')
@@ -573,7 +576,7 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
   }
   async function openInstall(preferredAgents?: string[]): Promise<void> {
     setActionError(null); setInstallPreflight(null); setInstallOpen(true); setInstallStep('agents')
-    void ensureMarketplaceInstallIntent()
+    void ensureMarketplaceInstallIntent().catch(() => undefined)
     const generation = ++agentLoadGenerationRef.current
     setAgentsLoading(true)
     try {
@@ -713,22 +716,26 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
   }, [activeTabIndex, detailTabs.length, skill?.id, hasVersionChanges, keyAttention])
   useEffect(() => {
     if (!sourceUnknown) return
+    const scope = captureSessionScope()
     let active = true
     const userId = currentUser?.id
-    const current = (): boolean => active && readAuthSpace() === sourceSpace && useStore.getState().currentUser?.id === userId
+    const current = (): boolean => active && sessionScopeMatches(scope) && readAuthSpace() === sourceSpace && useStore.getState().currentUser?.id === userId
     setSourceCheck({ id: sourceCheckId, space: sourceSpace, pending: true, error: null })
-    void getSkillSourceDiff(sourceCheckId).then(() => getLocalSkill(sourceCheckId)).then(updated => {
+    void requireSessionSpace(scope).then(() => getSkillSourceDiff(sourceCheckId)).then(async () => getLocalSkill(sourceCheckId, await requireSessionSpace(scope))).then(async updated => {
+      await requireSessionSpace(scope)
       if (current()) {
         if (updated) replaceSkill(updated)
         setSourceCheck({ id: sourceCheckId, space: sourceSpace, pending: false, error: null })
       }
     }).catch(async (e: unknown) => {
-      const updated = await getLocalSkill(sourceCheckId).catch(() => null)
+      if (!current()) return
+      const updated = await getLocalSkill(sourceCheckId, await requireSessionSpace(scope)).catch(() => null)
+      await requireSessionSpace(scope)
       if (current()) {
         if (updated) replaceSkill(updated)
         setSourceCheck({ id: sourceCheckId, space: sourceSpace, pending: false, error: userMessage(e) })
       }
-    })
+    }).catch(() => undefined)
     return () => { active = false }
   }, [sourceCheckId, sourceUnknown, currentUser?.id, sourceSpace])
   if (!skill) return null
@@ -738,26 +745,32 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
   const managedSkillId = localManagedSkillId(skill)
   const marketAction = marketplaceAction(skill)
   const acquireFromStore = async (update = false): Promise<void> => {
+    const scope = captureSessionScope()
     if (update && sourceUpdateReason) { toast(sourceUpdateReason, 'error'); return }
     if (catalogOfflineAt()) { toast(CATALOG_INSTALL_OFFLINE, 'error'); return }
     if (marketBusy || !skill.serverId) return
     setMarketBusy(true)
     let receipt: string | undefined
     try {
-      const acquisitionSpace = await currentSpace()
-      const detail = await apiGetMarketplaceSkill(skill.serverId)
-      if (!update) receipt = await apiCreateMarketplaceInstallIntent(skill.serverId, `app:${crypto.randomUUID()}`, 'app', 'join').then(value => value?.id).catch(() => undefined)
+      const acquisitionSpace = await requireSessionSpace(scope)
+      const detail = await apiGetMarketplaceSkill(skill.serverId, acquisitionSpace)
+      if (!sessionScopeMatches(scope)) return
+      if (!update) receipt = await apiCreateMarketplaceInstallIntent(skill.serverId, `app:${crypto.randomUUID()}`, 'app', 'join', acquisitionSpace).then(value => value?.id).catch(() => undefined)
+      await requireSessionSpace(scope)
       const local = await acquireMarketplaceSkill({ ...skill, version: detail.version.version, marketplacePackageSha256: detail.version.packageSha256 ?? undefined }, {
         spaceId: acquisitionSpace.spaceId,
-        currentUserId: useStore.getState().currentUser?.id, localSkills: getLocalSkills, download: apiDownloadMarketplacePackage, importPackage: (data) => importSkillPackage(data, acquisitionSpace),
+        currentUserId: scope.accountId ?? undefined, localSkills: () => getLocalSkills(acquisitionSpace), download: (id) => apiDownloadMarketplacePackage(id, acquisitionSpace), importPackage: (data) => importSkillPackage(data, acquisitionSpace),
+        isCurrent: () => sessionScopeMatches(scope),
       }, update)
+      await requireSessionSpace(scope)
+      if (!sessionScopeMatches(scope)) return
       replaceSkillInStore(local.id, local, true)
       setMarketUpdateOpen(false)
-      if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'completed').catch(() => undefined)
+      if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'completed', skill.serverId, acquisitionSpace).catch(() => undefined)
       toast(update ? t("Skill updated") : t("Added to My Skills"))
       if (!update) offerKeyInstallGuide(local)
-    } catch (error: unknown) { if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'failed').catch(() => undefined); toast(messageOf(error), 'error') }
-    finally { setMarketBusy(false) }
+    } catch (error: unknown) { if (await sessionSpaceMatches(scope)) { if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'failed', skill.serverId, scope.space ?? undefined).catch(() => undefined); toast(messageOf(error), 'error') } }
+    finally { if (await sessionSpaceMatches(scope)) setMarketBusy(false) }
   }
 
   const replaceSkill = (updated: LocalSkill): void => {
@@ -769,17 +782,24 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
   // downloaded/team assets. Always refresh by the immutable local id so an
   // uninstall or projection repair cannot leave the card in a stale state.
   const localSkill = async (localId = managedSkillId): Promise<LocalSkill | undefined> => {
-    const refreshed = await getLocalSkill(localId)
+    const scope = captureSessionScope()
+    const refreshed = await getLocalSkill(localId, await requireSessionSpace(scope))
+    await requireSessionSpace(scope)
+    if (!sessionScopeMatches(scope)) return undefined
     if (!refreshed) return undefined
     const current = useStore.getState().skills.find((item) => item.id === localId)
     return current ? reconcileLocalSkillRefresh(current, refreshed) : refreshed
   }
   const refreshLocal = async (localId = managedSkillId): Promise<void> => {
+    const scope = captureSessionScope()
     const updated = await localSkill(localId)
-    if (updated) replaceSkill(updated)
+    await requireSessionSpace(scope)
+    if (sessionScopeMatches(scope) && updated) replaceSkill(updated)
   }
-  const restoreMarketplaceStateAfterRollback = async (): Promise<void> => {
+  const restoreMarketplaceStateAfterRollback = async (scope: SessionScope): Promise<void> => {
     const restored = await localSkill(skill.marketplaceReplacementLocalId)
+    await requireSessionSpace(scope)
+    if (!sessionScopeMatches(scope)) return
     if (restored) {
       const currentSkills = useStore.getState().skills
       setSkills(currentSkills.map((item) => item.id === restored.id ? restored : item))
@@ -790,6 +810,7 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
       : item))
   }
   const reviewInstall = async (): Promise<void> => {
+    const scope = captureSessionScope()
     if (selectedAgents.length === 0) return
     setActionError(null)
     setInstallPreflight(null)
@@ -801,15 +822,20 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
     }
     setInstallPreflightLoading(true)
     try {
-      setInstallPreflight(await preflightInstallSkill(preflightLocalId, selectedAgents))
+      await requireSessionSpace(scope)
+      const plan = await preflightInstallSkill(preflightLocalId, selectedAgents, await requireSessionSpace(scope))
+      await requireSessionSpace(scope)
+      if (!sessionScopeMatches(scope)) return
+      setInstallPreflight(plan)
       setInstallStep('confirm')
     } catch (error: unknown) {
-      setActionError(messageOf(error))
+      if (await sessionSpaceMatches(scope)) setActionError(messageOf(error))
     } finally {
-      setInstallPreflightLoading(false)
+      if (await sessionSpaceMatches(scope)) setInstallPreflightLoading(false)
     }
   }
   const executeInstall = async (): Promise<void> => {
+    const scope = captureSessionScope()
     if (!skill.localPath && isMarketplaceCatalogSource(skill) && catalogOfflineAt()) {
       setActionError(CATALOG_INSTALL_OFFLINE)
       return
@@ -821,12 +847,14 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
     // Set only when this run downloaded the package (a store or team acquisition).
     let acquired: { id: string; acquisitionSource: string; envDeps: LocalSkill['envDeps'] } | null = null
     try {
-      const installSpace = await currentSpace()
-      marketplaceIntentId = await ensureMarketplaceInstallIntent()
+      const installSpace = await requireSessionSpace(scope)
+      marketplaceIntentId = await ensureMarketplaceInstallIntent(scope)
+      await requireSessionSpace(scope)
       let localId = managedSkillId
       let currentAsset = skill
       if (!skill.localPath && skill.teamSharedFrom && !isMarketplaceCatalogSource(skill)) {
         currentAsset = await acquireTeamSkill(skill, currentUser?.id ?? '', skill.teamSharedFrom, installSpace)
+        await requireSessionSpace(scope)
         localId = currentAsset.id
         acquired = { id: localId, acquisitionSource: 'team', envDeps: currentAsset.envDeps }
         replaceSkillInStore(skill.id, currentAsset, true)
@@ -840,8 +868,9 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
           throw new Error(t("Sign in before installing team skills"))
         }
         const packageData = marketplaceInstall
-          ? await apiDownloadMarketplacePackage(skill.serverId)
+          ? await apiDownloadMarketplacePackage(skill.serverId, installSpace)
           : await apiDownloadSkillPackage(skill.serverId, installSpace, skill.teamSharedFrom)
+        await requireSessionSpace(scope)
         if (marketplaceInstall) {
           if (!skill.marketplacePackageSha256) {
             throw new Error(t("Store release is missing a package checksum. Refresh and try again."))
@@ -872,6 +901,7 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
             key, description, required, sharePolicy, sharedTeams: sharedTeams ?? [],
           })),
         }, installSpace)
+        await requireSessionSpace(scope)
         replacementRecoveryId = imported.marketplaceReplacementRecoveryId
         localId = imported.id
         acquired = { id: imported.id, acquisitionSource: imported.acquisitionSource ?? acquisitionSource, envDeps: imported.envDeps }
@@ -879,13 +909,17 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
         replaceSkillInStore(skill.id, currentAsset, true)
       }
 
-      const plan = await preflightInstallSkill(localId, selectedAgents)
+      const plan = await preflightInstallSkill(localId, selectedAgents, await requireSessionSpace(scope))
+      await requireSessionSpace(scope)
       if (replacementRecoveryId
         && plan.sources.length > 0
         && (!installPreflight || !sameAgentPreflightState(installPreflight, plan))) {
-        await rollbackMarketplaceReplacement(replacementRecoveryId)
+        await rollbackMarketplaceReplacement(replacementRecoveryId, await requireSessionSpace(scope))
+        await requireSessionSpace(scope)
+        if (!sessionScopeMatches(scope)) return
         replacementRecoveryId = undefined
-        await restoreMarketplaceStateAfterRollback()
+        await restoreMarketplaceStateAfterRollback(scope)
+        if (!sessionScopeMatches(scope)) return
         setInstallPreflight(plan)
         setActionError(t("Store release differs from an existing skill with the same name in your agent. Confirm to back up and install."))
         setInstallStep('confirm')
@@ -899,25 +933,32 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
       await installSkill(localId, selectedAgents, {
         replaceConflicts: plan.hasConflicts,
         planDigest: plan.planDigest,
-      })
+      }, await requireSessionSpace(scope))
+      if (!sessionScopeMatches(scope)) return
       const refreshed = await localSkill(localId)
+      await requireSessionSpace(scope)
       refreshTeamSkillKeys(currentAsset, installSpace, currentUser?.id)
       if (refreshed) replaceSkillInStore(localId, reconcileLocalSkillRefresh(currentAsset, refreshed), true)
       setInstallStep('done')
-      if (marketplaceIntentId) void apiFinishMarketplaceInstallIntent(marketplaceIntentId, 'completed').catch(() => undefined)
+      if (marketplaceIntentId) void apiFinishMarketplaceInstallIntent(marketplaceIntentId, 'completed', skill.serverId, installSpace).catch(() => undefined)
       toast(t("\"{displayName}\" installed", { displayName: skill.displayName }))
       // Store and team installs join the account library right away.
       requestLibrarySync()
       if (acquired) offerKeyInstallGuide(acquired)
     } catch (error: unknown) {
-      if (marketplaceIntentId) void apiFinishMarketplaceInstallIntent(marketplaceIntentId, 'failed').catch(() => undefined)
+      if (!await sessionSpaceMatches(scope)) return
+      if (marketplaceIntentId) void apiFinishMarketplaceInstallIntent(marketplaceIntentId, 'failed', skill.serverId, scope.space ?? undefined).catch(() => undefined)
       let message = messageOf(error)
       if (replacementRecoveryId) {
         try {
-          await rollbackMarketplaceReplacement(replacementRecoveryId)
-          await restoreMarketplaceStateAfterRollback()
+          await rollbackMarketplaceReplacement(replacementRecoveryId, await requireSessionSpace(scope))
+          await requireSessionSpace(scope)
+          if (!sessionScopeMatches(scope)) return
+          await restoreMarketplaceStateAfterRollback(scope)
+          if (!sessionScopeMatches(scope)) return
           message = `${message}. Previous version restored automatically`
         } catch (rollbackError: unknown) {
+          if (!await sessionSpaceMatches(scope)) return
           message = `${message}. Automatic restore failed: ${messageOf(rollbackError)}`
         }
         setInstallPreflight(null)
@@ -929,11 +970,12 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
     }
   }
   const remove = async (): Promise<void> => {
+    const scope = captureSessionScope()
     if (lifecycleBusy) return
     setLifecycleBusy(true)
-    try { await uninstallSkill(managedSkillId); await refreshLocal(); setConfirmation(null); toast(t("Disabled in all agents; kept in SkillHub")) }
-    catch (error: unknown) { toast(t("Disable failed: {value}", { value: messageOf(error) }), 'error') }
-    finally { setLifecycleBusy(false) }
+    try { await uninstallSkill(managedSkillId, await requireSessionSpace(scope)); await requireSessionSpace(scope); if (!sessionScopeMatches(scope)) return; await refreshLocal(); await requireSessionSpace(scope); if (!sessionScopeMatches(scope)) return; setConfirmation(null); toast(t("Disabled in all agents; kept in SkillHub")) }
+    catch (error: unknown) { if (await sessionSpaceMatches(scope)) toast(t("Disable failed: {value}", { value: messageOf(error) }), 'error') }
+    finally { if (await sessionSpaceMatches(scope)) setLifecycleBusy(false) }
   }
   const syncToServer = async (announce = true): Promise<LocalSkill | null> => {
     if (!capabilities.uploads || !skill.localPath) return null
@@ -1107,7 +1149,9 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
 
     <div className="sh-head" {...blankDragRegion()}>
       <div className="insp-head" {...blankDragRegion()}>
-        <SkillAvatarIcon avatarUrl={skill.avatarUrl} size={32} className="skill-av sm" hasUpdate={Boolean(updateVisual)} />
+        {isStoreDrawer
+          ? <SkillAvatarIcon avatarUrl={skill.avatarUrl} size={32} className="skill-av sm" hasUpdate={Boolean(updateVisual)} />
+          : <SkillAvatarControl key={`${skill.id}:${currentUser?.id ?? ''}`} skill={skill} hasUpdate={Boolean(updateVisual)} />}
         <h2 title={heroTitle}>{heroTitle}</h2>
         <div className="insp-actions">
           <TeamSkillUpdateButton skill={skill} />
@@ -1168,6 +1212,7 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
               {skill.hasWorkingCopy && <span>{t("· Modified")}</span>}
             </div>
             <h3 className="mono" title={skill.name}>{skill.name}</h3>
+            {!isStoreDrawer && <SkillAvatarControl key={`${skill.id}:${currentUser?.id ?? ''}`} skill={skill} statusOnly />}
             {skill.description && (
               <>
                 <p className={`insp-hero-desc${!heroLongDesc || descriptionExpanded ? ' expanded' : ''}`}>{skill.description}</p>
@@ -1336,16 +1381,19 @@ function ProfileTab({ skill, installedAgents, agentsLoading, keyAttention, onOpe
   const [confirmAgent, setConfirmAgent] = useState<string | null>(null)
   const toggleAgent = async (agent: string, enabled: boolean): Promise<void> => {
     if (busyAgent || skill.isSystem) return
+    const scope = captureSessionScope()
     setBusyAgent(agent)
     try {
-      await (enabled ? disableSkill(managedSkillId, agent) : enableSkill(managedSkillId, agent))
+      await (enabled ? disableSkill(managedSkillId, agent, scope) : enableSkill(managedSkillId, agent, scope))
+      if (!sessionScopeMatches(scope)) return
       if (!enabled) refreshTeamSkillKeys(skill, useStore.getState().activeSpace, currentUser?.id)
       await onRefresh()
       const sharedWith = sharedProjectionAgents(agent, installedAgents)
-      toast(enabled ? disabledToastMessage(agentDisplayName(agent), sharedWith) : t("{value} · On", { value: agentDisplayName(agent) }), 'default', enabled ? async () => { await enableSkill(managedSkillId, agent); await onRefresh() } : undefined)
+      toast(enabled ? disabledToastMessage(agentDisplayName(agent), sharedWith) : t("{value} · On", { value: agentDisplayName(agent) }), 'default', enabled ? async () => { await enableSkill(managedSkillId, agent, scope); if (sessionScopeMatches(scope)) await onRefresh() } : undefined, undefined, scope)
     }
     catch (error: unknown) {
       const code = projectionErrorCode(error)
+      if (!sessionScopeMatches(scope)) return
       if (code === 'UNMANAGED_CONFLICT') setConfirmAgent(agent)
       else if (code === 'NEEDS_CONSENT') onOpenKeys()
       else if (code === 'PROJECTION_BROKEN' || code === 'PROJECTION_THREE_WAY_CONFLICT') setRebuildOpen(true)
@@ -1863,14 +1911,15 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
     let active = true
     setRemoteLoading(true)
     setRemoteError(null)
-    void apiGetSkillVersions(remoteServerId, skill.teamSharedFrom)
-      .then((versions) => { if (active) setRemoteVersions(versions) })
-      .catch((error: unknown) => {
-        if (!active) return
+    const scope = captureSessionScope()
+    void requireSessionSpace(scope).then(space => apiGetSkillVersions(remoteServerId, skill.teamSharedFrom, space))
+      .then(async versions => { if (await sessionSpaceMatches(scope) && active) setRemoteVersions(versions) })
+      .catch(async (error: unknown) => {
+        if (!await sessionSpaceMatches(scope) || !active) return
         setRemoteVersions([])
         setRemoteError(messageOf(error))
       })
-      .finally(() => { if (active) setRemoteLoading(false) })
+      .finally(async () => { if (await sessionSpaceMatches(scope) && active) setRemoteLoading(false) })
     return () => { active = false }
   }, [remoteReload, remoteServerId, skill.teamSharedFrom, versionTask?.phase])
 
@@ -1878,6 +1927,7 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
   const saveSnapshot = async (): Promise<void> => {
     if (!canManage) return toast(t("Only the author can create versions for a team-shared skill"), 'error')
     if (!skill.localPath || !changelog.trim()) return
+    const scope = captureSessionScope()
     const identity = versionIdentity(managedSkillId)
     const { accountId, space } = identity
     const sessionMatches = (): boolean => versionTaskKey(versionIdentity(managedSkillId)) === versionScope.current && versionTaskKey(identity) === versionScope.current
@@ -1886,17 +1936,20 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
     setSnapshotError('')
     setBusy(true)
     try {
+      const expected = await requireSessionSpace(scope)
       assertSession()
       const serverId = accountId ? currentOwnedServerSkillId(skill, accountId) : undefined
       let publishingFormal = false
       const allocation = skillSnapshotAllocation(version, suggestedVersion)
       if (!remoteRepair) {
-        const state = await getSkillVersionState(managedSkillId)
+        const state = await getSkillVersionState(managedSkillId, expected)
+        await requireSessionSpace(scope)
         assertSession()
         setVersionState(state)
         publishingFormal = Boolean(serverId && !state.pendingAllocation)
         if (state.pending && !state.pendingAllocation && !skill.hasWorkingCopy) throw new Error(t("Current version binding is pending sync and cannot be renumbered yet"))
-        const latestRemote = publishingFormal && serverId ? await apiGetSkillVersions(serverId) : []
+        const latestRemote = publishingFormal && serverId ? await apiGetSkillVersions(serverId, undefined, expected) : []
+        await requireSessionSpace(scope)
         assertSession()
         const error = publishingFormal
           ? skillVersionInputError(version, state.highWater, latestRemote.flatMap((item) => [item.version, ...(item.aliases ?? [])]))
@@ -1906,42 +1959,45 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
       if ((publishingFormal || remoteRepair) && (!accountId || !space)) throw new Error(t("Sign in and try again"))
       await versionCreateTasks.start({ ...identity, version, changelog: changelog.trim(), allocation,
         serverId: publishingFormal ? serverId : undefined, repair: remoteRepair ?? undefined })
+      await requireSessionSpace(scope)
       setSnapshotOpen(false)
       setSnapshotReviewOpen(false)
     } catch (error: unknown) {
-      if (!sessionMatches()) return
+      if (!await sessionSpaceMatches(scope) || !sessionMatches()) return
       const message = t("Save failed: {value}", { value: messageOf(error) })
       setSnapshotError(message)
-    } finally { setBusy(false) }
+    } finally { if (await sessionSpaceMatches(scope)) setBusy(false) }
   }
   const restore = async (target: { hash: string; receiptId?: string }): Promise<void> => {
-    const accountId = currentUser?.id ?? null
-    const space = readAuthSpace()
-    const sessionMatches = (): boolean => (useStore.getState().currentUser?.id ?? null) === accountId && readAuthSpace() === space
-    if (!sessionMatches()) return
+    const scope = captureSessionScope()
     setBusy(true)
     try {
-      await restoreSkillVersion(managedSkillId, target.hash, target.receiptId)
-      if (!sessionMatches()) return
-      const local = await getLocalSkill(managedSkillId)
-      if (!sessionMatches()) return
+      const space = await requireSessionSpace(scope)
+      await restoreSkillVersion(managedSkillId, target.hash, target.receiptId, space)
+      if (!sessionScopeMatches(scope)) return
+      const local = await getLocalSkill(managedSkillId, await requireSessionSpace(scope))
+      await requireSessionSpace(scope)
+      if (!sessionScopeMatches(scope)) return
       if (local) replaceSkill(reconcileLocalSkillRefresh(skill, local))
       setRestoreTarget(null)
       requestLibrarySync()
       toast(t("Version restored; highest version number kept"))
     }
-    catch (error: unknown) { if (sessionMatches()) toast(messageOf(error), 'error') }
-    finally { setBusy(false) }
+    catch (error: unknown) { if (await sessionSpaceMatches(scope)) toast(messageOf(error), 'error') }
+    finally { if (await sessionSpaceMatches(scope)) setBusy(false) }
   }
   const openSnapshot = async (): Promise<void> => {
     if (!canManage || busy || snapshotOpen || snapshotOpening.current) return
     if (!skill.hasWorkingCopy && skill.versionStatus !== 'unversioned' && skill.versionStatus !== 'pending') return
+    const scope = captureSessionScope()
     snapshotOpening.current = true
     try {
+      const space = await requireSessionSpace(scope)
       // A version published to the server first confirms its keys (#251); the
       // written frontmatter then shows up in the diff below.
       if (currentUser && currentOwnedServerSkillId(skill, currentUser.id)) {
         const reviewed = await reviewEnvDeclarations(managedSkillId, skill.envDeps)
+        await requireSessionSpace(scope)
         if (!reviewed.ok) return
         if (reviewed.skill) replaceSkill(reconcileLocalSkillRefresh(skill, reviewed.skill))
       }
@@ -1957,15 +2013,18 @@ function VersionsTab({ skill, replaceSkill, snapshotRequest, consumeSnapshotInte
       setSnapshotOpen(true)
       setDiffLoading(true)
       try {
-        const [state, diff, tree] = await Promise.all([getSkillVersionState(managedSkillId), getSkillWorkingFileDiffs(managedSkillId), getSkillTree(managedSkillId).catch((): SkillTreeEntry[] => [])])
+        const [state, diff, tree] = await Promise.all([getSkillVersionState(managedSkillId, space), getSkillWorkingFileDiffs(managedSkillId), getSkillTree(managedSkillId).catch((): SkillTreeEntry[] => [])])
+        await requireSessionSpace(scope)
         setSnapshotTree(tree)
         setVersionState(state)
         const suggestion = skillSnapshotSuggestedVersion(state)
         setSuggestedVersion(suggestion)
         setVersion(suggestion)
         setSnapshotDiff(diff)
-      } catch (error: unknown) { setSnapshotError(t("Could not read version state: {value}. Close and try again.", { value: messageOf(error) })) }
-      finally { setDiffLoading(false) }
+      } catch (error: unknown) { if (await sessionSpaceMatches(scope)) setSnapshotError(t("Could not read version state: {value}. Close and try again.", { value: messageOf(error) })) }
+      finally { if (await sessionSpaceMatches(scope)) setDiffLoading(false) }
+    } catch (error: unknown) {
+      if (await sessionSpaceMatches(scope)) throw error
     } finally { snapshotOpening.current = false }
   }
   useEffect(() => {
@@ -2071,6 +2130,7 @@ function SourceEdits({ skill, replaceSkill, checking, baselineError }: { skill: 
     try { setDiff(await getSkillSourceDiff(managedId)) } catch (e) { setError(userMessage(e)) } finally { setBusy(false) }
   }
   const apply = async (): Promise<void> => {
+    const scope = captureSessionScope()
     setBusy(true); setError(null)
     const userId = useStore.getState().currentUser?.id
     const space = readAuthSpace()
@@ -2082,7 +2142,8 @@ function SourceEdits({ skill, replaceSkill, checking, baselineError }: { skill: 
         replaceSkill(restored)
       }
       else {
-        const copy = copyId ? await getLocalSkill(copyId) : await saveSkillAsPersonal(managedId)
+        const copy = copyId ? await getLocalSkill(copyId, await requireSessionSpace(scope)) : await saveSkillAsPersonal(managedId)
+        await requireSessionSpace(scope)
         if (!current()) throw new Error(t("Account switched; personal copy kept in previous account"))
         if (!copy) throw new Error(t("Copy no longer exists. Refresh and try again."))
         setCopyId(copy.id)
@@ -2091,7 +2152,8 @@ function SourceEdits({ skill, replaceSkill, checking, baselineError }: { skill: 
           await librarySyncRun()
           if (useStore.getState().currentUser?.id !== userId || readAuthSpace() !== space) throw new Error(t("Account switched; personal copy kept"))
           await libraryAuthorAsset(copy.id)
-          const updated = await getLocalSkill(copy.id)
+          const updated = await getLocalSkill(copy.id, await requireSessionSpace(scope))
+          await requireSessionSpace(scope)
           if (updated && useStore.getState().currentUser?.id === userId && readAuthSpace() === space) useStore.getState().replaceSkill(copy.id, updated)
         }
         toast(t("Saved as your own personal skill copy"))
@@ -2411,16 +2473,17 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
     }
     setActionServerId(ownedServerId)
     setLoading(true)
-    void Promise.all([apiGetMarketplaceState(ownedServerId), apiGetSkillVersions(ownedServerId)])
-      .then(([state, versions]) => {
-        if (!active) return
+    const scope = captureSessionScope()
+    void requireSessionSpace(scope).then(space => Promise.all([apiGetMarketplaceState(ownedServerId, space), apiGetSkillVersions(ownedServerId, undefined, space)]))
+      .then(async ([state, versions]) => {
+        if (!await sessionSpaceMatches(scope) || !active) return
         setMarketplace(state)
         setRemoteVersions(versions)
       })
-      .catch((reason: unknown) => {
-        if (active) setError(messageOf(reason))
+      .catch(async (reason: unknown) => {
+        if (await sessionSpaceMatches(scope) && active) setError(messageOf(reason))
       })
-      .finally(() => { if (active) setLoading(false) })
+      .finally(async () => { if (await sessionSpaceMatches(scope) && active) setLoading(false) })
     return () => { active = false }
   }, [accountId, canManage, ownedServerId, reload])
 
@@ -2441,18 +2504,22 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
       promptForAuth({ reason: t("Sign in to submit this skill to Store"), intent: { kind: 'share-skill', skillId: skill.id } })
       return
     }
+    const scope = captureSessionScope()
     setBusy(true)
     setActionError(null)
     try {
+      const space = await requireSessionSpace(scope)
       const prepared = await ensureCurrentAccountServerSkill({
         skill,
         currentUserId: currentUser.id,
         sync: () => onSync(false),
       })
+      await requireSessionSpace(scope)
       const [state, versions] = await Promise.all([
-        apiGetMarketplaceState(prepared.serverId),
-        apiGetSkillVersions(prepared.serverId),
+        apiGetMarketplaceState(prepared.serverId, space),
+        apiGetSkillVersions(prepared.serverId, undefined, space),
       ])
+      await requireSessionSpace(scope)
       setMarketplace(state)
       setRemoteVersions(versions)
       setActionServerId(prepared.serverId)
@@ -2462,60 +2529,71 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
       setSubmitterNote(state.latestSubmission?.submitterNote ?? '')
       setSubmitOpen(true)
     } catch (reason: unknown) {
-      setActionError(messageOf(reason))
+      if (await sessionSpaceMatches(scope)) setActionError(messageOf(reason))
     } finally {
-      setBusy(false)
+      if (await sessionSpaceMatches(scope)) setBusy(false)
     }
   }
   const submit = async (): Promise<boolean> => {
     if (!actionServerId || !selectedVersionId || !submitterNote.trim()) return false
+    const scope = captureSessionScope()
     setBusy(true)
     setActionError(null)
     try {
+      const space = await requireSessionSpace(scope)
       const state = await apiSubmitMarketplaceSkill(actionServerId, {
         versionId: selectedVersionId,
         note: submitterNote.trim(),
-      })
+      }, space)
+      await requireSessionSpace(scope)
       setMarketplace((current) => ({ listing: current?.listing ?? null, latestSubmission: state }))
       toast(listing ? t("New version submitted for review; current listing stays live") : t("Submitted to Store for review"))
       return true
     } catch (reason: unknown) {
-      setActionError(messageOf(reason))
+      if (await sessionSpaceMatches(scope)) setActionError(messageOf(reason))
       return false
     } finally {
-      setBusy(false)
+      if (await sessionSpaceMatches(scope)) setBusy(false)
     }
   }
   const withdraw = async (): Promise<void> => {
     if (!latestSubmission) return
+    const scope = captureSessionScope()
     setBusy(true)
     setActionError(null)
     try {
-      const state = await apiWithdrawMarketplaceSubmission(latestSubmission.id)
+      const space = await requireSessionSpace(scope)
+      const state = await apiWithdrawMarketplaceSubmission(latestSubmission.id, space)
+      await requireSessionSpace(scope)
       setMarketplace((current) => ({ listing: current?.listing ?? null, latestSubmission: state }))
       setConfirmAction(null)
       toast(listing ? t("Submission withdrawn; current listing unaffected") : t("Store submission withdrawn"))
     } catch (reason: unknown) {
+      if (!await sessionSpaceMatches(scope)) return
       setActionError(messageOf(reason))
       setConfirmAction(null)
     } finally {
-      setBusy(false)
+      if (await sessionSpaceMatches(scope)) setBusy(false)
     }
   }
   const unpublish = async (): Promise<void> => {
     if (!ownedServerId) return
+    const scope = captureSessionScope()
     setBusy(true)
     setActionError(null)
     try {
-      await apiUnpublishMarketplaceSkill(ownedServerId)
+      const space = await requireSessionSpace(scope)
+      await apiUnpublishMarketplaceSkill(ownedServerId, space)
+      await requireSessionSpace(scope)
       setMarketplace((current) => ({ listing: null, latestSubmission: current?.latestSubmission ?? null }))
       setConfirmAction(null)
       toast(t("Unpublished from Store"))
     } catch (reason: unknown) {
+      if (!await sessionSpaceMatches(scope)) return
       setActionError(messageOf(reason))
       setConfirmAction(null)
     } finally {
-      setBusy(false)
+      if (await sessionSpaceMatches(scope)) setBusy(false)
     }
   }
 
@@ -2647,7 +2725,7 @@ function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; repl
         }
       } else {
         const prepared = useStore.getState().librarySyncEnabled && skill.libraryAccountId === accountUserId && skill.libraryEntryId
-          ? await prepareAccountTeamShare(skill, accountUserId, sessionStillMatches)
+          ? await prepareAccountTeamShare(skill, accountUserId, sessionStillMatches, accountSpace)
           : skill
         shareable = await shareSkillWithServerSync({
           skill: prepared,
@@ -2714,10 +2792,12 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
     setTeamId(activeTeamId ?? teams[0]?.id ?? '')
   }, [activeTeamId, teamId, teams])
 
-  const refresh = async (): Promise<void> => {
+  const refresh = async (scope: SessionScope, active: () => boolean = () => true): Promise<void> => {
     if (!serverId || (visibility === 'team' && !teamId)) return
-    const response = await apiGetMarketplaceComments(serverId, visibility, teamId || undefined)
-    setComments(Array.isArray(response?.items) ? response.items : [])
+    const space = await requireSessionSpace(scope)
+    const response = await apiGetMarketplaceComments(serverId, visibility, teamId || undefined, space)
+    await requireSessionSpace(scope)
+    if (active()) setComments(Array.isArray(response?.items) ? response.items : [])
   }
 
   useEffect(() => {
@@ -2729,10 +2809,10 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
       return () => { active = false }
     }
     setLoading(true)
-    void apiGetMarketplaceComments(serverId, visibility, teamId || undefined)
-      .then((response) => { if (active) setComments(Array.isArray(response?.items) ? response.items : []) })
-      .catch((reason: unknown) => { if (active) setError(messageOf(reason)) })
-      .finally(() => { if (active) setLoading(false) })
+    const scope = captureSessionScope()
+    void refresh(scope, () => active)
+      .catch(async (reason: unknown) => { if (await sessionSpaceMatches(scope) && active) setError(messageOf(reason)) })
+      .finally(async () => { if (await sessionSpaceMatches(scope) && active) setLoading(false) })
     return () => { active = false }
   }, [currentUser, serverId, teamId, visibility])
 
@@ -2743,6 +2823,7 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
     }
     const nextContent = (parentId ? replyContent : content).trim()
     if (!serverId || !nextContent || (visibility === 'team' && !teamId)) return
+    const scope = captureSessionScope()
     setBusy(true)
     setError(null)
     try {
@@ -2751,30 +2832,35 @@ function MarketplaceDiscussTab({ skill }: { skill: LocalSkill }) {
         teamId: visibility === 'team' ? teamId : undefined,
         parentId,
         content: nextContent,
-      })
+      }, await requireSessionSpace(scope))
+      await requireSessionSpace(scope)
       if (parentId) { setReplyingId(null); setReplyContent('') } else setContent('')
-      await refresh()
+      await refresh(scope)
+      await requireSessionSpace(scope)
       toast(parentId ? t("Reply posted") : t("Comment posted"))
     } catch (reason: unknown) {
-      setError(messageOf(reason))
+      if (await sessionSpaceMatches(scope)) setError(messageOf(reason))
     } finally {
-      setBusy(false)
+      if (await sessionSpaceMatches(scope)) setBusy(false)
     }
   }
 
   const remove = async (): Promise<void> => {
     if (!deleting) return
+    const scope = captureSessionScope()
     setBusy(true)
     setError(null)
     try {
-      await apiDeleteMarketplaceComment(deleting.id)
+      await apiDeleteMarketplaceComment(deleting.id, await requireSessionSpace(scope))
+      await requireSessionSpace(scope)
       setDeleting(null)
-      await refresh()
+      await refresh(scope)
+      await requireSessionSpace(scope)
       toast(t("Comment deleted"))
     } catch (reason: unknown) {
-      setError(messageOf(reason))
+      if (await sessionSpaceMatches(scope)) setError(messageOf(reason))
     } finally {
-      setBusy(false)
+      if (await sessionSpaceMatches(scope)) setBusy(false)
     }
   }
 
@@ -2919,84 +3005,102 @@ function LegacyDiscussTab({ skill, targetCommentId }: { skill: LocalSkill; targe
 }
 
 
-/**
- * Detail header avatar. The owner of a Skill that may generate an avatar can click it
- * to upload their own image (#214): native picker → square crop → upload. Others see
- * a plain image with no button semantics. Responses that arrive after an account
- * switch or after the sheet closed are dropped (the control is keyed per Skill).
- */
-function SkillAvatarControl({ skill }: { skill: LocalSkill }) {
+function SkillAvatarControl({ skill, hasUpdate = false, statusOnly = false }: {
+  skill: LocalSkill
+  hasUpdate?: boolean
+  statusOnly?: boolean
+}) {
   useI18n()
   const capabilities = useSpaceCapabilities()
-  const offlineAt = useCatalogOffline()
   const currentUser = useStore((state) => state.currentUser)
+  const space = useStore((state) => state.authSpace)
+  const motionPresent = useMotionPresence()
+  const [settingsOpen, setSettingsOpen] = useState(false)
+  const [restoreOpen, setRestoreOpen] = useState(false)
   const [source, setSource] = useState<AvatarSource | null>(null)
   const [busy, setBusy] = useState(false)
-  const open = useRef(true)
-  useEffect(() => { open.current = true; return () => { open.current = false } }, [])
-  const icon = <SkillAvatarIcon className="sh-cat-icon" avatarUrl={skill.avatarUrl} status={skill.avatarStatus} size={64} />
-  if (!capabilities.avatarUpload || !currentUser || !canChangeSkillAvatar(skill, currentUser.id)) return icon
+  const open = useRef<object | null>(null)
+  const inspectorActive = useInspectorDismiss(() => { open.current = null })
+  const present = motionPresent && inspectorActive
+  useLayoutEffect(() => {
+    open.current = present ? {} : null
+    setSettingsOpen(false)
+    setRestoreOpen(false)
+    setSource(null)
+    setBusy(false)
+    return () => { open.current = null }
+  }, [present, space])
+  const icon = <SkillAvatarIcon className="skill-av sm" avatarUrl={skill.avatarUrl} size={32} hasUpdate={hasUpdate} />
+  const customAvatar = skill.avatarSource === 'custom' && skill.avatarStatus === 'ready'
+  if (!capabilities.avatarUpload || !currentUser || !canChangeSkillAvatar(skill, currentUser.id)) return statusOnly ? null : icon
+  if (statusOnly && !customAvatar && !restoreOpen) return null
   const userId = currentUser.id
+  const isCurrent = (request: object | null): boolean => request !== null && open.current === request
+    && readAuthSpace() === space && useStore.getState().currentUser?.id === userId
   const pick = async (): Promise<void> => {
-    if (busy || source) return
-    try {
-      const picked = await pickAvatarSource()
-      if (picked && open.current && useStore.getState().currentUser?.id === userId) setSource(picked)
-    } catch (error: unknown) { if (open.current) toast(messageOf(error), 'error') }
-  }
-  const upload = async (image: CustomAvatarImage): Promise<void> => {
-    const space = readAuthSpace()
-    if (!space || busy) return
+    const request = open.current
+    if (!isCurrent(request) || busy || source) return
     setBusy(true)
     try {
-      const outcome = await uploadCustomSkillAvatar(skill, image, userId, space, () => open.current)
-      if (outcome.status === 'applied') { setSource(null); toast(t("Avatar updated")) }
+      const picked = await pickAvatarSource()
+      if (picked && isCurrent(request)) setSource(picked)
     } catch (error: unknown) {
-      if (open.current && useStore.getState().currentUser?.id === userId) toast(customAvatarErrorMessage(error, 'upload'), 'error')
-    } finally { if (open.current) setBusy(false) }
+      if (isCurrent(request)) toast(messageOf(error), 'error')
+    } finally { if (isCurrent(request)) setBusy(false) }
+  }
+  const save = async (image?: CustomAvatarImage): Promise<void> => {
+    const request = open.current
+    const requestIsCurrent = (): boolean => isCurrent(request)
+    if (!space || !requestIsCurrent() || busy) return
+    setBusy(true)
+    try {
+      const outcome = image
+        ? await uploadCustomSkillAvatar(skill, image, userId, space, requestIsCurrent)
+        : await restoreGeneratedSkillAvatar(skill, userId, space, requestIsCurrent)
+      if (outcome.status === 'applied' && requestIsCurrent()) {
+        setSettingsOpen(false)
+        setRestoreOpen(false)
+        setSource(null)
+        toast(image ? t("Avatar updated") : t("Restored default avatar"))
+      }
+    } catch (error: unknown) {
+      if (requestIsCurrent()) {
+        setRestoreOpen(false)
+        toast(customAvatarErrorMessage(error, image ? 'upload' : 'restore'), 'error')
+      }
+    } finally { if (requestIsCurrent()) setBusy(false) }
   }
   return <>
-    <button type="button" className="sh-avatar-button" aria-label={t("Change avatar")} title={t("Change avatar")} aria-busy={busy} disabled={busy} onClick={() => void pick()}>
-      {icon}
-      <span className="sh-avatar-badge" aria-hidden="true"><Icon name="camera" size={11} /></span>
-      {busy && <span className="sh-avatar-progress" aria-hidden="true" />}
-    </button>
-    <MotionPresence>{source && <AvatarCropDialog source={source} busy={busy} onCancel={() => { if (!busy) setSource(null) }} onConfirm={(image) => void upload(image)} />}</MotionPresence>
+    {statusOnly
+      ? customAvatar && <div className="sh-avatar-status" data-avatar-status="custom">
+        <span>{t("Custom avatar")}</span>
+        <button type="button" className="link-button" disabled={busy} onClick={() => setRestoreOpen(true)}>{t("Restore default")}</button>
+      </div>
+      : <button type="button" className="sh-avatar-button" aria-label={t("Change avatar")} title={t("Change avatar")} aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}>
+        {icon}
+        <span className="sh-avatar-badge" aria-hidden="true"><Icon name="camera" size={10} /></span>
+      </button>}
+    <MotionPresence>{present && (restoreOpen
+      ? <ConfirmModal eyebrow={t("Skill Avatar")} title={t("Restore default avatar?")} description={t("Your uploaded image will no longer be used.")} confirmLabel={t("Restore Default")} busy={busy} onCancel={() => setRestoreOpen(false)} onConfirm={() => void save()} />
+      : source
+        ? <AvatarCropDialog source={source} busy={busy} onCancel={() => setSource(null)} onConfirm={(image) => void save(image)} />
+        : settingsOpen && <FocusTrapDialog className="modal-layer above-sheet" label={t("Skill Avatar")} onEscape={() => setSettingsOpen(false)} escapeDisabled={busy}>
+          <div className="modal-card compact">
+            <div className="modal-head">
+              <div><span className="eyebrow">{t("Skill Avatar")}</span><h2 className="mono">{skill.name}</h2></div>
+              <button type="button" className="ico-btn" disabled={busy} aria-label={t("Close avatar dialog")} onClick={() => setSettingsOpen(false)}><Icon name="x" size={13} /></button>
+            </div>
+            <div className="sh-avatar-preview">
+              <SkillAvatarIcon avatarUrl={skill.avatarUrl} size={84} className="skill-av sh-avatar-preview-image" />
+              <p>{t("The avatar will be cropped to a square and saved at 512×512.")}</p>
+              <div className="sh-avatar-preview-actions">
+                <button type="button" className="btn btn-obsidian btn-sm" disabled={busy} onClick={() => void pick()}><Icon name="upload" size={12} />{t("Upload Image")}</button>
+                {customAvatar && <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setRestoreOpen(true)}><Icon name="rotate-ccw" size={12} />{t("Restore Default")}</button>}
+              </div>
+            </div>
+          </div>
+        </FocusTrapDialog>)}</MotionPresence>
   </>
-}
-
-function AvatarStatusRow({ skill }: { skill: LocalSkill }) {
-  useI18n()
-  const currentUser = useStore((state) => state.currentUser)
-  const [busy, setBusy] = useState(false)
-  const [restoreOpen, setRestoreOpen] = useState(false)
-  const open = useRef(true)
-  useEffect(() => { open.current = true; return () => { open.current = false } }, [])
-  const capabilities = useSpaceCapabilities()
-  const offlineAt = useCatalogOffline()
-  if (capabilities.avatars && skill.avatarSource === 'custom' && skill.avatarStatus === 'ready' && currentUser && canChangeSkillAvatar(skill, currentUser.id)) {
-    const userId = currentUser.id
-    const restore = async (): Promise<void> => {
-      const space = readAuthSpace()
-      if (!space || busy) return
-      setBusy(true)
-      try {
-        const outcome = await restoreGeneratedSkillAvatar(skill, userId, space, () => open.current)
-        if (outcome.status === 'applied') {
-          setRestoreOpen(false)
-          toast(t("Restored default avatar"))
-        }
-      } catch (error: unknown) {
-        if (open.current && useStore.getState().currentUser?.id === userId) { setRestoreOpen(false); toast(customAvatarErrorMessage(error, 'restore'), 'error') }
-      } finally { if (open.current) setBusy(false) }
-    }
-    return <p className="sh-avatar-status" role="status" data-avatar-status="custom">
-      <span>{t("Custom avatar")}</span>
-      <button type="button" className="link-button" disabled={busy} onClick={() => setRestoreOpen(true)}>{t("Restore default")}</button>
-      <MotionPresence>{restoreOpen && <ConfirmModal eyebrow={t("Skill Avatar")} title={t("Restore default avatar?")} description={t("Your uploaded image will no longer be used.")} confirmLabel={t("Restore Default")} busy={busy} onCancel={() => { if (!busy) setRestoreOpen(false) }} onConfirm={() => void restore()} />}</MotionPresence>
-    </p>
-  }
-  return null
 }
 
 export { ProfileTab }

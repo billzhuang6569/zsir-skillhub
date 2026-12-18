@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { useStore } from '../store/index.js'
 import { withDeploymentStates } from './deployment-skills.js'
+import { captureSessionScope, sessionScopeMatches, type SessionScope } from './session-scope.js'
 
 export type DeploymentIntent = 'unset' | 'enabled' | 'disabled'
 export type DeploymentState = 'active' | 'missing_link' | 'disabled_residual' | 'waiting_for_agent' | 'unmanaged_only' | 'unmanaged_conflict' | 'off' | 'pending_download' | 'projection_broken'
@@ -25,8 +26,14 @@ export function deploymentBatchScope(visible: DeploymentRow[], selected: Readonl
 export function acceptDeployments(snapshot: DeploymentSnapshot, expectedSpace: ReturnType<typeof useStore.getState>['activeSpace']): void {
   const state = useStore.getState()
   if (state.activeSpace !== expectedSpace || state.spacePending || (expectedSpace && expectedSpace.generation !== snapshot.generation)) return
+  let teamsChanged = false
+  const teamSkills = Object.fromEntries(Object.entries(state.teamSkills ?? {}).map(([id, skills]) => {
+    const next = withDeploymentStates(skills, snapshot)
+    teamsChanged ||= next !== skills
+    return [id, next]
+  }))
   useStore.setState({ deployments: snapshot, skills: withDeploymentStates(state.skills, snapshot),
-    teamSkills: Object.fromEntries(Object.entries(state.teamSkills ?? {}).map(([id, skills]) => [id, withDeploymentStates(skills, snapshot)])),
+    teamSkills: teamsChanged ? teamSkills : state.teamSkills,
     marketplaceSkills: withDeploymentStates(state.marketplaceSkills ?? [], snapshot),
   })
 }
@@ -66,13 +73,13 @@ export function refreshDeployments(repair = false): Promise<void> {
   snapshots.set(identity, request)
   return request
 }
-export async function batchDeployments(skillIds: string[], agents: string[], enabled: boolean): Promise<DeploymentSnapshot> {
-  const space = useStore.getState().activeSpace
+export async function batchDeployments(skillIds: string[], agents: string[], enabled: boolean, scope: SessionScope = captureSessionScope()): Promise<DeploymentSnapshot> {
+  const space = scope.space
   if (!space) throw new Error('Workspace is not ready. Try again.')
   return writeDeployment(async () => {
-    if (useStore.getState().activeSpace !== space || useStore.getState().spacePending) throw new Error('Workspace changed. Result discarded.')
+    if (!sessionScopeMatches(scope)) throw new Error('Workspace changed. Result discarded.')
     const snapshot = await invoke<DeploymentSnapshot>('deployment_batch', { space, skillIds, agents, enabled })
-    if (useStore.getState().activeSpace !== space || useStore.getState().spacePending || snapshot.generation !== space.generation) throw new Error('Workspace changed. Result discarded.')
+    if (!sessionScopeMatches(scope) || snapshot.generation !== space.generation) throw new Error('Workspace changed. Result discarded.')
     // A batch returns only the pairs it reconciled; retain unrelated observations.
     const changed = new Set(snapshot.rows.map(row => JSON.stringify([row.skillId, row.agentKey])))
     const previous = useStore.getState().deployments

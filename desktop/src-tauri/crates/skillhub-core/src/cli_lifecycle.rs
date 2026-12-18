@@ -163,56 +163,65 @@ pub enum FailureKind {
 #[derive(Debug, PartialEq, Eq)]
 pub struct LifecycleFailure {
     kind: FailureKind,
-    message: &'static str,
+    message: std::borrow::Cow<'static, str>,
 }
 
 impl LifecycleFailure {
+    pub(crate) fn is_file_generation_change(&self) -> bool {
+        matches!(
+            self.message.as_ref(),
+            "Skill Profile 在读取前发生变化"
+                | "Skill Profile 在读取时发生变化"
+                | "Skill Profile 在读取后发生变化"
+                | "Skill Profile 在读取期间发生变化"
+        )
+    }
     fn not_found(message: &'static str) -> Self {
         Self {
             kind: FailureKind::NotFound,
-            message,
+            message: message.into(),
         }
     }
 
     fn permission(message: &'static str) -> Self {
         Self {
             kind: FailureKind::PermissionDenied,
-            message,
+            message: message.into(),
         }
     }
 
     fn validation(message: &'static str) -> Self {
         Self {
             kind: FailureKind::Validation,
-            message,
+            message: message.into(),
         }
     }
 
-    fn conflict(message: &'static str) -> Self {
+    fn conflict(message: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self {
             kind: FailureKind::Conflict,
-            message,
+            message: message.into(),
         }
     }
 
     fn plan_stale(message: &'static str) -> Self {
         Self {
             kind: FailureKind::PlanStale,
-            message,
+            message: message.into(),
         }
     }
 
     fn internal(message: &'static str) -> Self {
         Self {
             kind: FailureKind::Internal,
-            message,
+            message: message.into(),
         }
     }
 
-    fn outcome_unknown(message: &'static str) -> Self {
+    fn outcome_unknown(message: impl Into<std::borrow::Cow<'static, str>>) -> Self {
         Self {
             kind: FailureKind::OutcomeUnknown,
-            message,
+            message: message.into(),
         }
     }
 }
@@ -381,6 +390,7 @@ pub struct VersionRestorePlan {
 }
 
 pub struct RestoreTreeValidation {
+    aliases: crate::profile_storage::PrivateAliases,
     entry_count: usize,
     file_count: usize,
     total_bytes: u64,
@@ -855,20 +865,28 @@ pub(crate) fn validate_restore_tree_entries(
             return Err(LifecycleFailure::validation("目标版本包含不安全文件路径"));
         }
         validate_portable_restore_component(name)?;
-        if name.eq_ignore_ascii_case(".git") {
-            return Err(LifecycleFailure::validation("目标版本包含保留的 Git 路径"));
-        }
-        if is_local_env_value_name(name) {
-            return Err(LifecycleFailure::validation("目标版本包含本机环境变量文件"));
-        }
         let relative = if parent.is_empty() {
             name.to_string()
         } else {
             format!("{parent}/{name}")
         };
+        if crate::profile_storage::is_reserved_path_at(&validation.aliases, relative.as_bytes()) {
+            return Err(LifecycleFailure::validation("目标版本包含保留的 Git 路径"));
+        }
+        if is_local_env_value_name(name) {
+            return Err(LifecycleFailure::validation("目标版本包含本机环境变量文件"));
+        }
+        if crate::commands::is_generated_path(Path::new(&relative)) {
+            return Err(LifecycleFailure::validation(
+                "目标版本包含构建或生成目录路径，无法安全恢复",
+            ));
+        }
         // Bind path identity case-insensitively so a history entry created on
         // Linux cannot collapse two objects onto one Windows/macOS path.
-        if !validation.portable_paths.insert(relative.to_lowercase()) {
+        if !validation
+            .portable_paths
+            .insert(crate::profile_storage::path_key(&relative))
+        {
             return Err(LifecycleFailure::validation(
                 "目标版本包含大小写冲突的文件路径",
             ));
@@ -929,7 +947,12 @@ pub(crate) fn validate_restore_target_tree(
     repository: &Repository,
     tree: &Tree<'_>,
 ) -> Result<(), LifecycleFailure> {
+    let root = repository
+        .workdir()
+        .ok_or_else(|| LifecycleFailure::validation("版本库没有工作区"))?;
     let mut validation = RestoreTreeValidation {
+        aliases: crate::profile_storage::private_alias_set(root)
+            .map_err(|_| LifecycleFailure::validation("无法检查私有文件别名"))?,
         entry_count: 0,
         file_count: 0,
         total_bytes: 0,
@@ -1097,6 +1120,8 @@ pub(crate) fn build_version_restore_identity_plan_at(
         },
     ))
     .join(skill_id);
+    crate::commands::validate_restore_private_state_at(&root)
+        .map_err(|_| LifecycleFailure::validation("版本历史目录必须是真实目录"))?;
     let mut profile = if root.join(".skillhub.json").exists() {
         crate::commands::library_read_profile_readonly(&root)
             .map_err(|_| LifecycleFailure::validation("无法安全读取当前版本身份"))?
@@ -1157,6 +1182,10 @@ pub(crate) fn build_version_restore_identity_plan_at(
         .tree()
         .map_err(|_| LifecycleFailure::validation("目标版本文件树无法安全读取"))?;
     validate_restore_target_tree(&repository, &target_tree_object)?;
+    crate::commands::restore_worktree::validate_conflicts(&root, &repository, &target_tree_object)
+        .map_err(|_| {
+            LifecycleFailure::validation("恢复路径存在被忽略或未受管的本地内容，请先移走冲突文件")
+        })?;
     let target_tree = target_tree_object.id().to_string();
     let current_hash = current.id().to_string();
     let target_hash = target.id().to_string();
@@ -1276,20 +1305,21 @@ pub(crate) async fn projection_enable_apply(
             Vec::new(),
         );
     }
-    let Some(_install_digest) = plan.install_digest else {
+    let Some(install_digest) = plan.install_digest else {
         return internal_failure(ENABLE_APPLY_COMMAND, "启用计划缺少内部确认摘要", Vec::new());
     };
-    match crate::commands::enable_skill(skill_id.clone(), agent.clone()).await {
-        Ok(()) => CliCommandOutput::success(
+    match crate::commands::enable_skill_confirmed(
+        skill_id,
+        agent,
+        install_digest,
+        replace_conflicts,
+    )
+    .await
+    {
+        Ok(outcome) => projection_apply_output(ENABLE_APPLY_COMMAND, outcome),
+        Err(error) => failure_output(
             ENABLE_APPLY_COMMAND,
-            local_account(),
-            json!({ "applied": true, "skillId": skill_id, "agent": agent, "enabled": true }),
-            Vec::new(),
-            vec!["使用 skillhub skill show --skill-id <id> --json 复核 Agent 状态".into()],
-        ),
-        Err(_) => failure_output(
-            ENABLE_APPLY_COMMAND,
-            LifecycleFailure::conflict("启用未完成；Agent 状态或同名内容可能已经变化"),
+            LifecycleFailure::conflict(error.message),
             vec!["重新运行 enable preflight；不要自动放宽替换范围".into()],
         ),
     }
@@ -1329,8 +1359,6 @@ pub(crate) async fn projection_disable_apply(
     let Some(home) = crate::user_home_dir() else {
         return internal_failure(DISABLE_APPLY_COMMAND, "无法确定当前用户目录", Vec::new());
     };
-    let response_skill_id = skill_id.clone();
-    let response_agent = agent.clone();
     let result = tokio::task::spawn_blocking(move || {
         let plan = build_projection_removal_plan(&home, &skill_id, Some(&agent))?;
         if plan.digest != expected_digest {
@@ -1343,18 +1371,12 @@ pub(crate) async fn projection_disable_apply(
                 "系统 Skill 不可修改，或目标已经停用",
             ));
         }
-        crate::commands::disable_skill(skill_id, agent)
-            .map_err(|_| LifecycleFailure::outcome_unknown("停用结果需要复核"))
+        crate::commands::disable_skill_outcome(skill_id, agent)
+            .map_err(|error| LifecycleFailure::outcome_unknown(error.message))
     })
     .await;
     match result {
-        Ok(Ok(())) => CliCommandOutput::success(
-            DISABLE_APPLY_COMMAND,
-            local_account(),
-            json!({ "applied": true, "skillId": response_skill_id, "agent": response_agent, "enabled": false }),
-            Vec::new(),
-            vec!["使用 skillhub skill show --skill-id <id> --json 复核 Agent 状态".into()],
-        ),
+        Ok(Ok(outcome)) => projection_apply_output(DISABLE_APPLY_COMMAND, outcome),
         Ok(Err(error)) => failure_output(
             DISABLE_APPLY_COMMAND,
             error,
@@ -1365,6 +1387,31 @@ pub(crate) async fn projection_disable_apply(
             "停用任务异常结束，结果需要复核",
             vec!["使用 skillhub skill show --skill-id <id> --json 复核 Agent 状态".into()],
         ),
+    }
+}
+
+pub(crate) fn projection_apply_output(
+    command: &'static str,
+    outcome: crate::commands::ProjectionOutcome,
+) -> CliCommandOutput {
+    let actions = vec!["修复后重新运行预检，或在 APP 重新协调部署".into()];
+    if let Some(error) = &outcome.error {
+        CliCommandOutput::failure(
+            command,
+            local_account(),
+            CliErrorCode::Conflict,
+            error.clone(),
+            EXIT_CONFLICT,
+            actions,
+        )
+        .with_data(json!(outcome))
+    } else {
+        let warnings = if outcome.applied {
+            vec![]
+        } else {
+            vec!["部署意图已保存；等待 Agent 安装后协调，当前尚未生效".into()]
+        };
+        CliCommandOutput::success(command, local_account(), json!(outcome), warnings, actions)
     }
 }
 
@@ -2393,7 +2440,8 @@ pub(crate) fn read_profile_summary(
     skill_root: &Path,
     skill_id: &str,
 ) -> Result<ProfileSummary, LifecycleFailure> {
-    let contents = read_bounded_regular(&skill_root.join(".skillhub.json"), MAX_PROFILE_BYTES)?;
+    let contents = crate::commands::read_profile_bytes(&skill_root.join(".skillhub.json"))
+        .map_err(|_| LifecycleFailure::validation("Skill Profile 不是安全的普通文件"))?;
     let Some(contents) = contents else {
         return Ok(ProfileSummary {
             display_name: skill_id.to_string(),
@@ -2440,9 +2488,19 @@ pub(crate) fn working_copy_summary(
     let statuses = repo
         .statuses(Some(&mut options))
         .map_err(|_| LifecycleFailure::internal("无法读取 Skill 工作区状态"))?;
+    let aliases = crate::profile_storage::private_alias_set(skill_root)
+        .map_err(|_| LifecycleFailure::validation("无法检查私有文件别名"))?;
     let mut changes = statuses
         .iter()
-        .filter(|entry| entry.path() != Ok(".skillhub.json"))
+        .filter(|entry| {
+            if crate::profile_storage::is_reserved_path_at(&aliases, entry.path_bytes()) {
+                return false;
+            }
+            entry.path().map_or(true, |path| {
+                !crate::profile_storage::is_private_path(Path::new(path))
+                    && !crate::commands::is_generated_path(Path::new(path))
+            })
+        })
         .map(|entry| {
             (
                 entry.path().unwrap_or("<unknown>").to_string(),
@@ -2863,7 +2921,7 @@ pub(crate) fn projection_marker_is_structurally_valid(marker: &ProjectionMarkerS
 pub(crate) fn valid_projection_resource_name(name: &str) -> bool {
     if matches!(
         name,
-        "SKILL.md" | PROJECTION_MARKER_NAME | ".skillhub.json" | ".git" | ".DS_Store"
+        "SKILL.md" | PROJECTION_MARKER_NAME | ".skillhub.json" | ".skillhub" | ".git" | ".DS_Store"
     ) {
         return false;
     }
@@ -2974,6 +3032,9 @@ pub(crate) fn summarize_tree_with_git_policy(
     let mut digest = Sha256::new();
     digest_field(&mut digest, b"skillhub-tree-summary-v1");
     let mut file_count = 0usize;
+    let mut payload_file_count = 0usize;
+    let mut history_file_count = 0usize;
+    let mut history_entry_seen = false;
     let mut directory_count = 0usize;
     let mut entry_count = 0usize;
     let mut total_bytes = 0u64;
@@ -2985,6 +3046,8 @@ pub(crate) fn summarize_tree_with_git_policy(
         .into_iter()
         .filter_entry(|entry| {
             !(exclude_root_git && entry.depth() == 1 && entry.file_name() == ".git")
+                && (entry.depth() == 0
+                    || !crate::profile_storage::is_restore_path(Path::new(entry.file_name())))
         });
     for entry in walker {
         let entry = entry.map_err(|_| LifecycleFailure::validation("Skill 文件树无法安全读取"))?;
@@ -2994,7 +3057,21 @@ pub(crate) fn summarize_tree_with_git_policy(
         if entry.depth() > MAX_TREE_DEPTH {
             return Err(LifecycleFailure::validation("Skill 文件树层级超过安全上限"));
         }
-        entry_count += 1;
+        let private_metadata_entry = entry.path().strip_prefix(root).is_ok_and(|relative| {
+            if relative == Path::new(".skillhub") && entry.file_type().is_dir() {
+                return true;
+            }
+            if !history_entry_seen
+                && entry.file_type().is_file()
+                && crate::profile_storage::is_history_path(relative)
+            {
+                history_entry_seen = true;
+                return true;
+            }
+            false
+        });
+        // Splitting one sidecar must not consume extra Skill payload slots.
+        entry_count += usize::from(!private_metadata_entry);
         if entry_count > MAX_TREE_ENTRIES {
             return Err(LifecycleFailure::validation("Skill 文件树条目超过安全上限"));
         }
@@ -3025,7 +3102,25 @@ pub(crate) fn summarize_tree_with_git_policy(
             ));
         }
         file_count += 1;
-        if file_count > MAX_TREE_FILES || metadata.len() > MAX_FILE_BYTES {
+        let legacy_profile = relative == ".skillhub.json" && metadata.len() > MAX_FILE_BYTES;
+        let private_history = crate::profile_storage::is_history_path(Path::new(&relative));
+        if private_history {
+            crate::profile_storage::validate_history_file(path)
+                .map_err(|_| LifecycleFailure::validation("Skill 版本历史无法安全读取"))?;
+            history_file_count += 1;
+        }
+        payload_file_count += usize::from(!private_history || history_file_count > 1);
+        if legacy_profile {
+            // Legacy remote history is metadata, not a Skill payload. Keep
+            // fingerprints over the original bytes, but validate its bounded
+            // recovery path before relaxing the ordinary per-file limit.
+            crate::commands::read_profile_bytes(path)
+                .map_err(|_| LifecycleFailure::validation("Skill Profile 无法安全读取"))?
+                .ok_or_else(|| LifecycleFailure::validation("Skill Profile 在读取时消失"))?;
+        }
+        if payload_file_count > MAX_TREE_FILES
+            || (metadata.len() > MAX_FILE_BYTES && !legacy_profile && !private_history)
+        {
             return Err(LifecycleFailure::validation(
                 "Skill 文件数量或大小超过安全上限",
             ));
@@ -3176,17 +3271,24 @@ pub(crate) fn read_bounded_regular(
     options.read(true);
     #[cfg(any(unix, windows))]
     options.custom_flags(crate::platform_fs::NOFOLLOW_FLAG);
-    let mut file = options
-        .open(path)
-        .map_err(|_| LifecycleFailure::validation("Skill Profile 无法安全读取"))?;
+    let mut file = options.open(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            // The pre-open metadata proved this was a regular file. An atomic
+            // publisher may retire it between lstat and open.
+            LifecycleFailure::validation("Skill Profile 在读取前发生变化")
+        } else {
+            LifecycleFailure::validation("Skill Profile 无法安全读取")
+        }
+    })?;
     let opened = file
         .metadata()
         .map_err(|_| LifecycleFailure::validation("Skill Profile 无法安全检查"))?;
-    if !opened.is_file()
-        || opened.len() > max_bytes
-        || opened.dev() != metadata.dev()
-        || opened.ino() != metadata.ino()
-    {
+    if !opened.is_file() || opened.len() > max_bytes {
+        return Err(LifecycleFailure::validation(
+            "Skill Profile 不是安全的普通文件",
+        ));
+    }
+    if opened.dev() != metadata.dev() || opened.ino() != metadata.ino() {
         return Err(LifecycleFailure::validation(
             "Skill Profile 在读取前发生变化",
         ));
@@ -3204,11 +3306,22 @@ pub(crate) fn read_bounded_regular(
             "Skill Profile 在读取时发生变化",
         ));
     }
-    let final_metadata = fs::symlink_metadata(path)
-        .map_err(|_| LifecycleFailure::validation("Skill Profile 在读取后发生变化"))?;
+    let final_metadata = fs::symlink_metadata(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            LifecycleFailure::validation("Skill Profile 在读取后发生变化")
+        } else {
+            LifecycleFailure::validation("Skill Profile 无法安全检查")
+        }
+    })?;
     if is_link_like(path, &final_metadata)
         || !final_metadata.is_file()
-        || final_metadata.len() != opened.len()
+        || final_metadata.len() > max_bytes
+    {
+        return Err(LifecycleFailure::validation(
+            "Skill Profile 不是安全的普通文件",
+        ));
+    }
+    if final_metadata.len() != opened.len()
         || final_metadata.dev() != opened.dev()
         || final_metadata.ino() != opened.ino()
         || modified_key(&final_metadata) != modified_key(&opened)
@@ -3502,15 +3615,15 @@ pub(crate) fn outcome_unknown_failure(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::build_projection_removal_plan;
     use super::{
         build_delete_plan_at, build_restore_plan_at, build_version_restore_plan_at,
         failure_contract, parse_command, projection_marker_is_structurally_valid, public_trash_id,
-        public_trash_item, summarize_projection_recovery, validate_restore_target_tree,
-        FailureKind, LifecycleCommand, ProjectionMarkerSummary, MAX_FILE_BYTES, MAX_TREE_DEPTH,
-        PROJECTION_HEADER_VERSION, PROJECTION_MARKER_VERSION,
+        public_trash_item, summarize_projection_recovery, summarize_tree,
+        validate_restore_target_tree, FailureKind, LifecycleCommand, ProjectionMarkerSummary,
+        MAX_FILE_BYTES, MAX_TREE_DEPTH, PROJECTION_HEADER_VERSION, PROJECTION_MARKER_VERSION,
     };
-    #[cfg(unix)]
-    use super::{build_projection_removal_plan, summarize_tree};
     use crate::cli::{CliErrorCode, EXIT_CONFLICT, EXIT_INTERNAL};
     use crate::{SkillHubJson, SkillHubProfile, TrashItem};
     use sha2::Digest as _;
@@ -3521,6 +3634,912 @@ mod tests {
             "skillhub-cli-lifecycle-{label}-{}",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[test]
+    fn restore_preflight_and_core_reject_private_alias_trees_and_ignored_conflicts() {
+        for name in [
+            ".SKILLHUB.JSON",
+            ".SKILLHUB.json",
+            ".SKILLHUB",
+            "ignored.py",
+            "dist",
+            "build",
+            "target",
+            "node_modules",
+            "__pycache__",
+            ".DS_Store",
+        ] {
+            let home = fixture_home("restore-boundary");
+            let root = create_managed_skill(&home, "demo");
+            crate::commands::library_snapshot_at(&root, "clean ancestor").unwrap();
+            let repo = git2::Repository::open(&root).unwrap();
+            let parent = repo.head().unwrap().peel_to_commit().unwrap();
+            let parent_tree = parent.tree().unwrap();
+            let mut builder = repo.treebuilder(Some(&parent_tree)).unwrap();
+            let blob = repo
+                .blob(br#"{"skillhub":{"displayName":"historical-alias"}}"#)
+                .unwrap();
+            if matches!(
+                name,
+                "dist" | "build" | "target" | "node_modules" | "__pycache__"
+            ) {
+                let mut child = repo.treebuilder(None).unwrap();
+                child.insert("lib.js", blob, 0o100644).unwrap();
+                builder
+                    .insert(name, child.write().unwrap(), 0o040000)
+                    .unwrap();
+            } else {
+                builder.insert(name, blob, 0o100644).unwrap();
+            }
+            let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+            let signature = git2::Signature::now("fixture", "fixture@local").unwrap();
+            let target = repo
+                .commit(
+                    Some("HEAD"),
+                    &signature,
+                    &signature,
+                    "historical private alias",
+                    &tree,
+                    &[&parent],
+                )
+                .unwrap();
+            // Make it a real ancestor while keeping the current index clean.
+            repo.commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "clean current",
+                &parent_tree,
+                &[&repo.find_commit(target).unwrap()],
+            )
+            .unwrap();
+            if name == "ignored.py" {
+                fs::write(root.join(".gitignore"), "ignored.py\n").unwrap();
+                crate::commands::library_snapshot_at(&root, "ignore local script").unwrap();
+                fs::write(root.join(name), "precious local script").unwrap();
+            }
+            let bytes = fs::read(root.join(".skillhub.json")).unwrap();
+            let index = fs::read(root.join(".git/index")).unwrap();
+            assert!(
+                super::build_version_restore_identity_plan_at(
+                    &home,
+                    "demo",
+                    &target.to_string(),
+                    None
+                )
+                .is_err(),
+                "{name}"
+            );
+            assert!(
+                crate::commands::restore_skill_version_at_path(&root, &target.to_string()).is_err(),
+                "{name}"
+            );
+            assert_eq!(fs::read(root.join(".skillhub.json")).unwrap(), bytes);
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+            if name == "ignored.py" {
+                assert_eq!(fs::read(root.join(name)).unwrap(), b"precious local script");
+            }
+            drop(tree);
+            drop(builder);
+            drop(parent_tree);
+            drop(parent);
+            drop(repo);
+            fs::remove_dir_all(home).unwrap();
+        }
+    }
+
+    #[test]
+    fn tracked_private_history_restore_preserves_numbered_and_unnumbered_ancestors() {
+        const CHILD: &str = "SKILLHUB_TRACKED_HISTORY_RESTORE";
+        let Ok(case) = std::env::var(CHILD) else {
+            for case in ["numbered", "unnumbered"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "cli_lifecycle::tests::tracked_private_history_restore_preserves_numbered_and_unnumbered_ancestors", "--nocapture"])
+                    .env(CHILD, case).output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{case}: {}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let envelopes = String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                    .collect::<Vec<_>>();
+                assert_eq!(envelopes.len(), 1);
+                assert_eq!(envelopes[0]["data"]["skill"]["profileStatus"], "valid");
+                println!("TRACKED_RESTORE case={case} cli=valid core=valid receipts=1000 highWater=999 privateTree=absent");
+            }
+            return;
+        };
+        let home = crate::user_home_dir().unwrap();
+        let id = "tracked-history";
+        let root = create_managed_skill(&home, id);
+        crate::commands::create_skill_snapshot_at_path(&root, "unnumbered ancestor").unwrap();
+        let unnumbered = crate::version_policy::head(&root).unwrap();
+        let mut profile = crate::commands::library_read_profile_readonly(&root).unwrap();
+        crate::profile_storage::tests::numbered_fixture(&root, &mut profile);
+        let expected = profile.version_metadata.clone();
+        let target = if case == "numbered" {
+            expected
+                .commits
+                .iter()
+                .find(|(_, mapping)| mapping.label == "0.0.0")
+                .unwrap()
+                .0
+                .clone()
+        } else {
+            unnumbered
+        };
+        let target_content = if case == "numbered" {
+            "# Snapshot 0\n"
+        } else {
+            "# Example\n"
+        };
+        let track_private = || {
+            let repo = git2::Repository::open(&root).unwrap();
+            let mut index = repo.index().unwrap();
+            index
+                .add_path(std::path::Path::new(".skillhub.json"))
+                .unwrap();
+            for entry in fs::read_dir(root.join(".skillhub")).unwrap() {
+                let file = entry.unwrap().path();
+                index.add_path(file.strip_prefix(&root).unwrap()).unwrap();
+            }
+            index.write().unwrap();
+            assert!(index
+                .iter()
+                .any(|entry| entry.path.starts_with(b".skillhub/")));
+        };
+        for entry in ["cli", "core"] {
+            fs::write(root.join("SKILL.md"), format!("# Current {entry}\n")).unwrap();
+            // Both snapshot implementations must clean tracked private entries
+            // without removing the actual files.
+            track_private();
+            if entry == "cli" {
+                crate::commands::library_snapshot_at(&root, "current").unwrap();
+            } else {
+                crate::commands::create_skill_snapshot_at_path(&root, "current").unwrap();
+            }
+            let repo = git2::Repository::open(&root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            assert!(tree.get_name(".skillhub").is_none());
+            assert!(tree.get_name(".skillhub.json").is_none());
+            drop(tree);
+            drop(repo);
+            // Reintroduce the precise legacy condition immediately before
+            // checkout (new snapshots now correctly remove it).
+            track_private();
+            let unsafe_target = if entry == "core" {
+                // Cover a committed private tree as well as a staged index.
+                let repo = git2::Repository::open(&root).unwrap();
+                let mut index = repo.index().unwrap();
+                let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+                let parent = repo.head().unwrap().peel_to_commit().unwrap();
+                let signature = git2::Signature::now("fixture", "fixture@local").unwrap();
+                Some(
+                    repo.commit(
+                        Some("HEAD"),
+                        &signature,
+                        &signature,
+                        "legacy tracked history",
+                        &tree,
+                        &[&parent],
+                    )
+                    .unwrap()
+                    .to_string(),
+                )
+            } else {
+                None
+            };
+            if entry == "cli" {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let preflight = runtime.block_on(super::restore_version_preflight(
+                    id.into(),
+                    target.clone(),
+                    None,
+                ));
+                assert_eq!(preflight.exit_code(), 0, "{}", preflight.json());
+                let data: serde_json::Value = serde_json::from_str(preflight.json()).unwrap();
+                assert_eq!(data["data"]["canApply"], true, "{data}");
+                let applied = runtime.block_on(super::restore_version_apply(
+                    id.into(),
+                    target.clone(),
+                    None,
+                    data["data"]["planDigest"].as_str().unwrap().into(),
+                ));
+                assert_eq!(applied.exit_code(), 0, "{}", applied.json());
+            } else {
+                crate::commands::restore_skill_version_at_path(&root, &target).unwrap();
+            }
+            assert_eq!(
+                fs::read_to_string(root.join("SKILL.md")).unwrap(),
+                target_content
+            );
+            let restored = crate::commands::library_read_profile_readonly(&root).unwrap();
+            for (hash, mapping) in &expected.commits {
+                assert_eq!(restored.version_metadata.commits.get(hash), Some(mapping));
+            }
+            assert_eq!(
+                restored.version_metadata.receipt_history,
+                expected.receipt_history
+            );
+            assert_eq!(
+                restored.version_metadata.source_cards,
+                expected.source_cards
+            );
+            assert_eq!(
+                restored.version_metadata.history_reviews,
+                expected.history_reviews
+            );
+            assert_eq!(restored.version_metadata.high_water, 999);
+            assert_eq!(restored.version_metadata.receipt_history.len(), 1000);
+            let repo = git2::Repository::open(&root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            assert!(tree.get_name(".skillhub").is_none());
+            assert!(tree.get_name(".skillhub.json").is_none());
+            if let Some(unsafe_target) = unsafe_target {
+                assert!(super::build_version_restore_identity_plan_at(
+                    &home,
+                    id,
+                    &unsafe_target,
+                    None
+                )
+                .is_err());
+                assert!(
+                    crate::commands::restore_skill_version_at_path(&root, &unsafe_target)
+                        .unwrap_err()
+                        .contains("保留")
+                );
+            }
+        }
+        assert_eq!(
+            crate::run_cli(&["skill", "show", "--skill-id", id, "--json"].map(String::from)),
+            0
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn migrated_private_history_is_not_content_dirty_state_or_cli_file_output() {
+        const CHILD: &str = "SKILLHUB_PRIVATE_HISTORY_BOUNDARIES";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cli_lifecycle::tests::migrated_private_history_is_not_content_dirty_state_or_cli_file_output", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = crate::user_home_dir().unwrap();
+        let id = "private-history-boundaries";
+        let root = create_managed_skill(&home, id);
+        let mut profile = crate::commands::library_read_profile_readonly(&root).unwrap();
+        crate::commands::create_numbered_snapshot_at(
+            &root,
+            &mut profile,
+            "0.1.0",
+            "manual",
+            "first",
+        )
+        .unwrap();
+        let first = crate::version_policy::head(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Second\n").unwrap();
+        crate::commands::create_numbered_snapshot_at(
+            &root,
+            &mut profile,
+            "0.1.1",
+            "manual",
+            "second",
+        )
+        .unwrap();
+        let second = crate::version_policy::head(&root).unwrap();
+        let fingerprint = crate::cli_acquire::skill_content_fingerprint(&root).unwrap();
+        profile
+            .version_metadata
+            .source_cards
+            .insert("legacy-large-history".into(), "x".repeat(21 * 1024 * 1024));
+        // Recreate an old inline sidecar and an old repository exclusion file.
+        fs::remove_dir_all(root.join(".skillhub")).unwrap();
+        let bytes = serde_json::to_vec(&SkillHubJson {
+            version: "1.0".into(),
+            skillhub: Some(profile),
+        })
+        .unwrap();
+        fs::write(root.join(".skillhub.json"), bytes).unwrap();
+        let exclude = root.join(".git/info/exclude");
+        let old_exclude = "# preserve user rules\n.skillhub.json\n";
+        fs::write(&exclude, old_exclude).unwrap();
+        crate::commands::library_read_profile_readonly(&root).unwrap();
+        assert!(!root.join(".skillhub").exists());
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), old_exclude);
+        crate::commands::library_read_profile(&root).unwrap();
+        let upgraded = fs::read_to_string(&exclude).unwrap();
+        assert!(upgraded.starts_with(old_exclude));
+        assert!(upgraded.lines().any(|line| line == ".skillhub/"));
+        let history = fs::read_dir(root.join(".skillhub"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(fs::metadata(history).unwrap().len() > MAX_FILE_BYTES);
+        // Also verify old exclusion files are safe before any maintenance write.
+        fs::write(&exclude, old_exclude).unwrap();
+        assert_eq!(
+            crate::cli_acquire::skill_content_fingerprint(&root).unwrap(),
+            fingerprint
+        );
+        assert_eq!(
+            crate::cli_acquire::git_state(&root),
+            (Some(second.clone()), false)
+        );
+        assert_eq!(
+            crate::cli_team::git_state(&root),
+            (Some(second.clone()), false)
+        );
+        assert!(!super::working_copy_summary(&root).unwrap().has_changes);
+        assert!(!crate::commands::working_copy_state_for_path(&root).0);
+        let tree = crate::cli_local::collect_tree(&root, &mut Vec::new())
+            .unwrap()
+            .0;
+        assert!(!serde_json::to_string(&tree).unwrap().contains(".skillhub"));
+        let repo = git2::Repository::open(&root).unwrap();
+        let diff = crate::cli_local::working_diff(&repo).unwrap().0;
+        assert!(diff.is_empty());
+        // Local Storage still accepts verified metadata, including when ignored
+        // files are audited. Give this fixture a locally simulated upstream.
+        repo.remote("origin", "https://example.invalid/fixture")
+            .unwrap();
+        repo.reference(
+            "refs/remotes/origin/main",
+            git2::Oid::from_str(&second).unwrap(),
+            true,
+            "fixture upstream",
+        )
+        .unwrap();
+        let branch = repo.head().unwrap().shorthand().unwrap().to_string();
+        repo.find_branch(&branch, git2::BranchType::Local)
+            .unwrap()
+            .set_upstream(Some("origin/main"))
+            .unwrap();
+        let count = super::summarize_tree(&root).unwrap().file_count;
+        fs::write(root.join(".restore-partial"), "short").unwrap();
+        fs::create_dir(root.join(".restore-spelling-partial")).unwrap();
+        fs::write(root.join(".restore-spelling-partial/file"), "old spelling").unwrap();
+        assert_eq!(super::summarize_tree(&root).unwrap().file_count, count);
+        crate::local_storage::git_audit(&root).unwrap();
+        crate::local_storage::full_directory_audit(
+            &root,
+            &std::collections::BTreeSet::from([std::path::PathBuf::from("SKILL.md")]),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&exclude).unwrap(), old_exclude);
+        fs::remove_file(root.join(".restore-partial")).unwrap();
+        fs::remove_dir_all(root.join(".restore-spelling-partial")).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let preview = runtime.block_on(super::restore_version_preflight(
+            id.into(),
+            first.clone(),
+            None,
+        ));
+        assert_eq!(preview.exit_code(), 0, "{}", preview.json());
+        let preview: serde_json::Value = serde_json::from_str(preview.json()).unwrap();
+        assert_eq!(preview["data"]["hasWorkingChanges"], false);
+        assert_eq!(preview["data"]["canApply"], true);
+        let applied = runtime.block_on(super::restore_version_apply(
+            id.into(),
+            first,
+            None,
+            preview["data"]["planDigest"].as_str().unwrap().into(),
+        ));
+        assert_eq!(applied.exit_code(), 0, "{}", applied.json());
+        assert_eq!(
+            fs::read_to_string(root.join("SKILL.md")).unwrap(),
+            "# Example\n"
+        );
+        assert!(fs::read_to_string(&exclude)
+            .unwrap()
+            .lines()
+            .any(|line| line == ".skillhub/"));
+        let restored = crate::commands::library_read_profile_readonly(&root).unwrap();
+        assert_eq!(
+            restored.version_metadata.source_cards["legacy-large-history"].len(),
+            21 * 1024 * 1024
+        );
+        fs::write(&exclude, old_exclude).unwrap();
+        crate::commands::restore_skill_version_at_path(&root, &second).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("SKILL.md")).unwrap(),
+            "# Second\n"
+        );
+        // Ordinary changes and unknown objects must remain visible and block
+        // restoration. Hiding private metadata must not hide user content.
+        fs::write(root.join("SKILL.md"), "# Unsaved\n").unwrap();
+        assert!(crate::cli_acquire::git_state(&root).1);
+        assert!(crate::cli_team::git_state(&root).1);
+        assert!(super::working_copy_summary(&root).unwrap().has_changes);
+        assert_ne!(
+            crate::cli_acquire::skill_content_fingerprint(&root).unwrap(),
+            fingerprint
+        );
+        assert!(
+            crate::commands::restore_skill_version_at_path(&root, &second)
+                .unwrap_err()
+                .contains("未保存")
+        );
+        fs::write(root.join("SKILL.md"), "# Second\n").unwrap();
+        fs::write(root.join("unknown.txt"), "untracked").unwrap();
+        assert!(super::working_copy_summary(&root).unwrap().has_changes);
+        assert!(crate::cli_acquire::git_state(&root).1);
+        assert!(crate::cli_team::git_state(&root).1);
+        assert!(crate::commands::restore_skill_version_at_path(&root, &second).is_err());
+        fs::remove_file(root.join("unknown.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = home.join("outside.txt");
+            fs::write(&outside, "outside").unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("unknown-link")).unwrap();
+            assert!(crate::cli_acquire::skill_content_fingerprint(&root).is_err());
+            assert!(crate::cli_acquire::git_state(&root).1);
+            assert!(crate::cli_team::git_state(&root).1);
+            assert!(super::working_copy_summary(&root).unwrap().has_changes);
+            assert!(crate::commands::restore_skill_version_at_path(&root, &second).is_err());
+            assert!(crate::local_storage::full_directory_audit(
+                &root,
+                &std::collections::BTreeSet::from([std::path::PathBuf::from("SKILL.md")])
+            )
+            .is_err());
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn large_profile_recovery_preserves_file_safety_and_normal_profile_limit() {
+        let root = fixture_home("legacy-read-safety");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join(".skillhub.json");
+        let mut profile =
+            serde_json::json!({ "version":"1.0", "skillhub":crate::SkillHubProfile::default() });
+        profile["skillhub"]["description"] = serde_json::json!("x".repeat(1024 * 1024));
+        profile["skillhub"]["versionMetadata"]["revisions"] = serde_json::json!({});
+        let bytes = serde_json::to_vec(&profile).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        assert!(crate::commands::read_profile_bytes(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(128 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(crate::commands::read_profile_bytes(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            let outside = root.join("outside");
+            fs::write(&outside, "{}").unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(crate::commands::read_profile_bytes(&path).is_err());
+            assert!(crate::commands::library_read_profile(&root).is_err());
+            assert_eq!(fs::read_to_string(outside).unwrap(), "{}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn large_revision_profiles_work_in_both_cli_dispatchers_and_migrate() {
+        const CHILD: &str = "SKILLHUB_LARGE_PROFILE_CASE";
+        let Ok(case) = std::env::var(CHILD) else {
+            for distribution in ["bundled", "standalone"] {
+                for format in ["legacy", "legacy-large", "compact", "invalid"] {
+                    let mut actions = vec!["show", "enable", "disable", "uninstall", "delete"];
+                    if cfg!(unix) {
+                        actions.push("run");
+                    }
+                    for action in actions {
+                        if format == "invalid" && action != "run" {
+                            continue;
+                        }
+                        let output = std::process::Command::new(std::env::current_exe().unwrap())
+                            .args(["--exact", "cli_lifecycle::tests::large_revision_profiles_work_in_both_cli_dispatchers_and_migrate", "--nocapture"])
+                            .env(CHILD, format!("{distribution}:{format}:{action}"))
+                            .output().unwrap();
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        assert!(
+                            output.status.success(),
+                            "{distribution}/{format}/{action}: {stdout}\n{}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                        for line in String::from_utf8_lossy(&output.stderr)
+                            .lines()
+                            .filter(|line| line.starts_with("R3_EVIDENCE"))
+                        {
+                            println!("{line}");
+                        }
+                        if action == "run" {
+                            continue;
+                        }
+                        let envelope: serde_json::Value = stdout
+                            .lines()
+                            .find_map(|line| serde_json::from_str(line).ok())
+                            .expect("CLI JSON envelope");
+                        assert_eq!(envelope["ok"], true, "{envelope}");
+                        if action == "show" {
+                            assert_eq!(
+                                envelope["data"]["skill"]["profileStatus"], "valid",
+                                "{envelope}"
+                            );
+                        }
+                    }
+                }
+            }
+            return;
+        };
+        let parts = case.split(':').collect::<Vec<_>>();
+        let home = crate::user_home_dir().unwrap();
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::write(home.join(".cursor/cli-config.json"), "{}").unwrap();
+        let root = create_managed_skill(&home, "large-history");
+        let path = root.join(".skillhub.json");
+        let mut json: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let count = if parts[1] == "legacy-large" {
+            50_000
+        } else {
+            3000
+        };
+        let revisions = (0..count).map(|index| {
+            let id = uuid::Uuid::from_u128(index + 1).to_string();
+            (id.clone(), serde_json::json!({ "receiptId":id, "label":null, "cardSha256":"a".repeat(64), "formalVersionId":null, "formalLabel":null, "source":"agent_session", "publishable":true, "publishError":null, "deviceLabel":"测".repeat(32) }))
+        }).collect::<serde_json::Map<_, _>>();
+        json["skillhub"]["versionMetadata"]["revisions"] = serde_json::Value::Object(revisions);
+        if parts[1] == "invalid" {
+            json["skillhub"]["description"] = serde_json::json!("x".repeat(1024 * 1024));
+        }
+        let bytes = serde_json::to_vec_pretty(&json).unwrap();
+        assert!(bytes.len() > 1024 * 1024);
+        if parts[1] == "legacy-large" {
+            assert!(bytes.len() as u64 > MAX_FILE_BYTES);
+        }
+        fs::write(&path, &bytes).unwrap();
+        if parts[1] == "compact" {
+            let profile: SkillHubJson = serde_json::from_value(json).unwrap();
+            crate::commands::write_version_profile_at(&root, &profile.skillhub.unwrap()).unwrap();
+            assert!(fs::metadata(&path).unwrap().len() < 16 * 1024);
+        }
+        let action = parts[2];
+        let mut args = if action == "run" {
+            vec![
+                "run",
+                "large-history",
+                "--current-workspace",
+                "--",
+                "/usr/bin/true",
+            ]
+        } else {
+            vec!["skill", action]
+        };
+        if action != "show" && action != "run" {
+            args.push("preflight");
+        }
+        if action != "run" {
+            args.extend(["--skill-id", "large-history", "--json"]);
+        }
+        if matches!(action, "enable" | "disable") {
+            args.extend(["--agent", "cursor"]);
+        }
+        let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        let code = if parts[0] == "standalone" {
+            crate::distribution::standalone_cli(&args)
+        } else {
+            crate::run_cli(&args)
+        };
+        if parts[1] == "invalid" {
+            assert_eq!(code, 1);
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+            eprintln!(
+                "R3_EVIDENCE case={case} exit={code} originalBytes={} unchanged=true",
+                bytes.len()
+            );
+            fs::remove_dir_all(home).unwrap();
+            return;
+        }
+        assert_eq!(code, 0);
+        // Read-only CLI commands must preserve the exact legacy bytes so their
+        // preflight digests remain stable. The normal sync read migrates it.
+        if parts[1].starts_with("legacy") {
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        if action == "run" {
+            eprintln!(
+                "R3_EVIDENCE case={case} exit={code} originalBytes={} unchanged=true",
+                bytes.len()
+            );
+        }
+        crate::commands::library_read_profile(&root).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() < 16 * 1024);
+        assert!(crate::commands::library_read_profile(&root)
+            .unwrap()
+            .version_metadata
+            .revisions
+            .is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn thousand_numbered_snapshots_roundtrip_through_cli_migration_and_trash() {
+        const CHILD: &str = "SKILLHUB_NUMBERED_HISTORY_CASE";
+        let Ok(case) = std::env::var(CHILD) else {
+            for distribution in ["bundled", "standalone"] {
+                for format in ["legacy", "compact"] {
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "cli_lifecycle::tests::thousand_numbered_snapshots_roundtrip_through_cli_migration_and_trash", "--nocapture"])
+                        .env(CHILD, format!("{distribution}:{format}"))
+                        .output().unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{distribution}/{format}: {}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                    for line in String::from_utf8_lossy(&output.stderr)
+                        .lines()
+                        .filter(|line| line.starts_with("R1_EVIDENCE"))
+                    {
+                        println!("{line}");
+                    }
+                    let envelopes: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .filter_map(|line| serde_json::from_str(line).ok())
+                        .collect();
+                    assert_eq!(envelopes.len(), 7);
+                    for envelope in &envelopes {
+                        assert_eq!(envelope["ok"], true, "{envelope}");
+                    }
+                    assert_eq!(envelopes[0]["data"]["skill"]["profileStatus"], "valid");
+                }
+            }
+            return;
+        };
+        let home = crate::user_home_dir().unwrap();
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::write(home.join(".cursor/cli-config.json"), "{}").unwrap();
+        let root = create_managed_skill(&home, "numbered-history");
+        let mut profile = crate::commands::library_read_profile_readonly(&root).unwrap();
+        crate::profile_storage::tests::numbered_fixture(&root, &mut profile);
+        let expected = profile.version_metadata.clone();
+        let mut json = serde_json::to_value(SkillHubJson {
+            version: "1.0".into(),
+            skillhub: Some(profile.clone()),
+        })
+        .unwrap();
+        // Mixed history includes obsolete unnumbered receipts as well.
+        json["skillhub"]["versionMetadata"]["revisions"] = serde_json::json!({ uuid::Uuid::new_v4().to_string(): crate::version_policy::RevisionReceipt {
+            receipt_id: uuid::Uuid::new_v4().to_string(), label: None, card_sha256: "a".repeat(64), formal_version_id: None, formal_label: None,
+            source: None, publishable: None, publish_error: None, device_label: Some("device".into())
+        }});
+        let legacy = serde_json::to_vec_pretty(&json).unwrap();
+        assert!(legacy.len() > 2 * 1024 * 1024, "{}", legacy.len());
+        fs::write(root.join(".skillhub.json"), &legacy).unwrap();
+        if case.ends_with("compact") {
+            crate::commands::library_read_profile(&root).unwrap();
+        }
+        let before = summarize_tree(&root).unwrap().fingerprint;
+        let hash = crate::version_policy::head(&root).unwrap();
+        for action in [
+            "show",
+            "enable",
+            "disable",
+            "uninstall",
+            "delete",
+            "history",
+            "restore-version",
+        ] {
+            let mut args = vec!["skill", action];
+            if !matches!(action, "show" | "history") {
+                args.push("preflight");
+            }
+            args.extend(["--skill-id", "numbered-history", "--json"]);
+            if matches!(action, "enable" | "disable") {
+                args.extend(["--agent", "cursor"]);
+            }
+            if action == "restore-version" {
+                args.extend(["--hash", &hash]);
+            }
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            let code = if case.starts_with("standalone") {
+                crate::distribution::standalone_cli(&args)
+            } else {
+                crate::run_cli(&args)
+            };
+            assert_eq!(code, 0, "{action}");
+            assert_eq!(
+                summarize_tree(&root).unwrap().fingerprint,
+                before,
+                "read-only {action}"
+            );
+        }
+        let readonly = crate::commands::library_read_profile_readonly(&root).unwrap();
+        assert_eq!(readonly.version_metadata.commits, expected.commits);
+        assert_eq!(
+            readonly.version_metadata.receipt_history,
+            expected.receipt_history
+        );
+        let mut migrated = crate::commands::library_read_profile(&root).unwrap();
+        assert_eq!(migrated.version_metadata, expected);
+        assert!(fs::metadata(root.join(".skillhub.json")).unwrap().len() < 16 * 1024);
+        crate::commands::save_snapshot_with_version_at(
+            &root,
+            &mut migrated,
+            "save current",
+            None,
+            None,
+        )
+        .unwrap();
+        let restored = expected
+            .commits
+            .keys()
+            .find(|key| *key != &hash)
+            .unwrap()
+            .clone();
+        crate::commands::restore_skill_version_at_path(&root, &restored).unwrap();
+        let restored_profile = crate::commands::library_read_profile_readonly(&root).unwrap();
+        assert_eq!(
+            crate::version_policy::saved_current(&root, &restored_profile.version_metadata)
+                .unwrap()
+                .label,
+            expected.commits[&restored].label
+        );
+        assert_eq!(restored_profile.version_metadata.high_water, 999);
+        for (hash, mapping) in &expected.commits {
+            assert!(crate::version_policy::history_for_hash(
+                &restored_profile.version_metadata,
+                hash
+            )
+            .contains(mapping));
+        }
+        let trash = crate::commands::library_trash_skill("numbered-history").unwrap();
+        let trash_id = format!(
+            "managed:{}",
+            std::path::Path::new(&trash)
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+        );
+        crate::commands::restore_trash_item(trash_id).unwrap();
+        assert_eq!(
+            crate::commands::library_read_profile_readonly(&root)
+                .unwrap()
+                .version_metadata,
+            restored_profile.version_metadata
+        );
+        eprintln!("R1_EVIDENCE case={case} realSnapshots=1000 legacyBytes={} profileBytes={} commits={} receipts={} cliReads=7 profileStatus=valid save=ok restoreVersion=ok trashRestore=ok highWater=999", legacy.len(), fs::metadata(root.join(".skillhub.json")).unwrap().len(), restored_profile.version_metadata.commits.len(), restored_profile.version_metadata.receipt_history.len());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_enable_replacement_confirmation_rechecks_and_preserves_backup_failures() {
+        const CHILD: &str = "SKILLHUB_TRACK_A_REPLACEMENT_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "cli_lifecycle::tests::cli_enable_replacement_confirmation_rechecks_and_preserves_backup_failures", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = crate::user_home_dir().unwrap();
+        fs::create_dir_all(home.join(".cursor")).unwrap();
+        fs::write(home.join(".cursor/cli-config.json"), "{}").unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for scenario in ["unconfirmed", "confirmed", "stale", "backup-failure"] {
+            let id = format!("replace-{scenario}");
+            let managed = create_managed_skill(&home, &id);
+            let sidecar = managed.join(".skillhub.json");
+            let mut json: serde_json::Value =
+                serde_json::from_slice(&fs::read(&sidecar).unwrap()).unwrap();
+            json["skillhub"]["id"] = serde_json::json!(id);
+            fs::write(&sidecar, serde_json::to_vec(&json).unwrap()).unwrap();
+            let slot = crate::deployments::agent_slot(&home, "cursor", &id).unwrap();
+            fs::create_dir_all(&slot).unwrap();
+            fs::write(slot.join("SKILL.md"), "external original").unwrap();
+            let plan = runtime
+                .block_on(super::build_enable_plan(id.clone(), "cursor".into()))
+                .unwrap();
+            assert!(plan.data.has_conflicts);
+            if scenario == "stale" {
+                fs::write(slot.join("SKILL.md"), "changed after confirmation").unwrap();
+            }
+            let backups = crate::skillhub_dir().join("adoption-backups");
+            if scenario == "backup-failure" {
+                if backups.exists() {
+                    fs::remove_dir_all(&backups).unwrap();
+                }
+                fs::write(&backups, "blocked backup root").unwrap();
+            }
+            let result = runtime.block_on(super::projection_enable_apply(
+                id.clone(),
+                "cursor".into(),
+                plan.digest,
+                scenario != "unconfirmed",
+            ));
+            let output: serde_json::Value = serde_json::from_str(result.json()).unwrap();
+            if scenario == "confirmed" {
+                assert_eq!(result.exit_code(), 0, "{output}");
+                assert_eq!(output["data"]["applied"], true);
+                let backup = fs::read_dir(&backups)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+                    .join("entries/00-source/SKILL.md");
+                assert_eq!(fs::read_to_string(backup).unwrap(), "external original");
+                assert_eq!(
+                    crate::deployments::current(true)
+                        .unwrap()
+                        .rows
+                        .iter()
+                        .find(|row| row.skill_id == id && row.agent_key == "cursor")
+                        .unwrap()
+                        .intent,
+                    crate::deployments::Intent::Enabled
+                );
+            } else {
+                assert_ne!(result.exit_code(), 0, "{output}");
+                assert_eq!(output["ok"], false);
+                assert!(!fs::symlink_metadata(&slot)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink());
+                assert_eq!(
+                    fs::read_to_string(slot.join("SKILL.md")).unwrap(),
+                    if scenario == "stale" {
+                        "changed after confirmation"
+                    } else {
+                        "external original"
+                    }
+                );
+            }
+            if scenario == "backup-failure" {
+                fs::remove_file(backups).unwrap();
+            }
+        }
+        use std::os::unix::fs::PermissionsExt;
+        for entry in walkdir::WalkDir::new(&home).follow_links(false) {
+            let entry = entry.unwrap();
+            if entry.file_type().is_dir() {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
+        fs::remove_dir_all(home).unwrap();
     }
 
     fn create_managed_skill(home: &std::path::Path, skill_id: &str) -> std::path::PathBuf {
@@ -4064,6 +5083,7 @@ mod tests {
     fn version_restore_requires_a_clean_working_copy_and_binds_the_plan() {
         let home = fixture_home("restore-version-plan");
         let root = create_managed_skill(&home, "example");
+        fs::write(root.join(".gitignore"), ".skillhub.json\n.skillhub/\n").unwrap();
         let first_hash = commit_all(&root, "first version");
         fs::write(root.join("SKILL.md"), "# Second\n").expect("write second version");
         let second_hash = commit_all(&root, "second version");
@@ -4089,6 +5109,7 @@ mod tests {
     fn version_restore_blocks_pending_agent_projection_edits() {
         let home = fixture_home("restore-version-pending-projection");
         let root = create_managed_skill(&home, "example");
+        fs::write(root.join(".gitignore"), ".skillhub.json\n.skillhub/\n").unwrap();
         let first_hash = commit_all(&root, "first version");
         fs::write(root.join("SKILL.md"), "# Second\n").expect("write second version");
         commit_all(&root, "second version");

@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { isValidElement, type ReactElement } from 'react'
 import ts from 'typescript'
 import { buildReviewTree, diffRowsWithHunkSeparators } from '../src/lib/file-diff-review.ts'
-import { matchesPushContent, teamPushError, teamPushPlan } from '../src/lib/team-push-plan.ts'
+import { matchesPushContent, teamPushError, teamPushPlan, teamVersionLimitReached } from '../src/lib/team-push-plan.ts'
 import type { SkillPackageDiffLine, SkillPackageFileDiff } from '../src/lib/tauri.ts'
 
 test('review tree includes all local files and deleted paths with directory status', () => {
@@ -89,7 +89,7 @@ test('team push can confirm a large diff using the bounded per-file preview', as
     },
     '../store/index.js': { useStore: { getState: () => ({ activeSpace: space, currentUser: { id: 'author' } }) } },
     '../lib/api.js': {
-      apiTeamPushInfo: async () => info, apiGetSkillVersions: async () => [],
+      apiTeamPushInfo: async () => info, apiGetSkillVersionLimits: async () => ({ versions: [] }),
       apiDownloadSkillPackage: async () => ({ ...info, base64: '', sha256: 'old' }),
       sameSpace: () => true,
     },
@@ -99,7 +99,7 @@ test('team push can confirm a large diff using the bounded per-file preview', as
       getSkillPackageFileDiffs: async () => files,
       getSkillPackageDiff: async () => { throw new Error('git_diff_print callback returned -7') },
     },
-    '../lib/team-push-plan.js': { matchesPushContent, teamPushError, teamPushPlan },
+    '../lib/team-push-plan.js': { matchesPushContent, teamPushError, teamPushPlan, teamVersionLimitReached },
     './ConfirmModal.js': { default: () => null }, './FileDiffReview.js': { default: () => null },
     './MotionPresence.js': { default: 'motion-presence' },
     './VersionChange.js': { default: () => null }, './InfoRows.js': { default: () => null },
@@ -122,6 +122,36 @@ test('team push can confirm a large diff using the bounded per-file preview', as
   const children = (dialog.props.children as Element).props.children as Element[]
   assert.equal(children[0].props.next, '0.1.4')
   assert.deepEqual((children[1].props.rows as unknown[])[0], { label: 'Changed files', value: '50 files' })
+})
+
+test('push preparation republishes older matching content and honors optional server quotas', async () => {
+  const source = readFileSync(new URL('../src/components/TeamSkillPushButton.tsx', import.meta.url), 'utf8')
+  const start = source.indexOf('  const prepare = async')
+  const code = ts.transpileModule(`${source.slice(start, source.indexOf('\n  const push = async', start))}\nreturn prepare`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText
+  for (const [limit, count, matchingNewer, expectedFull] of [[undefined, 30, false, false], [10, 10, false, true], [30, 30, false, true], [50, 30, false, false], [10, 10, true, false]] as const) {
+    const skill = { id: 'local', serverId: 'remote', version: '0.1.0' }
+    const pack = { sha256: 'same', base64: '', contentHash: 'files', executablePaths: [] }
+    const old = { id: 'old', version: '0.1.0', packageSha256: pack.sha256, skillId: 'remote', createdAt: '' }
+    const versions = Array.from({ length: count }, (_, index) => ({ ...old, id: `v${index}`, version: `0.${Math.floor(index / 10)}.${index % 10}`, packageSha256: `other${index}` }))
+    versions[0] = { ...old, version: matchingNewer ? '0.3.1' : '0.1.0' }
+    let version: string | null = null, full = false
+    const published = { current: null as string | null }
+    const globals = {
+      useStore: { getState: () => ({ activeSpace: { spaceId: 'official', generation: 1 } }) }, skill, team: { id: 'team' }, busy: false,
+      request: { current: null }, published, receiptId: { current: undefined }, session: { current: null }, sessionKey: () => 'A',
+      setVersion: (value: string | null) => { version = value }, setFull: (value: boolean) => { full = value },
+      setFileDiffs: () => {}, setTree: () => {}, setOpen: () => {}, setReviewOpen: () => {}, setBusy: () => {}, setError: () => {}, setPack: () => {}, setInfo: () => {}, setNote: () => {},
+      apiGetSkillVersionLimits: async () => ({ versions, maxFormalVersions: limit }), getSkillVersionState: async () => ({ highWater: 30, pending: false }),
+      createSkillPackage: async () => pack, apiTeamPushInfo: async () => ({ versionId: 'team-current', version: '0.3.0' }),
+      getLocalSkills: async () => [skill], apiDownloadSkillPackage: async () => ({ version: '0.3.0', versionId: 'team-current' }),
+      getSkillPackageFileDiffs: async () => [{ path: 'SKILL.md' }], getSkillTree: async () => [],
+      teamPushPlan, teamPushError, teamVersionLimitReached,
+    }
+    await (new Function(...Object.keys(globals), code)(...Object.values(globals)) as () => Promise<void>)()
+    assert.equal(full, expectedFull, `limit=${limit}, count=${count}, reused=${matchingNewer}`)
+    assert.equal(version, '0.3.1')
+    assert.equal(published.current, matchingNewer ? 'old' : null)
+  }
 })
 
 test('replacement rows do not create false hunk gaps and gaps may start with a deletion', () => {

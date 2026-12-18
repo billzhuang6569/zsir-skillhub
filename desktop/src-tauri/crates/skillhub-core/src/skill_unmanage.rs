@@ -400,7 +400,7 @@ pub(crate) fn copy_independent(source: &Path, stage: &Path) -> Result<(), String
             e.depth() == 0
                 || !matches!(
                     e.file_name().to_str(),
-                    Some(".git" | ".skillhub.json" | ".DS_Store")
+                    Some(".git" | ".skillhub.json" | ".skillhub" | ".DS_Store")
                 )
         })
     {
@@ -1048,6 +1048,12 @@ mod tests {
         fs::create_dir(&source).unwrap();
         fs::write(source.join("SKILL.md"), "# latest changes").unwrap();
         fs::write(source.join(".skillhub.json"), "{}").unwrap();
+        fs::create_dir(source.join(".skillhub")).unwrap();
+        fs::write(
+            source.join(".skillhub/version-history-fixture.json"),
+            "private history",
+        )
+        .unwrap();
         fs::write(source.join(".env"), "KEY=private").unwrap();
         let dest = temp.path().join("independent");
         copy_independent(&source, &dest).unwrap();
@@ -1056,6 +1062,7 @@ mod tests {
             "# latest changes"
         );
         assert!(!dest.join(".skillhub.json").exists());
+        assert!(!dest.join(".skillhub").exists());
         assert!(!dest.join(".env").exists());
         fs::write(dest.join("SKILL.md"), "changed separately").unwrap();
         assert_eq!(

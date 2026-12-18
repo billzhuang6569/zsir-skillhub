@@ -1,4 +1,6 @@
 import MotionPresence from '../components/MotionPresence.js'
+import { captureSessionScope, sessionScopeMatches, sessionSpaceMatches, requireSessionSpace, type SessionScope } from '../lib/session-scope.js'
+import { loadMarketplaceCategoryCounts } from '../lib/marketplace-counts.js'
 import MotionList from '../components/MotionList.js'
 import MotionPanel from '../components/MotionPanel.js'
 import { t, useI18n, currentLanguage } from '../lib/i18n.js'
@@ -33,6 +35,7 @@ import {
   apiCreateMarketplaceInstallIntent, apiFinishMarketplaceInstallIntent,
   apiDownloadMarketplacePackage,
   apiGetMarketplace,
+  apiGetMarketplaceCategoryCounts,
   apiGetMarketplaceCategories,
   apiGetMarketplaceHome,
   apiGetMarketplaceStats,
@@ -66,7 +69,7 @@ import { offerKeyInstallGuide } from '../lib/skill-keys.js'
 import { buildMarketplaceShareUrl } from '../lib/marketplace-deep-link.js'
 import { syncMarketplaceManagedPresence } from '../lib/marketplace-presence.js'
 import { skillListText } from '../lib/skill-title.js'
-import { currentSpace, getLocalSkills, importSkillPackage } from '../lib/tauri.js'
+import { getLocalSkills, importSkillPackage, type SpaceHandle } from '../lib/tauri.js'
 import { requestLibrarySync } from '../lib/library-sync.js'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import { classifyMarkdownLink } from '../lib/markdown.js'
@@ -83,8 +86,8 @@ type CatalogPreset = Partial<CatalogCriteria>
 const FEATURED_HOME_SIZE = 4
 const HOME_TOPIC_LIMIT = 4
 
-async function readLocalSkills(): Promise<LocalSkill[]> {
-  try { return await getLocalSkills() }
+async function readLocalSkills(space: SpaceHandle): Promise<LocalSkill[]> {
+  try { return await getLocalSkills(space) }
   catch { return useStore.getState().skills.filter((skill) => Boolean(skill.localPath)) }
 }
 
@@ -210,6 +213,8 @@ function MarketplacePage() {
   const [categoryCounts, setCategoryCounts] = useState<Record<string, number>>({})
   const homeGenerationRef = useRef(0)
   const acquisitionBusy = useRef(false)
+  const [acquisitionRevision, setAcquisitionRevision] = useState(0)
+  const [updateTarget, setUpdateTarget] = useState<LocalSkill | null>(null)
   const [openingSkillId, setOpeningSkillId] = useState<string | null>(null)
   const [mineItems, setMineItems] = useState<ApiMarketplaceMineItem[]>([])
   const [mineLoading, setMineLoading] = useState(false)
@@ -238,9 +243,20 @@ function MarketplacePage() {
   const reviewDetailGenerationRef = useRef(0)
   const accountGenerationRef = useRef(0)
   const isMarketplaceAdmin = currentUser?.marketplaceRole === 'admin'
-  const privilegeScope = `${currentUser?.id ?? 'guest'}:${isMarketplaceAdmin ? 'admin' : 'user'}`
+  const sessionEpoch = useStore(() => captureSessionScope().epoch)
+  const privilegeScope = `${sessionEpoch}:${currentUser?.id ?? 'guest'}:${isMarketplaceAdmin ? 'admin' : 'user'}`
   const [privilegedStateScope, setPrivilegedStateScope] = useState(privilegeScope)
   const privilegedStateIsCurrent = privilegedStateScope === privilegeScope
+
+  // Merged catalog entries also carry the previous session's local paths.
+  useEffect(() => {
+    setHomeFeatured(null)
+    setRanking(null)
+    setSelectedTopic(null)
+    setTopicSkills([])
+    setTopicInstall({ running: false, results: {} })
+    setOpeningSkillId(null)
+  }, [sessionEpoch])
 
   // Search filters in place after 250ms; a changed query resets the feed.
   useEffect(() => {
@@ -263,6 +279,7 @@ function MarketplacePage() {
     setMineLoading(false)
     setMineError(null)
     setMineAction(null)
+    setUpdateTarget(null)
     setMineBusy(false)
     setReviewItems([])
     setReviewLoading(false)
@@ -291,9 +308,12 @@ function MarketplacePage() {
    * the feed); an older server that silently ignores apiKey is caught by the guard.
    */
   const fetchCatalogPage = useCallback(async (page: number): Promise<FeedPage<LocalSkill>> => {
+    const scope = captureSessionScope()
     const request = catalogQuery(catalog, page)
     try {
-      const [result, localSkills] = await Promise.all([apiGetMarketplace(request), readLocalSkills()])
+      const space = await requireSessionSpace(scope)
+      const [result, localSkills] = await Promise.all([apiGetMarketplace(request, space), readLocalSkills(space)])
+      await requireSessionSpace(scope)
       const guarded = guardApiKeyFilter(result.items, catalog.apiKey)
       if (guarded.ignoredByServer) setCapabilities((current) => disableFeatures(current, ['apiKey']))
       if (result.categories?.length) {
@@ -305,22 +325,24 @@ function MarketplacePage() {
         hasMore: pageHasMore(page, result.total, result.items.length),
       }
     } catch (error: unknown) {
+      if (!await sessionSpaceMatches(scope)) throw new DOMException('Session changed', 'AbortError')
       const rejected = rejectedFeatures(error, request)
       if (rejected.length) setCapabilities((current) => disableFeatures(current, rejected))
       throw error
     }
     // The feed resets on catalogKey; the callback follows exactly the same criteria.
-  }, [catalogKey])
+  }, [catalogKey, sessionEpoch])
 
   // 场景分类 options; the home categories and the stable directory list remain the fallback.
   useEffect(() => {
     if (mode !== 'catalog') return
     let active = true
-    apiGetMarketplaceCategories().then((response) => {
-      if (active) setCatalogCategories(response.items.map((category) => category.name).filter(Boolean))
+    const scope = captureSessionScope()
+    void requireSessionSpace(scope).then(space => apiGetMarketplaceCategories(space)).then(async response => {
+      if (await sessionSpaceMatches(scope) && active) setCatalogCategories(response.items.map((category) => category.name).filter(Boolean))
     }, () => undefined)
     return () => { active = false }
-  }, [mode])
+  }, [mode, sessionEpoch])
 
   /**
    * 首页 data: /marketplace/home (topics, latest, popular, categories), 精选 Skills,
@@ -328,16 +350,19 @@ function MarketplacePage() {
    * that are unavailable hide the 商店动态 panel instead of showing empty numbers.
    */
   const loadHome = useCallback(async (silent = false): Promise<void> => {
+    const scope = captureSessionScope()
     const generation = ++homeGenerationRef.current
+    const space = await requireSessionSpace(scope).catch(() => null)
+    if (!space || generation !== homeGenerationRef.current) return
     if (!silent) { setHomeError(null); setHomeFeaturedError(false) }
     const [homeResult, featuredResult, statsResult, localSkills] = await Promise.all([
-      apiGetMarketplaceHome(8).then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error })),
-      apiGetMarketplace({ featured: true, sort: 'popular', page: 1, pageSize: FEATURED_HOME_SIZE })
+      apiGetMarketplaceHome(8, space).then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error })),
+      apiGetMarketplace({ featured: true, sort: 'popular', page: 1, pageSize: FEATURED_HOME_SIZE }, space)
         .then((value) => ({ ok: true as const, value }), () => ({ ok: false as const })),
-      loadStoreStats(apiGetMarketplaceStats),
-      readLocalSkills(),
+      loadStoreStats(() => apiGetMarketplaceStats(space)),
+      readLocalSkills(space),
     ])
-    if (generation !== homeGenerationRef.current) return
+    if (!await sessionSpaceMatches(scope) || generation !== homeGenerationRef.current) return
     setStoreStats(statsResult)
     if (homeResult.ok) {
       setHome(homeResult.value)
@@ -346,36 +371,43 @@ function MarketplacePage() {
     } else if (!silent) setHomeError(messageOf(homeResult.error))
     if (featuredResult.ok) { setHomeFeatured(mergeCatalogItems(featuredResult.value.items, localSkills)); setHomeFeaturedError(false) }
     else if (!silent) setHomeFeaturedError(true)
-  }, [])
+  }, [sessionEpoch])
 
   // 飙升榜 (今日 / 本周); falls back to the popular ranking once trending is unavailable.
   useEffect(() => {
     if (mode !== 'home') return
     let active = true
     setRankingLoading(true)
-    void readLocalSkills().then((localSkills) => loadRanking<LocalSkill>({
-      trending: apiGetMarketplaceTrending,
-      popular: (limit) => apiGetMarketplace({ sort: 'popular', page: 1, pageSize: limit }).then((result) => result.items),
-      toSkill: (item) => mergeCatalogItems([item], localSkills)[0]!,
-    }, rankingRange, trendingAvailable.current)).then((value) => {
-      if (!active) return
+    const scope = captureSessionScope()
+    void requireSessionSpace(scope).then(async space => {
+      const localSkills = await readLocalSkills(space)
+      await requireSessionSpace(scope)
+      return loadRanking<LocalSkill>({
+        trending: (range, limit) => apiGetMarketplaceTrending(range, limit, space),
+        popular: (limit) => apiGetMarketplace({ sort: 'popular', page: 1, pageSize: limit }, space).then(result => result.items),
+        toSkill: (item) => mergeCatalogItems([item], localSkills)[0]!,
+      }, rankingRange, trendingAvailable.current)
+    }).then(async value => {
+      if (!await sessionSpaceMatches(scope) || !active) return
       setRanking(value)
       setRankingFailed(false)
       if (value.mode === 'popular') trendingAvailable.current = false
-    }, () => { if (active) setRankingFailed(true) }).finally(() => { if (active) setRankingLoading(false) })
+    }, async () => { if (await sessionSpaceMatches(scope) && active) setRankingFailed(true) })
+      .finally(async () => { if (await sessionSpaceMatches(scope) && active) setRankingLoading(false) })
     return () => { active = false }
-  }, [mode, rankingRange])
+  }, [mode, rankingRange, sessionEpoch])
 
-  // 按场景浏览 counts: one pageSize=1 request per category; a failed count is simply not shown.
+  // One aggregate read; old servers use a bounded, shared fallback.
   useEffect(() => {
     if (mode !== 'home' || !home?.categories.length) return
     let active = true
-    for (const category of home.categories) {
-      apiGetMarketplace({ category: category.name, page: 1, pageSize: 1 })
-        .then((result) => { if (active) setCategoryCounts((current) => ({ ...current, [category.name]: result.total })) }, () => undefined)
-    }
+    const scope = captureSessionScope()
+    void requireSessionSpace(scope).then(space => loadMarketplaceCategoryCounts(home.categories.map(category => category.name),
+      () => apiGetMarketplaceCategoryCounts(space),
+      name => apiGetMarketplace({ category: name, page: 1, pageSize: 1 }, space)))
+      .then(async result => { if (await sessionSpaceMatches(scope) && active) setCategoryCounts(result) }, () => undefined)
     return () => { active = false }
-  }, [home, mode])
+  }, [home, mode, sessionEpoch])
 
   /** Opens 全部技能 with a preset (search, sort, category or featured-only). */
   const openCatalog = (preset: CatalogPreset): void => {
@@ -394,13 +426,10 @@ function MarketplacePage() {
     setCatalogRequest((current) => ({ ...DEFAULT_CATALOG_CRITERIA, sort: current.sort }))
   }
 
-  const mergeTopicItems = async (items: ApiMarketplaceItem[]): Promise<LocalSkill[]> => {
-    const localResult = await Promise.allSettled([getLocalSkills()])
-    const localSkills = localResult[0]?.status === 'fulfilled'
-      ? localResult[0].value
-      : useStore.getState().skills.filter((skill) => Boolean(skill.localPath))
-    const localByServerId = new Map(catalogLocals(localSkills).flatMap((skill) => skill.serverId ? [[skill.serverId, skill] as const] : []))
-    return items.map((item) => mergeMarketplaceSkill(item, localByServerId.get(item.id), useStore.getState().currentUser?.id))
+  const mergeTopicItems = async (items: ApiMarketplaceItem[], scope: SessionScope): Promise<LocalSkill[]> => {
+    const local = await readLocalSkills(await requireSessionSpace(scope))
+    await requireSessionSpace(scope)
+    return mergeCatalogItems(items, local)
   }
   // #213 topic article: the home list has no body, so the topic is read again by slug.
   // `loading` keeps the old list out of sight until the body arrives; `failed` keeps the
@@ -410,27 +439,31 @@ function MarketplacePage() {
   const homeScrollTop = useRef(0)
   const scrollPane = (): HTMLElement | null => document.querySelector<HTMLElement>('.app-main')
   const openTopic = async (topic: ApiMarketplaceTopic, keepScroll = false): Promise<void> => {
+    const scope = captureSessionScope()
     const generation = ++topicGeneration.current
     try {
       if (!keepScroll) homeScrollTop.current = scrollPane()?.scrollTop ?? 0
+      const initial = await mergeTopicItems(topic.items, scope)
+      if (!await sessionSpaceMatches(scope) || generation !== topicGeneration.current) return
       setSelectedTopic(topic)
-      setTopicSkills(await mergeTopicItems(topic.items))
+      setTopicSkills(initial)
       setTopicInstall({ running: false, results: {} })
       setTopicLoad('loading')
       if (!keepScroll) scrollPane()?.scrollTo({ top: 0 })
     } catch (error: unknown) {
+      if (!await sessionSpaceMatches(scope) || generation !== topicGeneration.current) return
       toast(t("Could not open topic: {value}", { value: messageOf(error) }), 'error')
       return
     }
     try {
-      const detail = await apiGetMarketplaceTopic(topic.slug)
-      const merged = await mergeTopicItems(detail.items)
-      if (generation !== topicGeneration.current) return
+      const detail = await apiGetMarketplaceTopic(topic.slug, await requireSessionSpace(scope))
+      const merged = await mergeTopicItems(detail.items, scope)
+      if (!await sessionSpaceMatches(scope) || generation !== topicGeneration.current) return
       setSelectedTopic(detail)
       setTopicSkills(merged)
       setTopicLoad('idle')
     } catch {
-      if (generation === topicGeneration.current) setTopicLoad('failed')
+      if (await sessionSpaceMatches(scope) && generation === topicGeneration.current) setTopicLoad('failed')
     }
   }
   /** Back to home: back to where the home page was scrolled. */
@@ -477,38 +510,52 @@ function MarketplacePage() {
     } catch (error: unknown) { toast(t("Could not share: {value}", { value: messageOf(error) }), 'error') }
   }
 
-  const [updateTarget, setUpdateTarget] = useState<LocalSkill | null>(null)
   /** The one join / update path for every store surface. Resolves true when the Skill was joined or updated. */
   const joinMySkills = async (skill: LocalSkill, confirmed = false): Promise<boolean> => {
+    const scope = captureSessionScope()
     if (catalogOfflineAt()) { toast(CATALOG_INSTALL_OFFLINE, 'error'); return false }
-    if (marketplaceAction(skill).update && !confirmed) { setUpdateTarget(skill); return false }
     if (acquisitionBusy.current) return false
     acquisitionBusy.current = true
+    const activeIntent = { listingId: skill.serverId ?? skill.id, action: 'install' as const }
+    useStore.getState().setActiveMarketplaceIntent(activeIntent)
     setOpeningSkillId(skill.id)
     let receipt = skill.marketplaceInstallIntentId
     try {
-      const acquisitionSpace = await currentSpace()
+      const acquisitionSpace = await requireSessionSpace(scope)
+      if (!sessionScopeMatches(scope)) return false
+      if (marketplaceAction(skill).update && !confirmed) { setUpdateTarget(skill); return false }
       if (!skill.serverId) throw new Error(t("Missing marketplace Skill ID"))
-      const detail = await apiGetMarketplaceSkill(skill.serverId)
-      if (!confirmed && !receipt) receipt = await apiCreateMarketplaceInstallIntent(skill.serverId, `app:${crypto.randomUUID()}`, 'app', 'join').then(value => value?.id).catch(() => undefined)
+      const detail = await apiGetMarketplaceSkill(skill.serverId, acquisitionSpace)
+      await requireSessionSpace(scope)
+      if (!confirmed && !receipt) receipt = await apiCreateMarketplaceInstallIntent(skill.serverId, skill.marketplaceInstallIntentKey ?? `app:${crypto.randomUUID()}`, skill.marketplaceInstallIntentKey ? 'web' : 'app', 'join', acquisitionSpace).then(value => value?.id).catch(() => undefined)
+      await requireSessionSpace(scope)
       const local = await acquireMarketplaceSkill(mergeMarketplaceSkill(detail, undefined), {
         spaceId: acquisitionSpace.spaceId,
-        currentUserId: useStore.getState().currentUser?.id, localSkills: getLocalSkills, download: apiDownloadMarketplacePackage, importPackage: (data) => importSkillPackage(data, acquisitionSpace),
+        currentUserId: scope.accountId ?? undefined,
+        localSkills: () => getLocalSkills(acquisitionSpace),
+        download: async (id) => apiDownloadMarketplacePackage(id, await requireSessionSpace(scope)),
+        importPackage: async (data) => importSkillPackage(data, await requireSessionSpace(scope)),
+        isCurrent: () => sessionScopeMatches(scope),
       }, confirmed)
+      await requireSessionSpace(scope)
+      if (!sessionScopeMatches(scope)) return false
       const state = useStore.getState()
       state.setSkills([...state.skills.filter(item => item.id !== local.id), local])
-      if (state.currentUser) await syncMarketplaceManagedPresence()
+      if (state.currentUser) void syncMarketplaceManagedPresence(scope).catch(() => undefined)
       // 全部技能 rows pick up the new local state through withLiveRuntime; the home panels reload quietly.
-      if (mode === 'home') await loadHome(true)
-      if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'completed').catch(() => undefined)
+      if (mode === 'home') void loadHome(true).catch(() => undefined)
+      if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'completed', skill.serverId, scope.space ?? undefined).catch(() => undefined)
       // "加入即同步": the new or updated Skill joins the account right away.
       requestLibrarySync()
       setUpdateTarget(null)
       toast(confirmed ? t("Skill updated") : t("Added to My Skills"))
       if (!confirmed) offerKeyInstallGuide(local)
       return true
-    } catch (error: unknown) { if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'failed').catch(() => undefined); toast(t("Could not add Skill: {value}", { value: messageOf(error) }), 'error'); return false }
-    finally { acquisitionBusy.current = false; setOpeningSkillId(null) }
+    } catch (error: unknown) { if (await sessionSpaceMatches(scope)) { if (receipt) void apiFinishMarketplaceInstallIntent(receipt, 'failed', skill.serverId, scope.space ?? undefined).catch(() => undefined); toast(t("Could not add Skill: {value}", { value: messageOf(error) }), 'error') } return false }
+    finally {
+      if (useStore.getState().activeMarketplaceIntent === activeIntent) useStore.getState().setActiveMarketplaceIntent(null)
+      acquisitionBusy.current = false; setOpeningSkillId(null); setAcquisitionRevision(value => value + 1)
+    }
   }
 
   /**
@@ -518,15 +565,17 @@ function MarketplacePage() {
    */
   const installTopicSkills = async (skills: LocalSkill[]): Promise<void> => {
     if (topicInstall.running) return
-    const accountId = useStore.getState().currentUser?.id
+    const scope = captureSessionScope()
+    try { await requireSessionSpace(scope) } catch { return }
     const results: Record<string, InstallAllResult> = {}
     const publish = (running: boolean): void => setTopicInstall({ running, results: { ...results } })
     for (const skill of skills) {
       const plan = installAllPlan(withLiveRuntime(skill))
       if (plan !== 'install') { results[skill.id] = plan; continue }
-      if (useStore.getState().currentUser?.id !== accountId) { results[skill.id] = 'stopped'; continue }
+      if (!sessionScopeMatches(scope)) { results[skill.id] = 'stopped'; continue }
       results[skill.id] = 'running'; publish(true)
       results[skill.id] = await joinMySkills(withLiveRuntime(skill)) ? 'done' : 'failed'
+      if (!await sessionSpaceMatches(scope)) return
     }
     publish(false)
   }
@@ -538,18 +587,20 @@ function MarketplacePage() {
   }
   const loadMine = useCallback(async (): Promise<void> => {
     if (!currentUser) return
+    const scope = captureSessionScope()
     const generation = ++mineGenerationRef.current
     setMineLoading(true)
     setMineError(null)
     try {
-      const response = await apiGetMarketplaceMine()
-      if (generation === mineGenerationRef.current) setMineItems(response.items)
+      const space = await requireSessionSpace(scope)
+      const response = await apiGetMarketplaceMine(space)
+      if (await sessionSpaceMatches(scope) && generation === mineGenerationRef.current) setMineItems(response.items)
     } catch (error: unknown) {
-      if (generation === mineGenerationRef.current) setMineError(messageOf(error))
+      if (await sessionSpaceMatches(scope) && generation === mineGenerationRef.current) setMineError(messageOf(error))
     } finally {
-      if (generation === mineGenerationRef.current) setMineLoading(false)
+      if (await sessionSpaceMatches(scope) && generation === mineGenerationRef.current) setMineLoading(false)
     }
-  }, [currentUser])
+  }, [currentUser, sessionEpoch])
 
   useEffect(() => {
     if (mode !== 'mine') return
@@ -559,16 +610,18 @@ function MarketplacePage() {
 
   const loadReviewQueue = useCallback(async (): Promise<void> => {
     if (!isMarketplaceAdmin) return
+    const scope = captureSessionScope()
     const generation = ++reviewGenerationRef.current
     setReviewLoading(true)
     setReviewError(null)
     try {
+      const space = await requireSessionSpace(scope)
       const response = await apiGetMarketplaceAdminSubmissions(
         reviewStatus,
         reviewPage,
-        REVIEW_PAGE_SIZE,
+        REVIEW_PAGE_SIZE, space,
       )
-      if (generation === reviewGenerationRef.current) {
+      if (await sessionSpaceMatches(scope) && generation === reviewGenerationRef.current) {
         const lastPage = Math.max(1, response.totalPages)
         if (reviewPage > lastPage) {
           setReviewPage(lastPage)
@@ -579,11 +632,11 @@ function MarketplacePage() {
         setReviewTotalPages(response.totalPages)
       }
     } catch (error: unknown) {
-      if (generation === reviewGenerationRef.current) setReviewError(messageOf(error))
+      if (await sessionSpaceMatches(scope) && generation === reviewGenerationRef.current) setReviewError(messageOf(error))
     } finally {
-      if (generation === reviewGenerationRef.current) setReviewLoading(false)
+      if (await sessionSpaceMatches(scope) && generation === reviewGenerationRef.current) setReviewLoading(false)
     }
-  }, [isMarketplaceAdmin, reviewPage, reviewStatus])
+  }, [isMarketplaceAdmin, reviewPage, reviewStatus, sessionEpoch])
 
   useEffect(() => {
     if (mode !== 'review') return
@@ -592,6 +645,7 @@ function MarketplacePage() {
   }, [loadReviewQueue, mode])
 
   const openReviewDetail = async (submissionId: string): Promise<void> => {
+    const scope = captureSessionScope()
     const generation = ++reviewDetailGenerationRef.current
     setReviewDetailId(submissionId)
     setReviewDetail(null)
@@ -601,9 +655,10 @@ function MarketplacePage() {
     setReviewDetailError(null)
     setReviewDetailLoading(true)
     try {
+      const space = await requireSessionSpace(scope)
       const [detail, packageInspection] = await Promise.all([
-        apiGetMarketplaceAdminSubmission(submissionId),
-        apiGetMarketplacePackageInspection(submissionId),
+        apiGetMarketplaceAdminSubmission(submissionId, space),
+        apiGetMarketplacePackageInspection(submissionId, space),
       ])
       if (
         packageInspection.submissionId !== detail.id
@@ -616,7 +671,7 @@ function MarketplacePage() {
       ) {
         throw new Error(t("The pinned package does not match the review submission"))
       }
-      if (generation === reviewDetailGenerationRef.current) {
+      if (await sessionSpaceMatches(scope) && generation === reviewDetailGenerationRef.current) {
         setReviewDetail(detail)
         setReviewPackage(packageInspection)
         setSelectedReviewFilePath(
@@ -627,9 +682,9 @@ function MarketplacePage() {
         )
       }
     } catch (error: unknown) {
-      if (generation === reviewDetailGenerationRef.current) setReviewDetailError(messageOf(error))
+      if (await sessionSpaceMatches(scope) && generation === reviewDetailGenerationRef.current) setReviewDetailError(messageOf(error))
     } finally {
-      if (generation === reviewDetailGenerationRef.current) setReviewDetailLoading(false)
+      if (await sessionSpaceMatches(scope) && generation === reviewDetailGenerationRef.current) setReviewDetailLoading(false)
     }
   }
 
@@ -646,12 +701,15 @@ function MarketplacePage() {
 
   const openMarketplaceSkill = async (skill: LocalSkill, action?: 'install' | 'discuss' | `install:${string}`): Promise<void> => {
     if (!skill.serverId || openingSkillId) return
+    const scope = captureSessionScope()
     setOpeningSkillId(skill.id)
     try {
+      const space = await requireSessionSpace(scope)
       const [detailResult, localResult] = await Promise.allSettled([
-        apiGetMarketplaceSkill(skill.serverId),
-        getLocalSkills(),
+        apiGetMarketplaceSkill(skill.serverId, space),
+        getLocalSkills(space),
       ])
+      await requireSessionSpace(scope)
       if (detailResult.status === 'rejected') throw detailResult.reason
       const detail = detailResult.value
       const localSkills = localResult.status === 'fulfilled'
@@ -668,20 +726,25 @@ function MarketplacePage() {
         : [...current, merged])
       openSkillSheet(merged.id, 'profile', action)
     } catch (error: unknown) {
-      toast(t("Could not open Skill: {value}", { value: messageOf(error) }), 'error')
+      if (await sessionSpaceMatches(scope)) toast(t("Could not open Skill: {value}", { value: messageOf(error) }), 'error')
     } finally {
-      setOpeningSkillId(null)
+      if (await sessionSpaceMatches(scope)) setOpeningSkillId(null)
     }
   }
 
   useEffect(() => {
     if (!pendingMarketplaceIntent) return
+    if (acquisitionBusy.current) return
     if (mode !== 'catalog') { setMode('catalog'); return }
     const intent = pendingMarketplaceIntent
+    const scope = captureSessionScope()
     let active = true
-    void Promise.all([apiGetMarketplaceSkill(intent.listingId), getLocalSkills()])
+    let handled = true
+    const isCurrent = (): boolean => active && sessionScopeMatches(scope)
+      && useStore.getState().pendingMarketplaceIntent === intent
+    void requireSessionSpace(scope).then(space => Promise.all([apiGetMarketplaceSkill(intent.listingId, space), getLocalSkills(space)]))
       .then(async ([detail, localSkills]) => {
-        if (!active) return
+        if (!await sessionSpaceMatches(scope) || !isCurrent()) return
         const merged = {
           ...mergeMarketplaceSkill(
             detail,
@@ -689,43 +752,53 @@ function MarketplacePage() {
             useStore.getState().currentUser?.id,
           ),
           marketplaceInstallIntentId: intent.intentId,
+          marketplaceInstallIntentKey: intent.intentKey,
         }
         const current = useStore.getState().marketplaceSkills
         setMarketplaceSkills(current.some((candidate) => candidate.serverId === detail.id)
           ? current.map((candidate) => candidate.serverId === detail.id ? merged : candidate)
           : [...current, merged])
-        if (intent.action === 'install') await joinMySkills(merged)
+        if (intent.action === 'install') {
+          if (acquisitionBusy.current) { handled = false; return }
+          // Claim this exact intent only once it can start. A later click stays
+          // pending while the download runs and is retried on lock release.
+          const joining = joinMySkills(merged)
+          setPendingMarketplaceIntent(null)
+          await joining
+        }
         else openSkillSheet(merged.id, 'profile', intent.action)
       })
-      .catch((error: unknown) => {
-        if (active) toast(t("Could not open Skill: {value}", { value: messageOf(error) }), 'error')
+      .catch(async (error: unknown) => {
+        if (await sessionSpaceMatches(scope) && isCurrent()) toast(t("Could not open Skill: {value}", { value: messageOf(error) }), 'error')
       })
-      .finally(() => { if (active) setPendingMarketplaceIntent(null) })
+      .finally(() => { if (handled && isCurrent()) setPendingMarketplaceIntent(null) })
     return () => { active = false }
-  }, [mode, openSkillSheet, pendingMarketplaceIntent, setMarketplaceSkills, setPendingMarketplaceIntent])
+  }, [mode, openSkillSheet, pendingMarketplaceIntent, setMarketplaceSkills, setPendingMarketplaceIntent, acquisitionRevision])
 
   const executeMineAction = async (): Promise<void> => {
     if (!mineAction) return
+    const scope = captureSessionScope()
     const accountGeneration = accountGenerationRef.current
     const action = mineAction
     setMineBusy(true)
     try {
+      const space = await requireSessionSpace(scope)
       if (action.kind === 'withdraw') {
-        await apiWithdrawMarketplaceSubmission(action.submissionId)
-        if (accountGeneration !== accountGenerationRef.current) return
+        await apiWithdrawMarketplaceSubmission(action.submissionId, space)
+        if (!await sessionSpaceMatches(scope) || accountGeneration !== accountGenerationRef.current) return
         toast(t("Review submission withdrawn. The published version remains available."))
       } else {
-        await apiUnpublishMarketplaceSkill(action.item.skillId)
-        if (accountGeneration !== accountGenerationRef.current) return
+        await apiUnpublishMarketplaceSkill(action.item.skillId, space)
+        if (!await sessionSpaceMatches(scope) || accountGeneration !== accountGenerationRef.current) return
         toast(t("Skill unpublished. Local and library content remains available."))
       }
       setMineAction(null)
       await loadMine()
     } catch (error: unknown) {
-      if (accountGeneration !== accountGenerationRef.current) return
+      if (!await sessionSpaceMatches(scope) || accountGeneration !== accountGenerationRef.current) return
       toast(t("Action failed: {value}", { value: messageOf(error) }), 'error')
     } finally {
-      if (accountGeneration === accountGenerationRef.current) setMineBusy(false)
+      if (await sessionSpaceMatches(scope) && accountGeneration === accountGenerationRef.current) setMineBusy(false)
     }
   }
 
@@ -742,41 +815,45 @@ function MarketplacePage() {
       toast(t("Load and confirm the package with the current hash first"), 'error')
       return
     }
+    const scope = captureSessionScope()
     const accountGeneration = accountGenerationRef.current
     setReviewBusyId(item.id)
     try {
-      if (action === 'start') await apiStartMarketplaceReview(item.id)
-      else await apiApproveMarketplaceSubmission(item.id)
-      if (accountGeneration !== accountGenerationRef.current) return
+      const space = await requireSessionSpace(scope)
+      if (action === 'start') await apiStartMarketplaceReview(item.id, space)
+      else await apiApproveMarketplaceSubmission(item.id, {}, space)
+      if (!await sessionSpaceMatches(scope) || accountGeneration !== accountGenerationRef.current) return
       toast(action === 'start' ? t("Review started") : t("Approved and marketplace version updated"))
       closeReviewDetail()
       await loadReviewQueue()
     } catch (error: unknown) {
-      if (accountGeneration !== accountGenerationRef.current) return
+      if (!await sessionSpaceMatches(scope) || accountGeneration !== accountGenerationRef.current) return
       toast(t("Review failed: {value}", { value: messageOf(error) }), 'error')
     } finally {
-      if (accountGeneration === accountGenerationRef.current) setReviewBusyId(null)
+      if (await sessionSpaceMatches(scope) && accountGeneration === accountGenerationRef.current) setReviewBusyId(null)
     }
   }
 
   const rejectSubmission = async (): Promise<void> => {
     if (!rejecting || !rejectReason.trim()) return
+    const scope = captureSessionScope()
     const accountGeneration = accountGenerationRef.current
     const submission = rejecting
     const reason = rejectReason.trim()
     setReviewBusyId(submission.id)
     try {
-      await apiRejectMarketplaceSubmission(submission.id, { reason })
-      if (accountGeneration !== accountGenerationRef.current) return
+      const space = await requireSessionSpace(scope)
+      await apiRejectMarketplaceSubmission(submission.id, { reason }, space)
+      if (!await sessionSpaceMatches(scope) || accountGeneration !== accountGenerationRef.current) return
       toast(t("Returned to the author for changes"))
       setRejecting(null)
       setRejectReason('')
       await loadReviewQueue()
     } catch (error: unknown) {
-      if (accountGeneration !== accountGenerationRef.current) return
+      if (!await sessionSpaceMatches(scope) || accountGeneration !== accountGenerationRef.current) return
       toast(t("Could not return submission: {value}", { value: messageOf(error) }), 'error')
     } finally {
-      if (accountGeneration === accountGenerationRef.current) setReviewBusyId(null)
+      if (await sessionSpaceMatches(scope) && accountGeneration === accountGenerationRef.current) setReviewBusyId(null)
     }
   }
 
@@ -964,7 +1041,7 @@ function MarketplacePage() {
         {activeCatalogChips.length > 0 && <div className="sb-filters">
           {activeCatalogChips.map((chip) => <button key={chip.key} type="button" className="chip chip-iris sb-chip-clear" aria-label={t("Clear filter: {text}", { text: chip.text })} onClick={chip.clear}>{chip.text}<Icon name="x" size={10} strokeWidth={1.75} /></button>)}
         </div>}
-        <StoreFeed<LocalSkill> key={`${catalogKey}:${catalogRefresh}`} resetKey={`${catalogKey}:${catalogRefresh}`} fetchPage={fetchCatalogPage} keyOf={(skill) => skill.id} view={catalogView}
+        <StoreFeed<LocalSkill> key={`${catalogKey}:${catalogRefresh}:${sessionEpoch}`} resetKey={`${catalogKey}:${catalogRefresh}:${sessionEpoch}`} fetchPage={fetchCatalogPage} keyOf={(skill) => skill.id} view={catalogView}
           renderItem={(skill, view) => view === 'card' ? <CatalogCard {...storeItemProps(skill)} /> : <StoreRow {...storeItemProps(skill)} />}
           onClearFilters={activeCatalogChips.length > 0 ? clearCatalogFilters : undefined} />
       </div>}

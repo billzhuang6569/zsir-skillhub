@@ -765,25 +765,28 @@ function marketplaceCatalogPath(query: MarketplaceCatalogQuery): string {
   return `/marketplace${encoded ? `?${encoded}` : ''}`
 }
 
-export const apiGetMarketplace = (query: MarketplaceCatalogQuery = {}): Promise<ApiMarketplaceCatalog> =>
-  cachedCatalog(marketplaceCatalogPath(query), () => apiFetch(marketplaceCatalogPath(query)))
+export const apiGetMarketplace = (query: MarketplaceCatalogQuery = {}, space?: SpaceHandle): Promise<ApiMarketplaceCatalog> =>
+  cachedCatalog(marketplaceCatalogPath(query), () => apiFetch(marketplaceCatalogPath(query), { space }))
 
-export const apiGetMarketplaceHome = (limit = 8): Promise<ApiMarketplaceHome> =>
-  cachedCatalog(`/marketplace/home?limit=${limit}`, () => apiFetch(`/marketplace/home?limit=${encodeURIComponent(String(limit))}`))
+export const apiGetMarketplaceHome = (limit = 8, space?: SpaceHandle): Promise<ApiMarketplaceHome> =>
+  cachedCatalog(`/marketplace/home?limit=${limit}`, () => apiFetch(`/marketplace/home?limit=${encodeURIComponent(String(limit))}`, { space }))
 
 /** Store dashboard figures. Older servers answer 404; callers hide the panel on any failure. */
-export const apiGetMarketplaceStats = (): Promise<ApiMarketplaceStats> =>
-  cachedCatalog('/marketplace/stats', () => apiFetch('/marketplace/stats'))
+export const apiGetMarketplaceStats = (space?: SpaceHandle): Promise<ApiMarketplaceStats> =>
+  cachedCatalog('/marketplace/stats', () => apiFetch('/marketplace/stats', { space }))
 
 /** Rising listings. Older servers answer 404; callers fall back to the popular ranking. */
-export const apiGetMarketplaceTrending = (range: 'day' | 'week', limit: number): Promise<ApiMarketplaceTrending> =>
-  cachedCatalog(`/marketplace/trending?range=${range}&limit=${limit}`, () => apiFetch(`/marketplace/trending?${new URLSearchParams({ range, limit: String(limit) }).toString()}`))
+export const apiGetMarketplaceTrending = (range: 'day' | 'week', limit: number, space?: SpaceHandle): Promise<ApiMarketplaceTrending> =>
+  cachedCatalog(`/marketplace/trending?range=${range}&limit=${limit}`, () => apiFetch(`/marketplace/trending?${new URLSearchParams({ range, limit: String(limit) }).toString()}`, { space }))
 
-export const apiGetMarketplaceCategories = (): Promise<{ items: ApiMarketplaceCategory[] }> =>
-  cachedCatalog('/marketplace/categories', () => apiFetch('/marketplace/categories'))
+export const apiGetMarketplaceCategories = (space?: SpaceHandle): Promise<{ items: ApiMarketplaceCategory[] }> =>
+  cachedCatalog('/marketplace/categories', () => apiFetch('/marketplace/categories', { space }))
 
-export const apiGetMarketplaceTopic = (slug: string): Promise<ApiMarketplaceTopic> =>
-  cachedCatalog(`/marketplace/topics/${encodeURIComponent(slug)}`, () => apiFetch(`/marketplace/topics/${encodeURIComponent(slug)}`))
+export const apiGetMarketplaceCategoryCounts = (space?: SpaceHandle): Promise<{ total: number; categories: Array<{ name: string; count: number }> }> =>
+  cachedCatalog('/marketplace/category-counts', () => apiFetch('/marketplace/category-counts', { space }))
+
+export const apiGetMarketplaceTopic = (slug: string, space?: SpaceHandle): Promise<ApiMarketplaceTopic> =>
+  cachedCatalog(`/marketplace/topics/${encodeURIComponent(slug)}`, () => apiFetch(`/marketplace/topics/${encodeURIComponent(slug)}`, { space }))
 
 function marketplaceClientId(): string {
   const key = 'yitan-skillhub.marketplace-client.v1'
@@ -799,8 +802,9 @@ export const apiCreateMarketplaceInstallIntent = async (
   idempotencyKey: string,
   source: 'app' | 'web' = 'app',
   operationKind: 'join' | 'agent' = 'agent',
+  expectedSpace?: SpaceHandle,
 ): Promise<ApiMarketplaceInstallIntent | undefined> => {
-  const space = await currentSpace()
+  const space = expectedSpace ?? await currentSpace()
   if (space.spaceId !== 'official') return undefined
   return apiFetch(
   `/marketplace/${encodeURIComponent(skillId)}/install-intents`,
@@ -821,12 +825,14 @@ export const apiCreateMarketplaceInstallIntent = async (
 export const apiFinishMarketplaceInstallIntent = async (
   intentId: string,
   status: 'completed' | 'failed' | 'cancelled',
+  listingSkillId?: string,
+  expectedSpace?: SpaceHandle,
 ): Promise<ApiMarketplaceInstallIntent | undefined> => {
-  const space = await currentSpace()
+  const space = expectedSpace ?? await currentSpace()
   if (space.spaceId !== 'official') return undefined
   return apiFetch(
   `/marketplace/install-intents/${encodeURIComponent(intentId)}`,
-  { method: 'PATCH', body: { status }, preserveSessionOn401: true, space },
+  { method: 'PATCH', body: { status, ...(listingSkillId ? { listingSkillId } : {}) }, preserveSessionOn401: true, space },
   )
 }
 
@@ -834,44 +840,49 @@ export const apiGetMarketplaceComments = (
   skillId: string,
   visibility: MarketplaceCommentVisibility,
   teamId?: string,
+  space?: SpaceHandle,
 ): Promise<{ items: ApiMarketplaceComment[] }> => apiFetch(
   visibility === 'public'
     ? `/marketplace/${encodeURIComponent(skillId)}/comments`
     : `/marketplace/${encodeURIComponent(skillId)}/team-comments?teamId=${encodeURIComponent(teamId ?? '')}`,
-  visibility === 'public' ? { preserveSessionOn401: true } : {},
+  visibility === 'public' ? { preserveSessionOn401: true, space } : { space },
 )
 
 export const apiPostMarketplaceComment = (
   skillId: string,
   data: { visibility: MarketplaceCommentVisibility; teamId?: string; parentId?: string; content: string },
+  space?: SpaceHandle,
 ): Promise<ApiMarketplaceComment> => apiFetch(
   `/marketplace/${encodeURIComponent(skillId)}/comments`,
-  { method: 'POST', body: data },
+  { space, method: 'POST', body: data },
 )
 
-export const apiDeleteMarketplaceComment = (commentId: string): Promise<void> =>
-  apiFetch(`/marketplace/comments/${encodeURIComponent(commentId)}`, { method: 'DELETE' })
+export const apiDeleteMarketplaceComment = (commentId: string, space?: SpaceHandle): Promise<void> =>
+  apiFetch(`/marketplace/comments/${encodeURIComponent(commentId)}`, { space, method: 'DELETE' })
 
 export const apiSyncMarketplacePresence = async (
   deviceId: string,
   activeListingIds: string[],
+  options: { space?: SpaceHandle; mode?: 'delta'; removedListingIds?: string[] } = {},
 ): Promise<{ activeListingIds: string[]; syncedAt: string }> => {
-  const space = await currentSpace()
+  const space = options.space ?? await currentSpace()
   if (space.spaceId !== 'official') return { activeListingIds: [], syncedAt: '' }
   return apiFetch(
   '/marketplace/presence/sync',
-  { method: 'POST', body: { deviceId, activeListingIds }, space },
+  { method: 'POST', body: { deviceId, activeListingIds, ...(options.mode ? { mode: options.mode, removedListingIds: options.removedListingIds ?? [] } : {}) }, space },
   )
 }
 
-export const apiGetMarketplaceSkill = (skillId: string): Promise<ApiMarketplaceItem> =>
-  cachedCatalog(`/marketplace/${encodeURIComponent(skillId)}`, () => apiFetch(`/marketplace/${encodeURIComponent(skillId)}`))
+export const apiGetMarketplaceSkill = (skillId: string, space?: SpaceHandle): Promise<ApiMarketplaceItem> => {
+  const load = (): Promise<ApiMarketplaceItem> => apiFetch(`/marketplace/${encodeURIComponent(skillId)}`, { space })
+  return space ? load() : cachedCatalog(`/marketplace/${encodeURIComponent(skillId)}`, load)
+}
 
-export const apiGetMarketplaceMine = (): Promise<{ items: ApiMarketplaceMineItem[] }> =>
-  apiFetch('/marketplace/mine')
+export const apiGetMarketplaceMine = (space?: SpaceHandle): Promise<{ items: ApiMarketplaceMineItem[] }> =>
+  apiFetch('/marketplace/mine', { space })
 
-export async function apiGetMarketplaceState(skillId: string): Promise<MarketplaceState> {
-  const mine = await apiGetMarketplaceMine()
+export async function apiGetMarketplaceState(skillId: string, space?: SpaceHandle): Promise<MarketplaceState> {
+  const mine = await apiGetMarketplaceMine(space)
   const item = mine.items.find((candidate) => candidate.skillId === skillId)
   return {
     listing: item?.listing ?? null,
@@ -882,67 +893,75 @@ export async function apiGetMarketplaceState(skillId: string): Promise<Marketpla
 export const apiSubmitMarketplaceSkill = (
   skillId: string,
   data: { versionId: string; note?: string },
+  space?: SpaceHandle,
 ): Promise<ApiMarketplaceSubmission> => apiFetch(
   `/marketplace/skills/${encodeURIComponent(skillId)}/submissions`,
-  { method: 'POST', body: data },
+  { space, method: 'POST', body: data },
 )
 
 export const apiWithdrawMarketplaceSubmission = (
   submissionId: string,
+  space?: SpaceHandle,
 ): Promise<ApiMarketplaceSubmission> => apiFetch(
   `/marketplace/submissions/${encodeURIComponent(submissionId)}/withdraw`,
-  { method: 'POST' },
+  { space, method: 'POST' },
 )
 
-export const apiUnpublishMarketplaceSkill = (skillId: string): Promise<void> =>
-  apiFetch(`/marketplace/skills/${encodeURIComponent(skillId)}`, { method: 'DELETE' })
+export const apiUnpublishMarketplaceSkill = (skillId: string, space?: SpaceHandle): Promise<void> =>
+  apiFetch(`/marketplace/skills/${encodeURIComponent(skillId)}`, { space, method: 'DELETE' })
 
 export const apiGetMarketplaceAdminSubmissions = (
   status: MarketplaceSubmissionStatus,
   page = 1,
   pageSize = 25,
+  space?: SpaceHandle,
 ): Promise<ApiMarketplaceAdminQueue> => {
   const params = new URLSearchParams({
     status,
     page: String(page),
     pageSize: String(pageSize),
   })
-  return apiFetch(`/marketplace/admin/submissions?${params.toString()}`)
+  return apiFetch(`/marketplace/admin/submissions?${params.toString()}`, { space })
 }
 
 export const apiGetMarketplaceAdminSubmission = (
   submissionId: string,
+  space?: SpaceHandle,
 ): Promise<ApiMarketplaceAdminSubmission> => apiFetch(
-  `/marketplace/admin/submissions/${encodeURIComponent(submissionId)}`,
+  `/marketplace/admin/submissions/${encodeURIComponent(submissionId)}`, { space },
 )
 
 export const apiGetMarketplacePackageInspection = (
   submissionId: string,
+  space?: SpaceHandle,
 ): Promise<ApiMarketplacePackageInspection> => apiFetch(
-  `/marketplace/admin/submissions/${encodeURIComponent(submissionId)}/package-inspection`,
+  `/marketplace/admin/submissions/${encodeURIComponent(submissionId)}/package-inspection`, { space },
 )
 
 export const apiStartMarketplaceReview = (
   submissionId: string,
+  space?: SpaceHandle,
 ): Promise<ApiMarketplaceSubmission> => apiFetch(
   `/marketplace/admin/submissions/${encodeURIComponent(submissionId)}/start`,
-  { method: 'POST' },
+  { space, method: 'POST' },
 )
 
 export const apiApproveMarketplaceSubmission = (
   submissionId: string,
   data: { note?: string } = {},
+  space?: SpaceHandle,
 ): Promise<ApiMarketplaceSubmission> => apiFetch(
   `/marketplace/admin/submissions/${encodeURIComponent(submissionId)}/approve`,
-  { method: 'POST', body: data },
+  { space, method: 'POST', body: data },
 )
 
 export const apiRejectMarketplaceSubmission = (
   submissionId: string,
   data: { reason: string },
+  space?: SpaceHandle,
 ): Promise<ApiMarketplaceSubmission> => apiFetch(
   `/marketplace/admin/submissions/${encodeURIComponent(submissionId)}/reject`,
-  { method: 'POST', body: data },
+  { space, method: 'POST', body: data },
 )
 
 export const apiGetMySkills = (space?: SpaceHandle): Promise<ApiSkill[]> => apiFetch('/skills', { space })
@@ -1057,9 +1076,9 @@ export const apiRetrySkillAvatar = (localSkillId: string): Promise<ApiSkillAvata
   apiFetch('/skill-avatars/local/' + encodeURIComponent(localSkillId) + '/retry', { method: 'POST', timeoutMs: 15_000 })
 export const apiEnsureCloudSkillAvatar = (skillId: string, space: SpaceHandle, signal: AbortSignal): Promise<ApiSkillAvatar> =>
   apiFetch('/skill-avatars/skills/' + encodeURIComponent(skillId), { method: 'POST', space, signal, timeoutMs: 15_000 })
-export const apiGetSkillTrash = (): Promise<ApiDeletedSkill[]> => apiFetch('/skills/trash')
-export const apiRestoreSkill = (skillId: string): Promise<ApiSkill> =>
-  apiFetch(`/skills/${encodeURIComponent(skillId)}/restore`, { method: 'POST' })
+export const apiGetSkillTrash = (space?: SpaceHandle): Promise<ApiDeletedSkill[]> => apiFetch('/skills/trash', { space })
+export const apiRestoreSkill = (skillId: string, space?: SpaceHandle): Promise<ApiSkill> =>
+  apiFetch(`/skills/${encodeURIComponent(skillId)}/restore`, { method: 'POST', space })
 export const apiGetTeamSkills = (teamId: string, space?: SpaceHandle): Promise<ApiSkill[]> => apiFetch(`/skills?scope=team&teamId=${encodeURIComponent(teamId)}`, { space })
 export const apiGetTeamSkillLink = (teamId: string, skillId: string, space: SpaceHandle): Promise<{ deepLink: string; landingPageUrl: string }> =>
   apiFetch(`/team-skill/${encodeURIComponent(teamId)}/${encodeURIComponent(skillId)}`, { space })
@@ -1068,7 +1087,16 @@ export const apiGetInstanceBaseUrls = (space: SpaceHandle): Promise<{ baseUrls: 
 export const apiGetSkill = (skillId: string, space?: SpaceHandle): Promise<ApiSkill> => apiFetch(`/skills/${encodeURIComponent(skillId)}`, { space })
 export const apiGetSkillSource = (skillId: string, space?: SpaceHandle, teamId?: string): Promise<{ skillMd: string }> =>
   apiFetch(`/skills/${encodeURIComponent(skillId)}/source${teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''}`, { space })
-export const apiGetSkillVersions = (skillId: string, teamId?: string): Promise<ApiSkillVersion[]> => apiFetch(`/skills/${encodeURIComponent(skillId)}/versions${teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''}`)
+export const apiGetSkillVersions = (skillId: string, teamId?: string, space?: SpaceHandle): Promise<ApiSkillVersion[]> => apiFetch(`/skills/${encodeURIComponent(skillId)}/versions${teamId ? `?teamId=${encodeURIComponent(teamId)}` : ''}`, { space })
+export async function apiGetSkillVersionLimits(skillId: string, space?: SpaceHandle): Promise<{ versions: ApiSkillVersion[]; maxFormalVersions?: number }> {
+  try {
+    const result = await apiFetch<ApiSkillVersion[] | { versions: ApiSkillVersion[]; maxFormalVersions?: number }>(`/skills/${encodeURIComponent(skillId)}/versions?includeLimits=true`, { space })
+    return Array.isArray(result) ? { versions: result } : result
+  } catch (error: unknown) {
+    if (!(error instanceof ApiError) || ![400, 404].includes(error.status ?? 0)) throw error
+    return { versions: await apiGetSkillVersions(skillId, undefined, space) }
+  }
+}
 export const apiImportSkill = (data: {
   name: string
   /** The local 「来源」; omitted when the Skill has none. */
@@ -1100,7 +1128,7 @@ export const apiCreateSkillVersion = (skillId: string, data: { version: string; 
   apiFetch(`/skills/${encodeURIComponent(skillId)}/versions`, { method: 'POST', body: data, space })
 export const apiShareSkillToTeam = (skillId: string, teamId: string): Promise<void> =>
   apiFetch<void>(`/skills/${encodeURIComponent(skillId)}/shares`, { method: 'POST', body: { teamId } }).then(() => notifyEnvReadinessChanged({ serverId: skillId }))
-export const apiTeamPushInfo = (skillId: string, teamId: string, space: SpaceHandle): Promise<{ versionId: string | null; version: string; packageSha256: string | null; recipientCount: number; contentIdentity?: ApiSkillVersion['contentIdentity'] }> =>
+export const apiTeamPushInfo = (skillId: string, teamId: string, space: SpaceHandle): Promise<{ versionId: string | null; version: string; packageSha256: string | null; recipientCount: number; contentIdentity?: ApiSkillVersion['contentIdentity']; versionLimit?: number | null }> =>
   apiFetch(`/skills/${encodeURIComponent(skillId)}/shares/${encodeURIComponent(teamId)}`, { space })
 export const apiPushTeamVersion = (skillId: string, teamId: string, versionId: string, expectedVersionId: string | null, space: SpaceHandle): Promise<void> =>
   apiFetch(`/skills/${encodeURIComponent(skillId)}/shares/${encodeURIComponent(teamId)}`, { method: 'PUT', body: { versionId, expectedVersionId }, space })
@@ -1151,9 +1179,10 @@ export async function apiDownloadSkillPackage(skillId: string, space?: SpaceHand
   return packageResponsePayload(response)
 }
 
-export async function apiDownloadMarketplacePackage(skillId: string): Promise<{ base64: string; sha256: string; version: string }> {
+export async function apiDownloadMarketplacePackage(skillId: string, space?: SpaceHandle): Promise<{ base64: string; sha256: string; version: string }> {
   if (catalogOfflineAt()) throw new Error(CATALOG_INSTALL_OFFLINE)
   const response = await apiResponse(`/api/marketplace/${encodeURIComponent(skillId)}/package`, {
+    space,
     preserveSessionOn401: true,
   })
   // Marketplace packages are intentionally public. A malformed or stale local

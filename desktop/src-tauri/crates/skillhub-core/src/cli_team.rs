@@ -40,7 +40,6 @@ pub(crate) const SHARE_STATUS_COMMAND: &str = "team share status";
 pub(crate) const UNSHARE_PREFLIGHT_COMMAND: &str = "team unshare preflight";
 pub(crate) const UNSHARE_APPLY_COMMAND: &str = "team unshare apply";
 pub(crate) const PLAN_SCHEMA_VERSION: u8 = 1;
-pub(crate) const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_SKILL_MD_BYTES: usize = 100_000;
 pub(crate) const MAX_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_PACKAGE_BASE64_BYTES: usize = 28_000_000;
@@ -671,15 +670,7 @@ pub(crate) fn valid_local_profile(profile: &SkillHubProfile, local_skill_id: &st
 }
 
 pub(crate) fn generated_git_path(path: &Path) -> bool {
-    path.components().any(|component| {
-        let std::path::Component::Normal(name) = component else {
-            return false;
-        };
-        matches!(
-            name.to_string_lossy().to_ascii_lowercase().as_str(),
-            ".git" | "node_modules" | "target" | "dist" | "build" | "__pycache__" | ".ds_store"
-        )
-    })
+    crate::commands::is_generated_path(path)
 }
 
 pub(crate) fn git_state(root: &Path) -> (Option<String>, bool) {
@@ -720,7 +711,9 @@ pub(crate) fn read_profile(local_skill_id: &str) -> Result<(SkillHubProfile, Str
     if root_metadata.file_type().is_symlink() || !root_metadata.is_dir() {
         return Err(());
     }
-    let bytes = read_bounded_regular(&root.join(".skillhub.json"), MAX_PROFILE_BYTES)?;
+    let bytes = crate::commands::read_profile_bytes(&root.join(".skillhub.json"))
+        .map_err(|_| ())?
+        .ok_or(())?;
     let profile_sha256 = format!("{:x}", Sha256::digest(&bytes));
     let envelope = serde_json::from_slice::<SkillHubJson>(&bytes).map_err(|_| ())?;
     let profile = envelope.skillhub.ok_or(())?;
@@ -1711,6 +1704,7 @@ pub(crate) async fn upload_version(
         target.local_skill_id.into(),
         created.id,
         local.git_head.clone(),
+        None,
         None,
     )
     .await

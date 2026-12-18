@@ -164,7 +164,8 @@ test('desktop listens for deep links, scans the clipboard locally, and resumes a
   const rust = readFileSync(resolve(desktopRoot, 'src-tauri/src/app_links.rs'), 'utf8')
   const config = readFileSync(resolve(desktopRoot, 'src-tauri/tauri.conf.json'), 'utf8')
 
-  assert.match(app, /listen<string\[\]>\('skillhub-deep-link'/)
+  assert.match(app, /listen\('skillhub-deep-link', notify\)/)
+  assert.match(app, /take: async \(scope, allowUnbound, requestId\) => takePendingDeepLinks\(await requireSessionSpace\(scope\), allowUnbound, requestId\)/)
   assert.match(app, /readClipboardText\(\)/)
   assert.match(app, /apiGetTeamInvite\(parsed\.token, expectedSpace\)/)
   assert.match(app, /apiAcceptTeamInvite\(token, expectedSpace\)/)

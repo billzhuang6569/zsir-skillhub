@@ -69,9 +69,8 @@ export const appReleasesRoutes: FastifyPluginAsync = async (fastify) => {
     const manifest = await loadManifest(request, reply)
     if (!manifest) return null
     const target = query.target ?? 'darwin'
-    // A platform-only website request should choose the architecture most
-    // visitors expect: Apple Silicon for macOS and x64 for Windows. Windows
-    // on ARM callers can request `arch=aarch64` explicitly.
+    // Defaults apply only when arch is omitted. An explicit architecture
+    // absent from the current manifest returns 204, never a different build.
     const arch = query.arch ?? (target === 'windows' ? 'x86_64' : 'aarch64')
     if (!TARGET_PATTERN.test(target) || !TARGET_PATTERN.test(arch)) {
       reply.code(400).send({ error: 'Invalid release target' })

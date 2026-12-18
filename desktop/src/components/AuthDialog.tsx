@@ -156,11 +156,11 @@ export default function AuthDialog({
         {submitting
           ? <div className="banner banner-iris" role="status" aria-live="polite">
             <span className="spin-icon" aria-hidden="true" />
-            <span>{t("Waiting for browser sign-in…")}</span>
+            <span>{t("Waiting for browser sign-in…")} {t("Keep this window open. If 3 minutes pass or you finish on another device, complete the email steps and sign in here again.")}</span>
           </div>
           : <div className="banner banner-iris">
             <Icon name="globe" size={15} />
-            <span>{t("Opens system browser (PKCE S256) and returns automatically.")}</span>
+            <span>{t("In your browser, sign in with email or Google, create an account, or reset your password.")}</span>
           </div>}
         {serverError && <div className="auth-oidc-alert" role="alert">{serverError}</div>}
         <button className="btn btn-primary auth-oidc-submit" type="button" disabled={submitting} autoFocus onClick={() => void authenticate()}>

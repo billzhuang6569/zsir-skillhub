@@ -78,6 +78,9 @@ export function userMessage(error: unknown): string {
   const translated = apiError ? apiErrorMessage(apiError) : null
   if (translated) return translated
   const text = (error instanceof Error ? error.message : typeof error === 'object' && error !== null && 'message' in error && typeof error.message === 'string' ? error.message : String(error)).replace(/^(?:ENV_[A-Z_]+|SOURCE_[A-Z_]+|NEEDS_AUTHOR_OR_PERSONAL_COPY):\s*/, '')
+  if (apiError?.code === 'AUTHOR_ASSET_NAME_CONFLICT' || text.startsWith('AUTHOR_ASSET_NAME_CONFLICT:')) {
+    return t("Your account has a different asset with this Skill name. Share the existing asset from My Skills, or save this copy as a new Skill with a different name.")
+  }
   if (/^(Load failed|Failed to fetch|NetworkError.*|Network request failed)$/i.test(text)) return t("Connection failed. Check your network and try again.")
   if (/^(Request timed out|TimeoutError.*)$/i.test(text)) return t("Request timed out. Try again.")
   if (/^(Forbidden|403 Forbidden|Skill access is no longer available)$/i.test(text)) return t("This account does not have access to this skill.")

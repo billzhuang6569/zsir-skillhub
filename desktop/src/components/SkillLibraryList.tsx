@@ -28,7 +28,8 @@ import UnshareSkillDialog from './UnshareSkillDialog.js'
 import TeamSkillUpdateButton from './TeamSkillUpdateButton.js'
 import { userMessage } from '../lib/user-message.js'
 import { toast } from './Toast.js'
-import { enableSkill, disableSkill, getLocalSkill } from '../lib/tauri.js'
+import { enableSkill, disableSkill } from '../lib/tauri.js'
+import { captureSessionScope, getSessionLocalSkill as getLocalSkill, requireSessionSpace, sessionSpaceMatches, type SessionScope } from '../lib/session-scope.js'
 import { projectionErrorCode } from '../lib/projection-errors.js'
 import ProjectionRebuildModal from './ProjectionRebuildModal.js'
 import AgentEnablementModal from './AgentEnablementModal.js'
@@ -278,24 +279,27 @@ function SkillLibraryList({
   const [busyAgent, setBusyAgent] = useState<string | null>(null)
   const [rebuildSkill, setRebuildSkill] = useState<LocalSkill | null>(null)
   const [confirmAgent, setConfirmAgent] = useState<{ skill: LocalSkill; agent: string } | null>(null)
-  const refreshSkill = async (skill: LocalSkill): Promise<void> => {
-    const refreshed = await getLocalSkill(skill.marketplaceLocalId ?? skill.id)
+  const refreshSkill = async (skill: LocalSkill, scope: SessionScope = captureSessionScope()): Promise<void> => {
+    const refreshed = await getLocalSkill(skill.marketplaceLocalId ?? skill.id, scope)
     if (refreshed) useStore.getState().replaceSkill(skill.id, refreshed)
   }
   const toggleAgent = async (skill: LocalSkill, agent: string): Promise<void> => {
+    const scope = captureSessionScope()
     if (busyAgent || skill.isSystem || !skill.localPath) return
     setBusyAgent(`${skill.id}:${agent}`)
     try {
-      await (skill.agents[agent] === 'on' ? disableSkill(skill.marketplaceLocalId ?? skill.id, agent) : enableSkill(skill.marketplaceLocalId ?? skill.id, agent))
+      await (skill.agents[agent] === 'on' ? disableSkill(skill.marketplaceLocalId ?? skill.id, agent, scope) : enableSkill(skill.marketplaceLocalId ?? skill.id, agent, scope))
+      await requireSessionSpace(scope)
       if (skill.agents[agent] !== 'on') refreshTeamSkillKeys(skill, useStore.getState().activeSpace, useStore.getState().currentUser?.id)
-      await refreshSkill(skill)
+      await refreshSkill(skill, scope)
     } catch (error: unknown) {
+      if (!await sessionSpaceMatches(scope)) return
       const code = projectionErrorCode(error)
       if (code === 'PROJECTION_BROKEN' || code === 'PROJECTION_THREE_WAY_CONFLICT') setRebuildSkill(skill)
       else if (code === 'UNMANAGED_CONFLICT') setConfirmAgent({ skill, agent })
       else if (code === 'NEEDS_CONSENT') openSkillSheet(skill.id, 'environment', 'env')
       else toast(userMessage(error), 'error')
-    } finally { setBusyAgent(null) }
+    } finally { if (await sessionSpaceMatches(scope)) setBusyAgent(null) }
   }
   const copyTimerRef = useRef<number | null>(null)
   useEffect(() => () => { if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current) }, [])

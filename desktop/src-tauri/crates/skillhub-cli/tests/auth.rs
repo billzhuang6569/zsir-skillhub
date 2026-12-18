@@ -282,6 +282,8 @@ impl Drop for Fixture {
                 #[cfg(windows)]
                 {
                     let mut permissions = metadata.permissions();
+                    // 仅 Windows 编译，需清除只读属性才能清理临时文件，Unix 使用 from_mode。
+                    #[allow(clippy::permissions_set_readonly_false)]
                     permissions.set_readonly(false);
                     std::fs::set_permissions(&path, permissions).unwrap();
                 }

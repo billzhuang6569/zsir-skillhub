@@ -13,6 +13,9 @@ import { registerHooks } from 'node:module'
 import { dirname, resolve } from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { Children, isValidElement, type ReactElement, type ReactNode } from 'react'
+import * as jsxRuntime from 'react/jsx-runtime'
+import ts from 'typescript'
 import {
   CROP_OUTPUT, CROP_VIEWPORT, MAX_ZOOM, clampOffset, coverTransform, cropRect, cropToCanvas, encodeAvatar, panTransform,
   sourceTooSmall, zoomTransform, type CropCanvas,
@@ -128,9 +131,9 @@ test('only the owner of a Skill that may generate an avatar can change it: never
   assert.equal(avatars.canChangeSkillAvatar(cloud, 'owner'), true)
   assert.equal(avatars.canChangeSkillAvatar({ ...cloud, serverOwnerId: 'someone-else' }, 'owner'), false)
   const sheet = source('src/components/SkillDetailSheet.tsx')
-  assert.match(sheet, /if \(!capabilities\.avatarUpload \|\| !currentUser \|\| !canChangeSkillAvatar\(skill, currentUser\.id\)\) return icon/)
+  assert.match(sheet, /if \(!capabilities\.avatarUpload \|\| !currentUser \|\| !canChangeSkillAvatar\(skill, currentUser\.id\)\) return statusOnly \? null : icon/)
   assert.match(sheet, /aria-label="Change avatar"/)
-  assert.match(sheet, /<Icon name="camera" size=\{11\} \/>/)
+  assert.match(sheet, /<Icon name="camera" size=\{10\} \/>/)
   assert.match(sheet, /function SkillAvatarControl\(/)
 })
 
@@ -143,6 +146,93 @@ test('responses are applied only for the same account, space and open sheet', ()
   assert.equal(avatars.customAvatarResponseIsCurrent({ ...request, sheetOpen: () => false }, state), false)
   assert.equal(avatars.customAvatarResponseIsCurrent(request, { ...state, skill: undefined }), false)
   assert.equal(avatars.customAvatarResponseIsCurrent(request, { ...state, skill: { id: 'managed', avatarAccountUserId: 'other' } }), false)
+})
+
+test('the inspector mounts the owner avatar control in its header and connects the upload and restore dialogs', async () => {
+  const sheet = source('src/components/SkillDetailSheet.tsx')
+  const header = sheet.slice(sheet.indexOf('<div className="insp-head"'), sheet.indexOf('<h2 title={heroTitle}'))
+  assert.match(header, /isStoreDrawer\s*\? <SkillAvatarIcon[^>]*size=\{32\}/)
+  assert.match(header, /: <SkillAvatarControl[^>]*skill=\{skill\}/)
+  assert.match(sheet, /<SkillAvatarControl[^>]*skill=\{skill\} statusOnly/)
+  const component = sheet.slice(sheet.indexOf('function SkillAvatarControl('), sheet.indexOf('export { ProfileTab }'))
+  const compiled = ts.transpileModule(component, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS } }).outputText
+  const space = fixtureSpace('avatar-inspector')
+  const skill = { ...ownLocal, serverId: 'cloud-id', serverOwnerId: 'owner', serverAccessValidatedForUserId: 'owner',
+    avatarSource: 'custom' as const, avatarStatus: 'ready' as const }
+  const account = { currentUser: { id: 'owner' }, authSpace: space }
+  const state: unknown[] = []
+  const calls: string[] = []
+  let index = 0
+  let mounted = false
+  let avatarUpload = true
+  const picked = { mimeType: 'image/png', dataBase64: 'image' }
+  const bindings = {
+    require: () => jsxRuntime,
+    exports: {},
+    useI18n: () => undefined,
+    useSpaceCapabilities: () => ({ avatarUpload }),
+    useStore: Object.assign((selector: (value: typeof account) => unknown) => selector(account), { getState: () => account }),
+    readAuthSpace: () => space,
+    useMotionPresence: () => true,
+    useInspectorDismiss: () => true,
+    useState: (initial: unknown) => {
+      const position = index++
+      if (!(position in state)) state[position] = initial
+      return [state[position], (next: unknown) => { state[position] = next }]
+    },
+    useRef: (initial: unknown) => {
+      const position = index++
+      if (!(position in state)) state[position] = { current: initial }
+      return state[position]
+    },
+    useLayoutEffect: (effect: () => void) => { if (!mounted) { mounted = true; effect() } },
+    SkillAvatarIcon: 'skill-avatar', Icon: 'svg', MotionPresence: 'presence',
+    FocusTrapDialog: 'avatar-dialog', AvatarCropDialog: 'crop-dialog', ConfirmModal: 'confirm-dialog',
+    canChangeSkillAvatar: avatars.canChangeSkillAvatar,
+    pickAvatarSource: async () => { calls.push('pick'); return picked },
+    uploadCustomSkillAvatar: async () => { calls.push('upload'); return { status: 'applied' } },
+    restoreGeneratedSkillAvatar: async () => { calls.push('restore'); return { status: 'applied' } },
+    toast: (message: string) => calls.push(message),
+  }
+  const renderAvatar = new Function(...Object.keys(bindings), `${compiled}\nreturn SkillAvatarControl`)(...Object.values(bindings)) as
+    (props: { skill: LocalSkill; statusOnly?: boolean }) => ReactNode
+  const render = (statusOnly = false): ReactNode => { index = 0; return renderAvatar({ skill, statusOnly }) }
+  type Element = ReactElement<{ children?: ReactNode; [name: string]: unknown }>
+  const find = (tree: ReactNode, type: string, match: (props: Element['props']) => boolean = () => true): Element | undefined => {
+    for (const node of Children.toArray(tree)) {
+      if (!isValidElement<Element['props']>(node)) continue
+      if (node.type === type && match(node.props)) return node
+      const nested = find(node.props.children, type, match)
+      if (nested) return nested
+    }
+  }
+  const invoke = async (node: Element | undefined, handler: string, data?: unknown): Promise<void> => {
+    const callback = node?.props[handler]
+    assert.ok(typeof callback === 'function', handler)
+    callback(data)
+    await new Promise((done) => setImmediate(done))
+  }
+
+  account.currentUser.id = 'other'
+  assert.equal(find(render(), 'button'), undefined)
+  assert.equal(find(render(), 'skill-avatar')?.props.size, 32)
+  account.currentUser.id = 'owner'
+  avatarUpload = false
+  assert.equal(find(render(), 'button'), undefined)
+  avatarUpload = true
+  await invoke(find(render(), 'button', props => props['aria-label'] === 'Change avatar'), 'onClick')
+  const dialog = find(render(), 'avatar-dialog')
+  assert.ok(dialog)
+  await invoke(find(dialog, 'button', props => Children.toArray(props.children).includes('Upload Image')), 'onClick')
+  const crop = find(render(), 'crop-dialog')
+  assert.equal(crop?.props.source, picked)
+  await invoke(crop, 'onConfirm', image)
+  assert.deepEqual(calls, ['pick', 'upload', 'Avatar updated'])
+  await invoke(find(render(true), 'button', props => props.children === 'Restore default'), 'onClick')
+  const confirm = find(render(true), 'confirm-dialog')
+  assert.equal(confirm?.props.title, 'Restore default avatar?')
+  await invoke(confirm, 'onConfirm')
+  assert.deepEqual(calls, ['pick', 'upload', 'Avatar updated', 'restore', 'Restored default avatar'])
 })
 
 type Sent = { url: string; method: string; body: Record<string, unknown> | null }

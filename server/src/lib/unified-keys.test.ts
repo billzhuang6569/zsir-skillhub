@@ -98,4 +98,20 @@ describe('permission union and lifecycle outbox', () => {
     expect(client.notification.createMany.mock.calls[1][0]).toMatchObject({ data: [{ id: 'notice', userId: 'recipient', read: true }], skipDuplicates: true })
     expect(client.keyAccessNotice.updateMany).toHaveBeenCalledOnce()
   })
+  it('coalesces same-process delivery and writes each batch once', async () => {
+    let release!: () => void
+    const wait = new Promise<void>(resolve => { release = resolve })
+    const notices = Array.from({ length: 100 }, (_, index) => ({ id: `notice-${index}`, recipientId: 'recipient', keyId: 'key', envName: 'API_KEY', note: '', reason: 'KEY_REVOKED', ackAt: null }))
+    const client = { keyAccessNotice: { findMany: vi.fn(async () => { await wait; return notices }), updateMany: vi.fn() }, notification: { createMany: vi.fn() } }
+    const typed = client as unknown as Parameters<typeof deliverKeyNotices>[0]
+    const first = deliverKeyNotices(typed)
+    const second = deliverKeyNotices(typed)
+    expect(second).toBe(first)
+    release()
+    await Promise.all([first, second])
+    expect(client.keyAccessNotice.findMany).toHaveBeenCalledOnce()
+    expect(client.notification.createMany).toHaveBeenCalledOnce()
+    expect(client.notification.createMany.mock.calls[0]?.[0].data).toHaveLength(100)
+    expect(client.keyAccessNotice.updateMany).toHaveBeenCalledWith(expect.objectContaining({ where: { id: { in: notices.map(notice => notice.id) }, notifiedAt: null } }))
+  })
 })

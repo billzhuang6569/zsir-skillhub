@@ -6,6 +6,7 @@ const mockRole = vi.hoisted(() => ({ value: 'user' as 'user' | 'admin' }))
 const mockDb = vi.hoisted(() => ({
   $transaction: vi.fn(),
   $queryRaw: vi.fn(),
+  $executeRaw: vi.fn(),
   teamMember: { count: vi.fn() },
   marketplaceCategory: { findMany: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
   marketplaceTopic: { findMany: vi.fn(), findFirst: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
@@ -19,7 +20,7 @@ const mockDb = vi.hoisted(() => ({
   marketplaceInstallIntent: { count: vi.fn(), findUnique: vi.fn(), create: vi.fn(), update: vi.fn(), groupBy: vi.fn() },
   skill: { groupBy: vi.fn() },
   marketplaceListingDailyMetric: { groupBy: vi.fn(), upsert: vi.fn() },
-  marketplaceManagedPresence: { findMany: vi.fn(), updateMany: vi.fn(), upsert: vi.fn() },
+  marketplaceManagedPresence: { findMany: vi.fn(), updateMany: vi.fn(), createMany: vi.fn() },
   appReleaseDownloadMetric: { aggregate: vi.fn(), groupBy: vi.fn() },
   adminAgentAuditEvent: { create: vi.fn() },
 }))
@@ -181,7 +182,7 @@ describe('Marketplace experience routes', () => {
         { userId: '11111111-1111-4111-8111-111111111111' },
       ])
     mockDb.marketplaceManagedPresence.updateMany.mockResolvedValue({ count: 0 })
-    mockDb.marketplaceManagedPresence.upsert.mockResolvedValue({})
+    mockDb.marketplaceManagedPresence.createMany.mockResolvedValue({ count: 1 })
     mockDb.marketplaceListing.updateMany.mockResolvedValue({ count: 1 })
     const app = await buildApp()
     const response = await app.inject({
@@ -191,15 +192,9 @@ describe('Marketplace experience routes', () => {
       payload: { deviceId: 'desktop-device-1', activeListingIds: [SKILL_ID] },
     })
     expect(response.statusCode).toBe(200)
-    expect(mockDb.marketplaceManagedPresence.findMany).toHaveBeenNthCalledWith(2, {
-      where: { listingSkillId: SKILL_ID, active: true },
-      select: { userId: true },
-      distinct: ['userId'],
-    })
-    expect(mockDb.marketplaceListing.updateMany).toHaveBeenCalledWith({
-      where: { skillId: SKILL_ID, withdrawnAt: null },
-      data: { activeUserCount: 1 },
-    })
+    expect(mockDb.marketplaceManagedPresence.findMany).toHaveBeenCalledOnce()
+    expect(mockDb.$queryRaw.mock.calls[1]?.[0].join('')).toMatch(/ORDER BY "skillId" FOR UPDATE/)
+    expect(mockDb.$executeRaw.mock.calls[0]?.[0].join('')).toMatch(/COUNT\(DISTINCT p\."userId"\)/)
     await app.close()
   })
 

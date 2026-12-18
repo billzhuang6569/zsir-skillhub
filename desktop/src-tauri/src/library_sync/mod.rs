@@ -28,8 +28,10 @@ pub async fn library_sync_run(app: tauri::AppHandle, manual: bool) -> Result<Syn
 }
 
 #[tauri::command]
-pub async fn library_list_entries() -> Result<LibraryEntryList, String> {
-    skillhub_core::library_sync::library_list_entries().await
+pub async fn library_list_entries(
+    space: crate::server_request::SpaceHandle,
+) -> Result<LibraryEntryList, String> {
+    skillhub_core::library_sync::library_list_entries(Some(space)).await
 }
 
 #[tauri::command]
@@ -43,8 +45,11 @@ pub async fn library_join_local(local_ids: Vec<String>) -> Result<SyncReport, St
 }
 
 #[tauri::command]
-pub async fn library_restore_entry(entry_id: String) -> Result<SyncReport, String> {
-    skillhub_core::library_sync::library_restore_entry(entry_id).await
+pub async fn library_restore_entry(
+    entry_id: String,
+    space: crate::server_request::SpaceHandle,
+) -> Result<SyncReport, String> {
+    skillhub_core::library_sync::library_restore_entry(entry_id, Some(space)).await
 }
 
 #[tauri::command]
@@ -75,12 +80,14 @@ pub async fn record_skill_formal_version(
     version_id: String,
     git_hash: Option<String>,
     frozen_token: Option<String>,
+    space: crate::server_request::SpaceHandle,
 ) -> Result<(), String> {
     skillhub_core::library_sync::record_skill_formal_version(
         skill_id,
         version_id,
         git_hash,
         frozen_token,
+        Some(space),
     )
     .await
 }

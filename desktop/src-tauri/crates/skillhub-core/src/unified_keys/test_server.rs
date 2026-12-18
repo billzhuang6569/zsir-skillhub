@@ -11,6 +11,10 @@ pub enum Mode {
 pub struct Scenario {
     pub mode: Mode,
     #[serde(default)]
+    pub health_delay_ms: u64,
+    #[serde(default)]
+    pub authorize_delay_ms: u64,
+    #[serde(default)]
     pub legacy: Vec<key_resolver::Candidate>,
     #[serde(default)]
     pub values: BTreeMap<String, String>,
@@ -19,6 +23,8 @@ impl Scenario {
     pub fn new(mode: Mode) -> Self {
         Self {
             mode,
+            health_delay_ms: 0,
+            authorize_delay_ms: 0,
             legacy: vec![],
             values: BTreeMap::new(),
         }
@@ -67,8 +73,28 @@ pub struct Server {
     pub scenario: Scenario,
 }
 impl SyncService for Server {
+    async fn authorize(&self, id: &str, _: &serde_json::Value) -> Result<u64, String> {
+        self.scenario.record(&self.home, "authorize-run")?;
+        tokio::time::sleep(std::time::Duration::from_millis(
+            self.scenario.authorize_delay_ms,
+        ))
+        .await;
+        self.scenario.available()?;
+        load(
+            &self.session.storage_root(&self.home),
+            self.session.user_id(),
+        )?
+        .records
+        .get(id)
+        .map(|record| record.metadata.revision)
+        .ok_or_else(|| "KEY_REVOKED".into())
+    }
     async fn health(&self) -> Result<Health, String> {
         self.scenario.record(&self.home, "health")?;
+        tokio::time::sleep(std::time::Duration::from_millis(
+            self.scenario.health_delay_ms,
+        ))
+        .await;
         self.scenario.available()?;
         Ok(Health {
             capabilities: if matches!(self.scenario.mode, Mode::Capable) {

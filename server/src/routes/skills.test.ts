@@ -1433,6 +1433,27 @@ describe('skills routes', () => {
     if (code === 'TEAM_VERSION_CHANGED') expect(response.json().currentVersion).toEqual({ versionId: '22222222-2222-4222-8222-222222222222', version: '0.1.2' })
   })
 
+  it.each(['selfhost', 'yitan-official'] as const)('lists summaries and opts into configured formal limits on %s', async profile => {
+    mockConfig.SKILLHUB_PROFILE = profile
+    mockConfig.SKILL_MAX_VERSIONS_PER_SKILL = 50
+    mockDb.skill.findUnique.mockResolvedValue({ id: 'skill-001', authorId: 'user-001', teamShares: [] })
+    const bytes = createStoredSkillZip('# Legacy contents\n')
+    mockDb.skillVersion.findMany.mockResolvedValue([
+      { id: 'card-version', skillId: 'skill-001', version: '0.1.2', aliases: [], card: { contentHash: 'content-hash', executablePaths: ['run.sh'] }, detectedUndeclared: ['API_KEY'], createdAt: new Date() },
+      { id: 'legacy-version', skillId: 'skill-001', version: '0.1.1', aliases: [], card: null, detectedUndeclared: [], createdAt: new Date() },
+    ])
+    mockDb.skillVersion.findUnique.mockResolvedValue({ packageData: bytes })
+    app = await buildApp()
+    const legacy = await app.inject('/api/skills/skill-001/versions')
+    expect(Array.isArray(legacy.json())).toBe(true)
+    expect(legacy.json()[0]).toMatchObject({ detectedUndeclared: ['API_KEY'], contentIdentity: { contentHash: 'content-hash', executablePaths: ['run.sh'] } })
+    expect(legacy.json()[1].contentIdentity).toMatchObject({ contentHash: expect.any(String), executablePaths: [] })
+    expect(mockDb.skillVersion.findMany.mock.calls[0]?.[0].select).not.toHaveProperty('packageData')
+    expect(mockDb.skillVersion.findUnique).toHaveBeenCalledExactlyOnceWith({ where: { id: 'legacy-version' }, select: { packageData: true } })
+    const configured = await app.inject('/api/skills/skill-001/versions?includeLimits=true')
+    expect(configured.json()).toMatchObject({ maxFormalVersions: 50, versions: expect.any(Array) })
+  })
+
   it('team version history exposes only the selected published version', async () => {
     mockDb.skill.findUnique.mockResolvedValue({ id: 'skill-001', authorId: 'author', currentVersion: '0.1.9', teamShares: [{ teamId: 'team-001' }, { teamId: 'team-002' }] })
     mockDb.teamMember.count.mockResolvedValue(1)

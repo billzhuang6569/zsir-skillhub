@@ -211,6 +211,7 @@ export type LocalSkill = {
   marketplacePackageSha256?: string
   /** Existing install click created by a public web deep-link handoff. */
   marketplaceInstallIntentId?: string
+  marketplaceInstallIntentKey?: string
   /** Signed-in accounts with a fresh managed copy of this Marketplace listing. */
   marketplaceUserCount?: number
   /** ZIP downloads of the public listing (Server downloadCount). */
@@ -466,11 +467,13 @@ export type SkillHubStore = {
   resetSpace: (space: SpaceHandle, pending: boolean) => void
   // Account
   authStatus: 'restoring' | 'guest' | 'authenticated'
+  /** A timeout may expose local guest UI before native identity is known. */
+  authIdentityPending: boolean
   currentUser: SkillHubUser | null
   authSpace: SpaceHandle | null
   setAuthSession: (user: SkillHubUser, space: SpaceHandle) => void
   updateCurrentUser: (user: SkillHubUser) => void
-  setAuthGuest: () => void
+  setAuthGuest: (provisional?: boolean) => void
   clearAuthSession: () => void
   authPrompt: AuthPrompt | null
   promptForAuth: (prompt: AuthPrompt) => void
@@ -493,6 +496,7 @@ export type SkillHubStore = {
   deployments: DeploymentSnapshot | null
   marketplaceSkills: LocalSkill[]
   notifications: Notification[]
+  notificationReadIds: ReadonlySet<string>
   agentCapabilities: AgentInfo[]
   agentDetectionStatus: AgentDetectionStatus
   /** The Server offers account library sync (`skills.library-sync.v1`). */
@@ -511,6 +515,9 @@ export type SkillHubStore = {
   localSkillPreview: LocalSkillPreview | null
   localImportRequestId: string | null
   pendingMarketplaceIntent: MarketplaceDeepLink | null
+  pendingMarketplaceIntents: MarketplaceDeepLink[]
+  activeMarketplaceIntent: MarketplaceDeepLink | null
+  setActiveMarketplaceIntent: (intent: MarketplaceDeepLink | null) => void
   pendingCommentNavigation: PendingCommentNavigation | null
   searchQuery: string
   categoryFilter: string
@@ -663,11 +670,12 @@ export const useStore = create<SkillHubStore>((set, get) => ({
   resetSpace: (space, pending) => {
     get().clearAuthSession()
     set({ activeSpace: space, spacePending: pending, deployments: null, serverInfo: null, pendingServerUpdateNavigation: null, skills: [], marketplaceSkills: [],
-      notifications: [], teams: [], teamsLoaded: false, pendingMarketplaceIntent: null, unifiedKeys: EMPTY_UNIFIED_KEYS_STATE,
+      notifications: [], notificationReadIds: new Set(), teams: [], teamsLoaded: false, pendingMarketplaceIntent: null, pendingMarketplaceIntents: [], activeMarketplaceIntent: null, unifiedKeys: EMPTY_UNIFIED_KEYS_STATE,
       librarySyncEnabled: false, librarySync: INITIAL_LIBRARY_SYNC_STATE })
   },
   // Account
   authStatus: 'restoring',
+  authIdentityPending: true,
   authSpace: null,
   currentUser: null,
   setAuthSession: (currentUser, space) => {
@@ -676,6 +684,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
       return ({
       ...organizerResetFor(state.currentUser?.id, currentUser.id, !sameSession),
       authStatus: 'authenticated',
+      authIdentityPending: false,
       authSpace: space,
       activeSpace: space,
       currentUser,
@@ -686,6 +695,9 @@ export const useStore = create<SkillHubStore>((set, get) => ({
       listSelections: sameSession ? state.listSelections : {},
       skillsListError: sameSession ? state.skillsListError : null,
       pendingCommentNavigation: sameSession ? state.pendingCommentNavigation : null,
+      pendingMarketplaceIntent: sameSession ? state.pendingMarketplaceIntent : null,
+      pendingMarketplaceIntents: sameSession ? state.pendingMarketplaceIntents : [],
+      activeMarketplaceIntent: sameSession ? state.activeMarketplaceIntent : null,
       libraryEntries: sameSession ? state.libraryEntries : null,
       libraryTransfers: sameSession ? state.libraryTransfers : {},
       // Native sidecars survive logout and may still contain the previous
@@ -702,6 +714,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
       teamKeyVault: sameSession ? state.teamKeyVault : EMPTY_TEAM_KEY_VAULT_STATE,
       aiAnalysisJobs: sameSession ? state.aiAnalysisJobs : {},
       notifications: sameSession ? state.notifications : [],
+      notificationReadIds: sameSession ? state.notificationReadIds : new Set(),
       sheet: sameSession ? state.sheet : null,
       activeTeamId: sameSession
         ? resolveTeamPreference(readPreference(teamPreferenceKey(currentUser.id, space)), state.teams)
@@ -711,11 +724,17 @@ export const useStore = create<SkillHubStore>((set, get) => ({
   updateCurrentUser: (currentUser) => set((state) => ({
     currentUser: state.currentUser ? { ...state.currentUser, ...currentUser } : currentUser,
   })),
-  setAuthGuest: () => set((state) => ({
+  setAuthGuest: (provisional = false) => set((state) => ({
     ...organizerResetFor(state.currentUser?.id, null, true),
     authStatus: 'guest',
+    authIdentityPending: provisional,
+    notifications: [],
+    notificationReadIds: new Set(),
     authSpace: null,
     currentUser: null,
+    pendingMarketplaceIntent: null,
+    pendingMarketplaceIntents: [],
+    activeMarketplaceIntent: null,
     pendingServerUpdateNavigation: null,
     teamSkills: {},
     teamListErrors: {},
@@ -742,8 +761,13 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     set((state) => ({
       ...organizerResetFor(state.currentUser?.id, null, true),
       authStatus: 'guest',
-    authSpace: null,
+      authIdentityPending: false,
+      notificationReadIds: new Set(),
+      authSpace: null,
       currentUser: null,
+      pendingMarketplaceIntent: null,
+      pendingMarketplaceIntents: [],
+      activeMarketplaceIntent: null,
       pendingServerUpdateNavigation: null,
       teamSkills: {},
       teamListErrors: {},
@@ -815,6 +839,7 @@ export const useStore = create<SkillHubStore>((set, get) => ({
   setSkillsListError: (skillsListError) => set({ skillsListError }),
   marketplaceSkills: [],
   notifications: [],
+  notificationReadIds: new Set(),
   agentCapabilities: [],
   agentDetectionStatus: 'idle',
   librarySyncEnabled: false,
@@ -827,6 +852,9 @@ export const useStore = create<SkillHubStore>((set, get) => ({
   localSkillPreview: null,
   localImportRequestId: null,
   pendingMarketplaceIntent: null,
+  pendingMarketplaceIntents: [],
+  activeMarketplaceIntent: null,
+  setActiveMarketplaceIntent: (activeMarketplaceIntent) => set({ activeMarketplaceIntent }),
   pendingCommentNavigation: null,
   searchQuery: '',
   categoryFilter: 'All',
@@ -902,7 +930,13 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     })
     return applied
   },
-  setNotifications: (notifications) => set({ notifications }),
+  setNotifications: (notifications) => set(state => {
+    // Reads can finish after an acknowledged mark-read mutation. IDs are
+    // account scoped because session changes clear this list.
+    const read = new Set(state.notificationReadIds)
+    for (const item of notifications) if (item.read) read.add(item.id)
+    return { notificationReadIds: read, notifications: notifications.map(item => read.has(item.id) && !item.read ? { ...item, read: true } : item) }
+  }),
   setAgentCapabilities: (agentCapabilities) => set({ agentCapabilities }),
   setAgentDetectionStatus: (agentDetectionStatus) => set({ agentDetectionStatus }),
   setLibrarySyncEnabled: (librarySyncEnabled) => set({ librarySyncEnabled }),
@@ -947,7 +981,14 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     return aiAnalysisJobs === state.aiAnalysisJobs ? {} : { aiAnalysisJobs }
   }),
   setLocalSkillPreview: (localSkillPreview) => set({ localSkillPreview }),
-  setPendingMarketplaceIntent: (pendingMarketplaceIntent) => set({ pendingMarketplaceIntent }),
+  setPendingMarketplaceIntent: (intent) => set(state => {
+    const queue = state.pendingMarketplaceIntents
+    if (intent && state.activeMarketplaceIntent?.listingId === intent.listingId
+      && state.activeMarketplaceIntent.action === intent.action) return {}
+    const next = intent === null ? queue.slice(1)
+      : queue.some(item => item.listingId === intent.listingId && item.action === intent.action) ? queue : [...queue, intent]
+    return { pendingMarketplaceIntents: next, pendingMarketplaceIntent: next[0] ?? null }
+  }),
   setPendingCommentNavigation: (navigation) => set(state => ({ pendingCommentNavigation: navigation ? {
     ...navigation, accountUserId: navigation.accountUserId ?? state.currentUser?.id, space: navigation.space ?? state.activeSpace ?? undefined,
     teamVersionId: navigation.teamVersionId ?? state.teamSkills[navigation.teamId]?.find(skill => skill.serverId === navigation.serverSkillId)?.teamVersionId,

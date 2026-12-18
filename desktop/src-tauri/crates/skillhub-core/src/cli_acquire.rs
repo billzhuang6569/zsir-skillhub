@@ -45,7 +45,6 @@ pub(crate) const MARKETPLACE_UPDATES_COMMAND: &str = "marketplace updates";
 pub(crate) const TEAM_UPDATES_COMMAND: &str = "team updates";
 pub(crate) const MAX_METADATA_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_PACKAGE_BYTES: usize = 20 * 1024 * 1024;
-pub(crate) const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_MANAGED_ENTRIES: usize = 10_000;
 pub(crate) const MAX_UPDATE_CANDIDATES: usize = 200;
 pub(crate) const MAX_SKILL_TREE_DEPTH: usize = 10;
@@ -877,21 +876,12 @@ pub(crate) fn read_profile_snapshot(root: &Path) -> Result<Option<ProfileSnapsho
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(()),
     };
-    if metadata.file_type().is_symlink()
-        || !metadata.is_file()
-        || metadata.len() > MAX_PROFILE_BYTES
-    {
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(());
     }
-    let mut file = open_regular_file(&path)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or(0));
-    file.by_ref()
-        .take(MAX_PROFILE_BYTES.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| ())?;
-    if bytes.len() as u64 > MAX_PROFILE_BYTES {
-        return Err(());
-    }
+    let bytes = crate::commands::read_profile_bytes(&path)
+        .map_err(|_| ())?
+        .ok_or(())?;
     let json = serde_json::from_slice::<SkillHubJson>(&bytes).map_err(|_| ())?;
     let profile = json.skillhub.ok_or(())?;
     if !crate::spaces::current_profile_matches(&profile).map_err(|_| ())? {
@@ -904,15 +894,7 @@ pub(crate) fn read_profile_snapshot(root: &Path) -> Result<Option<ProfileSnapsho
 }
 
 pub(crate) fn is_generated_path(relative: &Path) -> bool {
-    relative.components().any(|component| {
-        let Component::Normal(name) = component else {
-            return false;
-        };
-        matches!(
-            name.to_string_lossy().to_ascii_lowercase().as_str(),
-            ".git" | "node_modules" | "target" | "dist" | "build" | "__pycache__" | ".ds_store"
-        )
-    })
+    crate::commands::is_generated_path(relative)
 }
 
 pub(crate) fn is_local_env_value_path(relative: &Path) -> bool {

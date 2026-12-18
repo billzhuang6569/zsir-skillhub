@@ -1,5 +1,131 @@
 use super::*;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delayed_health_and_authorize_release_origin_lease_and_cancel_after_account_switch() {
+    use super::super::test_server::{Mode, Scenario};
+    use std::time::{Duration, Instant};
+    for route in ["health", "authorize-run"] {
+        let mut f = Fixture::new();
+        f.key(A, false, "fake-old-account-key");
+        let (_, skill, _) = f.skill("alpha", A, false);
+        let mut store = load(&f.home, USER).unwrap();
+        persist_selection(&mut store, &skill, "API_KEY", A);
+        commit(&f.home, &mut store).unwrap();
+        let mut scenario = Scenario::new(Mode::Capable);
+        if route == "health" {
+            scenario.health_delay_ms = 1000;
+        } else {
+            scenario.authorize_delay_ms = 1000;
+        }
+        f.server(&scenario);
+        let lease = runtime_env::acquire_current_session_lease_at(&f.home, &f.session)
+            .unwrap()
+            .unwrap();
+        let root = f.home.clone();
+        let managed = crate::workspace::WorkspacePaths::new(&f.home, &f.session)
+            .unwrap()
+            .skills();
+        let launched = f.home.join("child-launched");
+        let args = vec![
+            "run".into(),
+            "alpha".into(),
+            "--".into(),
+            "sh".into(),
+            "-c".into(),
+            format!("touch '{}'", launched.display()),
+        ];
+        let worker = tokio::spawn(async move {
+            runtime_env::execute_cli_guarded_at(
+                &root,
+                &managed,
+                &root.join("envs"),
+                &args,
+                None,
+                Some(lease),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !Scenario::calls(&f.home).iter().any(|call| call == route) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("runtime reached delayed network call");
+        let now = Instant::now();
+        let exclusive = crate::identity_switch::lease_with_budget_at(
+            &f.home,
+            Duration::from_millis(250),
+            || false,
+        )
+        .unwrap();
+        let next = runtime_env::new_space_session_at(
+            &f.home,
+            f.session.deployment().clone(),
+            Some(("new.fixture-token", OTHER)),
+            f.session.generation(),
+        )
+        .unwrap();
+        runtime_env::write_space_session_at(&f.home, &next).unwrap();
+        drop(exclusive);
+        assert!(now.elapsed() < Duration::from_millis(500));
+        let error = worker.await.unwrap().unwrap_err();
+        assert_eq!(error, crate::spaces::STALE, "{error}");
+        assert!(
+            !launched.exists(),
+            "old-account credentials must never reach a child"
+        );
+    }
+}
+
+#[test]
+fn changed_source_version_or_grant_metadata_cancels_authorized_snapshot() {
+    for change_source in [false, true] {
+        let f = Fixture::new();
+        f.key(A, false, "fake-shared");
+        let (_, skill, declaration) = f.skill("alpha", A, true);
+        let ctx = f.context();
+        let used = candidates(&ctx.store);
+        let managed = crate::workspace::WorkspacePaths::new(&f.home, &f.session)
+            .unwrap()
+            .skills();
+        if change_source {
+            let path = managed.join("alpha/.skillhub.json");
+            let mut json: serde_json::Value = runtime_env::read_private_json(&path).unwrap();
+            json["skillhub"]["sourceVersionId"] = serde_json::json!(OTHER);
+            runtime_env::write_private_json(&path, &json).unwrap();
+        } else {
+            let mut store = load(&f.home, USER).unwrap();
+            let metadata = &mut store.records.get_mut(A).unwrap().metadata;
+            metadata.sources = vec![Source::Team {
+                team_id: INSTANCE.into(),
+                team_name: "Changed grant".into(),
+                shared_by: metadata.owner.clone(),
+            }];
+            commit(&f.home, &mut store).unwrap();
+        }
+        let error = finish_at(
+            &ctx,
+            &managed,
+            &skill,
+            &declaration,
+            &used,
+            (&[], &mut SecretValues::default()),
+            (&BTreeMap::new(), READY),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.starts_with(if change_source {
+                "KEY_SKILL_IDENTITY_CHANGED"
+            } else {
+                "KEY_AUTHORIZATION_CHANGED"
+            }),
+            "{error}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn human_permission_loss_in_an_older_writer_fails_closed_even_with_owner_auto_allow() {
     let f = Fixture::new();
@@ -1732,6 +1858,30 @@ async fn source_team_default_still_authorizes_online_and_cannot_survive_runtime_
                     .configured_id()
                     .is_none()
             );
+            if denial.contains("KEY_ACCESS_DENIED") {
+                let row = &calculate(&ctx.store, &skill, &declaration, &[], READY, &failures)[0];
+                assert_eq!(row.cause_code.as_deref(), Some("KEY_ACCESS_DENIED"));
+                assert!(failures[A].contains("来源团队"));
+                assert!(ctx.store.records.contains_key(A));
+                assert!(load(&f.home, USER).unwrap().records.contains_key(A));
+                // Denial of this source must not revoke personal/other-team access.
+                let mut other = skill.clone();
+                other.source_team_id = None;
+                other.requires_consent = false;
+                assert!(!from_source_team(&ctx.store, &other, A));
+                if owner {
+                    assert!(calculate(
+                        &ctx.store,
+                        &other,
+                        &declaration,
+                        &[],
+                        READY,
+                        &BTreeMap::new()
+                    )[0]
+                    .configured_id()
+                    .is_some());
+                }
+            }
             assert_eq!(svc.calls.lock().unwrap().len(), 2);
         }
     }

@@ -6,6 +6,8 @@ import {
   apiGetSkillAvatars, onApiUnauthorized, apiAnalyzeSkill, apiGetInstanceBaseUrls,
   apiGetTaxonomy, apiPatchTaxonomy, apiGetClassifications, apiGetClassification,
   apiPatchClassification, apiRetryClassification, apiManageTeam,
+  apiGetSkillVersionLimits, apiGetMarketplaceCategoryCounts, apiSyncMarketplacePresence,
+  apiCreateMarketplaceInstallIntent, apiFinishMarketplaceInstallIntent,
 } from '../src/lib/api.ts'
 import { readFileSync } from 'node:fs'
 import type { ServerRequest, ServerResponse } from '../src/lib/tauri.ts'
@@ -20,6 +22,54 @@ let cancelled: unknown[] = []
 let respond: (request: ServerRequest) => Promise<ServerResponse>
 const json = (status: number, value: unknown, headers = {}): ServerResponse => ({ status, headers, body: { kind: 'json', value } })
 const errorKind = (kind: string) => (error: unknown): boolean => error instanceof ApiError && error.kind === kind
+
+test('version limits accept new envelopes, old arrays and rejected optional queries', async () => {
+  const versions = [{ id: 'v1', version: '0.1.0' }]
+  respond = async () => json(200, { versions, maxFormalVersions: 50 })
+  assert.deepEqual(await apiGetSkillVersionLimits('skill'), { versions, maxFormalVersions: 50 })
+  assert.equal(calls[0].query?.includeLimits, 'true')
+  respond = async () => json(200, versions)
+  assert.deepEqual(await apiGetSkillVersionLimits('skill'), { versions })
+  let count = 0
+  respond = async () => ++count === 1 ? json(400, { error: 'unknown query' }) : json(200, versions)
+  assert.deepEqual(await apiGetSkillVersionLimits('skill'), { versions })
+  assert.equal(calls.at(-1)?.query?.includeLimits, undefined)
+})
+
+test('aggregate category counts and delta presence use the fixed-route bridge contract', async () => {
+  const counts = { total: 12, categories: [{ name: 'Code', count: 7 }] }
+  respond = async () => json(200, counts)
+  assert.deepEqual(await apiGetMarketplaceCategoryCounts(), counts)
+  assert.equal(calls[0].route, 'marketplace.category-counts')
+  respond = async () => json(200, { activeListingIds: ['a'], syncedAt: '' })
+  await apiSyncMarketplacePresence('device', ['a'], { space, mode: 'delta', removedListingIds: ['b'] })
+  assert.deepEqual(calls.at(-1)?.body, { kind: 'json', value: { deviceId: 'device', activeListingIds: ['a'], mode: 'delta', removedListingIds: ['b'] } })
+  assert.deepEqual(calls.at(-1)?.space, space)
+})
+
+test('install handoff preserves the web key and binds completion to its listing', async () => {
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const originalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { userAgent: 'Mac' } })
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem: () => 'browser-device' } })
+  try {
+    respond = async () => json(200, { id: 'intent' })
+    await apiCreateMarketplaceInstallIntent('listing', 'web:lost-response-1234', 'web', 'join')
+    assert.equal(calls.at(-1)?.route, 'marketplace.install-intents.create')
+    assert.deepEqual(calls.at(-1)?.body, { kind: 'json', value: { idempotencyKey: 'web:lost-response-1234', clientId: 'browser-device', source: 'web', operationKind: 'join', platform: 'macos' } })
+    await apiFinishMarketplaceInstallIntent('intent', 'completed', 'listing')
+    assert.deepEqual(calls.at(-1)?.body, { kind: 'json', value: { status: 'completed', listingSkillId: 'listing' } })
+    for (const status of [403, 404, 409]) {
+      respond = async () => json(status, { message: 'handoff rejected' })
+      await assert.rejects(apiFinishMarketplaceInstallIntent('intent', 'completed', 'other'), (error: unknown) => error instanceof ApiError && error.status === status)
+    }
+  } finally {
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+    if (originalStorage) Object.defineProperty(globalThis, 'localStorage', originalStorage)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  }
+})
 
 beforeEach(() => {
   originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')

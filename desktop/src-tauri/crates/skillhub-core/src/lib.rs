@@ -34,6 +34,7 @@ pub mod env_declaration;
 pub mod env_detect;
 pub mod guest_import;
 pub mod identity_switch;
+mod io_context;
 pub mod key_vault;
 pub mod last_run;
 pub mod library_organizer;
@@ -49,6 +50,7 @@ pub mod ownership;
 pub mod platform_fs;
 pub mod portal_auth;
 mod portal_device;
+mod profile_storage;
 pub mod public_release_history;
 pub mod run_history;
 pub mod runtime_env;
@@ -1846,7 +1848,12 @@ pub fn run_cli(args: &[String]) -> i32 {
     let (guarded_args, _origin_lease) = match deployments::guarded_cli_args(args) {
         Ok(value) => value,
         Err(error) => {
+            // Retain the existing human diagnostic; control clients now also
+            // receive one parseable failure envelope on stdout.
             eprintln!("{error}");
+            if args.first().map(String::as_str) != Some("run") {
+                return cli_operations::origin_failure(args, error).write_to_stdout();
+            }
             return cli::EXIT_CONFLICT;
         }
     };

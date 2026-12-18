@@ -43,6 +43,12 @@ import {
 } from './skills.js'
 
 const MAX_CARD_BYTES = 20 * 1024 * 1024
+const AUTHOR_ASSET_NAME_CONFLICT = 'Your account has a different asset with this Skill name. Share the existing asset from My Skills, or save this copy as a new Skill with a different name.'
+const authorAssetSelect = { id: true, name: true, currentVersion: true } as const
+const ReceiptPageQuery = z.object({ limit: z.coerce.number().int().min(1).max(500).optional(), cursor: z.string().min(1).max(4096).optional() })
+const ReceiptCursor = z.object({ entryId: z.string().uuid(), entryRevision: z.number().int(),
+  versionHighWater: z.number().int(), versionMappingDigest: z.string().nullable(),
+  afterId: z.string().uuid(), afterCreatedAt: z.string().datetime() }).strict()
 const Sha256Schema = z.string().regex(/^[a-f0-9]{64}$/)
 const ResourceIdSchema = z.string().trim().min(1).max(64).regex(/^[A-Za-z0-9-]+$/)
 const DeviceSchema = z.string().trim().min(1).max(80).optional()
@@ -586,13 +592,41 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
   })
 
   fastify.get<{ Params: { id: string } }>('/library/:id/receipts', async (request, reply): Promise<FastifyReply> => {
+    const query = ReceiptPageQuery.safeParse(request.query)
+    if (!query.success) return reply.badRequest('Invalid receipt page')
+    let cursor: z.infer<typeof ReceiptCursor> | undefined
+    if (query.data.cursor) {
+      try { cursor = ReceiptCursor.parse(JSON.parse(Buffer.from(query.data.cursor, 'base64url').toString('utf8')) as unknown) }
+      catch { return reply.badRequest('Invalid receipt cursor') }
+      if (cursor.entryId !== request.params.id) return reply.badRequest('Receipt cursor belongs to another entry')
+    }
+    const paged = query.data.limit !== undefined || cursor !== undefined
+    const limit = query.data.limit ?? 500
     try {
       const result = await db.$transaction(async (tx) => {
         const entry = await tx.libraryEntry.findFirst({ where: { id: request.params.id, userId: request.user.id } })
         if (!entry) throw new LibraryRequestError(404, 'Library entry not found')
-        const receipts = await tx.libraryEntryVersion.findMany({ where: { entryId: entry.id }, include: receiptInclude, orderBy: [{ label: 'asc' }, { id: 'asc' }] })
         const { version: _current, ...metadata } = await entryVersionMetadata(tx, entry)
-        return { entryId: entry.id, entryRevision: entry.revision, ...metadata, receipts: receipts.map(receiptDto) }
+        if (cursor && (cursor.entryRevision !== entry.revision || cursor.versionHighWater !== metadata.versionHighWater
+          || cursor.versionMappingDigest !== metadata.versionMappingDigest)) {
+          throw new VersionPolicyError('RECEIPT_SNAPSHOT_CHANGED', 'Receipt history changed; reload from the first page')
+        }
+        const receipts = await tx.libraryEntryVersion.findMany({
+          where: { entryId: entry.id, ...(cursor ? { OR: [
+            { createdAt: { gt: new Date(cursor.afterCreatedAt) } },
+            { createdAt: new Date(cursor.afterCreatedAt), id: { gt: cursor.afterId } },
+          ] } : {}) }, include: receiptInclude,
+          orderBy: paged ? [{ createdAt: 'asc' }, { id: 'asc' }] : [{ label: 'asc' }, { id: 'asc' }],
+          ...(paged ? { take: limit + 1 } : {}),
+        })
+        const page = paged ? receipts.slice(0, limit) : receipts
+        const last = page.at(-1)
+        const nextCursor = paged && receipts.length > limit && last
+          ? Buffer.from(JSON.stringify({ entryId: entry.id, entryRevision: entry.revision,
+            versionHighWater: metadata.versionHighWater, versionMappingDigest: metadata.versionMappingDigest,
+            afterId: last.id, afterCreatedAt: last.createdAt.toISOString() })).toString('base64url') : null
+        return { entryId: entry.id, entryRevision: entry.revision, ...metadata, receipts: page.map(receiptDto),
+          ...(paged ? { nextCursor } : {}) }
       }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
       return reply.send(result)
     } catch (error: unknown) { return handleError(request, reply, error) }
@@ -1018,6 +1052,19 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
         if (foreignVersion) {
           return reply.conflict('An unmodified Marketplace or team Skill cannot become your own asset')
         }
+        // Older personal assets may still have only legacy package bytes.
+        // Materialize their current card with the same path used for acquisition.
+        const legacyCandidate = await db.skill.findFirst({
+          where: { authorId: userId, name: entry.name, deletedAt: null },
+          select: authorAssetSelect,
+        })
+        if (legacyCandidate && (!entry.sourceSkillId || entry.sourceSkillId === legacyCandidate.id)) {
+          const legacyVersion = await db.skillVersion.findUnique({
+            where: { skillId_version: { skillId: legacyCandidate.id, version: legacyCandidate.currentVersion } },
+            select: { id: true, cardSha256: true },
+          })
+          if (legacyVersion && !legacyVersion.cardSha256) await ensureVersionCard(legacyVersion.id)
+        }
         const data = await readCardBytes(entry.card.storageKey, entry.card.sha256, entry.card)
         const described = describeSkillPackage(data)
         const parsedProfile = LibraryProfileSchema.safeParse(entry.profile)
@@ -1034,23 +1081,57 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
             || current.cardSha256 !== entry.cardSha256 || current.authorSkillId !== entry.authorSkillId) {
             throw new LibraryRequestError(409, 'Library entry changed; retry', current)
           }
-          const [activeSkills, allSkills, storedBytes, sameName] = await Promise.all([
+          const sameName = await transaction.skill.findFirst({
+            where: { authorId: userId, name: current.name, deletedAt: null },
+            select: { id: true },
+          })
+          const currentReceipt = current.currentVersionReceiptId ? await transaction.libraryEntryVersion.findUnique({ where: { id: current.currentVersionReceiptId } }) : null
+          if (sameName) {
+            await lockSkillMutation(transaction, sameName.id)
+            const existing = await transaction.skill.findFirst({
+              where: { id: sameName.id, authorId: userId, name: current.name, deletedAt: null },
+              select: authorAssetSelect,
+            })
+            const formal = existing && await transaction.skillVersion.findUnique({
+              where: { skillId_version: { skillId: existing.id, version: existing.currentVersion } },
+              select: { id: true, cardSha256: true },
+            })
+            if (!existing || !formal?.cardSha256
+              || (current.sourceSkillId && current.sourceSkillId !== existing.id)
+              || (currentReceipt?.formalVersionId && currentReceipt.formalVersionId !== formal.id)
+              || !await sameCardContent(transaction, current.cardSha256, formal.cardSha256)) {
+              throw new LibraryRequestError(409, AUTHOR_ASSET_NAME_CONFLICT, current, 'AUTHOR_ASSET_NAME_CONFLICT')
+            }
+            // Use the existing formal-version path for labels, receipts and the
+            // account's version high-water mark. ZIP metadata can differ for the
+            // same files, so bind the entry to the canonical published card.
+            await grantCard(transaction, userId, formal.cardSha256, 'authored', `skill:${existing.id}`)
+            const receipt = await acceptVersionIntent(transaction, { ...current, authorSkillId: existing.id },
+              formal.cardSha256, { kind: 'formal', versionId: formal.id })
+            const updated = await transaction.libraryEntry.update({
+              where: { id: current.id },
+              data: {
+                authorSkillId: existing.id,
+                cardSha256: formal.cardSha256,
+                currentVersionReceiptId: receipt!.id,
+                revision: { increment: 1 },
+                updatedByDevice: body.data.device ?? null,
+              },
+              include: { card: true },
+            })
+            return { skill: existing, entry: updated, created: false }
+          }
+          if (currentReceipt?.formalVersionId) throw new LibraryRequestError(409, 'An upstream version cannot be rebound as your own asset', current)
+          const [activeSkills, allSkills, storedBytes] = await Promise.all([
             transaction.skill.count({ where: { authorId: userId, deletedAt: null } }),
             transaction.skill.count({ where: { authorId: userId } }),
             legacyStoredPackageBytes(userId, transaction),
-            transaction.skill.findFirst({
-              where: { authorId: userId, name: current.name, deletedAt: null },
-              select: { id: true },
-            }),
           ])
           if (activeSkills >= config.SKILL_MAX_PER_USER) throw new LibraryRequestError(409, 'Skill account limit reached')
           if (allSkills >= config.SKILL_MAX_PER_USER * 20) throw new LibraryRequestError(409, 'Skill recycle bin limit reached')
           if (storedBytes + data.length > config.SKILL_MAX_STORAGE_BYTES_PER_USER) {
             throw new LibraryRequestError(413, 'Skill storage quota exceeded')
           }
-          if (sameName) throw new LibraryRequestError(409, 'A Skill with this name already exists in your asset library')
-          const currentReceipt = current.currentVersionReceiptId ? await transaction.libraryEntryVersion.findUnique({ where: { id: current.currentVersionReceiptId } }) : null
-          if (currentReceipt?.formalVersionId) throw new LibraryRequestError(409, 'An upstream version cannot be rebound as your own asset', current)
           const highWater = await entryHighWater(transaction, current)
           const version = currentReceipt?.label ?? allocateVersion(highWater)
           const nextHighWater = Math.max(highWater, requireVersion(version))
@@ -1113,16 +1194,18 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
             },
             include: { card: true },
           })
-          return { skill, entry: updated }
+          return { skill, entry: updated, created: true }
         })
         // Bind the avatar the device registered under this entry id; never
         // create one here (no device identity → it could duplicate a local task).
-        await bindCloudAvatarToEntry(userId, result.skill.id, result.entry.id)
-          .catch(() => { request.log.warn('Skill avatar binding deferred') })
-        return reply.code(201).send({ skill: result.skill, entry: await entryDto(result.entry), created: true })
+        if (result.created) {
+          await bindCloudAvatarToEntry(userId, result.skill.id, result.entry.id)
+            .catch(() => { request.log.warn('Skill avatar binding deferred') })
+        }
+        return reply.code(result.created ? 201 : 200).send({ skill: result.skill, entry: await entryDto(result.entry), created: result.created })
       } catch (error: unknown) {
         if (isUniqueConstraintError(error)) {
-          return reply.conflict('A Skill with this name already exists in your asset library')
+          return reply.conflict('The asset changed during preparation. Refresh My Skills and try again.')
         }
         return handleError(request, reply, error)
       }

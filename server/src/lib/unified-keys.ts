@@ -348,14 +348,21 @@ export async function persistKeyNotice(tx: Prisma.TransactionClient, key: Pick<K
 }
 
 /** Post-commit best effort delivery. A failed channel never rolls back revocation. */
-export async function deliverKeyNotices(client: Pick<PrismaClient, 'keyAccessNotice' | 'notification'>): Promise<void> {
-  try {
-    const notices = await client.keyAccessNotice.findMany({ where: { notifiedAt: null }, orderBy: { createdAt: 'asc' }, take: 100 })
-    for (const notice of notices) {
-      await client.notification.createMany({ data: [{ id: notice.id, userId: notice.recipientId, type: 'key_access_changed', read: Boolean(notice.ackAt), payload: { keyId: notice.keyId, envName: notice.envName, note: notice.note, reason: notice.reason } }], skipDuplicates: true })
-      await client.keyAccessNotice.updateMany({ where: { id: notice.id, notifiedAt: null }, data: { notifiedAt: new Date() } })
-    }
-  } catch { /* The durable outbox retries on the next request; sync also reads it directly. */ }
+type NoticeClient = Pick<PrismaClient, 'keyAccessNotice' | 'notification'>
+const noticeDeliveries = new WeakMap<NoticeClient, Promise<void>>()
+export function deliverKeyNotices(client: NoticeClient): Promise<void> {
+  const pending = noticeDeliveries.get(client)
+  if (pending) return pending
+  const delivery = (async (): Promise<void> => {
+    try {
+      const notices = await client.keyAccessNotice.findMany({ where: { notifiedAt: null }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], take: 100 })
+      if (!notices.length) return
+      await client.notification.createMany({ data: notices.map(notice => ({ id: notice.id, userId: notice.recipientId, type: 'key_access_changed', read: Boolean(notice.ackAt), payload: { keyId: notice.keyId, envName: notice.envName, note: notice.note, reason: notice.reason } })), skipDuplicates: true })
+      await client.keyAccessNotice.updateMany({ where: { id: { in: notices.map(notice => notice.id) }, notifiedAt: null }, data: { notifiedAt: new Date() } })
+    } catch { /* The durable outbox retries on the next request; sync also reads it directly. */ }
+  })().finally(() => { noticeDeliveries.delete(client) })
+  noticeDeliveries.set(client, delivery)
+  return delivery
 }
 
 export async function notifyLostKeyAccess(tx: Prisma.TransactionClient, before: KeyMetadata, reason: string, eventId: string, leaving?: { teamId: string; userId: string }): Promise<void> {

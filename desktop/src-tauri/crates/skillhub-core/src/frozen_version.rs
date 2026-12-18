@@ -1,10 +1,12 @@
 //! Immutable Git objects for one version submission; tokens never name caller paths.
 use super::*;
+use crate::server_request::SpaceHandle;
 use std::sync::{LazyLock, Mutex};
 
 #[derive(Clone)]
 pub struct FrozenVersion {
     skill_id: String,
+    space: Option<SpaceHandle>,
     session: Option<crate::runtime_env::RuntimeSession>,
     pub hash: String,
     before: Option<String>,
@@ -66,6 +68,7 @@ pub(crate) fn capture_at(
     }
     let signature =
         git2::Signature::now("SkillHub Local", "skillhub@local").map_err(|e| e.to_string())?;
+    crate::profile_storage::prepare_git_write(root)?;
     let hash = repo
         .commit(
             None,
@@ -86,11 +89,15 @@ pub fn checked(token: &str, skill_id: &str) -> Result<FrozenVersion, String> {
         .get(token)
         .cloned()
         .ok_or("提交快照已失效，请重新打开版本窗口")?;
-    if !frozen.matches_scope(
-        skill_id,
-        &crate::runtime_env::optional_session_snapshot_at(&skillhub_dir())?,
-    ) {
-        return Err("账号或空间已切换，请通过同步核对已提交的版本".into());
+    if frozen.skill_id != skill_id {
+        return Err("提交快照不属于当前 Skill".into());
+    }
+    let session = crate::runtime_env::optional_session_snapshot_at(&skillhub_dir())?;
+    if let Some(expected) = &frozen.space {
+        crate::spaces::require_handle(session.as_ref().ok_or(crate::spaces::STALE)?, expected)?;
+    }
+    if !frozen.matches_scope(skill_id, &session) {
+        return Err(crate::spaces::STALE.into());
     }
     Ok(frozen)
 }
@@ -156,6 +163,7 @@ impl FrozenVersion {
             .transpose()
             .map_err(|e| e.to_string())?
             .unwrap_or(git2::Oid::ZERO_SHA1);
+        crate::profile_storage::prepare_git_write(root)?;
         repo.reference_matching(
             &name,
             git2::Oid::from_str(&self.hash).map_err(|e| e.to_string())?,
@@ -164,6 +172,7 @@ impl FrozenVersion {
             "保存已提交快照",
         )
         .map_err(|e| e.to_string())?;
+        crate::profile_storage::prepare_git_write(root)?;
         repo.set_head(&name).map_err(|e| e.to_string())?;
         let tree = repo
             .find_commit(git2::Oid::from_str(&self.hash).map_err(|e| e.to_string())?)
@@ -171,16 +180,47 @@ impl FrozenVersion {
             .map_err(|e| e.to_string())?;
         let mut index = repo.index().map_err(|e| e.to_string())?;
         index.read_tree(&tree).map_err(|e| e.to_string())?;
+        crate::profile_storage::prepare_git_write(root)?;
         index.write().map_err(|e| e.to_string())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_tree_excludes_live_and_retired_private_aliases() {
+    let root = std::env::temp_dir().join(format!("frozen-alias-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(root.join("nested/.skillhub")).unwrap();
+    fs::write(root.join("SKILL.md"), "# Safe").unwrap();
+    fs::write(root.join("nested/.skillhub/private"), "fixture").unwrap();
+    git2::Repository::init(&root).unwrap();
+    for (private, alias) in [
+        (".git/config", "config"),
+        ("nested/.skillhub/private", "note"),
+    ] {
+        fs::hard_link(root.join(private), root.join(alias)).unwrap();
+    }
+    for version in ["0.1.0", "0.1.1"] {
+        let (hash, _) = capture_at(&root, "save", version, &Default::default()).unwrap();
+        let repo = git2::Repository::open(&root).unwrap();
+        let tree = repo
+            .find_commit(hash.parse().unwrap())
+            .unwrap()
+            .tree()
+            .unwrap();
+        assert!(tree.get_name("SKILL.md").is_some());
+        assert!(tree.get_name("config").is_none() && tree.get_name("note").is_none());
+    }
+    fs::remove_dir_all(root).unwrap();
 }
 
 pub async fn freeze_skill_version(
     skill_id: String,
     message: String,
     version: String,
+    space: Option<SpaceHandle>,
 ) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
+        let _expected = expected_session_lease(space.as_ref())?;
         validate_skill_id(&skill_id)?;
         reject_system_skill_mutation(&skill_id)?;
         if !crate::version_note::valid_message(&message) {
@@ -194,10 +234,17 @@ pub async fn freeze_skill_version(
         let _lease = version_session_lease(&profile)?;
         let (hash, before) = capture_at(&root, &message, &version, &profile.version_metadata)?;
         let token = uuid::Uuid::new_v4().to_string();
-        FROZEN.lock().map_err(|e| e.to_string())?.insert(
+        let mut snapshots = FROZEN.lock().map_err(|e| e.to_string())?;
+        // A stale release cannot enter the new workspace. Retire unreachable
+        // snapshots when the next verified session freezes a version.
+        if space.is_some() {
+            snapshots.retain(|_, entry| entry.space.is_none() || entry.space == space);
+        }
+        snapshots.insert(
             token.clone(),
             FrozenVersion {
                 skill_id,
+                space,
                 session,
                 hash,
                 before,
@@ -227,12 +274,13 @@ pub(crate) fn package_at(root: &Path, hash: &str) -> Result<FrozenPackage, Strin
     let mut files = Vec::new();
     let mut failure = None;
     tree.walk(git2::TreeWalkMode::PreOrder, |prefix, entry| {
+        let relative = format!("{prefix}{}", entry.name().unwrap_or_default());
+        if relative == ".skillhub.json" || should_skip(Path::new(&relative)) {
+            return git2::TreeWalkResult::Ok;
+        }
         if entry.kind() == Some(git2::ObjectType::Blob) {
             match repo.find_blob(entry.id()) {
-                Ok(blob) => files.push((
-                    format!("{prefix}{}", entry.name().unwrap_or_default()),
-                    blob.content().to_vec(),
-                )),
+                Ok(blob) => files.push((relative, blob.content().to_vec())),
                 Err(e) => {
                     failure = Some(e.to_string());
                     return git2::TreeWalkResult::Abort;
@@ -295,9 +343,13 @@ pub(crate) fn package_at(root: &Path, hash: &str) -> Result<FrozenPackage, Strin
 pub async fn package_frozen_skill_version(
     skill_id: String,
     snapshot_id: String,
+    space: Option<SpaceHandle>,
 ) -> Result<FrozenPackage, String> {
     tokio::task::spawn_blocking(move || {
+        let _expected = expected_session_lease(space.as_ref())?;
         let frozen = checked(&snapshot_id, &skill_id)?;
+        // Opening a pinned repository can detach metadata and publish aliases.
+        let _lock = crate::skill_lock::lock_skill_dir(&skill_id)?;
         package_at(&skill_path(&skill_id), &frozen.hash)
     })
     .await
@@ -309,8 +361,10 @@ pub async fn save_frozen_skill_version(
     snapshot_id: String,
     version: String,
     allocation: String,
+    space: Option<SpaceHandle>,
 ) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
+        let _expected = expected_session_lease(space.as_ref())?;
         validate_skill_id(&skill_id)?;
         reject_system_skill_mutation(&skill_id)?;
         let _lock = crate::skill_lock::lock_skill_dir(&skill_id)?;
@@ -333,6 +387,7 @@ pub(crate) fn save_at(
     version: &str,
     allocation: &str,
 ) -> Result<(), String> {
+    let _expected = expected_session_lease(frozen.space.as_ref())?;
     if !matches!(allocation, "auto" | "manual") {
         return Err("版本分配方式无效".into());
     }
@@ -403,12 +458,24 @@ pub(crate) fn save_at(
     )
 }
 
-pub fn release_frozen_skill_version(snapshot_id: String) -> Result<(), String> {
-    FROZEN
-        .lock()
-        .map_err(|e| e.to_string())?
-        .remove(&snapshot_id);
-    Ok(())
+pub async fn release_frozen_skill_version(
+    snapshot_id: String,
+    space: Option<SpaceHandle>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let _expected = expected_session_lease(space.as_ref())?;
+        let mut frozen = FROZEN.lock().map_err(|e| e.to_string())?;
+        if frozen
+            .get(&snapshot_id)
+            .is_some_and(|entry| entry.space != space)
+        {
+            return Err(crate::spaces::STALE.into());
+        }
+        frozen.remove(&snapshot_id);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -428,6 +495,7 @@ mod tests {
         assert_ne!(hash, previous);
         let frozen = FrozenVersion {
             skill_id: "demo".into(),
+            space: None,
             session: None,
             hash: hash.clone(),
             before,
@@ -472,6 +540,7 @@ mod tests {
         let original = profile.version_metadata.clone();
         let frozen = FrozenVersion {
             skill_id: "demo".into(),
+            space: None,
             session: None,
             hash,
             before,
@@ -518,6 +587,7 @@ mod tests {
                 capture_at(&root, "unchanged", "0.1.2", &profile.version_metadata).unwrap();
             let frozen = FrozenVersion {
                 skill_id: "demo".into(),
+                space: None,
                 session: None,
                 hash: hash.clone(),
                 before,
@@ -542,6 +612,7 @@ mod tests {
             .unwrap();
         let frozen = FrozenVersion {
             skill_id: "demo".into(),
+            space: None,
             session: Some(session.clone()),
             hash: "unused".into(),
             before: None,
@@ -572,6 +643,7 @@ mod tests {
             capture_at(&root, "retry A", "0.1.1", &profile.version_metadata).unwrap();
         let frozen = FrozenVersion {
             skill_id: "demo".into(),
+            space: None,
             session: None,
             hash: hash.clone(),
             before,
@@ -611,6 +683,7 @@ mod tests {
         assert_eq!(first.package.base64, second.package.base64);
         let frozen = FrozenVersion {
             skill_id: "demo".into(),
+            space: None,
             session: None,
             hash: hash.clone(),
             before,
@@ -648,6 +721,7 @@ mod tests {
         let (hash, before) = capture_at(&root, "freeze A", "0.1.1", &Default::default()).unwrap();
         let frozen = FrozenVersion {
             skill_id: "demo".into(),
+            space: None,
             session: None,
             hash,
             before,

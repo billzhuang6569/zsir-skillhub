@@ -14,6 +14,7 @@ import { Icon } from './Icon.js'
 import { toast } from './Toast.js'
 import './AccountSettings.css'
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
+import { authErrorMessage } from '../lib/auth.js'
 
 type Editor = 'profile' | null
 
@@ -130,8 +131,8 @@ export default function AccountSettings() {
       setAuthSession(session.user, session.space)
       toast(t("Yitan account linked"))
     } catch (requestError: unknown) {
-      const message = messageOf(requestError)
-      if (message.startsWith('\u672c\u673a skillhub \u547d\u4ee4\u540c\u6b65\u5931\u8d25\uff1a') && sameSpace(useStore.getState().authSpace, previousSpace)) {
+      const message = authErrorMessage(requestError)
+      if (message.startsWith('\u65e0\u6cd5\u4fdd\u5b58\u672c\u673a\u767b\u5f55\u72b6\u6001\uff1a') && sameSpace(useStore.getState().authSpace, previousSpace)) {
         clearAuthSession()
         promptForAuth({ reason: t("Account linked, but local account sync failed. Sign in again."), intent: { kind: 'account' } })
         toast(t("Account linked, but local account sync failed. Signed out."), 'warn')
@@ -164,7 +165,7 @@ export default function AccountSettings() {
         forgetCaches()
         if (!state.userId && !state.pending) clearAuthSession()
         toast(t("Session expired. Local account cleared."), 'warn')
-      } else if (messageOf(requestError).startsWith('\u672c\u673a skillhub \u547d\u4ee4\u540c\u6b65\u5931\u8d25\uff1a') && sameSpace(useStore.getState().authSpace, previousSpace)) {
+      } else if (messageOf(requestError).startsWith('\u65e0\u6cd5\u4fdd\u5b58\u672c\u673a\u767b\u5f55\u72b6\u6001\uff1a') && sameSpace(useStore.getState().authSpace, previousSpace)) {
         forgetCaches()
         clearAuthSession()
         promptForAuth({ reason: t("Signed out on the server, but local account sync failed. Sign in again."), intent: { kind: 'account' } })

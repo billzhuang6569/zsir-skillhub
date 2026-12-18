@@ -26,11 +26,112 @@ const { DefaultAgentsCard } = await import('../src/components/DefaultAgents.tsx'
 const { default: AgentsPage } = await import('../src/pages/AgentsPage.tsx')
 const { default: SkillLibraryList } = await import('../src/components/SkillLibraryList.tsx')
 const { ProfileTab } = await import('../src/components/SkillDetailSheet.tsx')
-const { withDeploymentStates } = await import('../src/lib/deployment-skills.ts')
+const { withDeploymentStates, deploymentIndex, skillDeploymentRows } = await import('../src/lib/deployment-skills.ts')
+const { sharedSessionRead, readEnvPolicy } = await import('../src/lib/shared-reads.ts')
 import type { LocalSkill } from '../src/store/index.ts'
 import type { DeploymentRow, DeploymentSnapshot } from '../src/lib/deployments.ts'
 
 const row = (skillId: string, state: DeploymentRow['state'] = 'off', agentKey = 'claude'): DeploymentRow => ({ assetKey: `entry:${skillId}`, skillId, slot: skillId, agentKey, intent: state === 'off' ? 'disabled' : 'enabled', state, error: null })
+
+test('marketplace FIFO deduplicates, retains its selected head, and clears completely on every session reset', () => {
+  const initial = useStore.getState()
+  const space = { spaceId: 'official', generation: 1 }
+  const user = { id: 'A', displayName: 'A' } as NonNullable<typeof initial.currentUser>
+  try {
+    for (const reset of ['resetSpace', 'setAuthSession', 'clearAuthSession', 'setAuthGuest'] as const) {
+      useStore.getState().setAuthSession(user, space)
+      for (const listingId of ['one', 'two', 'two', 'three']) useStore.getState().setPendingMarketplaceIntent({ listingId, action: 'install' })
+      assert.deepEqual(useStore.getState().pendingMarketplaceIntents.map(item => item.listingId), ['one', 'two', 'three'])
+      const head = useStore.getState().pendingMarketplaceIntent
+      useStore.getState().setAuthSession(user, space)
+      assert.equal(useStore.getState().pendingMarketplaceIntent, head)
+      useStore.getState().setPendingMarketplaceIntent(null)
+      assert.equal(useStore.getState().pendingMarketplaceIntent?.listingId, 'two')
+      if (reset === 'resetSpace') useStore.getState().resetSpace({ ...space, generation: 2 }, false)
+      else if (reset === 'setAuthSession') useStore.getState().setAuthSession({ ...user, id: 'B' }, { ...space, generation: 2 })
+      else useStore.getState()[reset]()
+      assert.equal(useStore.getState().pendingMarketplaceIntent, null)
+      assert.deepEqual(useStore.getState().pendingMarketplaceIntents, [])
+    }
+  } finally { useStore.setState(initial) }
+})
+
+test('deployment index scales with rows, preserves unchanged references and prioritizes account entries', () => {
+  let rowReads = 0
+  const rows = Array.from({ length: 2000 }, (_, index) => ({ ...row(`s${index}`), get skillId() { rowReads++; return `s${index}` } }))
+  const data: DeploymentSnapshot = { generation: 1, rows, devicePolicy: { autoEnableMode: 'library_only', defaultAgents: [] } }
+  const skills = rows.map((_, index) => ({ id: `s${index}`, libraryEntryId: `s${index}`, agents: { claude: 'off' as const } }))
+  assert.strictEqual(withDeploymentStates(skills, data), skills)
+  assert.strictEqual(deploymentIndex(data), deploymentIndex(data))
+  withDeploymentStates(skills, data)
+  assert.ok(rowReads < rows.length * 10, `indexed row reads: ${rowReads}`)
+  const changed: DeploymentSnapshot = { ...data, rows: [...rows, { ...row('s0', 'active'), assetKey: 'local:s0' }] }
+  assert.equal(skillDeploymentRows(skills[0], changed)[0].state, 'off')
+  assert.strictEqual(withDeploymentStates(skills, changed), skills)
+  const next: DeploymentSnapshot = { ...data, rows: [{ ...row('s0', 'active') }, ...rows.slice(1)] }
+  const updated = withDeploymentStates(skills, next)
+  assert.notStrictEqual(updated[0], skills[0])
+  assert.strictEqual(updated[1], skills[1])
+  assert.equal(updated[0].agents.claude, 'on')
+})
+
+test('acknowledged notification reads survive single/all read races and are reset on account change', () => {
+  const initial = useStore.getState()
+  try {
+    const a = { id: 'A', displayName: 'A' } as NonNullable<typeof initial.currentUser>
+    useStore.getState().setAuthSession(a, { spaceId: 'official', generation: 1 })
+    const notice = { id: 'one', read: false, type: 'team' } as typeof initial.notifications[number]
+    useStore.getState().setNotifications([notice, { ...notice, id: 'two' }])
+    useStore.getState().setNotifications([{ ...notice, read: true }, { ...notice, id: 'two' }])
+    useStore.getState().setNotifications([notice, { ...notice, id: 'two' }])
+    assert.equal(useStore.getState().notifications[0].read, true)
+    useStore.getState().setNotifications(useStore.getState().notifications.map(item => ({ ...item, read: true })))
+    useStore.getState().setNotifications([])
+    useStore.getState().setNotifications([notice, { ...notice, id: 'two' }])
+    assert.ok(useStore.getState().notifications.every(item => item.read))
+    useStore.getState().setAuthSession({ ...a, id: 'B' }, { spaceId: 'official', generation: 2 })
+    useStore.getState().setNotifications([notice])
+    assert.equal(useStore.getState().notifications[0].read, false)
+  } finally { useStore.setState(initial, true) }
+})
+
+test('session shared reads join pending work and discard it on membership/account changes', async () => {
+  const initial = useStore.getState()
+  try {
+    useStore.setState({ activeSpace: { spaceId: 'official', generation: 1 }, spacePending: false, currentUser: { id: 'A' } as NonNullable<typeof initial.currentUser>, teams: [] })
+    let resolve: (value: string) => void = () => {}
+    const first = sharedSessionRead('team:test', () => new Promise<string>(done => { resolve = done }))
+    assert.strictEqual(sharedSessionRead('team:test', async () => 'duplicate'), first)
+    const discarded = assert.rejects(first, /membership changed/)
+    await Promise.resolve()
+    useStore.setState({ teams: [{ id: 'team', role: 'member', memberCount: 2 }] as typeof initial.teams })
+    resolve('obsolete permission metadata')
+    await discarded
+    assert.equal(await sharedSessionRead('team:test', async () => 'fresh'), 'fresh')
+    const old = sharedSessionRead('account:test', async () => 'old account')
+    const oldRejected = assert.rejects(old, /membership changed/)
+    useStore.setState({ currentUser: { id: 'B' } as NonNullable<typeof initial.currentUser>, activeSpace: { spaceId: 'official', generation: 2 } })
+    await oldRejected
+    assert.equal(await sharedSessionRead('account:test', async () => 'B'), 'B')
+  } finally { useStore.setState(initial, true) }
+})
+
+test('guest key reads keep the native guest UUID distinct from the absent signed-in account', async () => {
+  const initial = useStore.getState()
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  const calls: Array<{ command: string; accountUserId?: string }> = []
+  const space = { spaceId: 'local', generation: 2 }
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { __TAURI_INTERNALS__: { invoke: async (command: string, args: { accountUserId?: string } = {}) => { calls.push({ command, ...args }); return command === 'current_space' ? space : [] } } } })
+  try {
+    useStore.setState({ activeSpace: space, currentUser: null, spacePending: false, teams: [] })
+    assert.deepEqual(await readEnvPolicy('local-skill', 'native-guest-uuid'), [])
+    assert.equal(calls.find(call => call.command === 'get_skill_env_source_policy')?.accountUserId, 'native-guest-uuid')
+  } finally {
+    useStore.setState(initial, true)
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
 const snapshot = (rows: DeploymentRow[]): DeploymentSnapshot => ({ generation: 2, devicePolicy: { autoEnableMode: 'default_agents', defaultAgents: ['claude'] }, rows })
 
 test('list icons and actual inspector active count/switch share deployment observations', () => {

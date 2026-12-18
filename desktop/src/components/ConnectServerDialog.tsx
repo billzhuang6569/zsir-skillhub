@@ -264,6 +264,11 @@ export default function ConnectServerDialog({ target, initialReport = null, onCl
         <form className="connection-form" onSubmit={event => void submit(event)}>
           <div className="connection-dialog-body">
             {teamInvite && <p className="connection-caption">{t("Sign in to continue joining the team.")}</p>}
+            {(target === 'official' || report?.deployment?.profile === 'official') && !rebind && (
+              <p className="connection-caption">{busy
+                ? t("Keep this window open. If 3 minutes pass or you finish on another device, complete the email steps and sign in here again.")
+                : t("In your browser, sign in with email or Google, create an account, or reset your password.")}</p>
+            )}
             {!selfhost && (
               <p className="modal-copy">
                 {migrationSource ? t("Read Skills from the source, then restore the current account without switching services.") : target === 'local'

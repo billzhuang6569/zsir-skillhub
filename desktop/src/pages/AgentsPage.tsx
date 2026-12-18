@@ -6,6 +6,7 @@ import { memo, useEffect, useMemo, useState } from 'react'
 import { useStore } from '../store/index.js'
 import { attention, batchDeployments, deploymentBatchScope, filteredDeployments, refreshDeployments, type DeploymentFilter, type DeploymentRow } from '../lib/deployments.js'
 import { deploymentBadge } from '../lib/deployment-badge.js'
+import { deploymentIndex, emptyDeploymentCounts } from '../lib/deployment-skills.js'
 import { refreshAgentCapabilities, refreshAgentCapabilitiesIfStale } from '../lib/agent-detection.js'
 import { openAgentSkillConflict } from '../lib/tauri.js'
 import { agentStateLabel, agentStateTitle } from '../lib/agents.js'
@@ -47,20 +48,13 @@ function AgentsPage() {
     return () => { live = false }
   }, [reload])
   const agent = agents.find(item => item.key === agentKey) ?? agents[0]
-  const rows = useMemo(() => filteredDeployments(deployments?.rows ?? [], agent?.key ?? '', filter, query), [deployments, agent?.key, filter, query])
+  const index = useMemo(() => deployments ? deploymentIndex(deployments) : null, [deployments])
+  const agentRows = index?.byAgent.get(agent?.key ?? '') ?? []
+  const rows = useMemo(() => filteredDeployments(agentRows, agent?.key ?? '', filter, query), [index, agent?.key, filter, query])
   const selectedCount = rows.filter(row => selected.has(row.assetKey)).length
   const scope = deploymentBatchScope(rows, selected)
-  const agentRows = useMemo(() => (deployments?.rows ?? []).filter(row => row.agentKey === agent?.key), [deployments, agent?.key])
   const managedCount = agentRows.length
-  const counts = {
-    active: agentRows.filter(row => row.state === 'active').length,
-    desired: agentRows.filter(row => row.intent === 'enabled').length,
-    missing: agentRows.filter(row => row.state === 'missing_link').length,
-    conflicts: agentRows.filter(row => row.state === 'unmanaged_conflict').length,
-    broken: agentRows.filter(row => row.state === 'projection_broken').length,
-    waiting: agentRows.filter(row => row.state === 'waiting_for_agent').length,
-    pendingDl: agentRows.filter(row => row.state === 'pending_download').length,
-  }
+  const counts = index?.counts.get(agent?.key ?? '') ?? emptyDeploymentCounts
   const policy = deployments?.devicePolicy
   const isDefaultAgent = Boolean(agent && policy?.autoEnableMode === 'default_agents' && policy.defaultAgents.includes(agent.key))
   const scopeNoun = selectedCount ? t("Selected ({selectedCount})", { selectedCount: selectedCount }) : t("Filtered ({length})", { length: rows.length })
@@ -88,12 +82,12 @@ function AgentsPage() {
       <aside className="agent-rail" aria-label={t("Agents")}>
         {[true, false].map(installed => <div key={String(installed)}><h2>{installed ? t("Installed") : t("Not Installed")}</h2>
           {agents.filter(item => item.detected === installed).map(item => {
-            const items = deployments?.rows.filter(row => row.agentKey === item.key) ?? []
+            const counts = index?.counts.get(item.key) ?? emptyDeploymentCounts
             const defaults = deployments?.devicePolicy
             return <button type="button" key={item.key} className={`agent-rail-button${agent?.key === item.key ? ' active' : ''}`} onClick={() => { setAgentKey(item.key); setSelected(new Set()) }}>
               <AgentBrandIcon agent={item} /><span><b>{item.name}</b><small title={agentStateTitle(item)}>{defaults?.autoEnableMode === 'default_agents' && defaults.defaultAgents.includes(item.key) ? t("Default on sync") : agentStateLabel(item)}</small></span>
-              <span className="agent-count" title={t("Enabled / requested in this workspace; unmanaged skills excluded")}>{items.filter(row => row.state === 'active').length}/{items.filter(row => row.intent === 'enabled').length}</span>
-              {items.some(attention) && <span className="agent-attention" aria-label={t("Needs attention")} />}
+              <span className="agent-count" title={t("Enabled / requested in this workspace; unmanaged skills excluded")}>{counts.active}/{counts.desired}</span>
+              {counts.attention > 0 && <span className="agent-attention" aria-label={t("Needs attention")} />}
             </button>
           })}</div>)}
       </aside>

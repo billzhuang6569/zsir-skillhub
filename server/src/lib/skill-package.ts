@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto'
 import { inflateRawSync } from 'node:zlib'
 import { TextDecoder } from 'node:util'
-import { containsSensitiveContent } from './sensitive-content.js'
 import { detectEnvSuggestions, type EnvSuggestion } from './env-detect.js'
 import { EnvDeclarationError, parseEnvDeclarations, type EnvDeclaration } from './skill-env-declaration.js'
 
@@ -380,35 +379,6 @@ function inflateEntry(buffer: Buffer, entry: CentralEntry, centralOffset: number
   return { data, range: { start: entry.localOffset, end } }
 }
 
-const CREDENTIAL_FILE_STEMS: ReadonlySet<string> = new Set([
-  'credentials', 'credential', 'auth', 'token', 'tokens', 'secret', 'secrets',
-])
-const CREDENTIAL_DATA_EXTENSIONS: ReadonlySet<string> = new Set([
-  'json', 'jsonc', 'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'config',
-  'txt', 'csv', 'tsv', 'env', 'pem', 'key', 'p12', 'pfx', 'crt', 'cer', 'der', 'jks', 'keystore',
-])
-
-function forbiddenFileName(name: string): boolean {
-  const parts = name.replace(/\/$/, '').split('/')
-  // Windows strips trailing dots and spaces, so `credentials. ` is `credentials`.
-  const base = (parts.at(-1) ?? '').toLocaleLowerCase('en-US').replace(/[. ]+$/, '')
-  const stem = base.startsWith('.') ? base : base.split('.')[0] ?? base
-  // Env templates carry key names only and are packaged by Desktop (#251).
-  if (base === '.env.example' || base === '.env.sample' || base === '.env.template') return false
-  if (base === '.env' || base.startsWith('.env.') || base === '.envrc') return true
-  if (base === '.npmrc' || base === '.netrc') return true
-  if (CREDENTIAL_FILE_STEMS.has(stem)) {
-    // Source and documentation are checked by the content scanner instead.
-    const extensionIndex = base.lastIndexOf('.')
-    const extension = extensionIndex > 0 ? base.slice(extensionIndex + 1) : ''
-    if (!extension || CREDENTIAL_DATA_EXTENSIONS.has(extension)) return true
-  }
-  if (/^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519|private(?:[_-]?key)?)(?:\.|$)/i.test(base)) {
-    return true
-  }
-  return /\.(?:key|p12|pfx|jks|keystore)$/i.test(base)
-}
-
 type BomlessUtf16Encoding = 'utf-16le' | 'utf-16be'
 
 type DecodedTextContent = {
@@ -503,18 +473,6 @@ function hasShebang(data: Buffer): boolean {
   return data.length >= 2 && data[0] === 0x23 && data[1] === 0x21
 }
 
-function printableAsciiView(data: Buffer): string {
-  const printable = Buffer.allocUnsafe(data.length)
-  for (let index = 0; index < data.length; index += 1) {
-    const byte = data[index] ?? 0
-    printable[index] = byte === 0x09 || byte === 0x0a || byte === 0x0d
-      || (byte >= 0x20 && byte <= 0x7e)
-      ? byte
-      : 0x0a
-  }
-  return printable.toString('ascii')
-}
-
 function containsUnsafeTextControl(content: string): boolean {
   for (let index = 0; index < content.length; index += 1) {
     const code = content.charCodeAt(index)
@@ -528,31 +486,18 @@ function containsUnsafeTextControl(content: string): boolean {
 
 type InspectedTextContent = {
   content: string | null
-  rejection: 'invalid' | 'sensitive' | null
+  rejection: 'invalid' | null
 }
 
 function inspectTextContent(
   data: Buffer,
   name: string,
-  isExecutable: boolean,
-  rejectSensitiveContent: boolean
+  isExecutable: boolean
 ): InspectedTextContent {
   const likelyText = isLikelyTextPath(name)
     || hasShebang(data)
     || isExecutable
-  if (
-    rejectSensitiveContent
-    && containsSensitiveContent(printableAsciiView(data))
-  ) {
-    return { content: null, rejection: 'sensitive' }
-  }
   const decoded = decodeTextContent(data, likelyText)
-  if (
-    rejectSensitiveContent
-    && decoded.candidates.some((candidate) => containsSensitiveContent(candidate))
-  ) {
-    return { content: null, rejection: 'sensitive' }
-  }
   // Token-like words and values are ordinary Skill content. Only distinguish
   // readable text from binary data for package review; do not block syncing.
   const content = decoded.primary
@@ -608,7 +553,6 @@ function sortedExecutablePaths(files: readonly ContentFile[]): string[] {
 function parseValidatedSkillPackage(
   buffer: Buffer,
   includeReviewFiles: boolean,
-  rejectSensitiveContent: boolean,
   contentFiles?: ContentFile[]
 ): ValidatedSkillPackage & { files: SkillPackageReviewEntry[]; readableTextBytes: number } {
   try {
@@ -638,18 +582,7 @@ function parseValidatedSkillPackage(
         invalid('Skill package exceeds safety limits', 'limits')
       }
       contentFiles?.push({ path: entry.name, data, isExecutable: entry.isExecutable })
-      if (rejectSensitiveContent && forbiddenFileName(entry.name)) {
-        invalid('Skill package contains a forbidden file', 'forbidden_file', entry.name)
-      }
-      const inspectedText = inspectTextContent(
-        data,
-        entry.name,
-        entry.isExecutable,
-        rejectSensitiveContent
-      )
-      if (inspectedText.rejection === 'sensitive') {
-        invalid('Skill package contains sensitive content', 'sensitive_content', entry.name)
-      }
+      const inspectedText = inspectTextContent(data, entry.name, entry.isExecutable)
       if (inspectedText.rejection === 'invalid') {
         invalid('Skill package contains invalid text content', 'invalid_text', entry.name)
       }
@@ -697,7 +630,7 @@ function parseValidatedSkillPackage(
 }
 
 export function validateSkillPackage(buffer: Buffer): ValidatedSkillPackage {
-  const result = parseValidatedSkillPackage(buffer, false, false)
+  const result = parseValidatedSkillPackage(buffer, false)
   return {
     entryNames: result.entryNames,
     skillMd: result.skillMd,
@@ -708,7 +641,7 @@ export function validateSkillPackage(buffer: Buffer): ValidatedSkillPackage {
 /** Validates like `validateSkillPackage` and adds the cross-platform content identity. */
 export function describeSkillPackage(buffer: Buffer): DescribedSkillPackage {
   const contentFiles: ContentFile[] = []
-  const result = parseValidatedSkillPackage(buffer, false, false, contentFiles)
+  const result = parseValidatedSkillPackage(buffer, false, contentFiles)
   return {
     entryNames: result.entryNames,
     skillMd: result.skillMd,
@@ -719,11 +652,11 @@ export function describeSkillPackage(buffer: Buffer): DescribedSkillPackage {
 }
 
 export function inspectSkillPackage(buffer: Buffer): InspectedSkillPackage {
-  return parseValidatedSkillPackage(buffer, true, false)
+  return parseValidatedSkillPackage(buffer, true)
 }
 
 export function validatePublicSkillPackage(buffer: Buffer): ValidatedSkillPackage {
-  const result = parseValidatedSkillPackage(buffer, false, true)
+  const result = parseValidatedSkillPackage(buffer, false)
   return {
     entryNames: result.entryNames,
     skillMd: result.skillMd,
@@ -732,7 +665,7 @@ export function validatePublicSkillPackage(buffer: Buffer): ValidatedSkillPackag
 }
 
 export function inspectPublicSkillPackage(buffer: Buffer): InspectedSkillPackage {
-  return parseValidatedSkillPackage(buffer, true, true)
+  return parseValidatedSkillPackage(buffer, true)
 }
 
 export type SkillPackageEnvReview = {
@@ -741,15 +674,18 @@ export type SkillPackageEnvReview = {
   /** Read-only re-run of the Desktop detection rules over the package files. */
   detected: EnvSuggestion[]
 }
+export type PublicSkillPackageAnalysis = DescribedSkillPackage & InspectedSkillPackage & { env: SkillPackageEnvReview }
 
 /**
  * Validates like `validateSkillPackage` and re-checks env keys read-only
  * (#251): the SKILL.md declaration (an invalid one is rejected) plus the
  * shared detection rules. Nothing in the package is changed.
  */
-export function reviewSkillPackageEnv(buffer: Buffer): ValidatedSkillPackage & { env: SkillPackageEnvReview } {
+export function reviewSkillPackageEnv(buffer: Buffer, publicReview: true): PublicSkillPackageAnalysis
+export function reviewSkillPackageEnv(buffer: Buffer, publicReview?: false): ValidatedSkillPackage & { env: SkillPackageEnvReview }
+export function reviewSkillPackageEnv(buffer: Buffer, publicReview = false): (ValidatedSkillPackage & { env: SkillPackageEnvReview }) | PublicSkillPackageAnalysis {
   const contentFiles: ContentFile[] = []
-  const result = parseValidatedSkillPackage(buffer, false, false, contentFiles)
+  const result = parseValidatedSkillPackage(buffer, publicReview, contentFiles)
   let declared: EnvDeclaration[]
   try {
     declared = parseEnvDeclarations(result.skillMd)
@@ -757,10 +693,15 @@ export function reviewSkillPackageEnv(buffer: Buffer): ValidatedSkillPackage & {
     if (error instanceof EnvDeclarationError) invalid(error.message, 'env_declaration')
     throw error
   }
-  return {
+  const validated = {
     entryNames: result.entryNames,
     skillMd: result.skillMd,
     totalUncompressedBytes: result.totalUncompressedBytes,
     env: { declared, detected: detectEnvSuggestions(contentFiles) },
   }
+  // Ordinary uploads retain their existing validation cost. Only public
+  // requests need the shared review files and content-card description.
+  return publicReview ? { ...validated, contentHash: skillContentHash(contentFiles),
+    executablePaths: sortedExecutablePaths(contentFiles), files: result.files,
+    readableTextBytes: result.readableTextBytes } : validated
 }

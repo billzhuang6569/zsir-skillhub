@@ -59,7 +59,8 @@ import {
   libraryListEntries, librarySyncStatus,
   listLastRunFailures,
 } from '../lib/tauri.js'
-import { ApiError, apiGetMySkills, apiImportSkill, apiGetTeams, apiGetTeamSkills, sameSpace } from '../lib/api.js'
+import { ApiError, apiGetMySkills, apiImportSkill, sameSpace } from '../lib/api.js'
+import { readTeams as apiGetTeams, readTeamSkills as apiGetTeamSkills } from '../lib/shared-reads.js'
 import { mergeSkillSources } from '../lib/skills.js'
 import {
   isTeamSharedSkill, sameEnvKeySummary, summarizeRequiredEnvRows, type EnvKeySummary, locallyManagedSkillNames, unmanagedLocalSkills, isGenericLocalSkill, mapSettledWithConcurrency, orderSkills, orderSkillsByName, reconcileAgentFilter, type SkillSortPreference,
@@ -309,6 +310,7 @@ function SkillsPage() {
   const runLoad = useCallback(async (silent: boolean): Promise<void> => {
     const expectedUserId = currentUser?.id ?? null
     const expectedSpace = useStore.getState().activeSpace
+    if (!expectedSpace) return
     const generation = ++loadGenerationRef.current
     const current = (): boolean => (useStore.getState().activeSpace === expectedSpace || sameSpace(useStore.getState().activeSpace, expectedSpace)) && generation === loadGenerationRef.current
       && (useStore.getState().currentUser?.id ?? null) === expectedUserId
@@ -355,7 +357,7 @@ function SkillsPage() {
     }
     try {
       // Start the lightweight inventory independently: do not wait for files or AI data.
-      if (readInventory) void libraryListEntries().then(list => {
+      if (readInventory) void libraryListEntries(expectedSpace).then(list => {
         if (!current()) return
         const state = useStore.getState()
         state.setLibraryEntries(list)
@@ -373,7 +375,7 @@ function SkillsPage() {
       const load = await runSkillsLoad(
         {
           local: async (): Promise<LocalSkill[]> => {
-            const local = await getLocalSkills()
+            const local = await getLocalSkills(expectedSpace)
             // Re-read the authoritative ledger after scanning files; a failed
             // refresh keeps the last known snapshot instead of inventing errors.
             void refreshDeployments().catch(() => undefined)

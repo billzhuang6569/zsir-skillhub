@@ -101,6 +101,7 @@ describe.each(['selfhost', 'yitan-official'])('unified keys (%s)', profile => {
     mocks.credentialAuditEvent.count.mockResolvedValue(0)
     mocks.skillVersion.findFirst.mockResolvedValue({ id: versionId, skillId, skill: { authorId: owner, deletedAt: null }, sourceContent: document, packageData: null, card: null })
     mocks.keyVersion.findUniqueOrThrow.mockResolvedValue({ keyId, envName: 'API_KEY', revision: 1, ...encryptKeyValue(secret, { keyId, envName: 'API_KEY', ownerId: owner, revision: 1 }, kek, 1) })
+    mocks.keyVersion.findMany.mockResolvedValue([{ keyId, envName: 'API_KEY', revision: 1, ...encryptKeyValue(secret, { keyId, envName: 'API_KEY', ownerId: owner, revision: 1 }, kek, 1) }])
     app = Fastify()
     await app.register(sensible)
     await app.register(keysRoutes, { prefix: '/api/keys' })
@@ -253,10 +254,14 @@ describe.each(['selfhost', 'yitan-official'])('unified keys (%s)', profile => {
     expect(names.indexOf(`skillhub:team:${teamId}`)).toBeLessThan(names.indexOf(`skillhub:key:${keyId}`))
   })
   it('does not fetch a revoked/deleted/stale revision; values downloads do not count usage', async () => {
-    mocks.key.findUnique.mockResolvedValueOnce(null).mockResolvedValueOnce({ ...key(), status: 'deleted' }).mockResolvedValueOnce({ ...key(), revision: 2 }).mockResolvedValueOnce(key())
-    const response = await app.inject({ method: 'POST', url: '/api/keys/values', headers: headers(), payload: Array.from({ length: 4 }, () => ({ keyId, revision: 1 })) })
+    const missing = randomUUID(), deleted = randomUUID(), stale = randomUUID()
+    mocks.key.findMany.mockResolvedValue([{ ...key(), id: deleted, status: 'deleted' }, { ...key(), id: stale, revision: 2 }, key()])
+    const response = await app.inject({ method: 'POST', url: '/api/keys/values', headers: headers(), payload: [missing, deleted, stale, keyId].map(keyId => ({ keyId, revision: 1 })) })
     expect(response.json().values.map((row: { status: string }) => row.status)).toEqual(['revoked', 'deleted', 'revision_changed', 'ok'])
     expect(response.json().values[3].value).toBe(secret)
+    expect(mocks.key.findMany).toHaveBeenCalledOnce()
+    expect(mocks.keyVersion.findMany).toHaveBeenCalledOnce()
+    expect(mocks.keyVersion.findMany).toHaveBeenCalledWith({ where: { OR: [{ keyId, revision: 1 }] } })
     expect(mocks.keyUsageEvent.create).not.toHaveBeenCalled()
   })
   it('audits every requested keyId in a value batch', async () => {
@@ -270,6 +275,20 @@ describe.each(['selfhost', 'yitan-official'])('unified keys (%s)', profile => {
     expect(mocks.credentialAuditEvent.create).toHaveBeenCalledWith({ data: expect.objectContaining({
       action: 'key_values', bindingIds: [missingId, keyId],
     }) })
+  })
+  it('batch-reads 100 values once and preserves request order under sorted locks', async () => {
+    const ids = Array.from({ length: 100 }, () => randomUUID())
+    mocks.key.findMany.mockResolvedValue(ids.map(id => ({ ...key(), id, grants: [] })))
+    mocks.keyVersion.findMany.mockResolvedValue(ids.map(id => ({ keyId: id, envName: 'API_KEY', revision: 1,
+      ...encryptKeyValue(secret, { keyId: id, envName: 'API_KEY', ownerId: owner, revision: 1 }, kek, 1) })))
+    const requested = [...ids].reverse()
+    const response = await app.inject({ method: 'POST', url: '/api/keys/values', headers: headers(), payload: requested.map(keyId => ({ keyId, revision: 1 })) })
+    expect(response.statusCode, response.body).toBe(200)
+    expect(response.json().values.map((row: { keyId: string }) => row.keyId)).toEqual(requested)
+    expect(mocks.key.findMany).toHaveBeenCalledOnce()
+    expect(mocks.keyVersion.findMany).toHaveBeenCalledOnce()
+    const locks = mocks.$queryRaw.mock.calls.map(call => call[1]).filter(value => String(value).startsWith('skillhub:key:'))
+    expect(locks).toEqual([...ids].sort().map(id => `skillhub:key:${id}`))
   })
 
   it('rechecks revoked bearer under User lock before decrypting', async () => {

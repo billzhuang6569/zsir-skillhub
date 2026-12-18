@@ -36,13 +36,18 @@ pub async fn get_skill_tree(skill_id: String) -> Result<Vec<SkillTreeViewEntry>,
 }
 
 #[tauri::command]
-pub async fn get_local_skills() -> Result<Vec<LocalSkill>, String> {
-    skillhub_core::commands::get_local_skills().await
+pub async fn get_local_skills(
+    space: crate::server_request::SpaceHandle,
+) -> Result<Vec<LocalSkill>, String> {
+    skillhub_core::commands::get_local_skills_in_space(Some(space)).await
 }
 
 #[tauri::command]
-pub async fn get_local_skill(skill_id: String) -> Result<Option<LocalSkill>, String> {
-    skillhub_core::commands::get_local_skill(skill_id).await
+pub async fn get_local_skill(
+    skill_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<Option<LocalSkill>, String> {
+    skillhub_core::commands::get_local_skill_in_space(skill_id, space).await
 }
 
 #[tauri::command]
@@ -81,8 +86,9 @@ pub fn open_agent_skill_conflict(agent: String, skill_name: String) -> Result<()
 pub async fn preflight_install_skill(
     skill_id: String,
     agents: Vec<String>,
+    space: Option<crate::server_request::SpaceHandle>,
 ) -> Result<ImportSkillPreflight, String> {
-    skillhub_core::commands::preflight_install_skill(skill_id, agents).await
+    skillhub_core::commands::preflight_install_skill_in_space(skill_id, agents, space).await
 }
 
 #[tauri::command]
@@ -91,13 +97,24 @@ pub async fn install_skill(
     agents: Vec<String>,
     replace_conflicts: Option<bool>,
     plan_digest: Option<String>,
+    space: Option<crate::server_request::SpaceHandle>,
 ) -> Result<(), String> {
-    skillhub_core::commands::install_skill(skill_id, agents, replace_conflicts, plan_digest).await
+    skillhub_core::commands::install_skill_in_space(
+        skill_id,
+        agents,
+        replace_conflicts,
+        plan_digest,
+        space,
+    )
+    .await
 }
 
 #[tauri::command]
-pub fn uninstall_skill(skill_id: String) -> Result<(), String> {
-    skillhub_core::commands::uninstall_skill(skill_id)
+pub fn uninstall_skill(
+    skill_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<(), String> {
+    skillhub_core::commands::uninstall_skill_in_space(skill_id, space)
 }
 
 #[tauri::command]
@@ -106,13 +123,18 @@ pub fn delete_managed_skill(skill_id: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn list_trash_items_async() -> Result<Vec<TrashItem>, String> {
-    skillhub_core::commands::list_trash_items_async().await
+pub async fn list_trash_items_async(
+    space: crate::server_request::SpaceHandle,
+) -> Result<Vec<TrashItem>, String> {
+    skillhub_core::commands::list_trash_items_async_in_space(Some(space)).await
 }
 
 #[tauri::command]
-pub fn restore_trash_item(id: String) -> Result<(), String> {
-    skillhub_core::commands::restore_trash_item(id)
+pub async fn restore_trash_item(
+    id: String,
+    space: crate::server_request::SpaceHandle,
+) -> Result<(), String> {
+    skillhub_core::commands::restore_trash_item_in_space(id, Some(space)).await
 }
 
 #[tauri::command]
@@ -151,8 +173,11 @@ pub fn open_skill_dir(skill_id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn get_skill_versions(skill_id: String) -> Result<Vec<SkillVersion>, String> {
-    skillhub_core::commands::get_skill_versions(skill_id).await
+pub async fn get_skill_versions(
+    skill_id: String,
+    space: crate::server_request::SpaceHandle,
+) -> Result<Vec<SkillVersion>, String> {
+    skillhub_core::commands::get_skill_versions_in_space(skill_id, Some(space)).await
 }
 
 #[tauri::command]
@@ -173,17 +198,22 @@ pub fn create_skill_snapshot_with_version(
 }
 
 #[tauri::command]
-pub async fn get_skill_version_state(skill_id: String) -> Result<SkillVersionState, String> {
-    skillhub_core::commands::get_skill_version_state(skill_id).await
+pub async fn get_skill_version_state(
+    skill_id: String,
+    space: crate::server_request::SpaceHandle,
+) -> Result<SkillVersionState, String> {
+    skillhub_core::commands::get_skill_version_state_in_space(skill_id, Some(space)).await
 }
 
 #[tauri::command]
-pub fn restore_skill_version(
+pub async fn restore_skill_version(
     skill_id: String,
     hash: String,
     receipt_id: Option<String>,
+    space: crate::server_request::SpaceHandle,
 ) -> Result<(), String> {
-    skillhub_core::commands::restore_skill_version(skill_id, hash, receipt_id)
+    skillhub_core::commands::restore_skill_version_in_space(skill_id, hash, receipt_id, Some(space))
+        .await
 }
 
 #[tauri::command]
@@ -603,8 +633,11 @@ pub async fn create_skill_package(skill_id: String) -> Result<SkillPackage, Stri
 }
 
 #[tauri::command]
-pub async fn rollback_marketplace_replacement(recovery_id: String) -> Result<(), String> {
-    skillhub_core::commands::rollback_marketplace_replacement(recovery_id).await
+pub async fn rollback_marketplace_replacement(
+    recovery_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<(), String> {
+    skillhub_core::commands::rollback_marketplace_replacement_in_space(recovery_id, space).await
 }
 
 #[tauri::command]

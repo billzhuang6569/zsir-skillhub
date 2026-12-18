@@ -754,6 +754,20 @@ fn cached_agent_origin_cannot_inject_the_new_accounts_marker_value() {
     for name in ["SKILL.md", ".skillhub.json"] {
         std::fs::copy(original_skill.join(name), target_skill.join(name)).unwrap();
     }
+    // Simulate a whole asset move, including private version history referenced
+    // by the compact profile, before assigning the separately owned identity.
+    let history = original_skill.join(".skillhub");
+    if history.is_dir() {
+        std::fs::create_dir(target_skill.join(".skillhub")).unwrap();
+        for file in std::fs::read_dir(history).unwrap() {
+            let file = file.unwrap();
+            std::fs::copy(
+                file.path(),
+                target_skill.join(".skillhub").join(file.file_name()),
+            )
+            .unwrap();
+        }
+    }
     let sidecar_path = target_skill.join(".skillhub.json");
     let mut profile: Value =
         serde_json::from_slice(&std::fs::read(&sidecar_path).unwrap()).unwrap();

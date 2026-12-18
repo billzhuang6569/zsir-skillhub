@@ -31,7 +31,8 @@ export type VersionTaskEnvironment = {
   publish: (task: VersionTask, request: NonNullable<VersionTask['request']>) => Promise<ApiSkillVersion>
   record: (task: VersionTask, token: string) => Promise<void>
   refresh: (task: VersionTask) => Promise<void>
-  release: (token: string) => Promise<void>
+  release: (token: string, task: VersionTaskIdentity) => Promise<void>
+  stale?: (error: unknown) => boolean
   status: (error: unknown) => number | null
   message: (error: unknown) => string
   notify: (message: string, error?: boolean) => void
@@ -55,11 +56,14 @@ export class VersionCreateTasks {
     this.listeners.forEach(listener => listener())
     return next
   }
+  private cancel(task: VersionTask): void {
+    this.update(task, { phase: 'cancelled', token: undefined, request: undefined, result: undefined })
+    if (task.token) void this.env.release(task.token, task).catch(() => {})
+  }
   cancelStale = (): void => {
     for (const task of this.tasks.values()) {
       if (this.env.matches(task) || task.phase === 'cancelled') continue
-      this.update(task, { phase: 'cancelled', token: undefined, request: undefined, result: undefined })
-      if (task.token) void this.env.release(task.token).catch(() => {})
+      this.cancel(task)
     }
   }
   private current(task: VersionTask): boolean {
@@ -73,12 +77,13 @@ export class VersionCreateTasks {
     try {
       const token = await this.env.freeze(input)
       if (!this.current(task)) {
-        await this.env.release(token)
+        await this.env.release(token, task).catch(() => {})
         throw new Error('Account or space changed. Check the version through sync')
       }
       task = this.update(task, { token, result: input.repair, phase: input.serverId && !input.repair ? 'packaging' : 'recording' })
       void this.run(task)
     } catch (error: unknown) {
+      if (this.env.stale?.(error)) return this.cancel(task)
       if (this.current(task)) this.update(task, { phase: 'rejected', error: undefined })
       throw error
     }
@@ -91,14 +96,14 @@ export class VersionCreateTasks {
     const task = this.get(key)
     if (task?.phase !== 'failed' || task.serverId && !task.result || !this.current(task)) return
     this.update(task, { phase: 'rejected', token: undefined, request: undefined })
-    if (task.token) void this.env.release(task.token).catch(() => {})
+    if (task.token) void this.env.release(task.token, task).catch(() => {})
     void this.env.refresh(task).catch(() => {})
   }
   abandonUnknown = (key: string): void => {
     const task = this.get(key)
     if (task?.phase !== 'failed' || !task.serverId || task.result || !this.current(task)) return
     this.update(task, { phase: 'cancelled', token: undefined, request: undefined, error: undefined })
-    if (task.token) void this.env.release(task.token).catch(() => {})
+    if (task.token) void this.env.release(task.token, task).catch(() => {})
     this.env.notify('Local task abandoned. The remote result is unknown and was not rolled back. Check version history and complete or repair the local record.')
     void this.env.refresh(task).catch(() => {})
   }
@@ -131,16 +136,17 @@ export class VersionCreateTasks {
       if (!this.current(task)) return
       this.update(task, { phase: 'succeeded', request: undefined, token: undefined })
       this.env.notify(task.result ? 'Published version recorded; account status awaits sync confirmation' : 'Version saved locally')
-      await this.env.release(initial.token).catch(() => {})
+      await this.env.release(initial.token, task).catch(() => {})
     } catch (error: unknown) {
       if (!this.current(task)) return
+      if (this.env.stale?.(error)) return this.cancel(task)
       const status = this.env.status(error)
       const rejected = !task.result && (task.phase === 'packaging' && !task.request || task.phase === 'publishing' && status !== null && status >= 400 && status < 500)
       const message = task.result ? `Cloud version retained, but content changed or the record is incomplete. Complete the local record: ${this.env.message(error)}` : this.env.message(error)
       this.update(task, { phase: rejected ? 'rejected' : 'failed', error: message,
         ...(rejected ? { request: undefined, token: undefined } : {}) })
       this.env.notify(message, true)
-      if (rejected) await this.env.release(initial.token).catch(() => {})
+      if (rejected) await this.env.release(initial.token, task).catch(() => {})
     } finally { this.running.delete(initial.key) }
   }
 }

@@ -558,7 +558,7 @@ pub(crate) fn scan_env_template(collector: &mut Collector, relative: &str, conte
 }
 
 pub(crate) fn is_pruned_dir(name: &str) -> bool {
-    rules().pruned_dirs.iter().any(|dir| dir == name)
+    name == ".skillhub" || rules().pruned_dirs.iter().any(|dir| dir == name)
 }
 
 /// 只读扫描 `root`，返回按 key 排序的建议清单。不跟随符号链接；跳过本机

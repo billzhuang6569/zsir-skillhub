@@ -444,7 +444,7 @@ test('restore retry cancellation is wired to manual retry, success, space/sessio
   assert.match(app, /state.authStatus !== previous.authStatus/)
   assert.match(app, /return \(\) => \{ unsubscribe\(\); restored.current = false; restoreRequested.current = false; restoreRetry.cancel\(\) \}/)
   assert.match(app, /if \(!isCurrent\(\)\) return[\s\S]*?if \(retry\.space && retry\.userId && \(isRetryableRestoreError/)
-  assert.match(app, /if \(!retry\.userId\) \{[\s\S]*?setAuthGuest\(\)/)
+  assert.match(app, /if \(!retry\.userId\) \{[\s\S]*?setAuthGuest\(unknownIdentity\)/)
   assert.match(app, /Promise\.race\(\[work\(\)/)
 })
 
@@ -587,9 +587,61 @@ test('App preserves cached identity on workspace contention and settles other mi
   const broken = build(`async () => { throw new Error('read failed') }`, 15000)(retryNativeAuthRestore(), () => {})
   await broken.run()
   assert.equal(broken.guests(), 1)
-  const hangs = build(`() => new Promise(() => {})`, 20)(retryNativeAuthRestore(), () => {})
+  const timeoutRetry = retryNativeAuthRestore({ events: new EventTarget() })
+  const hangs = build(`() => new Promise(() => {})`, 20)(timeoutRetry, () => {})
   await hangs.run()
   assert.equal(hangs.guests(), 1)
+  timeoutRetry.cancel()
+})
+
+for (const manualLogin of [false, true]) test(`late native identity at 16 seconds ${manualLogin ? 'cannot replace a manual login' : 'restores after provisional guest UI'}`, async context => {
+  context.mock.timers.enable({ apis: ['setTimeout'] })
+  const initial = useStore.getState()
+  const retry = retryNativeAuthRestore({ events: new EventTarget(), random: () => 0.5 })
+  const app = source('App.tsx')
+  const start = app.indexOf('  const restorePersistedSession = useCallback')
+  const restoreCode = app.slice(start, app.indexOf('\n  useEffect(', start))
+  const subscriptionStart = app.indexOf('  useEffect(() => {\n    const unsubscribe = useStore.subscribe')
+  const subscription = app.slice(subscriptionStart, app.indexOf('\n\n  // Initialize:', subscriptionStart))
+  const native = { spaceId: 'official', generation: 1, pending: false, userId: 'A' }
+  const globals = {
+    restoreRetry: retry, useStore, ApiError, isRetryableRestoreError, isWorkspaceBusy: () => false,
+    useCallback: (fn: unknown) => fn, window: { setTimeout, clearTimeout }, RESTORE_DEADLINE_MS: 15_000,
+    authState: () => new Promise(resolve => setTimeout(() => resolve(native), 16_000)),
+    currentSpace: async () => native, sameSpace: (a: typeof native, b: typeof native) => a?.spaceId === b?.spaceId && a?.generation === b?.generation,
+    restoreNativeAuth: async () => ({ user: { id: 'A', displayName: 'A' }, space: native }),
+    setAuthSession: useStore.getState().setAuthSession, setAuthGuest: useStore.getState().setAuthGuest,
+    clearAuthSession: useStore.getState().clearAuthSession, setRestoreError: () => {}, promptForAuth: () => {}, setView: () => {},
+    sessionStorage: { getItem: () => null }, SPACE_SWITCH_VIEW_KEY: '', userMessage: String,
+  }
+  const compiled = ts.transpileModule(`
+    const restoreInFlight = { current: false }, restoreRequested = { current: false }, restored = { current: true };
+    let cleanup; const useEffect = fn => { cleanup = fn() };
+    ${restoreCode}
+    ${subscription}
+    return { run: restorePersistedSession, dispose: () => cleanup() };
+  `, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText
+  const harness = new Function(...Object.keys(globals), compiled)(...Object.values(globals)) as { run: () => Promise<void>; dispose: () => void }
+  try {
+    useStore.setState({ authStatus: 'restoring', authIdentityPending: true, currentUser: null, authSpace: null, activeSpace: null })
+    const restore = harness.run()
+    if (manualLogin) {
+      context.mock.timers.tick(10_000)
+      useStore.getState().setAuthSession({ id: 'B', displayName: 'B' } as NonNullable<typeof initial.currentUser>, { spaceId: 'official', generation: 2 })
+      context.mock.timers.tick(5_000)
+    } else context.mock.timers.tick(15_000)
+    await restore
+    if (!manualLogin) {
+      assert.equal(useStore.getState().authStatus, 'guest')
+      assert.equal(useStore.getState().authIdentityPending, true)
+    }
+    context.mock.timers.tick(1_000)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(useStore.getState().currentUser?.id, manualLogin ? 'B' : 'A')
+    assert.equal(useStore.getState().authStatus, 'authenticated')
+  } finally {
+    harness.dispose(); retry.cancel(); context.mock.timers.reset(); useStore.setState(initial, true)
+  }
 })
 
 test('App restore survives StrictMode setup-cleanup-setup and ignores a final unmount', async () => {
@@ -937,9 +989,27 @@ test('same UUID in another space resets account state and generation events requ
   assert.match(app, /sameSpace\(current, payload.space\)/)
   assert.match(app, /sameSpace\(payload.space, useStore.getState\(\).authSpace\)/)
   assert.match(app, /checkForAppUpdate\(\{ silent: true \}\)/)
-  assert.match(app, /!activeSpace \|\| spacePending \|\| \(capabilities.profile !== 'local' && !serverInfo\)/)
+  assert.match(app, /state.activeSpace && !state.spacePending && state.authStatus !== 'restoring' && !state.authIdentityPending/)
+  assert.match(app, /state.activeSpace.spaceId === 'local' \|\| state.serverInfo/)
   assert.match(app, /KeyConsentDialog key=\{`consent:\$\{spaceKey\}`\}/)
   assert.match(source('components/KeyConsentDialog.tsx'), /grantKeyAccess\(skillId, key, once, account, variant, space\)/)
   const native = readFileSync(new URL('../src-tauri/crates/skillhub-core/src/runtime_env.rs', import.meta.url), 'utf8')
   assert.match(native, /if let \(true, Some\(server_skill_id\), Some\(current_auth_token\)\) = \(\s+include_team_sources.unwrap_or\(true\)/)
+})
+
+test('marketplace intents belong to one account or guest session and clear on identity transitions', () => {
+  const intent = { listingId: '22222222-2222-4222-8222-222222222222', action: 'install' as const }
+  const state = useStore.getState()
+  state.setAuthSession(user, original)
+  state.setPendingMarketplaceIntent(intent)
+  useStore.getState().setAuthSession(user, original)
+  assert.equal(useStore.getState().pendingMarketplaceIntent, intent)
+  useStore.getState().setAuthSession({ ...user, id: 'another-account' }, original)
+  assert.equal(useStore.getState().pendingMarketplaceIntent, null)
+  useStore.getState().setPendingMarketplaceIntent(intent)
+  useStore.getState().clearAuthSession()
+  assert.equal(useStore.getState().pendingMarketplaceIntent, null)
+  useStore.getState().setPendingMarketplaceIntent(intent)
+  useStore.getState().setAuthGuest()
+  assert.equal(useStore.getState().pendingMarketplaceIntent, null)
 })

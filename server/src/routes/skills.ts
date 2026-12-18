@@ -4,7 +4,7 @@ import { z } from 'zod'
 import { createHash, randomUUID } from 'node:crypto'
 import { db } from '../db.js'
 import { variantsMode, projectSkillAvatar, projectSkillAvatars } from '../lib/avatar-selection.js'
-import { describeSkillPackage, reviewSkillPackageEnv, validateSkillPackage, type SkillPackageEnvReview } from '../lib/skill-package.js'
+import { describeSkillPackage, reviewSkillPackageEnv, validateSkillPackage, type SkillPackageEnvReview, type PublicSkillPackageAnalysis } from '../lib/skill-package.js'
 import { EnvDeclarationError, EnvObtainSchema, parseEnvDeclarations, type EnvDeclaration } from '../lib/skill-env-declaration.js'
 import type { EnvSuggestion } from '../lib/env-detect.js'
 import { redactSensitiveContent } from '../lib/sensitive-content.js'
@@ -307,7 +307,7 @@ export function skillPackageContentDisposition(skillName: string): string {
 
 type PackageFields = { packageData?: Buffer; packageSha256?: string; packageSize?: number }
 
-function versionContentIdentity(version: { card?: { contentHash: string; executablePaths: Prisma.JsonValue } | null; packageData: Uint8Array | null }): { contentHash: string; executablePaths: Prisma.JsonValue } | null {
+function versionContentIdentity(version: { card?: { contentHash: string; executablePaths: Prisma.JsonValue } | null; packageData?: Uint8Array | null }): { contentHash: string; executablePaths: Prisma.JsonValue } | null {
   if (version.card) return { contentHash: version.card.contentHash, executablePaths: version.card.executablePaths }
   if (!version.packageData) return null
   try {
@@ -328,8 +328,9 @@ export function decodePackage(
 export function decodePackageWithEnv(
   packageBase64?: string,
   expectedSha256?: string,
-  expectedSkillMd?: string
-): { packageFields: PackageFields; env: SkillPackageEnvReview | null } {
+  expectedSkillMd?: string,
+  publicReview = false,
+): { packageFields: PackageFields; env: SkillPackageEnvReview | null; analysis?: PublicSkillPackageAnalysis } {
   if (!packageBase64) return { packageFields: {}, env: null }
   if (!/^[A-Za-z0-9+/]*={0,2}$/.test(packageBase64) || packageBase64.length % 4 !== 0) {
     throw new Error('Invalid package encoding')
@@ -342,7 +343,8 @@ export function decodePackageWithEnv(
   if (expectedSha256 && expectedSha256 !== packageSha256) {
     throw new Error('Skill package checksum mismatch')
   }
-  const validated = reviewSkillPackageEnv(packageData)
+  const analysis = publicReview ? reviewSkillPackageEnv(packageData, true) : undefined
+  const validated = analysis ?? reviewSkillPackageEnv(packageData)
   if (expectedSkillMd) {
     const normalize = (value: string): string => value
       .replace(/^\uFEFF/, '')
@@ -352,7 +354,7 @@ export function decodePackageWithEnv(
       throw new Error('SKILL.md does not match the uploaded package')
     }
   }
-  return { packageFields: { packageData, packageSha256, packageSize: packageData.length }, env: validated.env }
+  return { packageFields: { packageData, packageSha256, packageSize: packageData.length }, env: validated.env, ...(analysis ? { analysis } : {}) }
 }
 
 /**
@@ -1642,7 +1644,9 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
   })
 
   // GET /api/skills/:id/versions
-  fastify.get<{ Params: { id: string }; Querystring: { teamId?: string } }>('/:id/versions', async (req, reply) => {
+  fastify.get<{ Params: { id: string }; Querystring: { teamId?: string; includeLimits?: string } }>('/:id/versions', async (req, reply) => {
+    const response = (versions: Record<string, unknown>[]): unknown => req.query.includeLimits === 'true'
+      ? { versions, maxFormalVersions: config.SKILL_MAX_VERSIONS_PER_SKILL } : versions
     const skill = await db.skill.findUnique({
       where: { id: req.params.id },
       include: { teamShares: { select: { teamId: true } } },
@@ -1659,16 +1663,29 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
     if (!isAuthor || req.query.teamId) {
       const selected = await resolveTeamVersion(req.user.id, skill.id, req.query.teamId)
       if (!selected) return reply.notFound()
-      return reply.send([formalVersionDto(selected.version)])
+      return reply.send(response([formalVersionDto(selected.version)]))
     }
-    return db.$transaction(async (tx) => (await tx.skillVersion.findMany({
-      where: { skillId: req.params.id }, include: { aliases: true, card: true }, orderBy: { createdAt: 'desc' },
-    })).map((version) => ({
-      ...formalVersionDto(version),
-      contentIdentity: versionContentIdentity(version),
-      // Author-only re-check result (#251); team members never see it.
-      ...(isAuthor ? { detectedUndeclared: stringArray(version.detectedUndeclared) } : {}),
-    })), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+    const versions = await db.$transaction(async (tx) => {
+      const rows = await tx.skillVersion.findMany({
+        where: { skillId: req.params.id }, orderBy: { createdAt: 'desc' },
+        select: { id: true, skillId: true, version: true, sourceUrl: true, changelog: true, gitHash: true,
+          packageSha256: true, packageSize: true, createdAt: true, detectedUndeclared: true,
+          aliases: { select: { oldLabel: true, versionId: true, newLabel: true, planDigest: true } },
+          card: { select: { contentHash: true, executablePaths: true } } },
+      })
+      const result: Record<string, unknown>[] = []
+      for (const version of rows) {
+        // Read at most one legacy ZIP at a time; current cards never load bytes.
+        const legacy = version.card ? null : await tx.skillVersion.findUnique({
+          where: { id: version.id }, select: { packageData: true },
+        })
+        result.push({ ...formalVersionDto(version),
+          contentIdentity: versionContentIdentity({ ...version, packageData: legacy?.packageData }),
+          detectedUndeclared: stringArray(version.detectedUndeclared) })
+      }
+      return result
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+    return reply.send(response(versions))
   })
 
   // GET /api/skills/:id/package — the exact current-version package for the owner or a team member

@@ -29,7 +29,7 @@ test('managed Skill cards keep identity, actions, and issue labels in one compac
   assert.doesNotMatch(component, /\.slice\(0, 6\)/)
   assert.match(styles, /\.card-agent-buttons\s*\{[^}]*flex-wrap:\s*wrap;/s)
   assert.match(component, /className=\{`card-agent-button \$\{state\}`\}/)
-  assert.match(component, /disableSkill\(managedSkillId, agent\.key\)/)
+  assert.match(component, /disableSkill\(managedSkillId, agent\.key, scope\)/)
   assert.match(component, /<IssuePopover skill=\{issueSkill\} issue=\{issue\} className=\{`card-issue \$\{issue.tone\}`\}/)
   assert.match(component, /issueForSkill\(issueSkill, envKeys, envPolicyFailed/)
   assert.match(styles, /\.card-top\s*\{[^}]*position:\s*relative;[^}]*display:\s*flex;[^}]*align-items:\s*flex-start;/s)

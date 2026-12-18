@@ -70,6 +70,7 @@ async function withPreparationFixture(run: (fixture: {
     __TAURI_INTERNALS__: { invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => {
       if (['current_space', 'server_request', 'cancel_server_request'].includes(command)) return serverFixture.invoke(command, args)
       if (command === 'get_local_skills') {
+        assert.deepEqual(args.space, serverFixture.space)
         localReads++
         return [{ ...skill, versionReceiptId: changeReceipt && localReads >= 3 ? 'changed-receipt' : skill.versionReceiptId }]
       }
@@ -102,7 +103,7 @@ async function withPreparationFixture(run: (fixture: {
   }
   try {
     await run({ skill, requests, recorded, share: async () => {
-      await prepareAccountTeamShare(skill, 'account', () => matching)
+      await prepareAccountTeamShare(skill, 'account', () => matching, serverFixture.space)
       shares++
     }, shares: () => shares, sessionMatches: () => matching,
     switchAccount: () => { matching = false }, failPost: failure => { postFailure = failure },
@@ -123,7 +124,7 @@ test('shared saved receipt is materialized with its UUID and the returned formal
     assert.equal(fixture.requests.length, 1)
     assert.equal(fixture.requests[0].body?.libraryVersionReceiptId, receiptId)
     assert.deepEqual(fixture.requests[0].body?.envDependencies, [{ key: 'SAMPLE_KEY', description: 'actual purpose', required: false, obtain: 'https://example.com/keys' }])
-    assert.deepEqual(fixture.recorded, [{ skillId: 'local', versionId: formalId, gitHash }])
+    assert.deepEqual(fixture.recorded, [{ skillId: 'local', versionId: formalId, gitHash, space: serverFixture.space }])
     assert.equal(fixture.shares(), 1)
   })
 })

@@ -30,6 +30,8 @@ use crate::{
 
 #[path = "frozen_version.rs"]
 pub mod frozen_version;
+#[path = "restore_worktree.rs"]
+pub(crate) mod restore_worktree;
 #[path = "source_edits.rs"]
 pub mod source_edits;
 #[path = "skill_unmanage.rs"]
@@ -54,6 +56,865 @@ mod portable_restore_tests {
     use super::restore_skill_version_at_path;
     use std::fs;
     use std::path::Path;
+
+    struct SignoffRoot(std::path::PathBuf);
+    impl SignoffRoot {
+        fn new() -> Self {
+            let root =
+                Self(std::env::temp_dir().join(format!("signoff-787-{}", uuid::Uuid::new_v4())));
+            fs::create_dir_all(&root.0).unwrap();
+            root
+        }
+    }
+    impl Drop for SignoffRoot {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn signoff_native_install_and_uninstall_reject_old_account_handles_before_deployment() {
+        const CHILD: &str = "SKILLHUB_SIGNOFF_INSTALL_CHILD";
+        if std::env::var(CHILD).as_deref() != Ok("1") {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "commands::portable_restore_tests::signoff_native_install_and_uninstall_reject_old_account_handles_before_deployment", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let home = crate::user_home_dir().unwrap();
+        let _home_guard = SignoffRoot(home.clone());
+        let root = crate::skillhub_dir();
+        crate::runtime_env::test_sessions::sign_in(&root, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+        let original = crate::server_request::SpaceRegistry::handle(Some(
+            &crate::runtime_env::runtime_session_snapshot().unwrap(),
+        ));
+        for user in [
+            "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        ] {
+            let previous = crate::runtime_env::runtime_session_snapshot().unwrap();
+            let next = crate::runtime_env::new_space_session_at(
+                &root,
+                previous.deployment().clone(),
+                Some(("fixture.header.signature", user)),
+                previous.generation(),
+            )
+            .unwrap();
+            crate::runtime_env::write_space_session_at(&root, &next).unwrap();
+            let before = crate::runtime_env::runtime_session_snapshot().unwrap();
+            let error = super::install_skill_in_space(
+                "demo".into(),
+                vec!["codex".into()],
+                None,
+                None,
+                Some(original.clone()),
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("switched"), "{error}");
+            assert!(
+                super::get_local_skill_in_space("demo".into(), Some(original.clone()))
+                    .await
+                    .unwrap_err()
+                    .contains("switched")
+            );
+            assert!(super::preflight_install_skill_in_space(
+                "demo".into(),
+                vec!["codex".into()],
+                Some(original.clone())
+            )
+            .await
+            .unwrap_err()
+            .contains("switched"));
+            assert!(super::rollback_marketplace_replacement_in_space(
+                "recovery-A".into(),
+                Some(original.clone())
+            )
+            .await
+            .unwrap_err()
+            .contains("switched"));
+            assert!(
+                super::uninstall_skill_in_space("demo".into(), Some(original.clone()))
+                    .unwrap_err()
+                    .contains("switched")
+            );
+            assert_eq!(
+                crate::server_request::SpaceRegistry::handle(Some(&before)),
+                crate::server_request::SpaceRegistry::handle(Some(
+                    &crate::runtime_env::runtime_session_snapshot().unwrap()
+                ))
+            );
+            assert!(!crate::skills_dir().join("demo").exists());
+        }
+    }
+
+    #[test]
+    fn signoff_unicode_private_aliases_are_rejected_before_checkout() {
+        for alias in [".ſkillhub.json", ".ſkillhub/sentinel"] {
+            let temp = SignoffRoot::new();
+            let root = &temp.0;
+            fs::write(root.join("SKILL.md"), "# Safe").unwrap();
+            super::library_write_profile(root, &crate::SkillHubProfile::default()).unwrap();
+            fs::create_dir_all(root.join(".skillhub")).unwrap();
+            fs::write(root.join(".skillhub/sentinel"), "local private").unwrap();
+            super::library_snapshot_at(root, "initial").unwrap();
+            let repo = git2::Repository::open(root).unwrap();
+            let parent = repo.head().unwrap().peel_to_commit().unwrap();
+            let tree = parent.tree().unwrap();
+            let mut builder = repo.treebuilder(Some(&tree)).unwrap();
+            let blob = repo.blob(b"historical private").unwrap();
+            if alias.contains('/') {
+                let mut child = repo.treebuilder(None).unwrap();
+                child.insert("sentinel", blob, 0o100644).unwrap();
+                builder
+                    .insert(".ſkillhub", child.write().unwrap(), 0o040000)
+                    .unwrap();
+            } else {
+                builder.insert(alias, blob, 0o100644).unwrap();
+            }
+            let target_tree = repo.find_tree(builder.write().unwrap()).unwrap();
+            let signature = git2::Signature::now("test", "test@local").unwrap();
+            let target = repo
+                .commit(
+                    None,
+                    &signature,
+                    &signature,
+                    "unsafe",
+                    &target_tree,
+                    &[&parent],
+                )
+                .unwrap();
+            let bytes = fs::read(root.join(".skillhub.json")).unwrap();
+            let index = fs::read(root.join(".git/index")).unwrap();
+            assert!(restore_skill_version_at_path(root, &target.to_string())
+                .unwrap_err()
+                .contains("保留"));
+            assert_eq!(fs::read(root.join(".skillhub.json")).unwrap(), bytes);
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+            assert_eq!(
+                fs::read(root.join(".skillhub/sentinel")).unwrap(),
+                b"local private"
+            );
+            assert_eq!(
+                crate::version_policy::head(root).unwrap(),
+                parent.id().to_string()
+            );
+            assert!(crate::profile_storage::is_private_path_bytes(
+                format!("nonutf8-\u{fffd}/{alias}").as_bytes()
+            ));
+            assert!(!crate::profile_storage::is_reserved_path_at(
+                &crate::profile_storage::private_alias_set(root).unwrap(),
+                b".skillhub-other/note"
+            ));
+        }
+        assert!(crate::profile_storage::is_private_path_bytes(
+            b"nonutf8-\xff/.SKILLHUB.JSON"
+        ));
+    }
+
+    #[test]
+    fn signoff_unicode_ignored_conflicts_and_disk_spelling_drift_preserve_everything() {
+        for (historical, local) in [
+            ("É.py", "é.py"),
+            ("é.py", "e\u{301}.py"),
+            ("Test.py", "test.py"),
+        ] {
+            let temp = SignoffRoot::new();
+            let root = &temp.0;
+            fs::write(root.join("SKILL.md"), "# Skill").unwrap();
+            fs::write(root.join(historical), "historical").unwrap();
+            super::library_snapshot_at(root, "old").unwrap();
+            let target = crate::version_policy::head(root).unwrap();
+            fs::remove_file(root.join(historical)).unwrap();
+            fs::write(root.join(".gitignore"), "*.py\n").unwrap();
+            super::library_snapshot_at(root, "current").unwrap();
+            fs::write(root.join(local), "precious").unwrap();
+            let head = crate::version_policy::head(root).unwrap();
+            let index = fs::read(root.join(".git/index")).unwrap();
+            assert!(restore_skill_version_at_path(root, &target).is_err());
+            assert_eq!(fs::read(root.join(local)).unwrap(), b"precious");
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+            assert_eq!(crate::version_policy::head(root).unwrap(), head);
+        }
+        let temp = SignoffRoot::new();
+        let root = &temp.0;
+        fs::write(root.join("SKILL.md"), "# old").unwrap();
+        super::library_snapshot_at(root, "old").unwrap();
+        let target = crate::version_policy::head(root).unwrap();
+        fs::write(root.join("SKILL.md"), "# current").unwrap();
+        super::library_snapshot_at(root, "current").unwrap();
+        fs::rename(root.join("SKILL.md"), root.join("temporary")).unwrap();
+        fs::rename(root.join("temporary"), root.join("skill.md")).unwrap();
+        let head = crate::version_policy::head(root).unwrap();
+        let index = fs::read(root.join(".git/index")).unwrap();
+        assert!(restore_skill_version_at_path(root, &target).is_err());
+        assert_eq!(fs::read(root.join("skill.md")).unwrap(), b"# current");
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert_eq!(crate::version_policy::head(root).unwrap(), head);
+    }
+
+    #[test]
+    fn signoff_restore_exact_tree_never_adds_previously_ignored_content() {
+        for numbered in [false, true] {
+            let temp = SignoffRoot::new();
+            let root = temp.0.join("skills/demo");
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("SKILL.md"), "# old").unwrap();
+            fs::create_dir(root.join(".skillhub-other")).unwrap();
+            fs::write(
+                root.join(".skillhub-other/note"),
+                "ordinary tracked content",
+            )
+            .unwrap();
+            let mut profile = crate::SkillHubProfile::default();
+            super::library_write_profile(&root, &profile).unwrap();
+            if numbered {
+                super::create_numbered_snapshot_at(&root, &mut profile, "0.1.0", "manual", "old")
+                    .unwrap();
+            } else {
+                super::library_snapshot_at(&root, "old").unwrap();
+            }
+            let target = crate::version_policy::head(&root).unwrap();
+            let repo = git2::Repository::open(&root).unwrap();
+            let expected = repo.head().unwrap().peel_to_tree().unwrap().id();
+            fs::write(root.join("SKILL.md"), "# current").unwrap();
+            fs::write(root.join(".gitignore"), "notes/\n").unwrap();
+            super::library_snapshot_at(&root, "current").unwrap();
+            fs::create_dir(root.join("notes")).unwrap();
+            fs::write(root.join("notes/draft.txt"), "local draft").unwrap();
+            restore_skill_version_at_path(&root, &target).unwrap();
+            assert_eq!(repo.head().unwrap().peel_to_tree().unwrap().id(), expected);
+            let mut index = repo.index().unwrap();
+            index.read(true).unwrap();
+            assert_eq!(index.write_tree().unwrap(), expected);
+            assert_eq!(
+                fs::read(root.join("notes/draft.txt")).unwrap(),
+                b"local draft"
+            );
+            assert_eq!(
+                fs::read(root.join(".skillhub-other/note")).unwrap(),
+                b"ordinary tracked content"
+            );
+        }
+    }
+
+    #[test]
+    fn signoff_tracked_directory_to_file_allows_only_fully_managed_children_and_rolls_back() {
+        for scenario in ["success", "local", "ignored", "fault"] {
+            let temp = SignoffRoot::new();
+            let root = &temp.0;
+            fs::write(root.join("SKILL.md"), "# Skill").unwrap();
+            fs::write(root.join("payload"), "old file").unwrap();
+            super::library_write_profile(root, &crate::SkillHubProfile::default()).unwrap();
+            super::library_snapshot_at(root, "old").unwrap();
+            let target = crate::version_policy::head(root).unwrap();
+            fs::remove_file(root.join("payload")).unwrap();
+            fs::create_dir_all(root.join("payload/sub")).unwrap();
+            fs::write(root.join("payload/sub/a"), "current child").unwrap();
+            fs::write(root.join(".gitignore"), "payload/ignored\n").unwrap();
+            super::library_snapshot_at(root, "current").unwrap();
+            if scenario == "local" {
+                fs::write(root.join("payload/local"), "precious").unwrap();
+            }
+            if scenario == "ignored" {
+                fs::write(root.join("payload/ignored"), "precious").unwrap();
+            }
+            if scenario == "fault" {
+                fs::remove_file(root.join(".git/info/exclude")).unwrap();
+                fs::create_dir(root.join(".git/info/exclude")).unwrap();
+            }
+            let head = crate::version_policy::head(root).unwrap();
+            let index = fs::read(root.join(".git/index")).unwrap();
+            let result = restore_skill_version_at_path(root, &target);
+            if scenario == "success" {
+                result.unwrap();
+                assert_eq!(fs::read(root.join("payload")).unwrap(), b"old file");
+            } else {
+                let error = result.unwrap_err();
+                if scenario == "fault" {
+                    assert!(error.contains("已回滚"), "{error}");
+                }
+                assert_eq!(
+                    fs::read(root.join("payload/sub/a")).unwrap(),
+                    b"current child"
+                );
+                assert_eq!(crate::version_policy::head(root).unwrap(), head);
+                assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+            }
+        }
+    }
+
+    #[test]
+    fn signoff_restore_rejects_symlink_or_junction_ancestors_without_touching_their_targets() {
+        let temp = SignoffRoot::new();
+        let root = temp.0.join("skill");
+        let external = temp.0.join("external");
+        fs::create_dir_all(root.join("payload")).unwrap();
+        fs::create_dir_all(&external).unwrap();
+        fs::write(root.join("SKILL.md"), "# Skill").unwrap();
+        fs::write(root.join("payload/nested"), "historical").unwrap();
+        super::library_snapshot_at(&root, "old").unwrap();
+        let target = crate::version_policy::head(&root).unwrap();
+        fs::remove_dir_all(root.join("payload")).unwrap();
+        fs::write(root.join(".gitignore"), "payload/\n").unwrap();
+        super::library_snapshot_at(&root, "current").unwrap();
+        fs::write(external.join("nested"), "precious external").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, root.join("payload")).unwrap();
+        #[cfg(windows)]
+        junction::create(&external, root.join("payload")).unwrap();
+        let head = crate::version_policy::head(&root).unwrap();
+        let index = fs::read(root.join(".git/index")).unwrap();
+        assert!(restore_skill_version_at_path(&root, &target).is_err());
+        assert_eq!(
+            fs::read(external.join("nested")).unwrap(),
+            b"precious external"
+        );
+        assert_eq!(crate::version_policy::head(&root).unwrap(), head);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        crate::platform_fs::remove_link(&root.join("payload")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signoff_post_commit_rollback_preserves_readonly_files_and_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = SignoffRoot::new();
+        let root = temp.0.join("skills/demo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# old").unwrap();
+        fs::write(root.join("runner"), "unchanged executable").unwrap();
+        fs::set_permissions(root.join("runner"), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut profile = crate::SkillHubProfile::default();
+        super::create_numbered_snapshot_at(&root, &mut profile, "0.1.0", "manual", "old").unwrap();
+        let target = crate::version_policy::head(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# current").unwrap();
+        fs::create_dir(root.join("testdir")).unwrap();
+        fs::set_permissions(root.join("testdir"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("testdir/current"), "current child").unwrap();
+        super::create_numbered_snapshot_at(&root, &mut profile, "0.1.1", "manual", "current")
+            .unwrap();
+        fs::set_permissions(root.join("runner"), fs::Permissions::from_mode(0o555)).unwrap();
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            fs::metadata(root.join("runner")).unwrap().ino()
+        };
+        let head = crate::version_policy::head(&root).unwrap();
+        let index = fs::read(root.join(".git/index")).unwrap();
+        let bytes = fs::read(root.join(".skillhub.json")).unwrap();
+        fs::remove_dir_all(temp.0.join("version-metadata-backups")).unwrap();
+        fs::write(temp.0.join("version-metadata-backups"), "fault").unwrap();
+        let error = restore_skill_version_at_path(&root, &target).unwrap_err();
+        assert!(error.contains("已回滚"), "{error}");
+        assert_eq!(
+            fs::metadata(root.join("runner"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o555
+        );
+        assert_eq!(
+            {
+                use std::os::unix::fs::MetadataExt;
+                fs::metadata(root.join("runner")).unwrap().ino()
+            },
+            inode
+        );
+        assert_eq!(
+            fs::metadata(root.join("testdir"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(crate::version_policy::head(&root).unwrap(), head);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert_eq!(fs::read(root.join(".skillhub.json")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn alias_snapshots_strip_all_private_spellings_without_unlinking_originals() {
+        for snapshot in [
+            super::library_snapshot_at,
+            super::create_skill_snapshot_at_path,
+        ] {
+            let root = std::env::temp_dir().join(format!("alias-index-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join(".SKILLHUB")).unwrap();
+            fs::write(root.join("SKILL.md"), "# Safe\n").unwrap();
+            fs::write(root.join(".SKILLHUB.json"), "private profile").unwrap();
+            fs::write(
+                root.join(".SKILLHUB/version-history-test.json"),
+                "private history",
+            )
+            .unwrap();
+            let repo = git2::Repository::init(&root).unwrap();
+            let mut index = repo.index().unwrap();
+            for relative in [".SKILLHUB.json", ".SKILLHUB/version-history-test.json"] {
+                index.add_path(Path::new(relative)).unwrap();
+            }
+            index.write().unwrap();
+            drop(index);
+            snapshot(&root, "clean private aliases").unwrap();
+            let mut index = repo.index().unwrap();
+            index.read(true).unwrap();
+            assert!(!index
+                .iter()
+                .any(|entry| crate::profile_storage::is_private_path_bytes(&entry.path)));
+            assert_eq!(
+                fs::read(root.join(".SKILLHUB.json")).unwrap(),
+                b"private profile"
+            );
+            assert_eq!(
+                fs::read(root.join(".SKILLHUB/version-history-test.json")).unwrap(),
+                b"private history"
+            );
+            drop(index);
+            drop(repo);
+            fs::remove_dir_all(root).unwrap();
+        }
+        assert!(crate::profile_storage::is_private_path_bytes(
+            b"nested/.SKILLHUB/legacy-\xff"
+        ));
+        assert_eq!(
+            crate::profile_storage::is_private_path_bytes(b"nested\\.SKILLHUB.JSON"),
+            cfg!(windows)
+        );
+        assert!(crate::profile_storage::is_private_path_bytes(
+            b"nested/.SKILLHUB.JSON"
+        ));
+    }
+
+    #[test]
+    fn snapshots_strip_ordinary_hardlinks_to_private_descendants_without_unlinking_files() {
+        for snapshot in [
+            super::library_snapshot_at,
+            super::create_skill_snapshot_at_path,
+        ] {
+            let temp = SignoffRoot::new();
+            let root = &temp.0;
+            fs::create_dir_all(root.join(".skillhub/nested")).unwrap();
+            fs::write(root.join("SKILL.md"), "# safe").unwrap();
+            let repo = git2::Repository::init(root).unwrap();
+            for (private, ordinary) in [
+                (
+                    ".skillhub/version-history-test.json",
+                    "ordinary-history.txt",
+                ),
+                (".skillhub/nested/sentinel", "ordinary-sentinel.txt"),
+                (".git/private-sentinel", "ordinary-git.txt"),
+            ] {
+                fs::write(root.join(private), private.as_bytes()).unwrap();
+                fs::hard_link(root.join(private), root.join(ordinary)).unwrap();
+                let mut index = repo.index().unwrap();
+                index.add_path(Path::new(ordinary)).unwrap();
+                index.write().unwrap();
+            }
+            fs::create_dir(root.join(".skillhub-other")).unwrap();
+            fs::write(root.join(".skillhub-other/note"), "ordinary").unwrap();
+            snapshot(root, "safe snapshot").unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let mut index = repo.index().unwrap();
+            index.read(true).unwrap();
+            for (private, ordinary) in [
+                (
+                    ".skillhub/version-history-test.json",
+                    "ordinary-history.txt",
+                ),
+                (".skillhub/nested/sentinel", "ordinary-sentinel.txt"),
+                (".git/private-sentinel", "ordinary-git.txt"),
+            ] {
+                assert!(tree.get_path(Path::new(ordinary)).is_err());
+                assert!(index.get_path(Path::new(ordinary), 0).is_none());
+                assert_eq!(fs::read(root.join(private)).unwrap(), private.as_bytes());
+                assert_eq!(fs::read(root.join(ordinary)).unwrap(), private.as_bytes());
+            }
+            assert!(tree.get_path(Path::new(".skillhub-other/note")).is_ok());
+            assert_eq!(
+                fs::read(root.join(".skillhub-other/note")).unwrap(),
+                b"ordinary"
+            );
+        }
+    }
+
+    #[test]
+    fn equivalent_directory_to_file_fault_restores_bytes_profile_index_and_permissions() {
+        for (historical, current) in [("Payload", "payload"), ("É", "é"), ("é", "e\u{301}")] {
+            let temp = SignoffRoot::new();
+            let root = &temp.0;
+            fs::write(root.join("SKILL.md"), "# safe").unwrap();
+            super::library_write_profile(root, &crate::SkillHubProfile::default()).unwrap();
+            let repo = git2::Repository::init(root).unwrap();
+            repo.config()
+                .unwrap()
+                .set_bool("core.precomposeunicode", false)
+                .unwrap();
+            fs::write(root.join(historical), "historical file").unwrap();
+            super::library_snapshot_at(root, "old").unwrap();
+            let target = crate::version_policy::head(root).unwrap();
+            fs::remove_file(root.join(historical)).unwrap();
+            fs::create_dir_all(root.join(current).join("sub")).unwrap();
+            fs::write(root.join(current).join("sub/a"), "current child").unwrap();
+            super::library_snapshot_at(root, "current").unwrap();
+            // libgit2's add-all can precompose independently of Git config.
+            // Model the exact NFD index produced by Git with precomposition off.
+            if current == "e\u{301}" {
+                repo.config()
+                    .unwrap()
+                    .set_bool("core.precomposeunicode", false)
+                    .unwrap();
+                for args in [
+                    vec!["rm", "--cached", "-r", "."],
+                    vec!["add", "-A"],
+                    vec!["commit", "-m", "exact disk spelling"],
+                    vec!["config", "core.precomposeunicode", "false"],
+                ] {
+                    let output = std::process::Command::new("git")
+                        .args([
+                            "-c",
+                            "core.precomposeunicode=false",
+                            "-c",
+                            "user.name=Fixture",
+                            "-c",
+                            "user.email=fixture@local",
+                        ])
+                        .args(args)
+                        .current_dir(root)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        output.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+            let profile = fs::read(root.join(".skillhub.json")).unwrap();
+            let index = fs::read(root.join(".git/index")).unwrap();
+            let head = crate::version_policy::head(root).unwrap();
+            let mode = fs::metadata(root.join(current)).unwrap().permissions();
+            fs::remove_file(root.join(".git/info/exclude")).unwrap();
+            fs::create_dir(root.join(".git/info/exclude")).unwrap();
+            let error = restore_skill_version_at_path(root, &target).unwrap_err();
+            assert!(error.contains("已回滚"), "{historical}: {error}");
+            assert_eq!(
+                fs::read(root.join(current).join("sub/a")).unwrap(),
+                b"current child"
+            );
+            assert_eq!(fs::read(root.join(".skillhub.json")).unwrap(), profile);
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+            assert_eq!(crate::version_policy::head(root).unwrap(), head);
+            assert_eq!(
+                fs::metadata(root.join(current)).unwrap().permissions(),
+                mode
+            );
+            assert!(fs::read_dir(root)
+                .unwrap()
+                .any(|item| item.unwrap().file_name() == std::ffi::OsStr::new(current)));
+        }
+    }
+
+    #[test]
+    fn restore_rejects_ignored_file_directory_and_symlink_conflicts_without_writes() {
+        for kind in ["file", "directory", "symlink"] {
+            let root =
+                std::env::temp_dir().join(format!("ignored-restore-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&root).unwrap();
+            fs::write(root.join("SKILL.md"), "# Old\n").unwrap();
+            fs::write(root.join("local.py"), "historical script").unwrap();
+            super::library_snapshot_at(&root, "old").unwrap();
+            let target = crate::version_policy::head(&root).unwrap();
+            fs::remove_file(root.join("local.py")).unwrap();
+            fs::write(root.join("SKILL.md"), "# Current\n").unwrap();
+            fs::write(root.join(".gitignore"), "local.py\n").unwrap();
+            super::library_snapshot_at(&root, "current").unwrap();
+            let current = crate::version_policy::head(&root).unwrap();
+            match kind {
+                "file" => fs::write(root.join("local.py"), "precious ignored bytes").unwrap(),
+                "directory" => {
+                    fs::create_dir(root.join("local.py")).unwrap();
+                    fs::write(root.join("local.py/nested"), "precious ignored bytes").unwrap();
+                }
+                _ => {
+                    #[cfg(unix)]
+                    std::os::unix::fs::symlink("SKILL.md", root.join("local.py")).unwrap();
+                    #[cfg(windows)]
+                    {
+                        fs::remove_dir_all(root).unwrap();
+                        continue;
+                    }
+                }
+            }
+            let index = fs::read(root.join(".git/index")).unwrap();
+            let repo = git2::Repository::open(&root).unwrap();
+            let tree = repo
+                .find_commit(git2::Oid::from_str(&target).unwrap())
+                .unwrap()
+                .tree()
+                .unwrap();
+            assert!(super::restore_worktree::validate_conflicts(&root, &repo, &tree).is_err());
+            let error = restore_skill_version_at_path(&root, &target).unwrap_err();
+            assert!(error.contains("本地内容"), "{kind}: {error}");
+            assert_eq!(crate::version_policy::head(&root).unwrap(), current);
+            assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+            assert_eq!(fs::read(root.join("SKILL.md")).unwrap(), b"# Current\n");
+            if kind != "symlink" {
+                assert_eq!(
+                    fs::read(root.join(if kind == "file" {
+                        "local.py"
+                    } else {
+                        "local.py/nested"
+                    }))
+                    .unwrap(),
+                    b"precious ignored bytes"
+                );
+            } else {
+                assert_eq!(
+                    fs::read_link(root.join("local.py")).unwrap(),
+                    Path::new("SKILL.md")
+                );
+            }
+            drop(tree);
+            drop(repo);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unnumbered_restore_secures_all_private_permissions_without_changing_profile_bytes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("restore-modes-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Ancestor\n").unwrap();
+        super::library_snapshot_at(&root, "ancestor").unwrap();
+        let target = crate::version_policy::head(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Current\n").unwrap();
+        let mut profile = crate::SkillHubProfile {
+            display_name: Some("Current identity".into()),
+            server_id: Some("server-current".into()),
+            library_account_id: Some("account-current".into()),
+            library_entry_id: Some("entry-current".into()),
+            ..Default::default()
+        };
+        super::create_numbered_snapshot_at(&root, &mut profile, "0.1.0", "manual", "current")
+            .unwrap();
+        let bytes = fs::read(root.join(".skillhub.json")).unwrap();
+        let object = fs::read_dir(root.join(".skillhub"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        for (path, mode) in [
+            (root.join(".skillhub.json"), 0o644),
+            (root.join(".skillhub"), 0o755),
+            (object.clone(), 0o644),
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        restore_skill_version_at_path(&root, &target).unwrap();
+        assert_eq!(fs::read(root.join(".skillhub.json")).unwrap(), bytes);
+        for (path, mode) in [
+            (root.join(".skillhub.json"), 0o600),
+            (root.join(".skillhub"), 0o700),
+            (object, 0o600),
+        ] {
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_never_turns_an_undecodable_current_path_into_a_checkout_wildcard() {
+        let root = std::env::temp_dir().join(format!("restore-pathspec-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Old\n").unwrap();
+        super::library_snapshot_at(&root, "old").unwrap();
+        let target = crate::version_policy::head(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Current\n").unwrap();
+        let private = b"{\"version\":\"1.0\",\"skillhub\":{\"serverId\":\"current-binding\"}}";
+        fs::write(root.join(".skillhub.json"), private).unwrap();
+        assert!(super::library_read_profile_readonly(&root).is_ok());
+        let repo = git2::Repository::open(&root).unwrap();
+        let mut index = repo.index().unwrap();
+        for path in [Path::new("SKILL.md"), Path::new(".skillhub.json")] {
+            index.add_path(path).unwrap();
+        }
+        // Model an index imported from another filesystem. macOS itself
+        // refuses this filename; skip-worktree keeps the missing path clean.
+        let mut undecodable = index.get_path(Path::new("SKILL.md"), 0).unwrap();
+        undecodable.path = b"legacy-\xff.txt".to_vec();
+        undecodable.id = repo.blob(b"legacy content").unwrap();
+        undecodable.flags |= 0x4000;
+        undecodable.flags_extended = 0x4000; // CE_SKIP_WORKTREE
+        index.add(&undecodable).unwrap();
+        index.write().unwrap();
+        let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let signature = git2::Signature::now("fixture", "fixture@local").unwrap();
+        let current = repo
+            .commit(
+                Some("HEAD"),
+                &signature,
+                &signature,
+                "legacy index",
+                &tree,
+                &[&parent],
+            )
+            .unwrap();
+        let index_bytes = fs::read(root.join(".git/index")).unwrap();
+        assert!(restore_skill_version_at_path(&root, &target).is_err());
+        assert_eq!(
+            crate::version_policy::head(&root).unwrap(),
+            current.to_string()
+        );
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index_bytes);
+        assert_eq!(fs::read(root.join(".skillhub.json")).unwrap(), private);
+        assert_eq!(
+            fs::read_to_string(root.join("SKILL.md")).unwrap(),
+            "# Current\n"
+        );
+        drop(tree);
+        drop(parent);
+        drop(index);
+        drop(repo);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn snapshots_remove_even_a_tracked_flat_private_path_without_deleting_it() {
+        let root = std::env::temp_dir().join(format!("snapshot-private-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Skill\n").unwrap();
+        fs::write(root.join(".skillhub"), "legacy private file").unwrap();
+        fs::write(root.join(".skillhub.json"), "private sidecar").unwrap();
+        for snapshot in [
+            super::library_snapshot_at,
+            super::create_skill_snapshot_at_path,
+        ] {
+            let repo = git2::Repository::init(&root).unwrap();
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new(".skillhub")).unwrap();
+            index.add_path(Path::new(".skillhub.json")).unwrap();
+            index.write().unwrap();
+            drop(index);
+            drop(repo);
+            snapshot(&root, "snapshot").unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join(".skillhub")).unwrap(),
+                "legacy private file"
+            );
+            let repo = git2::Repository::open(&root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            assert!(tree.get_name(".skillhub").is_none());
+            assert!(tree.get_name(".skillhub.json").is_none());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn profile_write_failure_after_restore_snapshot_rolls_back_the_commit_too() {
+        let base =
+            std::env::temp_dir().join(format!("restore-profile-rollback-{}", uuid::Uuid::new_v4()));
+        let root = base.join("skills/demo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Old\n").unwrap();
+        let mut profile = crate::SkillHubProfile::default();
+        super::create_numbered_snapshot_at(&root, &mut profile, "0.1.0", "manual", "old").unwrap();
+        let target = crate::version_policy::head(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Current\n").unwrap();
+        super::create_numbered_snapshot_at(&root, &mut profile, "0.1.1", "manual", "current")
+            .unwrap();
+        let head = crate::version_policy::head(&root).unwrap();
+        let index = fs::read(root.join(".git/index")).unwrap();
+        let bytes = fs::read(root.join(".skillhub.json")).unwrap();
+        fs::remove_dir_all(base.join("version-metadata-backups")).unwrap();
+        fs::write(
+            base.join("version-metadata-backups"),
+            "block profile publication",
+        )
+        .unwrap();
+        let error = restore_skill_version_at_path(&root, &target).unwrap_err();
+        assert!(error.contains("已回滚"), "{error}");
+        assert_eq!(crate::version_policy::head(&root).unwrap(), head);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert_eq!(fs::read(root.join(".skillhub.json")).unwrap(), bytes);
+        assert_eq!(
+            super::library_read_profile_readonly(&root)
+                .unwrap()
+                .version_metadata,
+            profile.version_metadata
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("SKILL.md")).unwrap(),
+            "# Current\n"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_restore_rolls_back_content_index_head_and_private_history() {
+        let base = std::env::temp_dir().join(format!("restore-rollback-{}", uuid::Uuid::new_v4()));
+        let root = base.join("skills/demo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("SKILL.md"), "# Old\n").unwrap();
+        fs::write(root.join("old-only.txt"), "old only").unwrap();
+        super::library_snapshot_at(&root, "old").unwrap();
+        let target = crate::version_policy::head(&root).unwrap();
+        fs::remove_file(root.join("old-only.txt")).unwrap();
+        fs::write(root.join("SKILL.md"), "# Current\n").unwrap();
+        fs::write(root.join("current-only.txt"), "current only").unwrap();
+        fs::write(root.join(".gitignore"), "ignored/\n").unwrap();
+        super::library_snapshot_at(&root, "current").unwrap();
+        fs::create_dir(root.join("ignored")).unwrap();
+        fs::write(root.join("ignored/precious.txt"), "ignored local bytes").unwrap();
+        let head = crate::version_policy::head(&root).unwrap();
+        let mut profile = crate::SkillHubProfile::default();
+        profile
+            .version_metadata
+            .source_cards
+            .insert("current".into(), "a".repeat(64));
+        super::library_write_profile(&root, &profile).unwrap();
+        let bytes = fs::read(root.join(".skillhub.json")).unwrap();
+        let index = fs::read(root.join(".git/index")).unwrap();
+        // Force a real snapshot failure after checkout has changed content.
+        fs::remove_file(root.join(".git/info/exclude")).unwrap();
+        fs::create_dir(root.join(".git/info/exclude")).unwrap();
+        let error = restore_skill_version_at_path(&root, &target).unwrap_err();
+        assert!(error.contains("已回滚"), "{error}");
+        assert_eq!(crate::version_policy::head(&root).unwrap(), head);
+        assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+        assert_eq!(fs::read(root.join(".skillhub.json")).unwrap(), bytes);
+        assert_eq!(
+            super::library_read_profile_readonly(&root)
+                .unwrap()
+                .version_metadata,
+            profile.version_metadata
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("SKILL.md")).unwrap(),
+            "# Current\n"
+        );
+        assert!(root.join("current-only.txt").is_file());
+        assert!(!root.join("old-only.txt").exists());
+        assert_eq!(
+            fs::read(root.join("ignored/precious.txt")).unwrap(),
+            b"ignored local bytes"
+        );
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn environment_recovery_keeps_space_and_account_boundaries() {
@@ -362,6 +1223,7 @@ pub fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&temporary)
             .map_err(|error| format!("无法创建私有配置临时文件: {error}"))?;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
@@ -372,6 +1234,12 @@ pub fn write_private_file(path: &Path, contents: &str) -> Result<(), String> {
             .map_err(|error| format!("无法写入私有配置文件: {error}"))?;
         file.sync_all()
             .map_err(|error| format!("无法同步私有配置文件: {error}"))?;
+        #[cfg(test)]
+        if path.ends_with(".git/skillhub-private-aliases.json") {
+            if let Some(run) = crate::profile_storage::tests::BEFORE_PUBLISH.take() {
+                run();
+            }
+        }
         crate::platform_fs::replace_private_file(&temporary, path)
             .map_err(|error| format!("无法提交私有配置文件: {error}"))?;
         if let Ok(directory) = fs::File::open(parent) {
@@ -418,9 +1286,8 @@ pub(crate) fn read_current_profile_at_path(root: &Path) -> Result<SkillHubProfil
     if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err("Skill Profile 不能是符号链接".into());
     }
-    let contents =
-        fs::read_to_string(&path).map_err(|error| format!("无法读取 Skill Profile: {error}"))?;
-    let json: SkillHubJson = serde_json::from_str(&contents)
+    let contents = read_profile_bytes(&path)?.ok_or("Skill Profile 不存在")?;
+    let json: SkillHubJson = serde_json::from_slice(&contents)
         .map_err(|error| format!("Skill Profile JSON 已损坏: {error}"))?;
     let mut profile = crate::ownership::with_legacy_scope(root, json.skillhub.unwrap_or_default());
     if root.starts_with(skills_dir()) {
@@ -431,7 +1298,11 @@ pub(crate) fn read_current_profile_at_path(root: &Path) -> Result<SkillHubProfil
     }
     let version_changed = normalize_profile_initial_version(&mut profile);
     let source_changed = normalize_profile_acquisition_source(&mut profile);
-    if version_changed || source_changed {
+    let legacy_history = !profile.version_metadata.revisions.is_empty();
+    profile.version_metadata.revisions.clear();
+    let oversized =
+        fs::metadata(&path).is_ok_and(|m| m.len() > crate::profile_storage::PROFILE_BYTES as u64);
+    if version_changed || source_changed || legacy_history || oversized {
         write_profile_at_path(root, &profile)
             .map_err(|error| format!("无法迁移 Skill Profile: {error}"))?;
     }
@@ -469,11 +1340,7 @@ pub(crate) fn write_profile_at_path(root: &Path, profile: &SkillHubProfile) -> R
     } else {
         None
     };
-    let json = SkillHubJson {
-        version: "1.0".into(),
-        skillhub: Some(profile),
-    };
-    write_private_file(&path, &serde_json::to_string_pretty(&json)?).map_err(anyhow::Error::msg)?;
+    crate::profile_storage::write(root, &profile).map_err(anyhow::Error::msg)?;
     Ok(())
 }
 
@@ -766,13 +1633,18 @@ pub(crate) fn read_profile_at_path(root: &Path) -> Result<SkillHubProfile, Strin
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err("现有 Skill Profile 必须是真实文件".into());
     }
-    let contents = fs::read_to_string(&path)
-        .map_err(|error| format!("无法读取现有 Skill Profile: {error}"))?;
-    let json: SkillHubJson = serde_json::from_str(&contents)
+    let contents = read_profile_bytes(&path)?.ok_or("Skill Profile 不存在")?;
+    let json: SkillHubJson = serde_json::from_slice(&contents)
         .map_err(|error| format!("现有 Skill Profile JSON 已损坏: {error}"))?;
     json.skillhub
         .map(|profile| crate::ownership::with_legacy_scope(root, profile))
         .ok_or_else(|| "现有 Skill 缺少 SkillHub Profile".into())
+}
+
+/// Read a bounded profile, merging private history without modifying disk.
+/// Tree/preflight fingerprints separately hash the original files.
+pub(crate) fn read_profile_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    crate::profile_storage::read(path)
 }
 
 pub(crate) fn git_versions(skill_id: &str) -> Vec<SkillVersion> {
@@ -2265,9 +3137,8 @@ pub fn read_profile_at_root(
     if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err("Skill Profile 不能是符号链接".into());
     }
-    let contents =
-        fs::read_to_string(path).map_err(|error| format!("无法读取 Skill Profile: {error}"))?;
-    let json: SkillHubJson = serde_json::from_str(&contents)
+    let contents = read_profile_bytes(&path)?.ok_or("Skill Profile 不存在")?;
+    let json: SkillHubJson = serde_json::from_slice(&contents)
         .map_err(|error| format!("Skill Profile JSON 已损坏: {error}"))?;
     let mut profile = json.skillhub.unwrap_or_default();
     normalize_profile_initial_version(&mut profile);
@@ -2612,7 +3483,7 @@ pub fn canonical_resource_names(source: &Path) -> Result<Vec<String>, String> {
         .filter(|name| {
             !matches!(
                 name.as_str(),
-                "SKILL.md" | ".skillhub.json" | ".git" | ".DS_Store"
+                "SKILL.md" | ".skillhub.json" | ".skillhub" | ".git" | ".DS_Store"
             )
         })
         .collect::<Vec<_>>();
@@ -3271,6 +4142,9 @@ pub fn should_skip(relative: &Path) -> bool {
 }
 
 pub(crate) fn is_generated_path(relative: &Path) -> bool {
+    if crate::profile_storage::is_private_path(relative) {
+        return true;
+    }
     relative.components().any(|component| {
         let Component::Normal(name) = component else {
             return false;
@@ -3278,7 +4152,14 @@ pub(crate) fn is_generated_path(relative: &Path) -> bool {
         let name = name.to_string_lossy().to_ascii_lowercase();
         matches!(
             name.as_str(),
-            ".git" | "node_modules" | "target" | "dist" | "build" | "__pycache__" | ".ds_store"
+            ".git"
+                | ".skillhub"
+                | "node_modules"
+                | "target"
+                | "dist"
+                | "build"
+                | "__pycache__"
+                | ".ds_store"
         )
     })
 }
@@ -3328,6 +4209,13 @@ pub struct SkillTreeEntry {
     relative: PathBuf,
     is_directory: bool,
     size: u64,
+    stamp: Option<crate::profile_storage::FileStamp>,
+}
+
+impl SkillTreeEntry {
+    fn read(&self) -> Result<Vec<u8>, String> {
+        self.stamp.ok_or("不能读取目录")?.read(&self.path)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -3383,6 +4271,7 @@ pub(crate) fn collect_skill_tree(root: &Path) -> Result<Vec<SkillTreeEntry>, Str
         return Err("Skill 根目录必须是真实目录，不能是符号链接".into());
     }
 
+    let aliases = crate::profile_storage::private_alias_set(root)?;
     let mut entries = Vec::new();
     let mut file_count = 0_usize;
     let mut total_bytes = 0_u64;
@@ -3417,11 +4306,6 @@ pub(crate) fn collect_skill_tree(root: &Path) -> Result<Vec<SkillTreeEntry>, Str
         if is_generated_path(relative) {
             continue;
         }
-        // SkillHub owns this root sidecar and regenerates it for the imported
-        // asset. Generated/VCS directories are pruned by the walker above.
-        if relative == Path::new(".skillhub.json") {
-            continue;
-        }
         // Real environment files are captured into SkillHub's private env
         // store and never copied into the managed tree, Git history,
         // projections, or upload packages.
@@ -3434,13 +4318,21 @@ pub(crate) fn collect_skill_tree(root: &Path) -> Result<Vec<SkillTreeEntry>, Str
             }
             continue;
         }
+        let stamp = if file_type.is_file() {
+            let Some(stamp) = aliases.candidate(relative)? else {
+                continue;
+            };
+            Some(stamp)
+        } else {
+            None
+        };
         let normalized = validate_skill_relative_path(relative)?;
-        let size = if file_type.is_file() {
+        let size = if let Some(stamp) = stamp {
             file_count = file_count.saturating_add(1);
             if file_count > MAX_SKILL_FILE_COUNT {
                 return Err(format!("Skill 文件数量超过 {MAX_SKILL_FILE_COUNT}"));
             }
-            let size = entry.metadata().map_err(|error| error.to_string())?.len();
+            let size = stamp.size;
             if size > MAX_SKILL_FILE_BYTES {
                 return Err(format!("Skill 单个文件超过 20 MB: {}", relative.display()));
             }
@@ -3458,6 +4350,7 @@ pub(crate) fn collect_skill_tree(root: &Path) -> Result<Vec<SkillTreeEntry>, Str
             relative: relative.to_path_buf(),
             is_directory: file_type.is_dir(),
             size,
+            stamp,
         });
     }
     entries.sort_by(|left, right| left.normalized.cmp(&right.normalized));
@@ -3516,15 +4409,7 @@ pub(crate) fn skill_tree_fingerprint(root: &Path) -> Result<Vec<u8>, String> {
         digest.update(entry.normalized.as_bytes());
         if !entry.is_directory {
             digest.update(entry.size.to_be_bytes());
-            let mut file = fs::File::open(&entry.path).map_err(|error| error.to_string())?;
-            let mut buffer = [0_u8; 64 * 1024];
-            loop {
-                let count = file.read(&mut buffer).map_err(|error| error.to_string())?;
-                if count == 0 {
-                    break;
-                }
-                digest.update(&buffer[..count]);
-            }
+            digest.update(entry.read()?);
         }
     }
     Ok(digest.finalize().to_vec())
@@ -3556,6 +4441,7 @@ pub(crate) fn copy_bounded_zip_entry<R: Read, W: Write>(
 pub(crate) const PRIVATE_GIT_EXCLUDE_MARKER: &str = "# SkillHub private/runtime files";
 pub(crate) const PRIVATE_GIT_EXCLUDE_RULES: &[&str] = &[
     ".skillhub.json",
+    ".skillhub/",
     ".env",
     ".env.*",
     "*.pem",
@@ -3587,12 +4473,16 @@ pub(crate) fn ensure_git_excludes(repo_path: &Path) -> Result<()> {
     if let Some(parent) = exclude_path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let current = fs::read_to_string(&exclude_path).unwrap_or_default();
+    // Preserve legacy encodings byte-for-byte. Never treat an unreadable or
+    // link-like file as an empty exclude file.
+    let current = crate::cli_lifecycle::read_bounded_regular(&exclude_path, u64::MAX - 1)
+        .map_err(|error| anyhow::anyhow!("Unsafe Git exclude file: {error:?}"))?
+        .unwrap_or_default();
     let existing = current
-        .lines()
-        .map(str::trim)
+        .split(|byte| *byte == b'\n')
+        .map(|line| line.trim_ascii())
         .collect::<std::collections::HashSet<_>>();
-    let marker_exists = existing.contains(PRIVATE_GIT_EXCLUDE_MARKER);
+    let marker_exists = existing.contains(PRIVATE_GIT_EXCLUDE_MARKER.as_bytes());
     let mut additions = Vec::new();
     if !marker_exists {
         additions.push(PRIVATE_GIT_EXCLUDE_MARKER);
@@ -3601,21 +4491,52 @@ pub(crate) fn ensure_git_excludes(repo_path: &Path) -> Result<()> {
         PRIVATE_GIT_EXCLUDE_RULES
             .iter()
             .copied()
-            .filter(|rule| !existing.contains(rule)),
+            .filter(|rule| !existing.contains(rule.as_bytes())),
     );
     if !additions.is_empty() {
-        let mut updated = current;
-        if !updated.is_empty() && !updated.ends_with('\n') {
-            updated.push('\n');
+        crate::profile_storage::prepare_git_write(repo_path).map_err(anyhow::Error::msg)?;
+        let mut additions_bytes = Vec::new();
+        if !current.is_empty() && !current.ends_with(b"\n") {
+            additions_bytes.push(b'\n');
         }
-        if !updated.is_empty() && !marker_exists {
-            updated.push('\n');
+        if !current.is_empty() && !marker_exists {
+            additions_bytes.push(b'\n');
         }
         for addition in additions {
-            updated.push_str(addition);
-            updated.push('\n');
+            additions_bytes.extend_from_slice(addition.as_bytes());
+            additions_bytes.push(b'\n');
         }
-        fs::write(exclude_path, updated)?;
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .custom_flags(crate::platform_fs::NOFOLLOW_FLAG)
+            .open(&exclude_path)?;
+        let metadata = file.metadata()?;
+        let current_metadata = fs::symlink_metadata(&exclude_path)?;
+        if crate::local_storage::is_link(&current_metadata)
+            || !metadata.is_file()
+            || crate::local_storage::file_identity(&exclude_path, &metadata)
+                .map_err(anyhow::Error::msg)?
+                != crate::local_storage::file_identity(&exclude_path, &current_metadata)
+                    .map_err(anyhow::Error::msg)?
+            || fs::read(&exclude_path)? != current
+        {
+            anyhow::bail!("Git exclude file changed before append");
+        }
+        if crate::profile_storage::identity(&exclude_path)
+            .map_err(anyhow::Error::msg)?
+            .1
+            > 1
+        {
+            drop(file);
+            crate::profile_storage::remember_before(repo_path, std::slice::from_ref(&exclude_path))
+                .map_err(anyhow::Error::msg)?;
+            let mut updated = current;
+            updated.extend_from_slice(&additions_bytes);
+            write_private_bytes(&exclude_path, &updated).map_err(anyhow::Error::msg)?;
+        } else {
+            file.write_all(&additions_bytes)?;
+        }
     }
     Ok(())
 }
@@ -4087,10 +5008,18 @@ pub(crate) fn parse_skill_document(
 /// order, session leases, maintenance semantics and the DTO are those of
 /// `get_local_skills_blocking`, which the CLI keeps calling directly.
 pub async fn get_local_skills() -> Result<Vec<LocalSkill>, String> {
-    let skills = tokio::task::spawn_blocking(get_local_skills_blocking)
-        .await
-        .map_err(|error| format!("本地 Skill 列表读取异常结束: {error}"))?;
-    Ok(skills)
+    get_local_skills_in_space(None).await
+}
+
+pub async fn get_local_skills_in_space(
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<Vec<LocalSkill>, String> {
+    tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
+        Ok(get_local_skills_blocking())
+    })
+    .await
+    .map_err(|error| format!("get_local_skills 异常结束: {error}"))?
 }
 
 /// Thread on which the most recent offloaded read core started. Tests use it to
@@ -4118,9 +5047,27 @@ pub(crate) fn note_read_command_thread() {
 /// refreshes only the affected Skill instead of every Skill. `None` when the
 /// managed directory does not exist. Runs on a blocking worker.
 pub async fn get_local_skill(skill_id: String) -> Result<Option<LocalSkill>, String> {
-    let skill = tokio::task::spawn_blocking(move || get_local_skill_blocking(skill_id))
-        .await
-        .map_err(|error| format!("本地 Skill 读取异常结束: {error}"))??;
+    get_local_skill_in_space(skill_id, None).await
+}
+
+pub(crate) fn expected_session_lease(
+    space: Option<&crate::server_request::SpaceHandle>,
+) -> Result<Option<crate::runtime_env::CurrentSessionLease>, String> {
+    space
+        .map(crate::runtime_env::acquire_expected_session_lease)
+        .transpose()
+}
+
+pub async fn get_local_skill_in_space(
+    skill_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<Option<LocalSkill>, String> {
+    let skill = tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
+        get_local_skill_blocking(skill_id)
+    })
+    .await
+    .map_err(|error| format!("本地 Skill 读取异常结束: {error}"))??;
     Ok(skill)
 }
 
@@ -6343,7 +7290,10 @@ pub(crate) fn install_preflight_for_request(
         return Err(format!("SkillHub 中不存在这个本机资产：{skill_id}"));
     }
     let home = crate::user_home_dir().ok_or("无法读取用户目录")?;
-    let projection_name = skill_projection_name(skill_id)?;
+    // A preflight must not normalize/write the sidecar after the CLI has
+    // already fingerprinted it; that would invalidate its own confirmation.
+    let profile = library_read_profile_readonly(&canonical_source)?;
+    let projection_name = projection_name_from_profile(skill_id, &profile)?;
     let targets = resolve_install_targets(&home, &projection_name, agents)?;
     let target_paths = targets
         .iter()
@@ -6388,7 +7338,16 @@ pub async fn preflight_install_skill(
     skill_id: String,
     agents: Vec<String>,
 ) -> Result<ImportSkillPreflight, String> {
+    preflight_install_skill_in_space(skill_id, agents, None).await
+}
+
+pub async fn preflight_install_skill_in_space(
+    skill_id: String,
+    agents: Vec<String>,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<ImportSkillPreflight, String> {
     tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
         install_preflight_for_request(&skill_id, &agents).map(|(plan, _)| plan)
     })
     .await
@@ -6477,7 +7436,25 @@ pub async fn install_skill(
     replace_conflicts: Option<bool>,
     plan_digest: Option<String>,
 ) -> Result<(), String> {
+    install_skill_in_space(skill_id, agents, replace_conflicts, plan_digest, None).await
+}
+
+pub async fn install_skill_in_space(
+    skill_id: String,
+    agents: Vec<String>,
+    replace_conflicts: Option<bool>,
+    plan_digest: Option<String>,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
+        let attribution = space
+            .as_ref()
+            .map(crate::runtime_env::ImportAttribution::begin_expected)
+            .transpose()?;
+        let _lease = attribution
+            .as_ref()
+            .map(crate::runtime_env::ImportAttribution::commit)
+            .transpose()?;
         install_skill_blocking(skill_id, agents, replace_conflicts, plan_digest)
     })
     .await
@@ -6599,6 +7576,21 @@ pub(crate) fn projection_transaction_error(
 }
 
 /// Uninstall — remove all symlinks, keep local files
+pub fn uninstall_skill_in_space(
+    skill_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<(), String> {
+    let attribution = space
+        .as_ref()
+        .map(crate::runtime_env::ImportAttribution::begin_expected)
+        .transpose()?;
+    let _lease = attribution
+        .as_ref()
+        .map(crate::runtime_env::ImportAttribution::commit)
+        .transpose()?;
+    uninstall_skill(skill_id)
+}
+
 pub fn uninstall_skill(skill_id: String) -> Result<(), String> {
     validate_skill_id(&skill_id)?;
     let _ownership = crate::ownership::require_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
@@ -7120,9 +8112,18 @@ pub(crate) fn managed_recovery_is_restorable(
 }
 
 pub async fn list_trash_items_async() -> Result<Vec<TrashItem>, String> {
-    tokio::task::spawn_blocking(list_trash_items)
-        .await
-        .map_err(|error| error.to_string())?
+    list_trash_items_async_in_space(None).await
+}
+
+pub async fn list_trash_items_async_in_space(
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<Vec<TrashItem>, String> {
+    tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
+        list_trash_items()
+    })
+    .await
+    .map_err(|error| format!("list_trash_items_async 异常结束: {error}"))?
 }
 
 pub fn list_trash_items() -> Result<Vec<TrashItem>, String> {
@@ -7845,6 +8846,18 @@ pub fn restore_managed_trash_item_from_snapshot(
     restore_managed_trash_item_from_snapshot_at(&skillhub_dir(), &skills_dir(), &id, manifest)
 }
 
+pub async fn restore_trash_item_in_space(
+    id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
+        restore_trash_item(id)
+    })
+    .await
+    .map_err(|error| format!("restore_trash_item 异常结束: {error}"))?
+}
+
 pub fn restore_trash_item(id: String) -> Result<(), String> {
     let (kind, directory, manifest) = resolve_recovery_item(&id)?;
     let _owner = require_recovery_owner(&kind, &directory, &read_recovery_manifest(&manifest)?)?;
@@ -7897,8 +8910,8 @@ pub(crate) fn require_recovery_owner(
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectionError {
-    code: &'static str,
-    message: String,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
 }
 
 impl ProjectionError {
@@ -7916,7 +8929,7 @@ impl ProjectionError {
         }
         Self {
             code: "OPERATION_FAILED",
-            message: "Could not change Agent state. Refresh and try again.".into(),
+            message: error,
         }
     }
     fn broken(error: String) -> Self {
@@ -7931,22 +8944,121 @@ impl ProjectionError {
     }
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProjectionOutcome {
+    pub skill_id: String,
+    pub agent: String,
+    pub desired: crate::deployments::Intent,
+    pub state: crate::deployments::Observation,
+    pub applied: bool,
+    pub enabled: Option<bool>,
+    pub pending_recovery: bool,
+    pub error: Option<String>,
+}
+
+impl ProjectionOutcome {
+    pub(crate) fn from_snapshot(
+        snapshot: crate::deployments::Snapshot,
+        skill_id: &str,
+        agent: &str,
+        enabled: bool,
+    ) -> Result<Self, ProjectionError> {
+        use crate::deployments::{Intent, Observation};
+        let row = snapshot
+            .rows
+            .into_iter()
+            .find(|row| row.skill_id == skill_id && row.agent_key == agent)
+            .ok_or_else(|| {
+                ProjectionError::operation("部署结果缺少目标 Skill/Agent，请刷新后复核".into())
+            })?;
+        let applied = row.error.is_none()
+            && if enabled {
+                row.state == Observation::Active
+            } else {
+                matches!(row.state, Observation::Off | Observation::UnmanagedOnly)
+            };
+        Ok(Self {
+            skill_id: skill_id.into(),
+            agent: agent.into(),
+            desired: if enabled {
+                Intent::Enabled
+            } else {
+                Intent::Disabled
+            },
+            state: row.state,
+            enabled: match row.state {
+                Observation::ProjectionBroken => None,
+                Observation::Active | Observation::DisabledResidual => Some(true),
+                _ => Some(false),
+            },
+            applied,
+            pending_recovery: !applied,
+            error: row.error.or_else(|| {
+                (!applied && row.state != Observation::WaitingForAgent).then(|| {
+                    format!(
+                        "Agent 部署未完成：{:?}；已保留期望状态，请修复后重新协调",
+                        row.state
+                    )
+                })
+            }),
+        })
+    }
+
+    fn require_applied(self) -> Result<(), ProjectionError> {
+        if self.applied {
+            Ok(())
+        } else {
+            Err(ProjectionError {
+                code: match self.state {
+                    crate::deployments::Observation::UnmanagedConflict => "UNMANAGED_CONFLICT",
+                    crate::deployments::Observation::ProjectionBroken => "PROJECTION_BROKEN",
+                    crate::deployments::Observation::DisabledResidual => "DISABLED_RESIDUAL",
+                    _ => "DEPLOYMENT_PENDING",
+                },
+                message: self
+                    .error
+                    .unwrap_or_else(|| "等待 Agent 安装后恢复部署".into()),
+            })
+        }
+    }
+}
+
+pub(crate) async fn enable_skill_confirmed(
+    skill_id: String,
+    agent: String,
+    install_digest: String,
+    replace_conflicts: bool,
+) -> Result<ProjectionOutcome, ProjectionError> {
+    tokio::task::spawn_blocking(move || {
+        let (plan, _) = install_preflight_for_request(&skill_id, std::slice::from_ref(&agent))
+            .map_err(ProjectionError::operation)?;
+        validate_preflight_confirmation(&plan, Some(replace_conflicts), Some(&install_digest))
+            .map_err(ProjectionError::operation)?;
+        if !plan.sources.is_empty() {
+            install_skill_blocking(
+                skill_id.clone(),
+                vec![agent.clone()],
+                Some(replace_conflicts),
+                Some(install_digest),
+            )
+            .map_err(ProjectionError::operation)?;
+        }
+        let snapshot =
+            crate::deployments::batch_current(vec![skill_id.clone()], vec![agent.clone()], true)
+                .map_err(ProjectionError::operation)?;
+        ProjectionOutcome::from_snapshot(snapshot, &skill_id, &agent, true)
+    })
+    .await
+    .map_err(|error| ProjectionError::operation(error.to_string()))?
+}
+
 pub async fn enable_skill(skill_id: String, agent: String) -> Result<(), ProjectionError> {
     tokio::task::spawn_blocking(move || {
         let result =
             crate::deployments::batch_current(vec![skill_id.clone()], vec![agent.clone()], true)
                 .map_err(ProjectionError::operation)?;
-        if result.rows.iter().any(|row| {
-            row.skill_id == skill_id
-                && row.agent_key == agent
-                && row.state == crate::deployments::Observation::UnmanagedConflict
-        }) {
-            return Err(ProjectionError {
-                code: "UNMANAGED_CONFLICT",
-                message: "An existing Agent skill needs confirmation before replacement.".into(),
-            });
-        }
-        Ok(())
+        ProjectionOutcome::from_snapshot(result, &skill_id, &agent, true)?.require_applied()
     })
     .await
     .map_err(|error| ProjectionError::broken(error.to_string()))?
@@ -8036,9 +9148,17 @@ pub fn guest_enabled_agents(home: &Path, managed: &Path, id: &str) -> Result<Vec
 
 /// Disable (remove symlink for one agent)
 pub fn disable_skill(skill_id: String, agent: String) -> Result<(), ProjectionError> {
-    crate::deployments::batch_current(vec![skill_id], vec![agent], false)
-        .map(|_| ())
-        .map_err(ProjectionError::operation)
+    disable_skill_outcome(skill_id, agent)?.require_applied()
+}
+
+pub(crate) fn disable_skill_outcome(
+    skill_id: String,
+    agent: String,
+) -> Result<ProjectionOutcome, ProjectionError> {
+    let snapshot =
+        crate::deployments::batch_current(vec![skill_id.clone()], vec![agent.clone()], false)
+            .map_err(ProjectionError::operation)?;
+    ProjectionOutcome::from_snapshot(snapshot, &skill_id, &agent, false)
 }
 
 pub async fn disable_skill_async(skill_id: String, agent: String) -> Result<(), ProjectionError> {
@@ -8580,7 +9700,8 @@ pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<(
             if let Some(parent) = dest_path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&entry.path, &dest_path)?;
+            fs::write(&dest_path, entry.read().map_err(anyhow::Error::msg)?)?;
+            fs::set_permissions(&dest_path, fs::metadata(&entry.path)?.permissions())?;
         }
     }
     Ok(())
@@ -8598,9 +9719,19 @@ pub fn open_skill_dir(skill_id: String) -> Result<(), String> {
 /// Get version history from git log. The history walk runs on a blocking
 /// worker; the lock and projection reconciliation are unchanged.
 pub async fn get_skill_versions(skill_id: String) -> Result<Vec<SkillVersion>, String> {
-    tokio::task::spawn_blocking(move || get_skill_versions_blocking(skill_id))
-        .await
-        .map_err(|error| format!("Skill 版本历史读取异常结束: {error}"))?
+    get_skill_versions_in_space(skill_id, None).await
+}
+
+pub async fn get_skill_versions_in_space(
+    skill_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<Vec<SkillVersion>, String> {
+    tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
+        get_skill_versions_blocking(skill_id)
+    })
+    .await
+    .map_err(|error| format!("get_skill_versions 异常结束: {error}"))?
 }
 
 pub fn get_skill_versions_blocking(skill_id: String) -> Result<Vec<SkillVersion>, String> {
@@ -8612,7 +9743,117 @@ pub fn get_skill_versions_blocking(skill_id: String) -> Result<Vec<SkillVersion>
     Ok(git_versions(&skill_id))
 }
 
-/// Commit current state as a new version snapshot
+fn remove_private_profile_from_index(
+    index: &mut git2::Index,
+    remembered: &crate::profile_storage::PrivateAliases,
+) -> Result<(), String> {
+    // Ignore rules do not apply to tracked paths. Only edit the index; the
+    // active profile and content-addressed history must remain on disk.
+    let paths = index
+        .iter()
+        .filter_map(|entry| {
+            crate::profile_storage::is_reserved_path_at(remembered, &entry.path)
+                .then_some(entry.path)
+        })
+        .collect::<Vec<_>>();
+    for path in paths {
+        #[cfg(unix)]
+        let path = Path::new(std::ffi::OsStr::from_bytes(&path));
+        #[cfg(windows)]
+        let path = std::str::from_utf8(&path).map_err(|error| error.to_string())?;
+        index
+            .remove_path(Path::new(path))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Let libgit2 select paths (including tracked, ignored and deleted files),
+/// but never let it reopen a candidate by name after we have classified it.
+fn snapshot_index(path: &Path, repo: &git2::Repository) -> Result<git2::Index, String> {
+    let aliases = crate::profile_storage::private_alias_set(path)?;
+    let mut index = repo.index().map_err(|e| e.to_string())?;
+    let mut names: BTreeSet<_> = index.iter().map(|entry| entry.path).collect();
+    index
+        .add_all(
+            ["*"].iter(),
+            git2::IndexAddOption::DEFAULT,
+            Some(&mut |name, _| {
+                names.insert(name.as_os_str().as_encoded_bytes().to_vec());
+                1 // dry run
+            }),
+        )
+        .map_err(|e| e.to_string())?;
+    let odb = repo.odb().map_err(|e| e.to_string())?;
+    let mut staged = Vec::new();
+    for name in names {
+        #[cfg(unix)]
+        let relative = Path::new(std::ffi::OsStr::from_bytes(&name));
+        #[cfg(windows)]
+        let relative = Path::new(std::str::from_utf8(&name).map_err(|e| e.to_string())?);
+        let absolute = path.join(relative);
+        let tracked = index.get_path(relative, 0);
+        let stamp = if should_skip(relative) {
+            None
+        } else {
+            match fs::symlink_metadata(&absolute) {
+                Ok(meta) if meta.is_dir() && tracked.is_some() => None,
+                Ok(_) => aliases.candidate(relative)?,
+                Err(e) if tracked.is_some() && crate::profile_storage::missing_path(&e) => None,
+                Err(e) => return Err(e.to_string()),
+            }
+        };
+        let Some(stamp) = stamp else {
+            if tracked.is_some() {
+                index.remove_path(relative).map_err(|e| e.to_string())?;
+            }
+            continue;
+        };
+        // Git-only snapshots have no package cap. Stream the checked handle
+        // into a blob without allocating the file or reopening it by name.
+        let mut blob = odb
+            .writer(stamp.size as usize, git2::ObjectType::Blob)
+            .map_err(|e| e.to_string())?;
+        stamp.copy_to(&absolute, &mut blob)?;
+        let id = blob.finalize().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        let executable = fs::metadata(&absolute)
+            .map_err(|e| e.to_string())?
+            .permissions()
+            .mode()
+            & 0o111
+            != 0;
+        #[cfg(windows)]
+        let executable = tracked.is_some_and(|entry| entry.mode == 0o100755);
+        let mode = if executable { 0o100755 } else { 0o100644 };
+        let entry = git2::IndexEntry {
+            ctime: git2::IndexTime::new(0, 0),
+            mtime: git2::IndexTime::new(0, 0),
+            dev: 0,
+            ino: 0,
+            mode,
+            uid: 0,
+            gid: 0,
+            file_size: stamp.size as u32,
+            id,
+            flags: 0,
+            flags_extended: 0,
+            path: name,
+        };
+        // Adding a parent file can evict tracked children before we inspect
+        // their deletions. Finish all removals before adding replacements.
+        staged.push((absolute, stamp, entry));
+    }
+    crate::profile_storage::prepare_git_write(path)?;
+    for (absolute, stamp, entry) in staged {
+        stamp.check(&absolute)?;
+        index.add(&entry).map_err(|e| e.to_string())?;
+    }
+    index.write().map_err(|e| e.to_string())?;
+    Ok(index)
+}
+
+/// Commit current state as a new version snapshot.
 pub(crate) fn create_skill_snapshot_at_path(path: &Path, message: &str) -> Result<(), String> {
     create_skill_snapshot_with_author_at_path(path, message, "SkillHub")
 }
@@ -8624,12 +9865,7 @@ pub(crate) fn create_skill_snapshot_with_author_at_path(
 ) -> Result<(), String> {
     let repo = crate::version_policy::init_repository(path).map_err(|error| error.to_string())?;
     ensure_git_excludes(path).map_err(|error| error.to_string())?;
-    let mut index = repo.index().map_err(|e| e.to_string())?;
-    let _ = index.remove_path(Path::new(".skillhub.json"));
-    index
-        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
-        .map_err(|e| e.to_string())?;
-    index.write().map_err(|e| e.to_string())?;
+    let mut index = snapshot_index(path, &repo)?;
     let tree_id = index.write_tree().map_err(|e| e.to_string())?;
     let tree = repo.find_tree(tree_id).map_err(|e| e.to_string())?;
     crate::version_policy::tree_content(&repo, &tree)?;
@@ -8639,6 +9875,7 @@ pub(crate) fn create_skill_snapshot_with_author_at_path(
         return Ok(());
     }
     let parents: Vec<&git2::Commit> = parent.iter().collect();
+    crate::profile_storage::prepare_git_write(path)?;
     repo.commit(Some("HEAD"), &sig, &sig, message, &tree, &parents)
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -8740,6 +9977,9 @@ pub fn save_snapshot_with_version_by_at(
     if version.is_some_and(|v| crate::version_policy::ordinal(v).is_none()) {
         return Err("VERSION_FORMAT_INVALID: 版本号必须是三个单数字，如 0.1.0".into());
     }
+    // current() is a best-effort lookup. Verify before it so a failed
+    // alias read cannot be mistaken for a dirty working tree and retried.
+    crate::profile_storage::prepare_git_write(root)?;
     if let Some(current) = crate::version_policy::current(root, &profile.version_metadata) {
         profile.version = current.label.clone();
         if let Some(crate::version_policy::VersionIntent::Save {
@@ -8874,7 +10114,7 @@ pub fn write_version_profile_at(root: &Path, profile: &SkillHubProfile) -> Resul
         .map_err(|e| e.to_string())?;
     let original = root.join(".skillhub.json");
     if original.exists() {
-        let bytes = fs::read(&original).map_err(|e| e.to_string())?;
+        let bytes = read_profile_bytes(&original)?.ok_or("Skill Profile 不存在")?;
         let backup = backup_root.join(format!(
             "{}.{}.json",
             root.file_name().unwrap_or_default().to_string_lossy(),
@@ -8914,6 +10154,9 @@ pub(crate) fn create_numbered_snapshot_with_source_at(
     message: &str,
     author: &str,
 ) -> Result<(), String> {
+    // Reconcile detached rewrites and record oversized aliases before the
+    // first content read, including acquired Skills that bypass snapshot_index.
+    crate::profile_storage::prepare_git_write(root)?;
     let (content, _) = crate::library_sync::content::local_identity(root, None)?;
     let before = crate::version_policy::head(root);
     if before
@@ -9060,9 +10303,19 @@ pub struct SkillVersionState {
 }
 
 pub async fn get_skill_version_state(skill_id: String) -> Result<SkillVersionState, String> {
-    tokio::task::spawn_blocking(move || get_skill_version_state_blocking(skill_id))
-        .await
-        .map_err(|error| format!("Skill 版本状态读取异常结束: {error}"))?
+    get_skill_version_state_in_space(skill_id, None).await
+}
+
+pub async fn get_skill_version_state_in_space(
+    skill_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<SkillVersionState, String> {
+    tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
+        get_skill_version_state_blocking(skill_id)
+    })
+    .await
+    .map_err(|error| format!("get_skill_version_state 异常结束: {error}"))?
 }
 
 pub fn get_skill_version_state_blocking(skill_id: String) -> Result<SkillVersionState, String> {
@@ -9108,23 +10361,6 @@ pub fn get_skill_version_state_blocking(skill_id: String) -> Result<SkillVersion
     })
 }
 
-pub(crate) fn remove_sidecar_path(path: &Path) -> Result<(), String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.to_string()),
-    };
-    if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        fs::remove_dir_all(path).map_err(|error| error.to_string())
-    } else {
-        if metadata.file_type().is_symlink() {
-            crate::platform_fs::remove_link(path).map_err(|error| error.to_string())
-        } else {
-            fs::remove_file(path).map_err(|error| error.to_string())
-        }
-    }
-}
-
 #[cfg(test)]
 pub fn restore_skill_version_at_path(path: &Path, hash: &str) -> Result<(), String> {
     restore_skill_version_identity_at_path(path, hash, None)
@@ -9166,19 +10402,13 @@ pub fn restore_skill_version_identity_at_path(
     } else {
         mappings.into_iter().next()
     };
-    let profile_path = path.join(".skillhub.json");
-    let current_profile = match fs::symlink_metadata(&profile_path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err("拒绝恢复包含符号链接的 SkillHub Profile".into())
-        }
-        Ok(metadata) if metadata.is_file() => Some((
-            fs::read(&profile_path).map_err(|error| error.to_string())?,
-            metadata.permissions(),
-        )),
-        Ok(_) => return Err("SkillHub Profile 必须是普通文件".into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.to_string()),
-    };
+    validate_restore_private_state_at(path)?;
+    let original_profile = version_profile.clone();
+    let original_profile_bytes = crate::cli_lifecycle::read_bounded_regular(
+        &path.join(".skillhub.json"),
+        crate::profile_storage::HISTORY_BYTES,
+    )
+    .map_err(|error| format!("无法安全读取原始 Profile: {error:?}"))?;
 
     // Pinned open: the checkout below must write the stored bytes verbatim (#353).
     let repo = crate::version_policy::open_repository(path).map_err(|error| error.to_string())?;
@@ -9190,10 +10420,16 @@ pub fn restore_skill_version_identity_at_path(
     let statuses = repo
         .statuses(Some(&mut status_options))
         .map_err(|error| format!("无法确认版本恢复前的工作区状态: {error}"))?;
-    if statuses
-        .iter()
-        .any(|entry| entry.path() != Ok(".skillhub.json"))
-    {
+    let aliases = crate::profile_storage::private_alias_set(path)?;
+    if statuses.iter().any(|entry| {
+        if crate::profile_storage::is_reserved_path_at(&aliases, entry.path_bytes()) {
+            return false;
+        }
+        entry.path().map_or(true, |path| {
+            !crate::profile_storage::is_private_path(Path::new(path))
+                && !is_generated_path(Path::new(path))
+        })
+    }) {
         return Err(
             "版本恢复前检测到未保存内容；可能有 Agent 投影编辑刚刚回写，请先创建快照".into(),
         );
@@ -9203,63 +10439,242 @@ pub fn restore_skill_version_identity_at_path(
     let commit = repo.find_commit(oid).map_err(|error| error.to_string())?;
     let tree = commit.tree().map_err(|error| error.to_string())?;
     crate::cli_lifecycle::validate_restore_target_tree_for_checkout(&repo, &tree)?;
-    let mut checkout = git2::build::CheckoutBuilder::new();
-    checkout.force();
-    let checkout_result = repo
-        .checkout_tree(tree.as_object(), Some(&mut checkout))
-        .map_err(|error| error.to_string());
-
-    // `.skillhub.json` is current account/runtime metadata, not historical Skill content.
-    // Restore it even when checkout partially fails so an old version cannot rebind the Skill.
-    let profile_result = (|| -> Result<(), String> {
-        remove_sidecar_path(&profile_path)?;
-        if let Some((contents, permissions)) = current_profile {
-            fs::write(&profile_path, contents).map_err(|error| error.to_string())?;
-            fs::set_permissions(&profile_path, permissions).map_err(|error| error.to_string())?;
+    restore_worktree::validate_conflicts(path, &repo, &tree)?;
+    let mut index = repo.index().map_err(|error| error.to_string())?;
+    let original_tree_id = index.write_tree().map_err(|error| error.to_string())?;
+    let original_tree = repo
+        .find_tree(original_tree_id)
+        .map_err(|error| error.to_string())?;
+    let original_head = repo
+        .head()
+        .and_then(|head| head.peel_to_commit())
+        .map_err(|error| error.to_string())?
+        .id();
+    let index_path = repo.path().join("index");
+    let original_index = fs::read(&index_path).map_err(|error| error.to_string())?;
+    let index_permissions = fs::metadata(&index_path)
+        .map_err(|error| error.to_string())?
+        .permissions();
+    let mut paths = BTreeSet::new();
+    for candidate in [&original_tree, &tree] {
+        candidate
+            .walk(git2::TreeWalkMode::PreOrder, |parent, entry| {
+                if is_generated_path(Path::new(parent)) {
+                    return git2::TreeWalkResult::Skip;
+                }
+                let Ok(name) = entry.name() else {
+                    // Never turn an undecodable index path into an empty
+                    // checkout pathspec (which could include private data).
+                    return git2::TreeWalkResult::Abort;
+                };
+                let relative = format!("{parent}{name}");
+                if crate::profile_storage::is_reserved_path_at(&aliases, relative.as_bytes())
+                    || is_generated_path(Path::new(&relative))
+                {
+                    return git2::TreeWalkResult::Skip;
+                }
+                if entry.kind() != Some(git2::ObjectType::Tree) {
+                    paths.insert(relative);
+                }
+                git2::TreeWalkResult::Ok
+            })
+            .map_err(|error| error.to_string())?;
+    }
+    let worktree = restore_worktree::Snapshot::capture(path, &paths)?;
+    let checkout_content = |target: &git2::Tree<'_>| -> Result<(), String> {
+        if paths.is_empty() {
+            return Err("版本没有可恢复的 Skill 内容".into());
+        }
+        let mut checkout = git2::build::CheckoutBuilder::new();
+        checkout.force().disable_pathspec_match(true);
+        for relative in &paths {
+            checkout.path(relative);
+        }
+        // Never let checkout touch current private metadata, even when an old
+        // Git index tracks it. A later snapshot cleans only its index entries.
+        crate::profile_storage::prepare_git_write(path)?;
+        repo.checkout_tree(target.as_object(), Some(&mut checkout))
+            .map_err(|error| error.to_string())
+    };
+    let result = (|| -> Result<(), String> {
+        checkout_content(&tree)?;
+        // Restore owns exactly the selected tree, never a fresh add_all after
+        // changing ignore rules. Unrelated local files stay outside Git.
+        ensure_git_excludes(path).map_err(|error| error.to_string())?;
+        let mut restored_index = repo.index().map_err(|error| error.to_string())?;
+        restored_index
+            .read_tree(&tree)
+            .map_err(|error| error.to_string())?;
+        remove_private_profile_from_index(&mut restored_index, &aliases)?;
+        crate::profile_storage::prepare_git_write(path)?;
+        restored_index.write().map_err(|error| error.to_string())?;
+        let restored_tree_id = restored_index
+            .write_tree()
+            .map_err(|error| error.to_string())?;
+        if restored_tree_id != tree.id() {
+            return Err("恢复内容树与目标版本不一致".into());
+        }
+        let signature = git2::Signature::now("SkillHub", "skillhub@local")
+            .map_err(|error| error.to_string())?;
+        let parent = repo
+            .find_commit(original_head)
+            .map_err(|error| error.to_string())?;
+        crate::profile_storage::prepare_git_write(path)?;
+        repo.commit(
+            Some("HEAD"),
+            &signature,
+            &signature,
+            &format!("恢复版本 {}", &hash[..8]),
+            &tree,
+            &[&parent],
+        )
+        .map_err(|error| error.to_string())?;
+        let mut clean_index = repo.index().map_err(|error| error.to_string())?;
+        clean_index.read(true).map_err(|error| error.to_string())?;
+        if clean_index
+            .iter()
+            .any(|entry| crate::profile_storage::is_reserved_path_at(&aliases, &entry.path))
+        {
+            return Err("版本恢复快照索引包含私有路径".into());
+        }
+        repo.head()
+            .and_then(|head| head.peel_to_tree())
+            .map_err(|error| error.to_string())?
+            .walk(git2::TreeWalkMode::PreOrder, |parent, entry| {
+                let mut relative = parent.as_bytes().to_vec();
+                relative.extend_from_slice(entry.name_bytes());
+                if crate::profile_storage::is_reserved_path_at(&aliases, &relative) {
+                    git2::TreeWalkResult::Abort
+                } else {
+                    git2::TreeWalkResult::Ok
+                }
+            })
+            .map_err(|_| "版本恢复快照包含私有路径".to_string())?;
+        let writes_profile = selected.is_some();
+        if let Some(mut mapped) = selected {
+            let accepted = mapped
+                .receipt
+                .as_ref()
+                .filter(|_| {
+                    version_profile.version_metadata.account_id
+                        == version_profile.library_account_id
+                        && version_profile.version_metadata.entry_id
+                            == version_profile.library_entry_id
+                })
+                .map(|r| crate::version_policy::VersionIntent::Select {
+                    receipt_id: r.receipt_id.clone(),
+                });
+            if accepted.is_some() {
+                mapped.pending = accepted;
+            }
+            version_profile.version = mapped.label.clone();
+            version_profile.version_metadata.current_receipt = None;
+            if let Some(restored_hash) = crate::version_policy::head(path) {
+                version_profile
+                    .version_metadata
+                    .commits
+                    .insert(restored_hash, mapped);
+            }
+        }
+        if writes_profile {
+            write_version_profile_at(path, &version_profile)?;
+        } else if fs::read(path.join(".skillhub.json")).ok() != original_profile_bytes {
+            return Err("未编号恢复改变了当前 Profile 字节".into());
+        }
+        crate::profile_storage::secure_history_permissions(path)?;
+        let mut restored = library_read_profile_readonly(path)?;
+        crate::version_policy::normalize_history(path, &mut restored.version_metadata)?;
+        if serde_json::to_value(&restored).map_err(|error| error.to_string())?
+            != serde_json::to_value(&version_profile).map_err(|error| error.to_string())?
+        {
+            return Err("版本恢复后 Profile 或历史身份发生非预期改变".into());
         }
         Ok(())
     })();
-    if let Err(profile_error) = profile_result {
-        return match checkout_result {
-            Ok(()) => Err(format!("无法保留当前 SkillHub Profile: {profile_error}")),
-            Err(checkout_error) => Err(format!(
-                "版本恢复失败: {checkout_error}; 同时无法保留当前 SkillHub Profile: {profile_error}"
-            )),
+    if let Err(error) = result {
+        let rollback = (|| -> Result<(), String> {
+            let mut failures = Vec::new();
+            let mut attempt = |result: Result<(), String>| {
+                if let Err(error) = result {
+                    failures.push(error);
+                }
+            };
+            attempt(worktree.restore(path));
+            attempt((|| {
+                crate::profile_storage::prepare_git_write(path)?;
+                repo.head()
+                    .map_err(|error| error.to_string())?
+                    .resolve()
+                    .map_err(|error| error.to_string())?
+                    .set_target(original_head, "rollback failed version restore")
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            })());
+            attempt(restore_worktree::replace_leaf(
+                &index_path,
+                &original_index,
+                &index_permissions,
+            ));
+            if !library_read_profile_readonly(path).is_ok_and(|profile| {
+                serde_json::to_value(&profile).ok() == serde_json::to_value(&original_profile).ok()
+            }) {
+                attempt(library_write_profile(path, &original_profile));
+            }
+            if let Some(bytes) = &original_profile_bytes {
+                attempt(
+                    fs::write(path.join(".skillhub.json"), bytes)
+                        .map_err(|error| error.to_string()),
+                );
+            }
+            attempt(worktree.verify(path));
+            if fs::read(&index_path).map_err(|error| error.to_string())? != original_index
+                || crate::version_policy::head(path).as_deref()
+                    != Some(original_head.to_string().as_str())
+                || fs::read(path.join(".skillhub.json")).ok() != original_profile_bytes
+            {
+                return Err("恢复现场核对失败".into());
+            }
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; "))
+            }
+        })();
+        return match rollback {
+            Ok(()) => Err(format!("版本恢复失败，已回滚内容与版本身份: {error}")),
+            Err(rollback) => Err(format!("版本恢复失败: {error}; 回滚失败: {rollback}")),
         };
-    }
-    checkout_result?;
-    drop(tree);
-    drop(commit);
-    drop(repo);
-    create_skill_snapshot_at_path(path, &format!("恢复版本 {}", &hash[..hash.len().min(8)]))?;
-    if let Some(mut mapped) = selected {
-        let accepted = mapped
-            .receipt
-            .as_ref()
-            .filter(|_| {
-                version_profile.version_metadata.account_id == version_profile.library_account_id
-                    && version_profile.version_metadata.entry_id == version_profile.library_entry_id
-            })
-            .map(|r| crate::version_policy::VersionIntent::Select {
-                receipt_id: r.receipt_id.clone(),
-            });
-        if accepted.is_some() {
-            mapped.pending = accepted;
-        }
-        version_profile.version = mapped.label.clone();
-        version_profile.version_metadata.current_receipt = None;
-        if let Some(restored_hash) = crate::version_policy::head(path) {
-            version_profile
-                .version_metadata
-                .commits
-                .insert(restored_hash, mapped);
-        }
-        write_version_profile_at(path, &version_profile)?;
     }
     Ok(())
 }
 
+pub(crate) fn validate_restore_private_state_at(path: &Path) -> Result<(), String> {
+    let directory = path.join(".skillhub");
+    match fs::symlink_metadata(&directory) {
+        Ok(_) => {
+            crate::cli_lifecycle::require_real_directory(&directory, "版本历史目录必须是真实目录")
+                .map_err(|error| format!("{error:?}"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// Restore to a specific git commit
+pub async fn restore_skill_version_in_space(
+    skill_id: String,
+    hash: String,
+    receipt_id: Option<String>,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
+        restore_skill_version(skill_id, hash, receipt_id)
+    })
+    .await
+    .map_err(|error| format!("restore_skill_version 异常结束: {error}"))?
+}
+
 pub fn restore_skill_version(
     skill_id: String,
     hash: String,
@@ -9571,7 +10986,7 @@ pub(crate) fn read_skill_file_at(root: &Path, requested: &str) -> Result<SkillFi
             size: entry.size,
         });
     }
-    let bytes = fs::read(&entry.path).map_err(|error| format!("无法读取文件: {error}"))?;
+    let bytes = entry.read()?;
     let sniff = &bytes[..bytes.len().min(BINARY_SNIFF_BYTES)];
     if sniff.contains(&0) {
         return Ok(SkillFilePreview::Binary {
@@ -9727,6 +11142,10 @@ pub async fn write_avatar_parking(
 }
 
 pub(crate) fn write_private_text_file(path: &Path, contents: &str) -> Result<(), String> {
+    write_private_bytes(path, contents.as_bytes())
+}
+
+fn write_private_bytes(path: &Path, contents: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("路径无效")?;
     let temporary = parent.join(format!(
         ".{}.{}.tmp",
@@ -9741,7 +11160,7 @@ pub(crate) fn write_private_text_file(path: &Path, contents: &str) -> Result<(),
         .mode(0o600)
         .open(&temporary)
         .map_err(|error| error.to_string())?;
-    std::io::Write::write_all(&mut file, contents.as_bytes()).map_err(|error| error.to_string())?;
+    std::io::Write::write_all(&mut file, contents).map_err(|error| error.to_string())?;
     file.sync_all().map_err(|error| error.to_string())?;
     drop(file);
     fs::rename(&temporary, path).map_err(|error| {
@@ -11202,11 +12621,7 @@ pub(crate) fn package_skill_root(
     if !root.join("SKILL.md").is_file() {
         return Err("Skill 缺少 SKILL.md".into());
     }
-    let package_files = collect_skill_tree(root)?
-        .into_iter()
-        .filter(|entry| !entry.is_directory)
-        .map(|entry| (entry.normalized, entry.path))
-        .collect::<Vec<_>>();
+    let package_files = library_tree_files(root)?;
 
     let cursor = Cursor::new(Vec::<u8>::new());
     let mut writer = ZipWriter::new(cursor);
@@ -11214,25 +12629,11 @@ pub(crate) fn package_skill_root(
     // Keep order and mtimes deterministic, but retain the executable semantic
     // because it changes whether an Agent can invoke a bundled script directly.
     // All unrelated permission bits are normalized away.
-    for (name, path) in package_files {
-        let bytes = fs::read(&path).map_err(|error| error.to_string())?;
-        #[cfg(unix)]
-        let unix_mode = Some(
-            fs::metadata(&path)
-                .map_err(|error| error.to_string())?
-                .permissions()
-                .mode(),
-        );
-        // Windows does not expose a Unix executable bit. Treating a writable
-        // NTFS file as mode 0700 would make every packaged resource executable
-        // when another platform installs it.
-        #[cfg(windows)]
-        let unix_mode = None;
-        let unix_mode = match executables {
-            Some(executables) if executables.contains(&name) => Some(0o755),
-            Some(_) => Some(0o644),
-            None => unix_mode,
-        };
+    for file in package_files {
+        let bytes = file.read()?;
+        let name = file.path;
+        let executable = executables.map_or(file.executable, |paths| paths.contains(&name));
+        let unix_mode = Some(if executable { 0o755 } else { 0o644 });
         let options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(ZipDateTime::default())
@@ -12731,7 +14132,15 @@ pub(crate) fn rollback_marketplace_replacement_at(
 }
 
 pub async fn rollback_marketplace_replacement(recovery_id: String) -> Result<(), String> {
+    rollback_marketplace_replacement_in_space(recovery_id, None).await
+}
+
+pub async fn rollback_marketplace_replacement_in_space(
+    recovery_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
+        let _lease = expected_session_lease(space.as_ref())?;
         rollback_marketplace_replacement_at(
             &crate::user_home_dir().ok_or("Cannot find home dir")?,
             &skillhub_dir(),
@@ -13029,6 +14438,13 @@ pub struct LibraryTreeFile {
     pub absolute: PathBuf,
     /// Unix executable bit; always false where the file system has none.
     pub executable: bool,
+    stamp: crate::profile_storage::FileStamp,
+}
+
+impl LibraryTreeFile {
+    pub(crate) fn read(&self) -> Result<Vec<u8>, String> {
+        self.stamp.read(&self.absolute)
+    }
 }
 
 pub fn library_tree_files(root: &Path) -> Result<Vec<LibraryTreeFile>, String> {
@@ -13049,6 +14465,7 @@ pub fn library_tree_files(root: &Path) -> Result<Vec<LibraryTreeFile>, String> {
                 path: entry.normalized,
                 absolute: entry.path,
                 executable,
+                stamp: entry.stamp.ok_or("不能读取目录")?,
             })
         })
         .collect()
@@ -13104,15 +14521,7 @@ pub fn library_snapshot_at(path: &Path, message: &str) -> Result<(), String> {
 pub fn library_snapshot_inner(path: &Path, message: &str, allow_empty: bool) -> Result<(), String> {
     let repo = crate::version_policy::init_repository(path).map_err(|error| error.to_string())?;
     ensure_git_excludes(path).map_err(|error| error.to_string())?;
-    let mut index = repo.index().map_err(|error| error.to_string())?;
-    let _ = index.remove_path(Path::new(".skillhub.json"));
-    index
-        .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
-        .map_err(|error| error.to_string())?;
-    index
-        .update_all(["*"].iter(), None)
-        .map_err(|error| error.to_string())?;
-    index.write().map_err(|error| error.to_string())?;
+    let mut index = snapshot_index(path, &repo)?;
     let tree_id = index.write_tree().map_err(|error| error.to_string())?;
     let tree = repo.find_tree(tree_id).map_err(|error| error.to_string())?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
@@ -13126,6 +14535,7 @@ pub fn library_snapshot_inner(path: &Path, message: &str, allow_empty: bool) -> 
     let signature =
         git2::Signature::now("SkillHub", "skillhub@local").map_err(|error| error.to_string())?;
     let parents: Vec<&git2::Commit> = parent.iter().collect();
+    crate::profile_storage::prepare_git_write(path)?;
     repo.commit(
         Some("HEAD"),
         &signature,
@@ -13390,11 +14800,18 @@ pub fn library_copy_tree(source: &Path, target: &Path) -> Result<(), String> {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
-        fs::copy(&file.absolute, &destination).map_err(|error| error.to_string())?;
+        fs::write(&destination, file.read()?).map_err(|e| e.to_string())?;
+        let mode = fs::metadata(&file.absolute)
+            .map_err(|e| e.to_string())?
+            .permissions();
+        fs::set_permissions(&destination, mode).map_err(|e| e.to_string())?;
     }
     let sidecar = source.join(".skillhub.json");
     if sidecar.is_file() {
-        fs::copy(&sidecar, target.join(".skillhub.json")).map_err(|error| error.to_string())?;
+        // A compact profile references private history, so copy its full view
+        // and publish a matching local object rather than a dangling reference.
+        write_profile_at_path(target, &read_profile_at_path(source)?)
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -17997,6 +19414,12 @@ mod tests {
         fs::write(root.join("SKILL.md"), "# Env capture\n").expect("write skill");
         fs::create_dir_all(root.join("scripts")).expect("create scripts directory");
         fs::write(root.join("scripts/run.py"), "print('safe')\n").expect("write script");
+        fs::create_dir(root.join(".skillhub")).unwrap();
+        fs::write(
+            root.join(".skillhub/version-history-fixture.json"),
+            "private metadata",
+        )
+        .unwrap();
         fs::write(
             root.join(".env"),
             "OPENAI_API_KEY='base-secret'\nSHARED_KEY='base'\n",
@@ -18022,6 +19445,7 @@ mod tests {
         );
 
         let resources = canonical_resource_names(&root).expect("read safe projection resources");
+        assert!(!resources.contains(&".skillhub".to_string()));
         assert!(!resources.contains(&".env".to_string()));
         assert!(!resources.contains(&".env.local".to_string()));
         assert!(!resources.contains(&"scripts".to_string()));
@@ -18280,6 +19704,45 @@ mod tests {
         create_skill_package_from_root(&directory)
             .expect("token-like source text must not block Skill synchronization");
         fs::remove_dir_all(directory).expect("remove fixture directory");
+    }
+
+    #[test]
+    fn non_utf8_git_excludes_preserve_original_bytes_and_are_idempotent() {
+        let root = std::env::temp_dir().join(format!("exclude-bytes-{}", uuid::Uuid::new_v4()));
+        let path = root.join(".git/info/exclude");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = b"# legacy \x81\xff\r\ncustom-secret-rule\r\n.env\r\nlast-rule";
+        fs::write(&path, original).unwrap();
+        ensure_git_excludes(&root).unwrap();
+        let first = fs::read(&path).unwrap();
+        assert!(first.starts_with(original));
+        ensure_git_excludes(&root).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), first);
+        assert_eq!(
+            first
+                .split(|byte| *byte == b'\n')
+                .filter(|line| line.trim_ascii() == b".env")
+                .count(),
+            1
+        );
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(ensure_git_excludes(&root).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_excludes_refuse_symlinks_without_modifying_the_target() {
+        let root = std::env::temp_dir().join(format!("exclude-link-{}", uuid::Uuid::new_v4()));
+        let path = root.join(".git/info/exclude");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let target = root.join("outside.txt");
+        fs::write(&target, b"user rules\xff").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(ensure_git_excludes(&root).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"user rules\xff");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -18650,6 +20113,7 @@ labels: [验收, Mac, SkillHub]
         index
             .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
             .expect("add first version");
+        index.remove_path(Path::new(".skillhub.json")).unwrap();
         index.write().expect("write first index");
         let first_tree_id = index.write_tree().expect("write first tree");
         let first_tree = repository

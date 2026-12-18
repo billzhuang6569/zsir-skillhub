@@ -101,13 +101,13 @@ export default function SkillBatchDialog({ skills, action, onClose }: {
       if (shared.some(item => item.id === skill.serverId && item.authorId === accountId)) return { ...base, kind: 'skipped', message: t("Already shared") }
       // Same author-asset preparation used by the single-item detail flow.
       // Always refresh local state first; never share a stale pending selection.
-      const locals = await getLocalSkills()
+      const locals = await getLocalSkills(space)
       if (!sessionMatches() || cancelled.current) return { ...base, kind: 'stopped', message: t("Batch stopped") }
       const fresh = locals.find(item => item.libraryEntryId === skill.libraryEntryId && item.libraryAccountId === accountId)
       if (!fresh) return { ...base, kind: 'failed', message: t("The local copy has changed. Refresh and try again") }
       const freshReason = cloudOperationReason(fresh, accountId, 'share', useStore.getState().librarySyncEnabled, navigator.onLine)
       if (freshReason) return { ...base, kind: 'failed', message: freshReason }
-      const prepared = await prepareAccountTeamShare(fresh, accountId, () => sessionMatches() && !cancelled.current)
+      const prepared = await prepareAccountTeamShare(fresh, accountId, () => sessionMatches() && !cancelled.current, space)
       if (!sessionMatches() || cancelled.current) return { ...base, kind: 'stopped', message: t("Batch stopped") }
       const shareable = await shareSkillWithServerSync({ skill: prepared, currentUserId: accountId, teamId,
         sync: async () => prepared,

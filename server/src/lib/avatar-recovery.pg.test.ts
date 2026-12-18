@@ -25,7 +25,7 @@ describe.skipIf(!url).each(matrix)('avatar anti-stale $mode / $profile (PostgreS
   const requests: Array<{ request_id: string; endpoint_id: string; sent_at: string; json_input: unknown }> = []
   const draft = vi.fn(), upload = vi.fn(), download = vi.fn()
   const logger = { warn: vi.fn(), info: vi.fn() } as unknown as FastifyBaseLogger
-  const generatedUrl = profile === 'selfhost' ? `/media/aa/${'a'.repeat(64)}.jpg` : 'https://picem-media.whatonearth.work/avatar.jpg'
+  const generatedUrl = profile === 'selfhost' ? `/media/aa/${'a'.repeat(64)}.jpg` : 'https://images.example.com/avatar.jpg'
   const future = new Date('2999-01-01T00:00:00Z')
   beforeAll(async () => {
     vi.resetModules()

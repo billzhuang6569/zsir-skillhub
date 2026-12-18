@@ -313,6 +313,7 @@ impl Drop for SessionLease {
 /// transitions cannot replace that session.
 pub struct CurrentSessionLease {
     _lease: SessionLease,
+    session: RuntimeSession,
 }
 
 /// Exclusive Runtime Session lease for one-time local data migrations (#253):
@@ -350,12 +351,9 @@ pub struct ImportAttribution {
 
 impl ImportAttribution {
     pub fn begin_expected(space: &crate::server_request::SpaceHandle) -> Result<Self, String> {
-        let attribution = Self::begin();
-        crate::spaces::require_handle(
-            attribution.session.as_ref().ok_or(IMPORT_ACCOUNT_CHANGED)?,
-            space,
-        )?;
-        Ok(attribution)
+        let session = runtime_session_snapshot()?;
+        crate::spaces::require_handle(&session, space)?;
+        Ok(Self::from_session(Some(session)))
     }
     pub fn begin() -> Self {
         Self::begin_at(&skillhub_dir())
@@ -365,6 +363,10 @@ impl ImportAttribution {
         let session = runtime_session_snapshot_at(root)
             .ok()
             .filter(|session| !session.is_sync_pending());
+        Self::from_session(session)
+    }
+
+    fn from_session(session: Option<RuntimeSession>) -> Self {
         let account_id = session
             .as_ref()
             .filter(|session| session.auth_token().is_some())
@@ -426,6 +428,7 @@ pub struct ResolvedEnvironment {
     declared_names: BTreeSet<String>,
     session_lease: Option<SessionLease>,
     declaration_identity: Option<(PathBuf, String)>,
+    profile_snapshot: Option<(PathBuf, String, crate::SkillHubProfile)>,
     skill_context: Option<(
         PathBuf,
         crate::unified_keys::key_resolver::SkillContext,
@@ -574,6 +577,18 @@ impl ResolvedEnvironment {
         // transition cannot race between credential resolution and inheritance.
         if let Some((root, expected)) = &self.declaration_identity {
             let check = crate::env_declaration::read(root).and_then(|current| {
+                if let Some((managed, id, expected_profile)) = &self.profile_snapshot {
+                    let current_profile = read_profile_at(managed, id)?;
+                    if serde_json::to_value(&current_profile)
+                        .map_err(|_| "KEY_SKILL_IDENTITY_CHANGED")?
+                        != serde_json::to_value(expected_profile)
+                            .map_err(|_| "KEY_SKILL_IDENTITY_CHANGED")?
+                    {
+                        return Err(
+                            "KEY_SKILL_IDENTITY_CHANGED: Skill 来源已变化，请重新运行".into()
+                        );
+                    }
+                }
                 if let Some((managed, expected_skill, user)) = &self.skill_context {
                     let profile = read_profile_at(managed, &expected_skill.local_id)?;
                     let actual = crate::unified_keys::key_resolver::SkillContext::new(
@@ -1195,9 +1210,9 @@ pub fn ensure_private_directory(path: &Path) -> Result<(), String> {
             }
         }
     }
-    fs::create_dir_all(path).map_err(|error| error.to_string())?;
+    fs::create_dir_all(path).map_err(crate::io_context::io_ctx("create_dir_all", path))?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))
-        .map_err(|error| error.to_string())?;
+        .map_err(crate::io_context::io_ctx("set_permissions", path))?;
     crate::platform_fs::set_private_acl(path)
 }
 
@@ -1564,13 +1579,14 @@ pub fn write_private_json_outcome<T: Serialize>(
             .create_new(true)
             .mode(0o600)
             .open(&temporary)
-            .map_err(|error| error.to_string())?;
+            .map_err(crate::io_context::io_ctx("create_temp_file", &temporary))?;
         crate::platform_fs::set_private_acl(&temporary)?;
         file.write_all(&contents)
-            .map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
+            .map_err(crate::io_context::io_ctx("write_temp_file", &temporary))?;
+        file.sync_all()
+            .map_err(crate::io_context::io_ctx("sync_temp_file", &temporary))?;
         crate::platform_fs::replace_private_file(&temporary, path)
-            .map_err(|error| error.to_string())?;
+            .map_err(crate::io_context::io_ctx2("replace_file", &temporary, path))?;
         #[cfg(test)]
         if path.file_name().is_some_and(|name| name == "session.json")
             && TEST_SESSION_POST_REPLACE_ERROR.with(|fail| fail.replace(false))
@@ -1913,6 +1929,19 @@ pub fn runtime_session_is_current(expected: &RuntimeSession) -> Result<bool, Str
     runtime_session_is_current_at(&skillhub_dir(), expected)
 }
 
+pub(crate) fn acquire_expected_session_lease(
+    space: &crate::server_request::SpaceHandle,
+) -> Result<CurrentSessionLease, String> {
+    let root = skillhub_dir();
+    let lease = acquire_session_lock_at(&root, SessionLockMode::Shared)?;
+    let session = read_session_at(&root)?;
+    crate::spaces::require_handle(&session, space)?;
+    Ok(CurrentSessionLease {
+        _lease: lease,
+        session,
+    })
+}
+
 pub fn acquire_current_session_lease_at(
     root: &Path,
     expected: &RuntimeSession,
@@ -1922,7 +1951,10 @@ pub fn acquire_current_session_lease_at(
     if !current.same_identity(expected) {
         return Ok(None);
     }
-    Ok(Some(CurrentSessionLease { _lease: lease }))
+    Ok(Some(CurrentSessionLease {
+        _lease: lease,
+        session: current,
+    }))
 }
 
 pub fn acquire_current_session_lease(
@@ -2034,10 +2066,8 @@ pub fn read_profile_at(root: &Path, skill_id: &str) -> Result<crate::SkillHubPro
     if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err("Skill Profile 不能是符号链接".into());
     }
-    let bytes = fs::read(path).map_err(|_| "Skill 缺少 .skillhub.json".to_string())?;
-    if bytes.len() > MAX_RUNTIME_JSON_BYTES {
-        return Err("Skill Profile 过大".into());
-    }
+    let bytes = crate::commands::read_profile_bytes(&path)?
+        .ok_or_else(|| "Skill 缺少 .skillhub.json".to_string())?;
     let json: SkillHubJson =
         serde_json::from_slice(&bytes).map_err(|_| "Skill Profile JSON 已损坏".to_string())?;
     json.skillhub
@@ -2702,6 +2732,7 @@ pub(crate) async fn resolve_env_once_at(
             session_lease: Some(resolved.session_lease._lease),
             key_lease: Some(resolved.key_lease),
             declaration_identity: Some((skill_root, declaration.content_sha256)),
+            profile_snapshot: None,
             skill_context: Some((
                 managed_root.to_path_buf(),
                 resolved.skill_context,
@@ -2896,6 +2927,7 @@ pub(crate) async fn resolve_env_once_at(
     environment.key_lease = Some(key_lease);
     environment.declared_names = allowed;
     environment.declaration_identity = Some((skill_root, declaration.content_sha256));
+    environment.profile_snapshot = Some((managed_root.to_path_buf(), skill_id.into(), profile));
     consent.consume_once_grants();
     crate::key_vault::record_vault_usage_at(
         root,
@@ -2944,6 +2976,7 @@ pub(crate) fn finalize_resolved_environment_at(
         declared_names: BTreeSet::new(),
         session_lease: Some(session_lease),
         declaration_identity: None,
+        profile_snapshot: None,
         skill_context: None,
         key_lease: None,
     })
@@ -3098,11 +3131,14 @@ pub(crate) fn replace_session_locked_with_migration_at(
     }
     // The caller owns switch.lock, so guarded reader APIs must not recurse into that lock.
     write_space_session_at(root, &target)?;
-    if migrate {
-        crate::identity_switch::finish(root, &target)?;
+    let finish = if migrate {
+        crate::identity_switch::finish(root, &target)
     } else {
-        crate::identity_switch::finish_without_workspace_migration(root, &target)?;
-    }
+        crate::identity_switch::finish_without_workspace_migration(root, &target)
+    };
+    finish.map_err(|error| {
+        format!("SESSION_SAVED_RECOVERY_PENDING: 账号已切换，部署待恢复；请修复后重试：{error}")
+    })?;
     Ok(target.generation())
 }
 
@@ -5787,7 +5823,17 @@ pub(crate) async fn execute_cli_guarded_at(
 ) -> Result<i32, String> {
     use crate::last_run::{record_run_outcome_at, RunObservation};
     let command = parse_cli_run_command(args)?;
+    // Projection validation captured this immutable identity under its lease.
+    // Network health/authorize-run must not retain that outer shared lease.
+    let expected = origin_lease.as_ref().map(|lease| lease.session.clone());
+    drop(origin_lease);
     let session = read_session_at(root).ok();
+    if expected
+        .as_ref()
+        .is_some_and(|expected| session.as_ref() != Some(expected))
+    {
+        return Err(crate::spaces::STALE.into());
+    }
     let started_at = crate::key_vault::now_ms();
     let started = Instant::now();
     let record = |observation: &RunObservation, tail: Option<String>| {
@@ -5817,18 +5863,18 @@ pub(crate) async fn execute_cli_guarded_at(
             }
         }
     };
-    let mut environment = match resolve_env_at(root, managed_root, env_root, command.skill_id).await
-    {
+    let environment = match resolve_env_at(root, managed_root, env_root, command.skill_id).await {
         Ok(environment) => environment,
         Err(error) => {
             record(&RunObservation::ResolveFailed(&error), None);
             return Err(error);
         }
     };
-    // Transfer origin custody to the existing spawn barrier. A running child
-    // keeps its inherited environment, but must not prevent future account switches.
-    if let Some(lease) = origin_lease {
-        environment.session_lease = Some(lease._lease);
+    // Resolution already holds the final session/key leases through spawn.
+    // Recheck the original projection identity too; never hand a new account
+    // the result of an older Agent invocation, even with identical local IDs.
+    if let Some(expected) = &expected {
+        acquire_current_session_lease_at(root, expected)?.ok_or(crate::spaces::STALE)?;
     }
     environment.run_with_tail(command.program, command.args, |result, tail| {
         let observation = match result {
@@ -10125,10 +10171,12 @@ mod session_lock_semantics_tests {
             use std::os::fd::{AsRawFd, FromRawFd};
             // Model the inherited open file description without actually forking
             // a multithreaded test runner. Closing only the original must not unlock.
-            let fd = unsafe { libc::dup(lease._file.as_raw_fd()) };
+            // Set CLOEXEC atomically: dup + F_SETFD allows a concurrent
+            // posix_spawn to inherit the fixture beyond exec in that window.
+            let fd = unsafe { libc::fcntl(lease._file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
             assert!(fd >= 0, "dup: {}", std::io::Error::last_os_error());
-            // Restore CLOEXEC so concurrent process tests cannot inherit this
-            // fixture beyond exec. File owns the duplicate even if an assertion fails.
+            // File owns the duplicate even if an assertion fails. A spawn may
+            // still retain it briefly before exec, just like production locks.
             let duplicate = unsafe { std::fs::File::from_raw_fd(fd) };
             assert_eq!(
                 unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) },
@@ -10179,10 +10227,16 @@ mod session_lock_semantics_tests {
         let mut first = true;
         let result = with_retry_clock(
             move |duration| {
-                assert!(first, "the released lock must succeed on the next attempt");
-                first = false;
-                conflict.send(()).unwrap();
-                released_ack.recv_timeout(Duration::from_secs(30)).unwrap();
+                if first {
+                    first = false;
+                    conflict.send(()).unwrap();
+                    released_ack.recv_timeout(Duration::from_secs(30)).unwrap();
+                } else {
+                    // A concurrent posix_spawn can retain even CLOEXEC file
+                    // descriptions until exec. Exercise the bounded production
+                    // retry rather than requiring exactly one OS conflict.
+                    std::thread::sleep(duration);
+                }
                 duration
             },
             call,
@@ -10616,5 +10670,26 @@ mod distribution_guard_tests {
             assert_eq!(fs::read(&payload).unwrap(), b"first payload");
         }
         fs::remove_dir_all(home).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod enoent_context_tests {
+    use super::*;
+
+    #[test]
+    fn private_write_failures_name_the_operation_and_path_without_the_old_prefix() {
+        let dir = std::env::temp_dir().join(format!("skillhub-ctx-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        fs::write(&blocker, "file").unwrap();
+        // The parent "directory" is a file: creating it must fail with its path.
+        let nested = blocker.join("runtime");
+        let error = ensure_private_directory(&nested).unwrap_err();
+        assert!(error.contains("blocker"), "{error}");
+        assert!(!error.contains("本机 skillhub 命令同步失败"), "{error}");
+        let error = write_private_json(&nested.join("session.json"), &true).unwrap_err();
+        assert!(error.contains("blocker"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

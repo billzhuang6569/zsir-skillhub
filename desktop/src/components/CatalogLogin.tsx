@@ -2,6 +2,7 @@ import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useState } from 'react'
 import { cancelCatalogLogin, catalogLogout, catalogSessionStatus, startCatalogLogin, type CatalogSessionStatus } from '../lib/tauri.js'
 import { catalogSettingsMode } from '../lib/catalog-login.js'
+import { authErrorMessage } from '../lib/auth.js'
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
 import { useStore } from '../store/index.js'
 
@@ -19,7 +20,7 @@ export function useCatalogSession() {
   const login = async (): Promise<boolean> => {
     setBusy(true); setError(null)
     try { setSession(await startCatalogLogin()); window.dispatchEvent(new Event('skillhub-catalog-session')); return true }
-    catch (e: unknown) { setError(String(e)); return false }
+    catch (e: unknown) { setError(authErrorMessage(e)); return false }
     finally { setBusy(false) }
   }
   const logout = async (): Promise<void> => {

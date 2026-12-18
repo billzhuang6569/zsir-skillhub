@@ -1,4 +1,5 @@
 import MotionPresence from '../components/MotionPresence.js'
+import { captureSessionScope, requireSessionSpace, sessionScopeMatches, sessionSpaceMatches } from '../lib/session-scope.js'
 import Collapse from '../components/Collapse.js'
 import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import ServiceSettings from '../components/ServiceSettings.js'
@@ -387,30 +388,20 @@ export default function SettingsPage() {
     }
   }, [refreshCliStorage])
   const refreshTrash = useCallback(async (initial = false): Promise<boolean> => {
-    const expectedUserId = currentUser?.id ?? null
+    const scope = captureSessionScope()
     const generation = ++trashGenerationRef.current
+    const current = async (): Promise<boolean> => await sessionSpaceMatches(scope) && generation === trashGenerationRef.current
     if (initial) setTrashLoading(true)
     else setTrashRefreshing(true)
     setTrashError(null)
     try {
+      const space = await requireSessionSpace(scope)
       const [localResult, accountResult, libraryResult] = await Promise.allSettled([
-        listTrashItems().then(items => {
-          if (generation === trashGenerationRef.current && (useStore.getState().currentUser?.id ?? null) === expectedUserId) {
-            setTrashItems(items)
-            setTrashLoading(false)
-          }
-          return items
-        }),
-        currentUser ? apiGetSkillTrash().then(items => {
-          if (generation === trashGenerationRef.current && (useStore.getState().currentUser?.id ?? null) === expectedUserId) setAccountTrashItems(items)
-          return items
-        }) : Promise.resolve([]),
-        currentUser ? libraryListEntries() : Promise.resolve(null),
+        listTrashItems(space),
+        currentUser ? apiGetSkillTrash(space) : Promise.resolve([]),
+        currentUser ? libraryListEntries(space) : Promise.resolve(null),
       ])
-      if (
-        generation !== trashGenerationRef.current
-        || (useStore.getState().currentUser?.id ?? null) !== expectedUserId
-      ) return false
+      if (!await current()) return false
       const errors: string[] = []
       if (libraryResult.status === 'fulfilled') setLibraryTrashList(libraryResult.value)
       else errors.push(t("Could not load sync trash: {value}", { value: trashActionError(libraryResult.reason) }))
@@ -427,20 +418,14 @@ export default function SettingsPage() {
       setTrashError(errors.length > 0 ? errors.join('; ') : null)
       return localResult.status === 'fulfilled'
     } catch (error: unknown) {
-      if (
-        generation === trashGenerationRef.current
-        && (useStore.getState().currentUser?.id ?? null) === expectedUserId
-      ) {
+      if (await current()) {
         setTrashItems([])
         setAccountTrashItems([])
         setTrashError(t("Could not load Trash: {value}", { value: trashActionError(error) }))
       }
       return false
     } finally {
-      if (
-        generation === trashGenerationRef.current
-        && (useStore.getState().currentUser?.id ?? null) === expectedUserId
-      ) {
+      if (await current()) {
         if (initial) setTrashLoading(false)
         else setTrashRefreshing(false)
       }
@@ -454,13 +439,17 @@ export default function SettingsPage() {
     }
   }
   const restoreTrash = async (item: TrashItem): Promise<void> => {
+    const scope = captureSessionScope()
     if (!item.restorable || restoringTrashId) return
     setRestoringTrashId(item.id)
     const name = item.displayName || item.skillId
     const marketplaceVersionSwap = item.reason === 'marketplace_version_replacement'
     try {
-      if (marketplaceVersionSwap) await rollbackMarketplaceReplacement(item.id)
-      else await restoreTrashItem(item.id)
+      const space = await requireSessionSpace(scope)
+      if (marketplaceVersionSwap) await rollbackMarketplaceReplacement(item.id, space)
+      else await restoreTrashItem(item.id, space)
+      await requireSessionSpace(scope)
+      if (!sessionScopeMatches(scope)) return
       let accountRestored = true
       let accountRestoreError: string | null = null
       const shouldRestoreAccount = Boolean(
@@ -472,13 +461,15 @@ export default function SettingsPage() {
       )
       if (shouldRestoreAccount && item.serverId) {
         try {
-          await apiRestoreSkill(item.serverId)
+          await apiRestoreSkill(item.serverId, space)
         } catch (error: unknown) {
           accountRestored = false
           accountRestoreError = t("Local files restored, but account copy is still in Trash: {value}", { value: trashActionError(error) })
         }
       }
+      await requireSessionSpace(scope)
       const refreshed = await refreshTrash()
+      await requireSessionSpace(scope)
       if (accountRestoreError) setTrashError(accountRestoreError)
       const target = marketplaceVersionSwap
         ? t("My Skills (previous version kept in Trash)")
@@ -488,23 +479,26 @@ export default function SettingsPage() {
         refreshed && accountRestored ? 'default' : 'warn'
       )
     } catch (error: unknown) {
-      toast(t("Could not restore \"{name}\": {value2}", { name: name, value2: trashActionError(error) }), 'error')
+      if (await sessionSpaceMatches(scope)) toast(t("Could not restore \"{name}\": {value2}", { name: name, value2: trashActionError(error) }), 'error')
     } finally {
-      setRestoringTrashId(null)
+      if (await sessionSpaceMatches(scope)) setRestoringTrashId(null)
     }
   }
   const restoreAccountTrash = async (skill: ApiDeletedSkill): Promise<void> => {
     if (restoringTrashId) return
+    const scope = captureSessionScope()
     const restoreId = `account:${skill.id}`
     setRestoringTrashId(restoreId)
     try {
-      await apiRestoreSkill(skill.id)
+      await apiRestoreSkill(skill.id, await requireSessionSpace(scope))
+      await requireSessionSpace(scope)
       await refreshTrash()
+      await requireSessionSpace(scope)
       toast(t("\"{displayName}\" restored to account", { displayName: skill.displayName }))
     } catch (error: unknown) {
-      toast(t("Could not restore \"{displayName}\": {value2}", { displayName: skill.displayName, value2: trashActionError(error) }), 'error')
+      if (await sessionSpaceMatches(scope)) toast(t("Could not restore \"{displayName}\": {value2}", { displayName: skill.displayName, value2: trashActionError(error) }), 'error')
     } finally {
-      setRestoringTrashId(null)
+      if (await sessionSpaceMatches(scope)) setRestoringTrashId(null)
     }
   }
   const disableLegacy = async (): Promise<void> => {
@@ -521,10 +515,18 @@ export default function SettingsPage() {
     }
   }
   useEffect(() => {
-    void Promise.all([detectAgents(), checkShell(), checkRuntimeCli(), refreshTrash(true)])
-    void getVersion().then(setAppVersion).catch(() => undefined)
+    setTrashItems([])
+    setAccountTrashItems([])
+    setLibraryTrashList(null)
+    setRestoringTrashId(null)
+    setTrashRefreshing(false)
+    void refreshTrash(true)
     return () => { trashGenerationRef.current += 1 }
-  }, [checkRuntimeCli, checkShell, detectAgents, refreshTrash])
+  }, [refreshTrash, space?.spaceId, space?.generation])
+  useEffect(() => {
+    void Promise.all([detectAgents(), checkShell(), checkRuntimeCli()])
+    void getVersion().then(setAppVersion).catch(() => undefined)
+  }, [checkRuntimeCli, checkShell, detectAgents])
 
   useEffect(() => {
     if (!runtimeCliStatus || runtimeCliStatus.managed === false || runtimeCliStatus.commandPath) return
@@ -588,16 +590,16 @@ export default function SettingsPage() {
 
   const restoreLibraryTrash = async (entry: LibraryEntrySummary): Promise<void> => {
     if (restoringTrashId) return
-    const expectedUserId = currentUser?.id
+    const scope = captureSessionScope()
     setRestoringTrashId(`library:${entry.entryId}`)
     try {
-      const report = await libraryRestoreEntry(entry.entryId)
-      if (useStore.getState().currentUser?.id !== expectedUserId) return
+      const report = await libraryRestoreEntry(entry.entryId, await requireSessionSpace(scope))
+      await requireSessionSpace(scope)
       toast(report.problems.length ? t("Restored; files will sync shortly") : t("Restored; syncing across devices"))
       window.dispatchEvent(new Event(LIBRARY_ENTRIES_CHANGED_EVENT))
       await refreshTrash()
-    } catch (error: unknown) { toast(trashActionError(error), 'error') }
-    finally { setRestoringTrashId(null) }
+    } catch (error: unknown) { if (await sessionSpaceMatches(scope)) toast(trashActionError(error), 'error') }
+    finally { if (await sessionSpaceMatches(scope)) setRestoringTrashId(null) }
   }
 
   if (instanceOpen && capabilities.profile === 'selfhost' && space && currentUser?.marketplaceRole === 'admin') {

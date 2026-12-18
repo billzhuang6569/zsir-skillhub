@@ -57,7 +57,7 @@ test('import bridge remains two-argument compatible and forwards conflict approv
 test('install bridge preflights Agent collisions and forwards the confirmed plan', () => {
   assert.match(
     tauriClient,
-    /preflightInstallSkill\(skillId: string, agents: string\[\]\)[\s\S]*?invoke<ImportSkillPreflight>\('preflight_install_skill', \{ skillId, agents \}\)/,
+    /preflightInstallSkill\(skillId: string, agents: string\[\], space\?: SpaceHandle\)[\s\S]*?invoke<ImportSkillPreflight>\('preflight_install_skill', \{ skillId, agents, space: space \?\? null \}\)/,
   )
   assert.match(
     tauriClient,
@@ -72,7 +72,7 @@ test('remote package import persists ownership, team catalog, Profile, and timin
   assert.match(tauriClient, /acquiredByUserId\?: string/)
   assert.match(tauriClient, /replaceExistingMarketplace\?: boolean/)
   assert.match(tauriClient, /replaceExistingMarketplace: data\.replaceExistingMarketplace \?\? false/)
-  assert.match(tauriClient, /rollbackMarketplaceReplacement\(recoveryId: string\)[\s\S]*?rollback_marketplace_replacement/)
+  assert.match(tauriClient, /rollbackMarketplaceReplacement\(recoveryId: string, space\?: SpaceHandle\)[\s\S]*?rollback_marketplace_replacement/)
   assert.match(tauriClient, /teamIds: string\[\]/)
   assert.match(tauriClient, /installCount: number/)
   assert.match(tauriClient, /createdAt\?: string/)
@@ -133,8 +133,8 @@ test('trash bridge exposes typed list, restore, and Finder-open commands', () =>
     assert.ok(trashItem.includes(field), `TrashItem is missing ${field}`)
   }
 
-  assert.match(tauriClient, /listTrashItems\(\): Promise<TrashItem\[]>[\s\S]*?invoke<TrashItem\[]>\('list_trash_items_async'\)/)
-  assert.match(tauriClient, /restoreTrashItem\(id: string\): Promise<void>[\s\S]*?invoke\('restore_trash_item', \{ id \}\)/)
+  assert.match(tauriClient, /listTrashItems\(space: SpaceHandle\): Promise<TrashItem\[]>[\s\S]*?invoke<TrashItem\[]>\('list_trash_items_async', \{ space \}\)/)
+  assert.match(tauriClient, /restoreTrashItem\(id: string, space: SpaceHandle\): Promise<void>[\s\S]*?invoke\('restore_trash_item', \{ id, space \}\)/)
   assert.match(tauriClient, /openTrashItem\(id: string\): Promise<void>[\s\S]*?invoke\('open_trash_item', \{ id \}\)/)
 })
 

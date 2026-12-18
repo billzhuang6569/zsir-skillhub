@@ -1,4 +1,7 @@
 import MotionPresence from './components/MotionPresence.js'
+import { consumePendingDeepLinks } from './lib/deep-link-consumer.js'
+import { captureSessionScope, sessionScopeMatches, requireSessionSpace } from './lib/session-scope.js'
+import { readNotifications, readTeams } from './lib/shared-reads.js'
 import { t, useI18n, currentLanguage } from './lib/i18n.js'
 import './styles/app.css'
 import { useTabEntry } from './components/MotionPanel.js'
@@ -253,7 +256,7 @@ function AppContent() {
     let cancelled = false
     const refresh = (): void => {
       if (spacePending || !activeSpace) return
-      if (view === 'marketplace') { void prepareCatalogMedia().catch(() => {}); return }
+      if (view === 'marketplace') { void prepareCatalogMedia().catch(() => {}) }
       if (spaceProfile(activeSpace) === 'local') return
       void apiHealth().then(info => {
         if (!cancelled && sameSpace(activeSpace, useStore.getState().activeSpace)) useStore.setState({ serverInfo: info })
@@ -645,7 +648,9 @@ function AppContent() {
         // No persisted token to protect: failing to read or reach anything must not
         // gate the whole app. Settle as guest so local Keys, Agents and Skills work.
         console.warn(t("SkillHub session restore failed; continuing as guest: {message}", { message: message }))
-        setAuthGuest()
+        const unknownIdentity = error instanceof ApiError && error.kind === 'timeout'
+        setAuthGuest(unknownIdentity)
+        if (unknownIdentity) restoreRetry.scheduleBusy(() => restorePersistedSession(true))
         return
       }
       setRestoreError(t("Unable to connect to SkillHub: {value}", { value: message === 'Request timed out' ? 'Connection timed out' : message }))
@@ -809,8 +814,9 @@ function AppContent() {
 
   useEffect(() => {
     const unsubscribe = useStore.subscribe((state, previous) => {
-      if (state.authStatus !== previous.authStatus || state.currentUser?.id !== previous.currentUser?.id
-        || (state.authSpace !== previous.authSpace && !sameSpace(state.authSpace, previous.authSpace))) restoreRetry.cancel()
+      if (!state.authIdentityPending && (state.authIdentityPending !== previous.authIdentityPending
+        || state.authStatus !== previous.authStatus || state.currentUser?.id !== previous.currentUser?.id
+        || (state.authSpace !== previous.authSpace && !sameSpace(state.authSpace, previous.authSpace)))) restoreRetry.cancel()
     })
     return () => { unsubscribe(); restored.current = false; restoreRequested.current = false; restoreRetry.cancel() }
   }, [restoreRetry])
@@ -826,7 +832,7 @@ function AppContent() {
     initializedUserId.current = identity
 
     const expectedUserId = currentUser.id
-    void Promise.allSettled([apiGetTeams(), apiGetNotifications()]).then(([teamsResult, notificationsResult]) => {
+    void Promise.allSettled([readTeams(), readNotifications()]).then(([teamsResult, notificationsResult]) => {
       if (!sameSpace(authSpace, useStore.getState().authSpace) || useStore.getState().currentUser?.id !== expectedUserId) return
 
       const teams = settledValue(teamsResult)
@@ -845,7 +851,7 @@ function AppContent() {
     if (!capabilities.teams || authStatus !== 'authenticated' || !currentUser) return
     const expectedUserId = currentUser.id
     const refresh = (): void => {
-      void apiGetNotifications().then((items) => {
+      void readNotifications().then((items) => {
         if (sameSpace(authSpace, useStore.getState().authSpace) && useStore.getState().currentUser?.id === expectedUserId) setNotifications(items)
       }).catch(() => { /* Keep the last readable notices during transient network errors. */ })
     }
@@ -1069,11 +1075,17 @@ function AppContent() {
     return () => { cancelled = true }
   }, [pendingTeamSkillLink, activeSpace, spacePending, authStatus, currentUser, serverInfo, promptForAuth, updatePendingTeamSkillLink, teamSkillBaseUrls])
 
-  const considerDeepLink = useCallback(async (raw: string): Promise<void> => {
+  const considerDeepLink = useCallback(async (raw: string, current: () => boolean): Promise<void> => {
+    const scope = captureSessionScope()
+    await requireSessionSpace(scope)
+    if (!current()) return
     const teamSkillLink = await parseTeamSkillLink(raw)
+    if (!current()) return
     if (teamSkillLink) { updatePendingTeamSkillLink(teamSkillLink); return }
     const marketplaceIntent = parseMarketplaceDeepLink(raw)
     if (marketplaceIntent) {
+      await requireSessionSpace(scope)
+      if (!current()) return
       setPendingMarketplaceIntent(marketplaceIntent)
       setView('marketplace')
       return
@@ -1081,25 +1093,25 @@ function AppContent() {
     await considerTeamInvite(raw, true)
   }, [considerTeamInvite, setPendingMarketplaceIntent, setView, updatePendingTeamSkillLink])
 
-  useEffect(() => {
-    if (!activeSpace || spacePending || (capabilities.profile !== 'local' && !serverInfo)) return
-    let active = true
-    let unlisten: (() => void) | null = null
-    void listen<string[]>('skillhub-deep-link', (event) => {
-      if (!active) return
-      for (const link of event.payload) void considerDeepLink(link)
-    }).then((dispose) => {
-      if (active) unlisten = dispose
-      else dispose()
-    }).catch(() => undefined)
-    void takePendingDeepLinks()
-      .then((links) => { if (active) for (const link of links) void considerDeepLink(link) })
-      .catch(() => undefined)
-    return () => {
-      active = false
-      unlisten?.()
-    }
-  }, [activeSpace, spacePending, serverInfo, capabilities.profile, considerDeepLink])
+  const considerDeepLinkRef = useRef(considerDeepLink)
+  considerDeepLinkRef.current = considerDeepLink
+  useEffect(() => consumePendingDeepLinks({
+    listen: (notify) => listen('skillhub-deep-link', notify),
+    take: async (scope, allowUnbound, requestId) => takePendingDeepLinks(await requireSessionSpace(scope), allowUnbound, requestId),
+    capture: captureSessionScope,
+    matches: sessionScopeMatches,
+    sessionReady: () => {
+      const state = useStore.getState()
+      return Boolean(state.activeSpace && !state.spacePending && state.authStatus !== 'restoring' && !state.authIdentityPending)
+    },
+    ready: () => {
+      const state = useStore.getState()
+      return Boolean(state.activeSpace && !state.spacePending && state.authStatus !== 'restoring' && !state.authIdentityPending
+        && (state.activeSpace.spaceId === 'local' || state.serverInfo))
+    },
+    subscribe: (changed) => useStore.subscribe(changed),
+    consume: (link, current) => considerDeepLinkRef.current(link, current),
+  }), [])
 
   useEffect(() => {
     if (!activeSpace || spacePending) return

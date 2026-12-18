@@ -97,6 +97,7 @@ const hooks = registerHooks({ resolve(specifier, context, next) {
   if (url === 'fixture:store') return { format: 'module', shortCircuit: true, source: `
     export const useStore = selector=>selector(globalThis.instanceHarness.state);
     useStore.getState=()=>globalThis.instanceHarness.state;
+    useStore.subscribe=()=>()=>{};
     useStore.setState=fn=>Object.assign(globalThis.instanceHarness.state, typeof fn==='function'?fn(globalThis.instanceHarness.state):fn);
   ` }
   if (url.endsWith('.css')) return { format: 'module', shortCircuit: true, source: '' }

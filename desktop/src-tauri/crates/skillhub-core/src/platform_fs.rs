@@ -469,13 +469,17 @@ pub fn remove_link(path: &std::path::Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 pub(crate) fn file_identity(path: &std::path::Path) -> std::io::Result<(u32, u64, u32)> {
+    handle_identity(&std::fs::File::open(path)?)
+}
+
+#[cfg(windows)]
+pub(crate) fn handle_identity(file: &std::fs::File) -> std::io::Result<(u32, u64, u32)> {
     use std::os::windows::io::AsRawHandle as _;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
 
-    let file = std::fs::File::open(path)?;
     let mut information = BY_HANDLE_FILE_INFORMATION::default();
     let succeeded =
         unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) };

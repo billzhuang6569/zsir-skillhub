@@ -219,9 +219,10 @@ export class FeedController<T> {
       this.busy = false
       this.nextPage = page + 1
       this.emit({ items: this.dedupe(this.state.items, result.items), status: result.hasMore ? 'idle' : 'done', pagesLoaded: this.state.pagesLoaded + 1, total: result.total ?? this.state.total })
-    }, () => {
+    }, (error: unknown) => {
       if (generation !== this.generation) return
       this.busy = false
+      if (error instanceof DOMException && error.name === 'AbortError') return
       this.emit({ ...this.state, status: 'error' })
     })
   }

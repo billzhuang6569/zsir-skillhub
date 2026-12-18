@@ -62,7 +62,7 @@ test('every API call is registered with its method/path and every registry entry
     ts.forEachChild(node, visit)
   }
   visit(ast)
-  assert.equal(count, 134) // Includes the metadata-only team keys snapshot.
+  assert.equal(count, 136) // Includes aggregate counts and optional version limits.
   // Lease bodies are native-only; count their actual Rust callers, never add a
   // WebView API merely to satisfy this reachability check.
   const worker = readFileSync(new URL('../src-tauri/crates/skillhub-core/src/local_inference/worker.rs', import.meta.url), 'utf8')

@@ -41,7 +41,7 @@ test('classification display cache whitelists fields and separates user entry fr
   assert.equal(new Set(keys).size, keys.length)
 })
 test('unmanaged search matches name, path and Agent while retaining generic and Agent intersections', () => {
-  const skill = { name: 'report-skill', displayName: 'Report', localPath: '/Users/person/work/reports', sources: [{ agentKey: 'claude', agentName: 'Claude Code' }] } as UnmanagedSkill
+  const skill = { name: 'report-skill', displayName: 'Report', localPath: '/fixtures/work/reports', sources: [{ agentKey: 'claude', agentName: 'Claude Code' }] } as UnmanagedSkill
   for (const query of ['report', '/work/reports', 'CLAUDE CODE', 'claude']) assert.equal(matchesUnmanaged(skill, query, ''), true)
   assert.equal(matchesUnmanaged(skill, 'reports', 'claude'), true)
   assert.equal(matchesUnmanaged(skill, 'reports', 'codex'), false)

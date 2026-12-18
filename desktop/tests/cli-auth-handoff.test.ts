@@ -51,5 +51,5 @@ test('account switching and legacy-account linking do not expose a WebView-only 
   assert.ok(ordered(linkFlow, 'sameSpace(state, session.space)', 'setAuthSession('))
   assert.match(linkFlow, /local account sync failed\. Sign in again/)
   const decodedLinkFlow = linkFlow.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
-  assert.ok(ordered(decodedLinkFlow, "message.startsWith('本机 skillhub 命令同步失败：')", 'clearAuthSession()'))
+  assert.ok(ordered(decodedLinkFlow, "message.startsWith('无法保存本机登录状态：')", 'clearAuthSession()'))
 })

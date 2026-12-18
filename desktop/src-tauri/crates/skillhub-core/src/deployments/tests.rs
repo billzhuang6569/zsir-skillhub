@@ -1,6 +1,262 @@
 use super::*;
 
 #[test]
+fn full_inventory_reads_each_agent_root_once_for_fifty_and_five_hundred_assets() {
+    use std::time::{Duration, Instant};
+    for count in [50, 500] {
+        let f = Fixture::new();
+        for index in 0..count {
+            let id = format!("indexed-{index}");
+            f.skill(&id, &f.session, None);
+            f.legacy_link("claude", &id);
+        }
+        let lease = runtime_env::acquire_current_session_lease_at(&f.root, &f.session)
+            .unwrap()
+            .unwrap();
+        let root = f.root.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let now = Instant::now();
+            started.send(()).unwrap();
+            let lease = crate::identity_switch::lease_with_budget_at(
+                &root,
+                Duration::from_secs(60),
+                || false,
+            )
+            .unwrap();
+            (lease, now.elapsed())
+        });
+        ready.recv().unwrap();
+        let now = Instant::now();
+        let inventory = Inventory::capture(&f.root, &f.home, &f.session).unwrap();
+        let state = load_indexed_at(&f.root, &f.home, &f.session, &inventory).unwrap();
+        verify_switch_sources_indexed_at(&f.root, &f.home, &f.session, &inventory).unwrap();
+        let held = now.elapsed();
+        assert_eq!(
+            inventory.directory_reads,
+            crate::managed_projection_dirs()
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+        );
+        assert_eq!(inventory.links.values().map(Vec::len).sum::<usize>(), count);
+        assert_eq!(state.managed_links.len(), count);
+        drop(lease);
+        let (lease, waited) = writer.join().unwrap();
+        drop(lease);
+        eprintln!(
+            "O08 assets={count} directory_reads={} shared_hold_ms={} switch_wait_ms={}",
+            inventory.directory_reads,
+            held.as_millis(),
+            waited.as_millis()
+        );
+    }
+}
+
+#[test]
+fn inventory_is_discovery_only_and_replaced_entries_cannot_be_detached() {
+    let f = Fixture::new();
+    f.legacy_link("claude", "demo");
+    let inventory = Inventory::capture(&f.root, &f.home, &f.session).unwrap();
+    let state = load_indexed_at(&f.root, &f.home, &f.session, &inventory).unwrap();
+    let link = state
+        .managed_links
+        .iter()
+        .find(|link| link.agent_key == "claude")
+        .unwrap();
+    crate::platform_fs::remove_link(&f.slot("claude", "demo")).unwrap();
+    fs::create_dir(f.slot("claude", "demo")).unwrap();
+    fs::write(f.slot("claude", "demo").join("keep.txt"), "user content").unwrap();
+    assert!(detach_at(&f.root, &f.home, &f.session, link).is_err());
+    assert!(load_indexed_at(&f.root, &f.home, &f.session, &inventory)
+        .unwrap()
+        .managed_links
+        .is_empty());
+    assert_eq!(
+        fs::read_to_string(f.slot("claude", "demo").join("keep.txt")).unwrap(),
+        "user content"
+    );
+}
+
+fn cli_projection_output(snapshot: Snapshot, enabled: bool) -> crate::cli::CliCommandOutput {
+    let outcome =
+        commands::ProjectionOutcome::from_snapshot(snapshot, "demo", "claude", enabled).unwrap();
+    crate::cli_lifecycle::projection_apply_output(
+        if enabled {
+            "skill enable apply"
+        } else {
+            "skill disable apply"
+        },
+        outcome,
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_projection_failures_report_actual_state_and_reconcile_saved_intent() {
+    use std::os::unix::fs::PermissionsExt;
+    for enabled in [false, true] {
+        let f = Fixture::new();
+        if !enabled {
+            f.legacy_link("claude", "demo");
+        }
+        save_at(&f.root, &f.session, &f.state()).unwrap();
+        let parent = f.slot("claude", "demo").parent().unwrap().to_path_buf();
+        fs::create_dir_all(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).unwrap();
+        let snapshot = batch_at(
+            &f.root,
+            &f.home,
+            &f.session,
+            &f.agents,
+            vec!["demo".into()],
+            vec!["claude".into()],
+            enabled,
+        )
+        .unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = cli_projection_output(snapshot, enabled);
+        assert_eq!(output.exit_code(), crate::cli::EXIT_CONFLICT);
+        let json: serde_json::Value = serde_json::from_str(output.json()).unwrap();
+        assert_eq!(json["ok"], false);
+        assert_eq!(json["data"]["applied"], false);
+        assert_eq!(json["data"]["pendingRecovery"], true);
+        if enabled {
+            assert!(json["data"]["enabled"].is_null());
+        } else {
+            assert_eq!(json["data"]["enabled"], true);
+        }
+        assert_eq!(
+            json["data"]["desired"],
+            if enabled { "enabled" } else { "disabled" }
+        );
+        assert_eq!(
+            json["data"]["state"],
+            if enabled {
+                "projection_broken"
+            } else {
+                "disabled_residual"
+            }
+        );
+        assert!(json["error"]["message"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()));
+        let recovered = current_at(&f.root, &f.home, &f.session, &f.agents, false).unwrap();
+        let outcome = recovered
+            .rows
+            .into_iter()
+            .find(|row| row.skill_id == "demo" && row.agent_key == "claude")
+            .unwrap();
+        assert_eq!(
+            outcome.state,
+            if enabled {
+                Observation::Active
+            } else {
+                Observation::Off
+            }
+        );
+    }
+}
+
+#[test]
+fn cli_waiting_for_agent_is_pending_without_a_false_applied_receipt() {
+    let f = Fixture::new();
+    let snapshot = batch_at(
+        &f.root,
+        &f.home,
+        &f.session,
+        &[],
+        vec!["demo".into()],
+        vec!["claude".into()],
+        true,
+    )
+    .unwrap();
+    let output = cli_projection_output(snapshot, true);
+    let json: serde_json::Value = serde_json::from_str(output.json()).unwrap();
+    assert_eq!(output.exit_code(), 0);
+    assert_eq!(json["data"]["applied"], false);
+    assert_eq!(json["data"]["pendingRecovery"], true);
+    assert_eq!(json["data"]["state"], "waiting_for_agent");
+    assert!(json["data"]["error"].is_null());
+}
+
+#[test]
+fn cli_shared_agent_directory_conflict_preserves_the_existing_skill() {
+    let f = Fixture::new();
+    fs::create_dir_all(f.slot("claude", "demo")).unwrap();
+    fs::write(f.slot("claude", "demo").join("SKILL.md"), "external skill").unwrap();
+    let snapshot = batch_at(
+        &f.root,
+        &f.home,
+        &f.session,
+        &f.agents,
+        vec!["demo".into()],
+        vec!["claude".into()],
+        true,
+    )
+    .unwrap();
+    let output = cli_projection_output(snapshot, true);
+    assert_eq!(output.exit_code(), crate::cli::EXIT_CONFLICT);
+    assert!(output.json().contains("unmanaged_conflict"));
+    assert_eq!(
+        fs::read_to_string(f.slot("claude", "demo").join("SKILL.md")).unwrap(),
+        "external skill"
+    );
+}
+
+#[test]
+fn env_request_origin_errors_keep_one_structured_envelope_and_valid_origins_keep_the_guard() {
+    let f = Fixture::new();
+    let profile = profile_for_session(&f.root, "demo", &f.session).unwrap();
+    let origin = projection_origin("demo", &profile).unwrap();
+    let base = vec![
+        "env",
+        "request",
+        "--skill-id",
+        "demo",
+        "--key",
+        "API_KEY",
+        "--json",
+    ];
+    for (scope, asset) in [
+        (Some(origin.workspace_scope.as_str()), None),
+        (Some("stale"), Some(origin.asset_id.as_str())),
+    ] {
+        let mut args = base.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        if let Some(scope) = scope {
+            args.extend(["--workspace-scope".into(), scope.into()]);
+        }
+        if let Some(asset) = asset {
+            args.extend(["--asset-id".into(), asset.into()]);
+        }
+        let error = guarded_cli_args_at(&args, &f.root).err().unwrap();
+        let output = crate::cli_operations::origin_failure(&args, error);
+        assert_eq!(output.exit_code(), crate::cli::EXIT_CONFLICT);
+        assert_eq!(output.json().lines().count(), 1);
+        let json: serde_json::Value = serde_json::from_str(output.json()).unwrap();
+        assert_eq!(json["command"], "env request");
+        assert_eq!(json["error"]["code"], "WORKSPACE_IDENTITY_MISMATCH");
+        assert_eq!(json["ok"], false);
+    }
+    let mut args = base.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+    args.extend([
+        "--workspace-scope".into(),
+        origin.workspace_scope,
+        "--asset-id".into(),
+        origin.asset_id,
+    ]);
+    let (clean, lease) = guarded_cli_args_at(&args, &f.root).unwrap();
+    assert_eq!(clean, base);
+    assert!(runtime_env::try_exclusive_session_lease_at(&f.root)
+        .unwrap()
+        .is_none());
+    drop(lease);
+    assert!(runtime_env::try_exclusive_session_lease_at(&f.root)
+        .unwrap()
+        .is_some());
+}
+
+#[test]
 fn targeted_toggle_observations_and_list_dto_agree_without_locking_other_skills() {
     let f = Fixture::new();
     f.skill("other", &f.session, Some("other-entry"));
@@ -704,4 +960,93 @@ pub(crate) fn deployment_lock_wait_outlasts_a_short_holder_and_times_out_when_he
         lock_with_wait(&f.root, std::time::Duration::from_millis(100), "busy").err(),
         Some(crate::workspace_busy::WorkspaceBusy::Deployments.message())
     );
+}
+
+/// Replace the Agent slot with a link whose target directory no longer exists.
+fn dangle(f: &Fixture, target: &Path) {
+    let slot = f.slot("claude", "demo");
+    crate::platform_fs::remove_link(&slot).unwrap();
+    fs::create_dir_all(target).unwrap();
+    create_link(target, &slot).unwrap();
+    fs::remove_dir_all(target).unwrap();
+    assert!(fs::symlink_metadata(&slot).is_ok());
+    assert!(fs::metadata(&slot).is_err());
+}
+
+fn own_generation_target(f: &Fixture) -> PathBuf {
+    crate::workspace::WorkspacePaths::new(&f.root, &f.session)
+        .unwrap()
+        .projections()
+        .join("demo")
+        .join(format!("generation-{}", uuid::Uuid::new_v4()))
+}
+
+#[test]
+pub(crate) fn dangling_skillhub_projection_is_removed_instead_of_blocking_detach() {
+    let f = Fixture::new();
+    f.legacy_link("claude", "demo");
+    let record = f.state().managed_links[0].clone();
+    dangle(&f, &own_generation_target(&f));
+    detach_at(&f.root, &f.home, &f.session, &record).unwrap();
+    assert!(fs::symlink_metadata(f.slot("claude", "demo")).is_err());
+    // Idempotent: a second pass sees the slot gone.
+    detach_at(&f.root, &f.home, &f.session, &record).unwrap();
+}
+
+#[test]
+pub(crate) fn dangling_foreign_links_and_real_directories_are_still_protected() {
+    let f = Fixture::new();
+    f.legacy_link("claude", "demo");
+    let record = f.state().managed_links[0].clone();
+    // Dangling link into a user-owned location is not SkillHub's.
+    dangle(&f, &f.home.join("user-notes/demo"));
+    assert!(detach_at(&f.root, &f.home, &f.session, &record).is_err());
+    assert!(fs::symlink_metadata(f.slot("claude", "demo")).is_ok());
+    // Dangling link into another Skill's projection is not this Skill's.
+    let other = crate::workspace::WorkspacePaths::new(&f.root, &f.session)
+        .unwrap()
+        .projections()
+        .join("other")
+        .join(format!("generation-{}", uuid::Uuid::new_v4()));
+    dangle(&f, &other);
+    assert!(detach_at(&f.root, &f.home, &f.session, &record).is_err());
+    assert!(fs::symlink_metadata(f.slot("claude", "demo")).is_ok());
+    // A real directory is never touched.
+    crate::platform_fs::remove_link(&f.slot("claude", "demo")).unwrap();
+    fs::create_dir_all(f.slot("claude", "demo")).unwrap();
+    fs::write(f.slot("claude", "demo").join("mine.txt"), "keep").unwrap();
+    assert!(detach_at(&f.root, &f.home, &f.session, &record).is_err());
+    assert!(f.slot("claude", "demo").join("mine.txt").is_file());
+}
+
+#[test]
+pub(crate) fn a_dangling_projection_does_not_block_the_account_switch() {
+    let f = Fixture::new();
+    f.legacy_link("claude", "demo");
+    let record = f.state().managed_links[0].clone();
+    dangle(&f, &own_generation_target(&f));
+    verify_switch_sources_at(&f.root, &f.home, &f.session).unwrap();
+    detach_at(&f.root, &f.home, &f.session, &record).unwrap();
+}
+
+/// Windows links are junctions; the dangling-junction case must behave like
+/// the Unix symlink case, including the junction ownership proof.
+#[cfg(windows)]
+#[test]
+pub(crate) fn dangling_junction_is_recognised_removed_and_foreign_junctions_are_kept() {
+    let f = Fixture::new();
+    f.legacy_link("claude", "demo");
+    let record = f.state().managed_links[0].clone();
+    let slot = f.slot("claude", "demo");
+    dangle(&f, &f.home.join("user-notes/demo"));
+    assert!(junction::exists(&slot).unwrap_or(false));
+    assert!(!dangling_owned_link(&slot, &f.root, &f.session, "demo"));
+    assert!(detach_at(&f.root, &f.home, &f.session, &record).is_err());
+    assert!(fs::symlink_metadata(&slot).is_ok());
+    // `dangle` replaces the foreign junction with one into our own projection area.
+    dangle(&f, &own_generation_target(&f));
+    assert!(junction::exists(&slot).unwrap_or(false));
+    assert!(dangling_owned_link(&slot, &f.root, &f.session, "demo"));
+    detach_at(&f.root, &f.home, &f.session, &record).unwrap();
+    assert!(fs::symlink_metadata(&slot).is_err());
 }

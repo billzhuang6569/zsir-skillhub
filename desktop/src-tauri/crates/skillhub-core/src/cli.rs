@@ -88,6 +88,7 @@ pub enum CliErrorCode {
     AuthIdentityMismatch,
     AuthSessionUnsafe,
     AccountChanged,
+    WorkspaceIdentityMismatch,
     Offline,
     PermissionDenied,
     NotFound,
@@ -112,6 +113,7 @@ impl CliErrorCode {
             Self::AuthIdentityMismatch => "AUTH_IDENTITY_MISMATCH",
             Self::AuthSessionUnsafe => "AUTH_SESSION_UNSAFE",
             Self::AccountChanged => "ACCOUNT_CHANGED",
+            Self::WorkspaceIdentityMismatch => "WORKSPACE_IDENTITY_MISMATCH",
             Self::Offline => "OFFLINE",
             Self::PermissionDenied => "PERMISSION_DENIED",
             Self::NotFound => "NOT_FOUND",
@@ -246,6 +248,17 @@ impl CliCommandOutput {
             },
             exit_code,
         )
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        // Keep the standard failure envelope while retaining partial receipts.
+        if let Ok(mut envelope) = serde_json::from_str::<Value>(&self.json) {
+            envelope["data"] = data;
+            if let Ok(json) = serde_json::to_string(&envelope) {
+                self.json = json;
+            }
+        }
+        self
     }
 
     fn from_envelope(envelope: CliEnvelope<'_>, exit_code: i32) -> Self {

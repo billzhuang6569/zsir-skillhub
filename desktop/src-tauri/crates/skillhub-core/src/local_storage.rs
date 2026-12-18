@@ -215,7 +215,12 @@ pub(crate) fn git_audit(root: &Path) -> Result<(), String> {
         .statuses(Some(&mut options))
         .map_err(|_| "Git status could not be verified")?;
     if statuses.iter().any(|entry| {
-        entry.path().ok() != Some(".skillhub.json") && entry.status() != git2::Status::CURRENT
+        entry.path().ok().is_none_or(|path| {
+            !crate::profile_storage::is_restore_path(Path::new(path))
+                && path != ".skillhub.json"
+                && path != ".skillhub/"
+                && !crate::profile_storage::is_history_path(Path::new(path))
+        }) && entry.status() != git2::Status::CURRENT
     }) {
         return Err("Uncommitted, ignored or untracked local files".into());
     }
@@ -304,6 +309,9 @@ pub(crate) fn full_directory_audit(
         if is_link(&metadata) || (!metadata.is_file() && !metadata.is_dir()) {
             return Err("Symbolic link or unsupported local object".into());
         }
+        if crate::profile_storage::is_restore_path(relative) {
+            continue;
+        }
         if entry
             .file_name()
             .to_str()
@@ -314,16 +322,23 @@ pub(crate) fn full_directory_audit(
         if relative.starts_with(".git") {
             continue;
         }
-        if metadata.is_dir() && !directories.contains(relative) {
+        if metadata.is_dir()
+            && relative != Path::new(".skillhub")
+            && !directories.contains(relative)
+        {
             return Err("Unknown local directory".into());
         }
         if metadata.is_file()
             && relative != Path::new(".skillhub.json")
+            && !crate::profile_storage::is_history_path(relative)
             && !cloud_files.contains(relative)
         {
             return Err("Unknown or ignored local file".into());
         }
         if metadata.is_file() {
+            if crate::profile_storage::is_history_path(relative) {
+                crate::profile_storage::validate_history_file(entry.path())?;
+            }
             fs::File::open(entry.path()).map_err(|_| "Unreadable local file")?;
         }
     }

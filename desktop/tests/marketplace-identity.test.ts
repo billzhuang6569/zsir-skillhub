@@ -99,14 +99,14 @@ test('account session changes downgrade local and catalog Marketplace authorizat
 
 test('Marketplace filesystem actions route through the real managed-folder id', () => {
   assert.match(detailSource, /localManagedSkillId\(skill\)/)
-  assert.match(detailSource, /preflightLocalId = skill\.marketplaceReplacementLocalId[\s\S]*?preflightInstallSkill\(preflightLocalId, selectedAgents\)/)
-  assert.match(detailSource, /uninstallSkill\(managedSkillId\)/)
+  assert.match(detailSource, /preflightLocalId = skill\.marketplaceReplacementLocalId[\s\S]*?preflightInstallSkill\(preflightLocalId, selectedAgents, await requireSessionSpace\(scope\)\)/)
+  assert.match(detailSource, /uninstallSkill\(managedSkillId, await requireSessionSpace\(scope\)\)/)
   assert.match(detailSource, /openSkillDir\(managedSkillId\)/)
   assert.match(keysSource, /const managedSkillId = managedKeySkillId\(skill\)/)
   assert.match(keysSource, /return skill\.marketplaceLocalId \?\? skill\.id/)
   assert.match(keysSource, /getSkillEnvSourcePolicy\(managedSkillId/)
   assert.match(cardSource, /const managedSkillId = skill\.marketplaceLocalId \?\? skill\.id/)
-  assert.match(cardSource, /disableSkill\(managedSkillId, agent\.key\)/)
+  assert.match(cardSource, /disableSkill\(managedSkillId, agent\.key, scope\)/)
 })
 
 test('Marketplace updates require the fixed Listing checksum and an explicit recoverable replacement', () => {
@@ -115,10 +115,10 @@ test('Marketplace updates require the fixed Listing checksum and an explicit rec
   assert.match(detailSource, /packageData\.version !== skill\.version/)
   assert.match(detailSource, /replaceExistingMarketplace: marketplaceInstall/)
   assert.match(detailSource, /marketplaceReplacementLocalId/)
-  assert.match(detailSource, /rollbackMarketplaceReplacement\(replacementRecoveryId\)/)
+  assert.match(detailSource, /rollbackMarketplaceReplacement\(replacementRecoveryId, await requireSessionSpace\(scope\)\)/)
   assert.match(
     detailSource,
-    /replacementRecoveryId\s*&& plan\.sources\.length > 0\s*&& \(!installPreflight \|\| !sameAgentPreflightState\(installPreflight, plan\)\)[\s\S]*?rollbackMarketplaceReplacement\(replacementRecoveryId\)[\s\S]*?setInstallPreflight\(plan\)[\s\S]*?setInstallStep\('confirm'\)/,
+    /replacementRecoveryId\s*&& plan\.sources\.length > 0\s*&& \(!installPreflight \|\| !sameAgentPreflightState\(installPreflight, plan\)\)[\s\S]*?rollbackMarketplaceReplacement\(replacementRecoveryId, await requireSessionSpace\(scope\)\)[\s\S]*?setInstallPreflight\(plan\)[\s\S]*?setInstallStep\('confirm'\)/,
   )
   assert.match(detailSource, /existing skill and agent links stay untouched/)
 })

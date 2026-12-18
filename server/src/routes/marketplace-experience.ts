@@ -58,6 +58,7 @@ const TrendingQuery = z.object({
 const STATS_CACHE_MS = 60_000
 
 const InstallIntentBody = z.object({
+  intentId: z.string().uuid().optional(),
   idempotencyKey: z.string().trim().min(16).max(128).regex(/^[A-Za-z0-9._:-]+$/),
   clientId: z.string().trim().min(8).max(128),
   source: z.enum(['app', 'web']).default('app'),
@@ -67,6 +68,7 @@ const InstallIntentBody = z.object({
 
 const InstallIntentResultBody = z.object({
   status: z.enum(['completed', 'failed', 'cancelled']),
+  listingSkillId: z.string().uuid().optional(),
 })
 
 const CommentVisibilitySchema = z.enum(['public', 'team'])
@@ -89,7 +91,12 @@ const TeamCommentsQuery = z.object({
 const PresenceSyncBody = z.object({
   deviceId: z.string().trim().min(8).max(128),
   activeListingIds: z.array(z.string().uuid()).max(500),
-})
+  mode: z.enum(['snapshot', 'delta']).default('snapshot'),
+  removedListingIds: z.array(z.string().uuid()).max(500).default([]),
+}).refine((body) => body.mode === 'delta' || body.removedListingIds.length === 0,
+  'removedListingIds requires delta mode')
+  .refine((body) => !body.activeListingIds.some((id) => body.removedListingIds.includes(id)),
+    'A listing cannot be both active and removed')
 
 const CategoryBody = z.object({
   slug: z.string().trim().min(1).max(80).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/).optional(),
@@ -390,19 +397,54 @@ async function requireTeamMembership(userId: string, teamId: string): Promise<bo
   }) > 0
 }
 
-async function refreshListingUserCounts(listingIds: string[]): Promise<void> {
-  const uniqueIds = [...new Set(listingIds)]
-  await Promise.all(uniqueIds.map(async (listingSkillId) => {
-    const activeUsers = await db.marketplaceManagedPresence.findMany({
-      where: { listingSkillId, active: true },
-      select: { userId: true },
-      distinct: ['userId'],
+/** Device discovery, sorted listing locks, detail writes and counts share one transaction. */
+export async function syncMarketplacePresence(
+  tx: Prisma.TransactionClient,
+  userId: string,
+  body: z.infer<typeof PresenceSyncBody>,
+): Promise<{ activeListingIds: string[]; syncedAt: Date }> {
+  // Serialize snapshots of one device before discovering affected rows. Different
+  // users still contend only on their overlapping listing rows below.
+  await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`marketplace-presence:${userId}:${body.deviceId}`}, 0))::text`
+  const existing = body.mode === 'snapshot' ? await tx.marketplaceManagedPresence.findMany({
+    where: { userId, deviceId: body.deviceId, active: true }, select: { listingSkillId: true },
+  }) : []
+  const affected = [...new Set([...body.activeListingIds, ...body.removedListingIds, ...existing.map((row) => row.listingSkillId)])].sort()
+  if (affected.length) await tx.$queryRaw`
+    SELECT "skillId" FROM marketplace_listings WHERE "skillId" IN (${Prisma.join(affected)}) ORDER BY "skillId" FOR UPDATE
+  `
+  const valid = body.activeListingIds.length ? await tx.marketplaceListing.findMany({
+    where: { ...publicListingWhere(), skillId: { in: [...new Set(body.activeListingIds)] } }, select: { skillId: true },
+  }) : []
+  const validIds = valid.map((row) => row.skillId)
+  const now = new Date()
+  await tx.marketplaceManagedPresence.updateMany({
+    where: { userId, deviceId: body.deviceId, active: true,
+      listingSkillId: body.mode === 'snapshot' ? { notIn: validIds } : { in: body.removedListingIds } },
+    data: { active: false, removedAt: now },
+  })
+  if (validIds.length) {
+    await tx.marketplaceManagedPresence.createMany({
+      data: validIds.map((listingSkillId) => ({ listingSkillId, userId, deviceId: body.deviceId, lastSeenAt: now })),
+      skipDuplicates: true,
     })
-    await db.marketplaceListing.updateMany({
-      where: { skillId: listingSkillId, withdrawnAt: null },
-      data: { activeUserCount: activeUsers.length },
+    await tx.marketplaceManagedPresence.updateMany({
+      where: { userId, deviceId: body.deviceId, listingSkillId: { in: validIds } },
+      data: { active: true, lastSeenAt: now, removedAt: null },
     })
-  }))
+  }
+  if (affected.length) await tx.$executeRaw`
+    UPDATE marketplace_listings l SET "activeUserCount" = (
+      SELECT COUNT(DISTINCT p."userId")::int FROM marketplace_managed_presences p
+      WHERE p."listingSkillId" = l."skillId" AND p.active = true
+    ) WHERE l."skillId" IN (${Prisma.join(affected)})
+  `
+  // Delta clients need the complete device state to reconcile an interrupted
+  // prior upload, including their first upgrade from the legacy snapshot API.
+  const activeListingIds = body.mode === 'delta' ? (await tx.marketplaceManagedPresence.findMany({
+    where: { userId, deviceId: body.deviceId, active: true }, select: { listingSkillId: true }, orderBy: { listingSkillId: 'asc' },
+  })).map(row => row.listingSkillId) : validIds
+  return { activeListingIds, syncedAt: now }
 }
 
 export const marketplaceExperienceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAccess }> = async (fastify, options) => {
@@ -558,14 +600,16 @@ export const marketplaceExperienceRoutes: FastifyPluginAsync<{ agentAccess?: Adm
       })
       if (!listing) return reply.notFound('Marketplace listing not found')
       const existing = await db.marketplaceInstallIntent.findUnique({
-        where: { idempotencyKey: body.data.idempotencyKey },
+        where: body.data.intentId ? { id: body.data.intentId } : { idempotencyKey: body.data.idempotencyKey },
       })
       if (existing) {
         if (existing.listingSkillId !== listing.skillId) {
           return reply.conflict('Install intent key already belongs to another Skill')
         }
+        if (existing.userId && existing.userId !== request.user?.id) return reply.forbidden()
         return existing
       }
+      if (body.data.intentId) return reply.notFound('Install intent not found')
       const clientIdHash = createHash('sha256').update(body.data.clientId).digest('hex')
       try {
         const created = await db.$transaction(async (transaction) => {
@@ -593,7 +637,10 @@ export const marketplaceExperienceRoutes: FastifyPluginAsync<{ agentAccess?: Adm
           const raced = await db.marketplaceInstallIntent.findUnique({
             where: { idempotencyKey: body.data.idempotencyKey },
           })
-          if (raced?.listingSkillId === listing.skillId) return raced
+          if (raced?.listingSkillId === listing.skillId) {
+            if (raced.userId && raced.userId !== request.user?.id) return reply.forbidden()
+            return raced
+          }
         }
         throw error
       }
@@ -606,16 +653,25 @@ export const marketplaceExperienceRoutes: FastifyPluginAsync<{ agentAccess?: Adm
     async (request, reply) => {
       const body = InstallIntentResultBody.safeParse(request.body)
       if (!body.success) return reply.badRequest(body.error.message)
-      const intent = await db.marketplaceInstallIntent.findUnique({ where: { id: request.params.id } })
-      if (!intent) return reply.notFound('Install intent not found')
-      if (intent.userId && intent.userId !== request.user?.id) return reply.forbidden()
-      return db.marketplaceInstallIntent.update({
-        where: { id: intent.id },
-        data: {
-          status: body.data.status,
-          completedAt: body.data.status === 'completed' ? new Date() : null,
-        },
+      const result = await db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM marketplace_install_intents WHERE id = ${request.params.id} FOR UPDATE`
+        const intent = await tx.marketplaceInstallIntent.findUnique({ where: { id: request.params.id } })
+        if (!intent) return { outcome: 'missing' } as const
+        if (body.data.listingSkillId && intent.listingSkillId !== body.data.listingSkillId) return { outcome: 'mismatch' } as const
+        if (intent.userId && intent.userId !== request.user?.id) return { outcome: 'forbidden' } as const
+        // The unguessable web intent ID is the handoff capability. Bind it to
+        // the authenticated completer; old anonymous links remain supported.
+        if (intent.status === 'completed' && (intent.userId || !request.user?.id)) return { outcome: 'ok', intent } as const
+        return { outcome: 'ok', intent: await tx.marketplaceInstallIntent.update({
+          where: { id: intent.id },
+          data: { status: intent.status === 'completed' ? 'completed' : body.data.status, userId: intent.userId ?? request.user?.id,
+            completedAt: intent.status === 'completed' ? intent.completedAt : body.data.status === 'completed' ? new Date() : null },
+        }) } as const
       })
+      if (result.outcome === 'missing') return reply.notFound('Install intent not found')
+      if (result.outcome === 'mismatch') return reply.conflict('Install intent belongs to another Skill')
+      if (result.outcome === 'forbidden') return reply.forbidden()
+      return reply.send(result.intent)
     },
   )
 
@@ -745,41 +801,7 @@ export const marketplaceExperienceRoutes: FastifyPluginAsync<{ agentAccess?: Adm
   fastify.post('/presence/sync', { preHandler: authMiddleware }, async (request, reply) => {
     const body = PresenceSyncBody.safeParse(request.body)
     if (!body.success) return reply.badRequest(body.error.message)
-    const activeIds = [...new Set(body.data.activeListingIds)]
-    const existing = await db.marketplaceManagedPresence.findMany({
-      where: { userId: request.user.id, deviceId: body.data.deviceId },
-      select: { listingSkillId: true },
-    })
-    const validListings = await db.marketplaceListing.findMany({
-      where: { ...publicListingWhere(), skillId: { in: activeIds } },
-      select: { skillId: true },
-    })
-    const validIds = validListings.map((item) => item.skillId)
-    const now = new Date()
-    await db.$transaction([
-      db.marketplaceManagedPresence.updateMany({
-        where: {
-          userId: request.user.id,
-          deviceId: body.data.deviceId,
-          listingSkillId: { notIn: validIds },
-          active: true,
-        },
-        data: { active: false, removedAt: now },
-      }),
-      ...validIds.map((listingSkillId) => db.marketplaceManagedPresence.upsert({
-        where: {
-          listingSkillId_userId_deviceId: {
-            listingSkillId,
-            userId: request.user.id,
-            deviceId: body.data.deviceId,
-          },
-        },
-        create: { listingSkillId, userId: request.user.id, deviceId: body.data.deviceId, lastSeenAt: now },
-        update: { active: true, lastSeenAt: now, removedAt: null },
-      })),
-    ])
-    await refreshListingUserCounts([...existing.map((item) => item.listingSkillId), ...validIds])
-    return { activeListingIds: validIds, syncedAt: now }
+    return reply.send(await db.$transaction((tx) => syncMarketplacePresence(tx, request.user.id, body.data)))
   })
 
   }

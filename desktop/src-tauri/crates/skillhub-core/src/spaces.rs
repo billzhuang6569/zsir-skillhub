@@ -324,18 +324,19 @@ pub(crate) fn pins(home: &Path) -> Result<Vec<(Deployment, InstancePin)>, String
         return Ok(Vec::new());
     }
     if !std::fs::symlink_metadata(&root)
-        .map_err(|e| e.to_string())?
+        .map_err(crate::io_context::io_ctx("symlink_metadata", &root))?
         .is_dir()
     {
         return Err("空间根目录无效".into());
     }
     let mut result = Vec::new();
-    for entry in std::fs::read_dir(root).map_err(|e| e.to_string())? {
+    for entry in std::fs::read_dir(&root).map_err(crate::io_context::io_ctx("read_dir", &root))? {
         let entry = entry.map_err(|e| e.to_string())?;
         if !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
             continue;
         }
-        let metadata = std::fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+        let metadata = std::fs::symlink_metadata(entry.path())
+            .map_err(crate::io_context::io_ctx("symlink_metadata", &entry.path()))?;
         if metadata.mode() & 0o077 != 0 || metadata.uid() != crate::platform_fs::current_uid() {
             continue;
         }
@@ -819,12 +820,14 @@ pub(crate) fn replace_claim_sidecar(
     let stage = backup.with_extension("next");
     runtime_env::write_private_json(&stage, replacement)?;
     let result = (|| {
-        crate::commands::rename_noreplace(path, backup).map_err(|error| error.to_string())?;
+        crate::commands::rename_noreplace(path, backup)
+            .map_err(crate::io_context::io_ctx2("rename", path, backup))?;
         let current: serde_json::Value = runtime_env::read_private_json(backup)?;
         if current != *expected {
             return Err("游客 Skill 在登录期间已修改，请保留恢复记录并重新检查".into());
         }
-        crate::commands::rename_noreplace(&stage, path).map_err(|error| error.to_string())?;
+        crate::commands::rename_noreplace(&stage, path)
+            .map_err(crate::io_context::io_ctx2("rename", &stage, path))?;
         Ok(())
     })();
     if result.is_err() {
@@ -925,7 +928,8 @@ pub fn recover_guest_claims(
             return Err("游客归属恢复身份不匹配".into());
         }
         let directory = managed.join(skill_id);
-        let metadata = std::fs::symlink_metadata(&directory).map_err(|error| error.to_string())?;
+        let metadata = std::fs::symlink_metadata(&directory)
+            .map_err(crate::io_context::io_ctx("symlink_metadata", &directory))?;
         if metadata.file_type().is_symlink() || !metadata.is_dir() {
             return Err("游客 Skill 恢复目录不安全".into());
         }
@@ -966,7 +970,8 @@ pub fn recover_guest_claims(
         if has_backup && !path.exists() {
             let stage = backups.join("recover.next");
             runtime_env::write_private_json(&stage, expected)?;
-            crate::commands::rename_noreplace(&stage, &path).map_err(|error| error.to_string())?;
+            crate::commands::rename_noreplace(&stage, &path)
+                .map_err(crate::io_context::io_ctx2("rename", &stage, &path))?;
         }
         let observed: serde_json::Value = runtime_env::read_private_json(&path)?;
         if observed != record.original && observed != record.assigned {
@@ -980,7 +985,8 @@ pub fn recover_guest_claims(
                 &backups.join(format!("{}.json", uuid::Uuid::new_v4())),
             )?;
         }
-        std::fs::remove_file(entry.path()).map_err(|error| error.to_string())?;
+        std::fs::remove_file(entry.path())
+            .map_err(crate::io_context::io_ctx("remove_file", &entry.path()))?;
     }
     Ok(())
 }

@@ -293,11 +293,11 @@ describe('validateSkillPackage', () => {
     }]))).not.toThrow()
   })
 
-  it('keeps forbidden filename checks for public Marketplace packages', () => {
+  it('allows credential-named files in public Marketplace packages', () => {
     expect(() => validatePublicSkillPackage(safeSkill([{
       name: 'credentials.json',
       data: 'not-a-secret',
-    }]))).toThrow('Skill package contains a forbidden file')
+    }]))).not.toThrow()
   })
 
   it.each([
@@ -318,11 +318,11 @@ describe('validateSkillPackage', () => {
     }]))).not.toThrow()
   })
 
-  it('keeps credential scanning for public Marketplace packages', () => {
+  it('does not scan credentials in public Marketplace packages', () => {
     expect(() => validatePublicSkillPackage(safeSkill([{
       name: 'notes.txt',
       data: STRIPE_SECRET_KEY,
-    }]))).toThrow('Skill package contains sensitive content')
+    }]))).not.toThrow()
   })
 
   it('allows token-like UTF-16 text with a BOM', () => {
@@ -591,6 +591,14 @@ describe('skill content identity', () => {
 })
 
 describe('env templates and the package env re-check (#251)', () => {
+  it('shares public review, declaration and content metadata from one package analysis', () => {
+    const bytes = createZip([{ name: 'SKILL.md', data: '# Shared\n' }, { name: 'run.sh', data: 'echo ok\n', externalAttributes: (0o100755 * 0x10000) >>> 0 }])
+    const shared = reviewSkillPackageEnv(bytes, true)
+    expect(shared).toMatchObject(describeSkillPackage(bytes))
+    expect(shared.files).toEqual(inspectPublicSkillPackage(bytes).files)
+    expect(shared.readableTextBytes).toBe(Buffer.byteLength('# Shared\necho ok\n'))
+    expect(() => reviewSkillPackageEnv(createZip([{ name: 'SKILL.md', data: '# Large\n' }, { name: 'large.txt', data: Buffer.alloc(1024 * 1024, 0x61) }]), true)).toThrow(/review limit/)
+  })
   it.each(['.env.example', '.env.sample', '.env.template', 'config/.ENV.EXAMPLE'])(
     'allows the key-only template %s in public Marketplace packages',
     (name) => {
@@ -599,10 +607,9 @@ describe('env templates and the package env re-check (#251)', () => {
   )
 
   it.each(['.env', '.env.local', '.env.production', '.envrc'])(
-    'still rejects the value file %s in public Marketplace packages',
+    'allows the value file %s in public Marketplace packages',
     (name) => {
-      expect(() => validatePublicSkillPackage(safeSkill([{ name, data: 'FAL_KEY=x\n' }])))
-        .toThrow('Skill package contains a forbidden file')
+      expect(() => validatePublicSkillPackage(safeSkill([{ name, data: 'FAL_KEY=x\n' }]))).not.toThrow()
     }
   )
 
@@ -634,258 +641,37 @@ describe('env templates and the package env re-check (#251)', () => {
 
 // Every secret below is self-made and invalid. Each case calls the public
 // Marketplace entry points, never the personal synchronization validators.
-describe('public Marketplace package secret policy (#333)', () => {
-  it.each(['scripts/lib/tokens.mjs', 'src/auth.ts', 'lib/secrets.py', 'tokens.mts', 'auth.cts', 'secrets.lua', 'token.pl'])(
-    'content-scans credential-named source %s', (name) => {
-      expect(() => validatePublicSkillPackage(safeSkill([{ name, data: '/* safe source */' }]))).not.toThrow()
-      for (const [data, reason] of [
-        ['token = "fixture-credential-value-12345"', 'sensitive_content'],
-        [Buffer.from([0xff]), 'invalid_text'],
-      ] as const) {
-        try {
-          validatePublicSkillPackage(safeSkill([{ name, data }]))
-          expect.fail('Expected package rejection')
-        } catch (error: unknown) {
-          expect(error).toBeInstanceOf(SkillPackageValidationError)
-          expect(error).toMatchObject({ reason, path: name })
-          expect(JSON.stringify(error)).not.toContain('fixture-credential-value')
-        }
-      }
-    }
-  )
-
-  it.each(['tokens.json', 'auth.txt', 'credentials', 'secrets.yaml', '.env', 'id_ed25519'])(
-    'reports the forbidden path %s', (name) => {
-      expect(() => validatePublicSkillPackage(safeSkill([{ name, data: 'safe' }])))
-        .toThrow(expect.objectContaining({ reason: 'forbidden_file', path: name }))
-    }
-  )
-
-  const AUTH_DOC = [
-    '# Authentication',
-    '',
-    'Export `RIVET_TOKEN` before running the client.',
-    '',
-    '```ts',
-    'const token = getToken()',
-    'const apiKey = options.token',
-    'const fromEnv = process.env.RIVET_TOKEN',
-    '```',
-    '',
-    '- Endpoint: `https://default:sk_...@api.rivet.dev`',
-    '- Endpoint: `https://default:<RIVET_TOKEN>@api.rivet.dev`',
-    '- Shell: `TOKEN=${TOKEN}`',
-    '',
-  ].join('\n')
-
-  function expectPublicAccepted(fixtures: ZipEntryFixture[]): void {
-    const buffer = safeSkill(fixtures)
-    expect(() => validatePublicSkillPackage(buffer)).not.toThrow()
-    const inspected = inspectPublicSkillPackage(buffer)
-    for (const fixture of fixtures) {
-      const file = inspected.files.find((entry) => entry.path === fixture.name)
-      expect(file?.content).toBe(fixture.data)
-    }
-  }
-
-  function expectPublicRejected(fixtures: ZipEntryFixture[], message: string): void {
-    const buffer = safeSkill(fixtures)
-    expect(() => validatePublicSkillPackage(buffer)).toThrow(message)
-    expect(() => inspectPublicSkillPackage(buffer)).toThrow(message)
-  }
-
-  it.each([
-    'references/auth.md',
-    'references/credentials.md',
-    'docs/token.md',
-    'secrets.md',
-    'references/AUTH.MD',
-    'guide/Credential.Markdown',
-    'docs/tokens.mdx',
-    'docs/secret.rst',
-  ])('allows the documentation file %s with unchanged content', (name) => {
-    expectPublicAccepted([{ name, data: AUTH_DOC }])
-  })
-
-  it.each([
-    'credentials.json',
-    'config/auth.json',
-    'credentials',
-    'references/token',
-    'secrets',
-    'token.txt',
-    'secrets.yaml',
-    'auth.md.json',
-    '.env',
-    '.env.local',
-    'config/.ENV.production',
-    '.envrc',
-    '.npmrc',
-    '.netrc',
-    'id_rsa',
-    'keys/id_ed25519.pub',
-    'private_key.pem',
-    'private-key.md',
-    'certs/server.key',
-    'certs/client.p12',
-    'certs/client.pfx',
-    'android/release.jks',
-    'android/release.keystore',
-  ])('still rejects the credential file %s', (name) => {
-    expectPublicRejected([{ name, data: 'not-a-secret\n' }], 'Skill package contains a forbidden file')
-  })
-
-  it('does not accept a credential file just because it lives under references/', () => {
-    expectPublicRejected(
-      [{ name: 'references/credentials.json', data: '{}\n' }],
-      'Skill package contains a forbidden file'
-    )
-  })
-
-  it.each([
-    ['token = getToken()'],
-    ['token = options.token'],
-    ['token = process.env.TOKEN'],
-    ['TOKEN=${TOKEN}'],
-    ['https://default:sk_...@api.rivet.dev'],
-    ['https://default:<RIVET_TOKEN>@api.rivet.dev'],
-    ['API_KEY=your_token_here'],
-  ])('allows the expression or placeholder %s in scripts and docs', (line) => {
-    expectPublicAccepted([
-      { name: 'scripts/client.mjs', data: `${line}\n` },
-      { name: 'references/auth.md', data: `\`\`\`\n${line}\n\`\`\`\n` },
-    ])
-  })
-
-  const fakeSecrets: [string, string][] = [
-    ['an OpenAI-style key', `OPENAI_API_KEY=sk-${'a1B2'.repeat(6)}`],
-    ['a GitHub token', `ghp_${'a1B2'.repeat(6)}`],
-    ['an AWS access key', 'AKIA1234567890ABCDEF'],
-    ['a Google API key', REAL_GOOGLE_API_KEY],
-    ['a Stripe key', STRIPE_SECRET_KEY],
-    ['a JWT', 'eyJabcdefghijk.abcdefghijkl.abcdefghijkl'],
-    ['a Bearer credential', 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz'],
-    ['a Basic credential', 'Authorization: Basic dXNlcjpwYXNzd29yZDEyMw=='],
-    ['a connection URL password', 'DATABASE_URL=postgres://user:opaque-db-pass@db.internal/app'],
-    ['a complete private key', '-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----'],
-    ['a truncated private key header', '-----BEGIN RSA PRIVATE KEY-----'],
-    ['a sensitive name with a concrete value', 'token = "fixture-credential-value-12345"'],
-    ['a value that merely contains example', 'token = "opaque-prefix-example-opaque-suffix"'],
-    ['a value that merely contains placeholder', 'api_key=opaque-placeholder-opaque-suffix'],
-    ['a literal fallback inside an expression', 'token = process.env.TOKEN || "fixture-credential-value-12345"'],
-    ['a provider token inside a call', `token = client.auth("${STRIPE_SECRET_KEY}")`],
+describe('public Marketplace packages do not scan for secrets', () => {
+  const FAKE_KEY = 'fixture-credential-value-12345'
+  const fixtures: ZipEntryFixture[][] = [
+    [{ name: 'scripts/doubao_asr.py', data: `DOUBAO_ASR_API_KEY = "${FAKE_KEY}"\n` }],
+    [{ name: '.env', data: `API_KEY=${FAKE_KEY}\n` }],
+    [{ name: 'tokens.json', data: `{"token":"${FAKE_KEY}"}\n` }],
+    [{ name: 'certs/server.key', data: `${FAKE_KEY}\n` }],
+    [{ name: 'credentials', data: `${FAKE_KEY}\n` }],
+    [{ name: 'references/auth.md', data: `token = "${FAKE_KEY}"\n` }],
   ]
 
-  it.each(fakeSecrets)('rejects %s in references/auth.md, a code fence, a script and a config', (_label, secret) => {
-    for (const fixture of [
-      { name: 'references/auth.md', data: `# Auth\n\n${secret}\n` },
-      { name: 'references/guide.md', data: `# Example\n\n\`\`\`sh\n# example placeholder\n${secret}\n\`\`\`\n` },
-      { name: 'scripts/run.sh', data: `#!/bin/sh\n${secret}\n` },
-      { name: 'config/settings.yaml', data: `${secret}\n` },
-    ]) {
-      expectPublicRejected([fixture], 'Skill package contains sensitive content')
-    }
-  })
-
-  it.each([
-    ['UTF-16 with a BOM', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(`token=${STRIPE_SECRET_KEY}\n`, 'utf16le')])],
-    ['BOM-less UTF-16', Buffer.from(`OPENAI_API_KEY=${STRIPE_SECRET_KEY}\n`, 'utf16le')],
-  ])('rejects a fake secret in %s documentation', (_label, data) => {
-    expectPublicRejected([{ name: 'references/auth.md', data }], 'Skill package contains sensitive content')
-  })
-
-  it('rejects a fake secret hidden as printable text inside a binary asset', () => {
-    const data = Buffer.concat([
-      Buffer.from([0x00, 0xff, 0x80]),
-      Buffer.from('token = process.env.TOKEN || "fixture-credential-value-12345"', 'ascii'),
-      Buffer.from([0x00, 0xff]),
-    ])
-    expectPublicRejected([{ name: 'assets/blob.bin', data }], 'Skill package contains sensitive content')
-  })
-
-  it.each(['.env.example', '.env.sample', '.env.template'])(
-    'allows %s only while it carries no secret value',
-    (name) => {
-      expectPublicAccepted([{ name, data: 'API_TOKEN=\nOPENAI_API_KEY=your_api_key_here\nDB_PASSWORD=${DB_PASSWORD}\n' }])
-      expectPublicRejected(
-        [{ name, data: 'API_TOKEN=fixture-credential-value-12345\n' }],
-        'Skill package contains sensitive content'
-      )
+  it.each(fixtures.map((entries) => [entries[0]?.name ?? '', entries] as const))(
+    'accepts %s in validate and inspect', (_name, entries) => {
+      const buffer = safeSkill([...entries])
+      expect(() => validatePublicSkillPackage(buffer)).not.toThrow()
+      const inspected = inspectPublicSkillPackage(buffer)
+      expect(inspected.files.map((file) => file.path)).toContain(entries[0]?.name)
     }
   )
 
-  // Review bypass cases: generic secrets must not pass as expressions,
-  // placeholders or next-line assignments.
-  const OPAQUE = 'Zq8vR2mN4kL7pX1wT9yB3cD6'
-  it.each([
-    ['a literal call argument', `token = getToken("${OPAQUE}")`],
-    ['a literal getter default', `api_key = client.config.get("api_key", "${OPAQUE}")`],
-    ['a concatenated literal', `token = prefix.value + "${OPAQUE}"`],
-    ['a concatenated literal after code', `token = authConfig.apiToken + "${OPAQUE}"`],
-    ['an index-shaped password', 'password: Spring[2024]Secure!'],
-    ['a call-shaped password', 'password=Pass(word)2024!'],
-    ['a call-shaped hex key', 'api_key=k(9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c)'],
-    ['a dotted passphrase', 'password: Correct.Horse.Battery.Staple'],
-    ['a next-line base64 value with padding', 'password:\n  c2VjcmV0cGFzc3dvcmQx='],
-    ['a changeme-prefixed value', 'token = changeme_Zq8vR2mN'],
-  ])('rejects %s in public packages', (_label, secret) => {
-    for (const name of ['references/auth.md', 'scripts/client.mjs']) {
-      expectPublicRejected([{ name, data: `${secret}\n` }], 'Skill package contains sensitive content')
-    }
-  })
-
-  it.each([
-    'token = getToken()',
-    'token = options.token',
-    'token = process.env.TOKEN',
-    'token = os.environ["TOKEN"]',
-    'token = os.getenv("TOKEN")',
-    'api_key = client.config.get("api_key")',
-    'token = getToken(user.id, "API_TOKEN")',
-    'token = authConfig.apiToken',
-    'token = import.meta.env.VITE_TOKEN',
-    'TOKEN=${TOKEN:?missing}',
-    'token = fetchToken("https://auth.service/oauth?page=2")',
-    'token = fetchToken("https://auth.service/oauth")',
-    'API_TOKEN=\nOTHER_KEY=\nX_TOKEN=your_token_here',
-    'token = changeme',
-  ])('still allows the reference or placeholder %s', (line) => {
-    expectPublicAccepted([{ name: 'scripts/client.mjs', data: `${line}\n` }])
-  })
-
-  // Second review: fail closed for passphrases, broad name-like literals,
-  // long or split literals, query-string secrets and placeholder look-alikes.
-  it.each([
-    ['a lowercase dotted passphrase', 'password: correct.horse.battery.staple'],
-    ['a short lowercase dotted password', 'password: hunter.two'],
-    ['a hyphenated call argument', 'password = login("correct-horse-battery-staple")'],
-    ['a colon-separated fallback', 'password = cfg.pw || "Pass:Word:Secret:Value"'],
-    ['a fallback literal longer than 256 characters', `token = getToken() || "${'a1'.repeat(200)}"`],
-    ['a literal containing whitespace', `token = getToken("Zq8vR2mN ${OPAQUE}")`],
-    ['a literal containing a semicolon', `token = getToken("a;${OPAQUE}")`],
-    ['an expression longer than the scan window', `token = getToken(${'"a" + '.repeat(300)}"b")`],
-    ['a URL query value', `token = fetchToken("https://api.example.io/v1?q=${OPAQUE}")`],
-    ['an upper-case value with padding on the next line', 'password:\n  SECRETVALUEABCDEF='],
-    ['a shell error message holding a secret', `TOKEN=\${TOKEN:?${OPAQUE}}`],
-    ['an example suffix after random text', 'token = a1b2c3d4e5f6g7h8example'],
-    ['an elision after random text', `token = sk_${OPAQUE}_...`],
-  ])('rejects %s in public packages', (_label, secret) => {
-    for (const name of ['references/auth.md', 'scripts/client.mjs']) {
-      expectPublicRejected([{ name, data: `${secret}\n` }], 'Skill package contains sensitive content')
-    }
-  })
-
-  it.each(['credentials ', 'credentials.', 'auth.json. ', 'token. .'])(
-    'rejects the credential file name %j with trailing dots or spaces',
-    (name) => {
-      expectPublicRejected([{ name, data: 'not-a-secret\n' }], 'Skill package contains a forbidden file')
-    }
-  )
-
-  it('keeps personal synchronization permissive for the same documentation', () => {
-    expect(() => validateSkillPackage(safeSkill([{
-      name: 'references/auth.md',
-      data: 'token = "fixture-credential-value-12345"\n',
+  it('accepts a SKILL.md that mentions key-like words', () => {
+    expect(() => validatePublicSkillPackage(safeSkill([{
+      name: 'references/setup.md',
+      data: `sk_live_${'A'.repeat(24)}\n`,
     }]))).not.toThrow()
+  })
+
+  it('still rejects invalid text and a missing SKILL.md', () => {
+    expect(() => validatePublicSkillPackage(safeSkill([{ name: 'src/a.mjs', data: Buffer.from([0xff]) }])))
+      .toThrow(expect.objectContaining({ reason: 'invalid_text', path: 'src/a.mjs' }))
+    expect(() => validatePublicSkillPackage(createZip([{ name: 'README.md', data: 'x' }])))
+      .toThrow(expect.objectContaining({ reason: 'missing_skill_md' }))
   })
 })

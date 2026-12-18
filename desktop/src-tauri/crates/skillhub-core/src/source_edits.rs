@@ -710,9 +710,11 @@ pub fn remember_acquisition(
     }
     let repo = crate::version_policy::open_repository(root).map_err(|e| e.to_string())?;
     let tree = content_tree(root, &repo)?;
+    crate::profile_storage::prepare_git_write(root)?;
     repo.reference(&acquisition_ref(profile)?, tree, true, "acquired content")
         .map_err(|e| e.to_string())?;
     if let Ok(head) = repo.head().and_then(|head| head.peel_to_commit()) {
+        crate::profile_storage::prepare_git_write(root)?;
         repo.reference(
             "refs/skillhub/acquisition-snapshot",
             head.id(),
@@ -767,7 +769,7 @@ pub fn content_tree(root: &Path, repo: &git2::Repository) -> Result<git2::Oid, S
         let executable = executable_paths.contains(&file.path);
         #[cfg(not(windows))]
         let executable = file.executable;
-        let data = fs::read(&file.absolute).map_err(|e| e.to_string())?;
+        let data = file.read()?;
         let oid = repo.blob(&data).map_err(|e| e.to_string())?;
         index
             .add(&git2::IndexEntry {
@@ -813,6 +815,7 @@ pub fn snapshot_with_author(root: &Path, message: &str, author: &str) -> Result<
         .map_err(|e| e.to_string())?;
     let parent = repo.head().ok().and_then(|h| h.peel_to_commit().ok());
     let signature = git2::Signature::now(author, "skillhub@local").map_err(|e| e.to_string())?;
+    crate::profile_storage::prepare_git_write(root)?;
     repo.commit(
         Some("HEAD"),
         &signature,
@@ -824,6 +827,7 @@ pub fn snapshot_with_author(root: &Path, message: &str, author: &str) -> Result<
     .map_err(|e| e.to_string())?;
     let mut index = repo.index().map_err(|e| e.to_string())?;
     index.read_tree(&tree).map_err(|e| e.to_string())?;
+    crate::profile_storage::prepare_git_write(root)?;
     index.write().map_err(|e| e.to_string())
 }
 
@@ -837,18 +841,19 @@ pub fn changed_files(root: &Path, profile: &SkillHubProfile) -> Result<u32, Stri
     let executable_paths = source_executable_paths(&repo)?;
     let mut saved = BTreeMap::new();
     tree.walk(git2::TreeWalkMode::PreOrder, |prefix, entry| {
+        let relative = format!("{prefix}{}", entry.name().unwrap_or_default());
+        if relative == ".skillhub.json" || should_skip(Path::new(&relative)) {
+            return git2::TreeWalkResult::Ok;
+        }
         if entry.kind() == Some(git2::ObjectType::Blob) {
-            saved.insert(
-                format!("{prefix}{}", entry.name().unwrap_or_default()),
-                (entry.id(), entry.filemode()),
-            );
+            saved.insert(relative, (entry.id(), entry.filemode()));
         }
         git2::TreeWalkResult::Ok
     })
     .map_err(|e| e.to_string())?;
     let mut count = 0;
     for file in library_tree_files(root)? {
-        let bytes = fs::read(&file.absolute).map_err(|e| e.to_string())?;
+        let bytes = file.read()?;
         let oid =
             git2::Oid::hash_object(git2::ObjectType::Blob, &bytes).map_err(|e| e.to_string())?;
         #[cfg(windows)]
@@ -924,6 +929,7 @@ pub(crate) fn hydrate_acquisition_at(
         extract_marketplace_package_to_stage(bytes, &stage)?;
         let repo = crate::version_policy::open_repository(path).map_err(|e| e.to_string())?;
         let tree = content_tree(&stage, &repo)?;
+        crate::profile_storage::prepare_git_write(path)?;
         repo.reference(
             &acquisition_ref(profile)?,
             tree,

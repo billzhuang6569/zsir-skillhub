@@ -218,6 +218,13 @@ pub fn validate_origin_at(home: &Path, id: &str, origin: &ProjectionOrigin) -> R
 pub fn guarded_cli_args(
     args: &[String],
 ) -> Result<(Vec<String>, Option<runtime_env::CurrentSessionLease>), String> {
+    guarded_cli_args_at(args, &crate::skillhub_dir())
+}
+
+pub(crate) fn guarded_cli_args_at(
+    args: &[String],
+    home: &Path,
+) -> Result<(Vec<String>, Option<runtime_env::CurrentSessionLease>), String> {
     let mut clean = Vec::new();
     let mut scope = None;
     let mut asset = None;
@@ -293,15 +300,14 @@ pub fn guarded_cli_args(
     match (scope, asset) {
         (Some(workspace_scope), Some(asset_id)) => {
             let id = id.ok_or("Missing skill identity")?;
-            let home = crate::skillhub_dir();
-            let session = runtime_env::runtime_session_snapshot_at(&home)?;
-            let lease = runtime_env::acquire_current_session_lease_at(&home, &session)?.ok_or(crate::spaces::STALE)?;
-            validate_origin_at(&home, id, &ProjectionOrigin { workspace_scope, asset_id })?;
+            let session = runtime_env::runtime_session_snapshot_at(home)?;
+            let lease = runtime_env::acquire_current_session_lease_at(home, &session)?.ok_or(crate::spaces::STALE)?;
+            validate_origin_at(home, id, &ProjectionOrigin { workspace_scope, asset_id })?;
             Ok((clean, Some(lease)))
         }
         (None, None) if current_workspace => Ok((clean, None)),
         (None, None) if crate::last_run::detect_agent().is_none() => {
-            if let Some(id) = id { reject_ambiguous_origin_at(&crate::skillhub_dir(), id)?; }
+            if let Some(id) = id { reject_ambiguous_origin_at(home, id)?; }
             Ok((clean, None))
         },
         _ => Err("WORKSPACE_IDENTITY_MISMATCH: Refresh or restart the Agent to load current skill instructions.".into()),
@@ -418,12 +424,121 @@ pub fn load_at(
     user_home: &Path,
     session: &RuntimeSession,
 ) -> Result<Deployments, String> {
+    let inventory = Inventory::capture(home, user_home, session)?;
+    load_indexed_at(home, user_home, session, &inventory)
+}
+
+/// One operation-local directory/target index. It narrows discovery only;
+/// owned()/detach_at() still verify the live path before trusting or removing it.
+pub(crate) struct Inventory {
+    profiles: Vec<(String, SkillHubProfile)>,
+    links: BTreeMap<(String, PathBuf), Vec<(String, PathBuf)>>,
+    #[cfg(test)]
+    directory_reads: usize,
+}
+
+impl Inventory {
+    pub(crate) fn capture(
+        home: &Path,
+        user_home: &Path,
+        session: &RuntimeSession,
+    ) -> Result<Self, String> {
+        let profiles = profiles(home, session)?;
+        let paths = crate::workspace::WorkspacePaths::new(home, session)?;
+        let mut targets = BTreeMap::<PathBuf, Vec<String>>::new();
+        for (id, _) in &profiles {
+            for target in [
+                paths.skills().join(id),
+                paths.projections().join(id).join("current"),
+            ] {
+                if let Ok(target) = fs::canonicalize(target) {
+                    targets.entry(target).or_default().push(id.clone());
+                }
+            }
+        }
+        let mut index = Self {
+            profiles,
+            links: BTreeMap::new(),
+            #[cfg(test)]
+            directory_reads: 0,
+        };
+        if index.profiles.is_empty() {
+            return Ok(index);
+        }
+        let roots = crate::managed_projection_dirs()
+            .into_iter()
+            .map(|relative| user_home.join(relative))
+            .collect::<std::collections::BTreeSet<_>>();
+        for root in roots {
+            #[cfg(test)]
+            {
+                index.directory_reads += 1;
+            }
+            let entries = match fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|error| error.to_string())?;
+                let slot = entry.file_name().to_string_lossy().into_owned();
+                let link = entry.path();
+                let mut ids = std::collections::BTreeSet::new();
+                if let Ok(target) = fs::canonicalize(&link) {
+                    ids.extend(targets.get(&target).into_iter().flatten().cloned());
+                }
+                // Include broken/dangling declared targets for the switch verifier.
+                if let Some(target) = commands::declared_link_target_from(&link, &root) {
+                    #[cfg(windows)]
+                    let target = commands::strip_windows_verbatim_prefix(&target);
+                    for parent in [paths.skills(), paths.projections()] {
+                        #[cfg(windows)]
+                        let parent = commands::strip_windows_verbatim_prefix(&parent);
+                        if let Ok(relative) = target.strip_prefix(&parent) {
+                            if let Some(id) = relative
+                                .components()
+                                .next()
+                                .and_then(|id| id.as_os_str().to_str())
+                            {
+                                if commands::validate_skill_id_for_lock(id).is_ok() {
+                                    ids.insert(id.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                for id in ids {
+                    index
+                        .links
+                        .entry((id, root.clone()))
+                        .or_default()
+                        .push((slot.clone(), link.clone()));
+                }
+            }
+        }
+        Ok(index)
+    }
+
+    fn links_for(&self, id: &str, root: &Path) -> &[(String, PathBuf)] {
+        self.links
+            .get(&(id.to_string(), root.to_path_buf()))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) fn load_indexed_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+    inventory: &Inventory,
+) -> Result<Deployments, String> {
     let mut state = read_ledger_at(home, session)?;
     // The ledger is observation evidence, never an authority to remove a path.
     state.managed_links.clear();
-    for (id, profile) in profiles(home, session)? {
-        let key = asset_key(&id, &profile);
-        let slot = commands::projection_name_from_profile(&id, &profile)?;
+    for (id, profile) in &inventory.profiles {
+        let key = asset_key(id, profile);
+        let slot = commands::projection_name_from_profile(id, profile)?;
         if !state.assets.contains_key(&key) && profile.library_entry_id.is_some() {
             if let Some(local) = state.assets.remove(&format!("local:{id}")) {
                 state.assets.insert(key.clone(), local);
@@ -439,26 +554,15 @@ pub fn load_at(
         {
             for (agent, _, _) in crate::known_agents() {
                 let expected = agent_slot(user_home, agent, &asset.slot)?;
-                let mut slots = std::collections::BTreeSet::from([asset.slot.clone()]);
-                match fs::read_dir(expected.parent().ok_or("Missing Agent root")?) {
-                    Ok(entries) => {
-                        for entry in entries {
-                            let entry = entry.map_err(|e| e.to_string())?;
-                            if let Some(name) = entry
-                                .file_name()
-                                .to_str()
-                                .filter(|name| commands::validate_skill_id_for_lock(name).is_ok())
-                            {
-                                slots.insert(name.to_string());
-                            }
-                        }
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.to_string()),
-                }
+                let slots = inventory
+                    .links_for(id, expected.parent().ok_or("Missing Agent root")?)
+                    .iter()
+                    .filter(|(slot, _)| commands::validate_skill_id_for_lock(slot).is_ok())
+                    .map(|(slot, _)| slot.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
                 for slot in slots {
                     let link = agent_slot(user_home, agent, &slot)?;
-                    if owned(&link, home, session, &id)? {
+                    if owned(&link, home, session, id)? {
                         // A verified current-owner link is evidence even when an
                         // empty/partial ledger already exists. Never replace an
                         // explicit disabled tombstone with an observation.
@@ -478,29 +582,18 @@ pub fn load_at(
         }
         for relative in crate::legacy_managed_projection_dirs() {
             let root = user_home.join(relative);
-            let entries = match fs::read_dir(&root) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.to_string()),
-            };
-            for entry in entries {
-                let entry = entry.map_err(|e| e.to_string())?;
-                let Some(slot) = entry
-                    .file_name()
-                    .to_str()
-                    .filter(|slot| commands::validate_skill_id_for_lock(slot).is_ok())
-                    .map(str::to_string)
-                else {
+            for (slot, link) in inventory.links_for(id, &root) {
+                if commands::validate_skill_id_for_lock(slot).is_err() {
                     continue;
-                };
-                if owned(&entry.path(), home, session, &id)? {
+                }
+                if owned(link, home, session, id)? {
                     asset
                         .agents
                         .entry("codex".into())
                         .or_insert(Intent::Enabled);
                     let mut observed = asset.clone();
-                    observed.slot = slot;
-                    let mut link = record(&key, &observed, "codex", &state.scope, &entry.path())?;
+                    observed.slot = slot.clone();
+                    let mut link = record(&key, &observed, "codex", &state.scope, link)?;
                     link.legacy_root = true;
                     state.managed_links.push(link);
                 }
@@ -575,6 +668,16 @@ pub fn verify_switch_sources_at(
     user_home: &Path,
     session: &RuntimeSession,
 ) -> Result<(), String> {
+    let inventory = Inventory::capture(home, user_home, session)?;
+    verify_switch_sources_indexed_at(home, user_home, session, &inventory)
+}
+
+pub(crate) fn verify_switch_sources_indexed_at(
+    home: &Path,
+    user_home: &Path,
+    session: &RuntimeSession,
+    inventory: &Inventory,
+) -> Result<(), String> {
     let file = path(home, session);
     if file.exists() {
         let previous: Deployments = runtime_env::read_private_json(&file)?;
@@ -591,7 +694,9 @@ pub fn verify_switch_sources_at(
             {
                 let profile = profile_for_session(home, &link.skill_id, session)?;
                 crate::ownership::require_profile(&profile, session)?;
-                if !owned(&slot, home, session, &link.skill_id)? {
+                if !owned(&slot, home, session, &link.skill_id)?
+                    && !dangling_owned_link(&slot, home, session, &link.skill_id)
+                {
                     return Err(
                         "An old managed projection cannot be verified. Repair it before switching."
                             .into(),
@@ -600,17 +705,12 @@ pub fn verify_switch_sources_at(
             }
         }
     }
-    for (id, _) in profiles(home, session)? {
+    for (id, _) in &inventory.profiles {
         for relative in crate::managed_projection_dirs() {
-            let entries = match fs::read_dir(user_home.join(relative)) {
-                Ok(entries) => entries,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.to_string()),
-            };
-            for entry in entries {
-                let entry = entry.map_err(|e| e.to_string())?;
-                if commands::deployment_projection_broken_at(home, &id, &entry.path())
-                    && !owned(&entry.path(), home, session, &id)?
+            for (_, link) in inventory.links_for(id, &user_home.join(relative)) {
+                if commands::deployment_projection_broken_at(home, id, link)
+                    && !owned(link, home, session, id)?
+                    && !dangling_owned_link(link, home, session, id)
                 {
                     return Err(
                         "An old managed projection cannot be verified. Repair it before switching."
@@ -645,7 +745,7 @@ pub(crate) fn record(
     link: &Path,
 ) -> Result<ManagedLink, String> {
     let generation = fs::canonicalize(link)
-        .map_err(|e| e.to_string())?
+        .map_err(crate::io_context::io_ctx("canonicalize", link))?
         .file_name()
         .ok_or("Invalid generation")?
         .to_string_lossy()
@@ -659,6 +759,70 @@ pub(crate) fn record(
         generation,
         legacy_root: false,
     })
+}
+
+/// True only for a link entry whose target no longer exists and whose declared
+/// target is this Skill's own SkillHub projection (`projections/<id>/current`
+/// or `projections/<id>/generation-*`) or managed directory (`skills/<id>`).
+/// Real directories, files, foreign links and links to anything else are never
+/// matched, so the caller can neither delete user content nor follow a link.
+pub(crate) fn dangling_owned_link(
+    link: &Path,
+    home: &Path,
+    session: &RuntimeSession,
+    skill_id: &str,
+) -> bool {
+    link.parent()
+        .is_some_and(|origin| dangling_owned_link_from(link, origin, home, session, skill_id))
+}
+
+fn dangling_owned_link_from(
+    link: &Path,
+    origin_parent: &Path,
+    home: &Path,
+    session: &RuntimeSession,
+    skill_id: &str,
+) -> bool {
+    if commands::validate_skill_id_for_lock(skill_id).is_err() {
+        return false;
+    }
+    let Ok(metadata) = fs::symlink_metadata(link) else {
+        return false;
+    };
+    // A Windows junction is a mount-point reparse point that std does not
+    // report as a symlink, so accept either form there.
+    #[cfg(windows)]
+    let is_link = metadata.file_type().is_symlink() || junction::exists(link).unwrap_or(false);
+    #[cfg(not(windows))]
+    let is_link = metadata.file_type().is_symlink();
+    if !is_link {
+        return false;
+    }
+    // Following the link must fail with NotFound: a live link is never "dangling".
+    if !fs::metadata(link).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return false;
+    }
+    let Some(target) = commands::declared_link_target_from(link, origin_parent) else {
+        return false;
+    };
+    let Ok(paths) = crate::workspace::WorkspacePaths::new(home, session) else {
+        return false;
+    };
+    let projection = paths.projections().join(skill_id);
+    let managed = paths.skills().join(skill_id);
+    #[cfg(windows)]
+    let (target, projection, managed) = (
+        commands::strip_windows_verbatim_prefix(&target),
+        commands::strip_windows_verbatim_prefix(&projection),
+        commands::strip_windows_verbatim_prefix(&managed),
+    );
+    target == managed
+        || target == projection.join("current")
+        || (target.parent() == Some(projection.as_path())
+            && target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(commands::valid_generation_name))
 }
 
 /// Both owner sidecar and exact marker/target are checked again immediately before unlink.
@@ -683,10 +847,35 @@ pub fn detach_at(
     if fs::symlink_metadata(&slot).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(());
     }
+    // A link whose SkillHub target is already gone cannot be classified by
+    // `owned` (it canonicalizes the link). Remove it only when its declared
+    // target is exactly this Skill's SkillHub projection/managed directory;
+    // ownership is re-proven on the isolated entry before the unlink.
+    if dangling_owned_link(&slot, home, session, &link.skill_id) {
+        commands::validate_real_directory(
+            slot.parent().ok_or("Missing Agent root")?,
+            "Agent Skill directory",
+        )?;
+        return commands::isolate_and_unlink_owned_link(&slot, home, |isolated, origin| {
+            dangling_owned_link_from(isolated, origin, home, session, &link.skill_id)
+        })
+        .or_else(|error| {
+            if fs::symlink_metadata(&slot).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                Ok(())
+            } else {
+                Err(format!(
+                    "remove dangling Agent projection {}: {error}",
+                    slot.display()
+                ))
+            }
+        });
+    }
     if !owned(&slot, home, session, &link.skill_id)? {
         return Err("Managed slot changed; switch blocked. Refresh and try again.".into());
     }
-    let actual = fs::canonicalize(&slot).map_err(|e| e.to_string())?;
+    let actual =
+        fs::canonicalize(&slot).map_err(crate::io_context::io_ctx("canonicalize", &slot))?;
     if actual
         .file_name()
         .is_none_or(|name| name != link.generation.as_str())

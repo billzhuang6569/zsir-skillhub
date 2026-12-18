@@ -210,17 +210,32 @@ export const keysRoutes: FastifyPluginAsync = async (fastify): Promise<void> => 
       const values = await db.$transaction(async (tx): Promise<KeyValueDto[]> => {
         await lockKeyRequest(tx, request, undefined, body.map(item => item.keyId))
         await checkKeyRate(tx, request.user.id, 'fetch')
+        const ids = [...new Set(body.map(item => item.keyId))]
+        // Recheck authorization after User -> Team -> Key locks. Both queries
+        // are bounded by the 100 requested keys, including duplicate requests.
+        const keys = await tx.key.findMany({ where: { id: { in: ids } }, select: keyMetadataFor(request.user.id) })
+        const deleted = keys.filter(key => key.status === 'deleted' && key.ownerId !== request.user.id)
+        const [versions, notices] = await Promise.all([
+          tx.keyVersion.findMany({ where: { OR: keys.filter(key => key.status === 'active' && keySources(key, request.user.id).length
+            && body.some(item => item.keyId === key.id && item.revision === key.revision))
+            .map(key => ({ keyId: key.id, revision: key.revision })) } }),
+          deleted.length ? tx.keyAccessNotice.findMany({ where: { keyId: { in: deleted.map(key => key.id) }, recipientId: request.user.id }, select: { keyId: true } }) : Promise.resolve([]),
+        ])
+        const byId = new Map(keys.map(key => [key.id, key]))
+        const byVersion = new Map(versions.map(version => [`${version.keyId}:${version.revision}`, version]))
+        const knownDeleted = new Set(notices.map(notice => notice.keyId))
         const results: KeyValueDto[] = []
         for (const item of body) {
-          try {
-            const key = await requireKey(tx, item.keyId, request.user.id)
-            if (key.revision !== item.revision) { results.push({ keyId: key.id, status: 'revision_changed', revision: key.revision }); continue }
-            const version = await tx.keyVersion.findUniqueOrThrow({ where: { keyId_revision: { keyId: key.id, revision: key.revision } } })
-            results.push({ keyId: key.id, revision: key.revision, status: 'ok', value: decryptKeyValue(version, { keyId: key.id, ownerId: key.ownerId, envName: version.envName, revision: key.revision }, ring) })
-          } catch (error: unknown) {
-            if (!(error instanceof KeyError) || !['KEY_REVOKED', 'KEY_DELETED'].includes(error.code)) throw error
-            results.push({ keyId: item.keyId, status: error.code === 'KEY_DELETED' ? 'deleted' : 'revoked' })
+          const key = byId.get(item.keyId)
+          if (!key || !keySources(key, request.user.id).length) {
+            const known = key?.status === 'deleted' && (key.ownerId === request.user.id || knownDeleted.has(key.id))
+            results.push({ keyId: item.keyId, status: known ? 'deleted' : 'revoked' })
+            continue
           }
+          if (key.revision !== item.revision) { results.push({ keyId: key.id, status: 'revision_changed', revision: key.revision }); continue }
+          const version = byVersion.get(`${key.id}:${key.revision}`)
+          if (!version) throw new KeyError(503, 'KEY_SERVICE_UNAVAILABLE')
+          results.push({ keyId: key.id, revision: key.revision, status: 'ok', value: decryptKeyValue(version, { keyId: key.id, ownerId: key.ownerId, envName: version.envName, revision: key.revision }, ring) })
         }
         await keyAudit(tx, request, body.map(item => item.keyId), 'key_values')
         return results

@@ -1294,7 +1294,7 @@ pub(crate) fn read_skill(
     warnings: &mut Vec<String>,
 ) -> Result<ReadOnlySkill, String> {
     let sidecar_path = root.join(".skillhub.json");
-    let (profile, profile_status) = match read_bounded_regular(&sidecar_path, MAX_PROFILE_BYTES) {
+    let (profile, profile_status) = match crate::commands::read_profile_bytes(&sidecar_path) {
         Ok(Some(contents)) => match serde_json::from_slice::<SkillHubJson>(&contents) {
             Ok(sidecar) => match sidecar.skillhub {
                 Some(profile) => {
@@ -1981,6 +1981,7 @@ pub(crate) fn normalized_relative(path: &Path) -> Result<String, String> {
 pub(crate) fn should_hide_path(path: &Path) -> bool {
     let generated = [
         ".git",
+        ".skillhub",
         "node_modules",
         "target",
         "dist",
@@ -2238,6 +2239,75 @@ mod tests {
         )
         .expect("commit")
         .to_string()
+    }
+
+    #[test]
+    fn tree_diff_and_frozen_package_hide_private_history_but_keep_user_content() {
+        let home = TestHome::new("private-history-views", true);
+        fs::write(home.path.join("SKILL.md"), "# Visible\n").unwrap();
+        fs::create_dir(home.path.join(".skillhub")).unwrap();
+        fs::write(
+            home.path.join(".skillhub/version-history-fixture.json"),
+            "old private history\n",
+        )
+        .unwrap();
+        let repo = Repository::init(&home.path).unwrap();
+        let mut index = repo.index().unwrap();
+        index
+            .add_path(Path::new(".skillhub/version-history-fixture.json"))
+            .unwrap();
+        index.write().unwrap();
+        drop(index);
+        drop(repo);
+        let first = commit_all(&home.path, "legacy tracked private files");
+        fs::write(
+            home.path.join(".skillhub/version-history-fixture.json"),
+            "new private history\n",
+        )
+        .unwrap();
+        fs::write(home.path.join("SKILL.md"), "# Visible change\n").unwrap();
+        let second = commit_all(&home.path, "both kinds changed");
+        let repo = Repository::open(&home.path).unwrap();
+        let lines = super::commit_diff(&repo, &first, &second).unwrap().0;
+        let output = serde_json::to_string(&lines).unwrap();
+        assert!(output.contains("Visible change"));
+        assert!(!output.contains(".skillhub"));
+        assert!(!output.contains("private history"));
+        let tree = super::collect_tree(&home.path, &mut Vec::new()).unwrap().0;
+        assert_eq!(tree.len(), 1);
+        assert_eq!(tree[0].path, "SKILL.md");
+        // A legacy Git tree may already track private files. Frozen packaging
+        // must apply the same exclusions even though Git ignore is too late.
+        use base64::Engine as _;
+        let frozen = crate::commands::frozen_version::package_at(&home.path, &second).unwrap();
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(frozen.package.base64)
+            .unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(archive.len(), 1);
+        assert_eq!(archive.by_index(0).unwrap().name(), "SKILL.md");
+        let sha = "a".repeat(64);
+        repo.reference(
+            &format!("refs/skillhub/acquired/{sha}"),
+            git2::Oid::from_str(&second).unwrap(),
+            true,
+            "legacy acquisition",
+        )
+        .unwrap();
+        let profile = crate::SkillHubProfile {
+            acquisition_source: Some(crate::AcquisitionSource::Team),
+            acquisition_package_sha256: Some(sha),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::commands::source_edits::changed_files(&home.path, &profile).unwrap(),
+            0
+        );
+        fs::write(home.path.join("SKILL.md"), "# Real local edit\n").unwrap();
+        assert_eq!(
+            crate::commands::source_edits::changed_files(&home.path, &profile).unwrap(),
+            1
+        );
     }
 
     #[test]

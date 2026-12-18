@@ -111,7 +111,18 @@ static CLIPBOARD_POLL: Mutex<ClipboardPoll> = Mutex::new(ClipboardPoll::new());
 /// new reader cannot overtake an unconsumed result.
 static CLIPBOARD_READING: AtomicBool = AtomicBool::new(false);
 #[derive(Default)]
-pub struct PendingDeepLinks(Mutex<Vec<String>>);
+pub struct PendingDeepLinks(Mutex<Vec<QueuedDeepLink>>, Mutex<Vec<DeepLinkClaim>>);
+
+struct DeepLinkClaim {
+    space: crate::server_request::SpaceHandle,
+    request_id: String,
+    links: Option<Vec<String>>,
+}
+
+struct QueuedDeepLink {
+    url: String,
+    space: Option<crate::server_request::SpaceHandle>,
+}
 
 fn normalized_invite_link(value: &str) -> Option<String> {
     let trimmed = value.trim();
@@ -212,6 +223,68 @@ fn normalized_team_skill_link(value: &str) -> Option<String> {
     Some(normalized.to_string())
 }
 
+fn standard_uuid(value: &str) -> bool {
+    value.len() == 36
+        && uuid::Uuid::parse_str(value).is_ok()
+        && matches!(value.as_bytes()[14], b'1'..=b'8')
+        && matches!(
+            value.as_bytes()[19],
+            b'8' | b'9' | b'a' | b'b' | b'A' | b'B'
+        )
+}
+
+fn normalized_marketplace_link(value: &str) -> Option<String> {
+    let prefix = format!("{DEEP_LINK_SCHEME}://marketplace/");
+    if value.len() > MAX_LINK_LENGTH || !value.starts_with(&prefix) {
+        return None;
+    }
+    // Check the original path before Url can collapse dot segments.
+    if !standard_uuid(value.strip_prefix(&prefix)?.split('?').next()?) {
+        return None;
+    }
+    let url = Url::parse(value).ok()?;
+    if url.scheme() != DEEP_LINK_SCHEME || url.host_str() != Some("marketplace")
+        || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some() || url.fragment().is_some()
+        // Reject raw paths that URL parsing would silently repair (e.g. ../).
+        || value.split('?').next()? != format!("{DEEP_LINK_SCHEME}://marketplace{}", url.path())
+    {
+        return None;
+    }
+    let listing = url.path().strip_prefix('/')?;
+    if !standard_uuid(listing) {
+        return None;
+    }
+    let mut parameters = std::collections::BTreeMap::new();
+    for (key, value) in url.query_pairs() {
+        let valid = match key.as_ref() {
+            "action" => matches!(value.as_ref(), "install" | "discuss"),
+            "intentId" | "versionId" => standard_uuid(&value),
+            "intentKey" => {
+                (16..=128).contains(&value.len())
+                    && value
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+            }
+            _ => false,
+        };
+        if !valid
+            || parameters
+                .insert(key.into_owned(), value.into_owned())
+                .is_some()
+        {
+            return None;
+        }
+    }
+    if !parameters.contains_key("action") {
+        return None;
+    }
+    let mut normalized = url.clone();
+    normalized.set_query(None);
+    normalized.query_pairs_mut().extend_pairs(parameters);
+    Some(normalized.to_string())
+}
+
 fn unique_invite_links<I>(values: I) -> Vec<String>
 where
     I: IntoIterator,
@@ -238,16 +311,50 @@ where
     I: IntoIterator,
     I::Item: AsRef<str>,
 {
+    let state = app.try_state::<PendingDeepLinks>();
+    let space = match skillhub_core::runtime_env::optional_session_snapshot_at(
+        &skillhub_core::skillhub_dir(),
+    ) {
+        Ok(session) => session
+            .as_ref()
+            .map(|session| crate::server_request::SpaceRegistry::handle(Some(session))),
+        // Only genuine cold-start absence is unbound. A busy or unreadable
+        // session must never turn an existing account's click into new work.
+        Err(_) => {
+            focus_main_window(app);
+            return;
+        }
+    };
+    dispatch_deep_links_in_space(
+        state.as_deref(),
+        values,
+        space,
+        || {
+            let _ = app.emit("skillhub-deep-link", ());
+        },
+        || focus_main_window(app),
+    );
+}
+
+fn dispatch_deep_links_in_space<I>(
+    state: Option<&PendingDeepLinks>,
+    values: I,
+    space: Option<crate::server_request::SpaceHandle>,
+    emit: impl FnOnce(),
+    focus: impl FnOnce(),
+) where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
     let values = values
         .into_iter()
         .map(|value| value.as_ref().trim().to_string())
         .collect::<Vec<_>>();
     let open_requested = values.iter().any(|value| is_app_open_link(value));
     let mut links = unique_invite_links(&values);
-    for link in values
-        .iter()
-        .filter_map(|value| normalized_team_skill_link(value))
-    {
+    for link in values.iter().filter_map(|value| {
+        normalized_team_skill_link(value).or_else(|| normalized_marketplace_link(value))
+    }) {
         if !links.contains(&link) {
             links.push(link);
         }
@@ -256,37 +363,150 @@ where
         return;
     }
     if !links.is_empty() {
-        if let Some(state) = app.try_state::<PendingDeepLinks>() {
+        if let Some(state) = state {
             if let Ok(mut pending) = state.0.lock() {
                 for link in &links {
-                    if !pending.contains(link) {
-                        pending.push(link.clone());
+                    if !pending
+                        .iter()
+                        .any(|item| item.url == *link && item.space == space)
+                    {
+                        pending.push(QueuedDeepLink {
+                            url: link.clone(),
+                            space: space.clone(),
+                        });
                     }
                 }
             }
         }
-        let _ = app.emit("skillhub-deep-link", links);
+        // This is a wakeup only. Both live and startup consumers must atomically
+        // take the queue; emitting the payload as work caused replay on re-listen.
+        emit();
     }
-    focus_main_window(app);
+    focus();
+}
+
+fn plugin_link_strings(urls: &[Url]) -> impl Iterator<Item = String> + '_ {
+    // tauri-plugin-deep-link 2.4.9 exposes Url, not the original string: RFC
+    // dot-segment normalization has already happened and cannot be undone here.
+    // Reapply the full scheme/host/path/UUID/query whitelist to that normalized
+    // value. Raw argv/string ingress above additionally rejects original dots.
+    urls.iter().map(ToString::to_string)
 }
 
 pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(urls) = app.deep_link().get_current()? {
-        enqueue_deep_links(app.handle(), urls.iter().map(ToString::to_string));
+        enqueue_deep_links(app.handle(), plugin_link_strings(&urls));
     }
     let handle = app.handle().clone();
     app.deep_link().on_open_url(move |event| {
-        enqueue_deep_links(&handle, event.urls().iter().map(ToString::to_string));
+        enqueue_deep_links(&handle, plugin_link_strings(&event.urls()));
     });
     Ok(())
 }
 
 #[tauri::command]
-pub fn take_pending_deep_links(state: State<'_, PendingDeepLinks>) -> Vec<String> {
-    match state.0.lock() {
-        Ok(mut pending) => std::mem::take(&mut *pending),
-        Err(_) => Vec::new(),
+pub fn take_pending_deep_links(
+    state: State<'_, PendingDeepLinks>,
+    space: crate::server_request::SpaceHandle,
+    allow_unbound: bool,
+    request_id: Option<String>,
+) -> Result<Vec<String>, String> {
+    skillhub_core::spaces::require_current_handle(&space)?;
+    state.claim_for(&space, allow_unbound, request_id.as_deref())
+}
+
+impl PendingDeepLinks {
+    fn claim_for(
+        &self,
+        space: &crate::server_request::SpaceHandle,
+        allow_unbound: bool,
+        request_id: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let Some(request_id) = request_id else {
+            return Ok(self.take_for(space, allow_unbound));
+        };
+        if uuid::Uuid::parse_str(request_id).is_err() {
+            return Err("Invalid deep link claim".into());
+        }
+        let mut claims = self
+            .1
+            .lock()
+            .map_err(|_| "Deep link claim lock unavailable")?;
+        claims.retain(|claim| claim.space.generation >= space.generation);
+        if let Some(claim) = claims
+            .iter()
+            .find(|claim| claim.space == *space && claim.request_id == request_id)
+        {
+            return claim
+                .links
+                .clone()
+                .ok_or_else(|| "Deep link claim already retired".into());
+        }
+        let links = self.take_for(space, allow_unbound);
+        // The consumer advances the ID only after receiving the prior claim.
+        // Bound retained payloads. Keep retired IDs until the session changes:
+        // an old IPC arriving after eviction must never dequeue a newer click.
+        if claims.len() >= 32 {
+            let retired = claims.len() - 32;
+            claims[retired].links = None;
+        }
+        claims.push(DeepLinkClaim {
+            space: space.clone(),
+            request_id: request_id.into(),
+            links: Some(links.clone()),
+        });
+        Ok(links)
     }
+    fn take_for(
+        &self,
+        space: &crate::server_request::SpaceHandle,
+        allow_unbound: bool,
+    ) -> Vec<String> {
+        match self.0.lock() {
+            Ok(mut pending) => {
+                let mut links = Vec::new();
+                pending.retain(|item| {
+                    if item.space.as_ref() == Some(space) || (allow_unbound && item.space.is_none())
+                    {
+                        links.push(item.url.clone());
+                        false
+                    } else {
+                        // A checked take can reach this mutex after the native
+                        // session advanced. Never remove a newer session's click.
+                        item.space
+                            .as_ref()
+                            .is_some_and(|owner| owner.generation >= space.generation)
+                    }
+                });
+                links
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn take(&self) -> Vec<String> {
+        match self.0.lock() {
+            Ok(mut pending) => std::mem::take(&mut *pending)
+                .into_iter()
+                .map(|item| item.url)
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+fn dispatch_deep_links<I>(
+    state: Option<&PendingDeepLinks>,
+    values: I,
+    emit: impl FnOnce(),
+    focus: impl FnOnce(),
+) where
+    I: IntoIterator,
+    I::Item: AsRef<str>,
+{
+    dispatch_deep_links_in_space(state, values, None, emit, focus);
 }
 
 #[cfg(windows)]
@@ -416,6 +636,279 @@ pub async fn read_clipboard_text(app: AppHandle) -> Result<Option<String>, Strin
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retrying_a_claim_replays_old_batch_before_new_clicks_and_preserves_other_sessions() {
+        let state = super::PendingDeepLinks::default();
+        let a = crate::server_request::SpaceHandle {
+            space_id: "official".into(),
+            generation: 1,
+        };
+        let b = crate::server_request::SpaceHandle {
+            space_id: "official".into(),
+            generation: 2,
+        };
+        let old = marketplace("action=install");
+        let new = marketplace("action=discuss");
+        super::dispatch_deep_links_in_space(Some(&state), [&old], None, || {}, || {});
+        let id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(
+            state.claim_for(&a, true, Some(&id)).unwrap(),
+            std::slice::from_ref(&old)
+        );
+        super::dispatch_deep_links_in_space(Some(&state), [&new], Some(a.clone()), || {}, || {});
+        super::dispatch_deep_links_in_space(Some(&state), [&old], Some(b.clone()), || {}, || {});
+        assert_eq!(
+            state.claim_for(&a, false, Some(&id)).unwrap(),
+            std::slice::from_ref(&old)
+        );
+        assert_eq!(
+            state
+                .claim_for(&a, false, Some(&uuid::Uuid::new_v4().to_string()))
+                .unwrap(),
+            std::slice::from_ref(&new)
+        );
+        for _ in 0..33 {
+            state
+                .claim_for(&a, false, Some(&uuid::Uuid::new_v4().to_string()))
+                .unwrap();
+        }
+        super::dispatch_deep_links_in_space(Some(&state), [&new], Some(a.clone()), || {}, || {});
+        assert!(state.claim_for(&a, false, Some(&id)).is_err());
+        assert_eq!(
+            state
+                .claim_for(&a, false, Some(&uuid::Uuid::new_v4().to_string()))
+                .unwrap(),
+            [new]
+        );
+        assert_eq!(
+            state
+                .claim_for(&b, false, Some(&uuid::Uuid::new_v4().to_string()))
+                .unwrap(),
+            [old]
+        );
+        assert!(state.1.lock().unwrap().iter().all(|claim| claim.space == b));
+    }
+
+    #[test]
+    fn session_owned_take_never_discards_newer_clicks() {
+        let state = super::PendingDeepLinks::default();
+        let a = crate::server_request::SpaceHandle {
+            space_id: "official".into(),
+            generation: 1,
+        };
+        let b = crate::server_request::SpaceHandle {
+            space_id: "official".into(),
+            generation: 2,
+        };
+        let link = marketplace("action=install");
+        for space in [&a, &b] {
+            super::dispatch_deep_links_in_space(
+                Some(&state),
+                [&link],
+                Some(space.clone()),
+                || {},
+                || {},
+            );
+        }
+        assert_eq!(state.take_for(&a, false), vec![link.clone()]);
+        assert_eq!(state.take_for(&b, false), vec![link.clone()]);
+        super::dispatch_deep_links_in_space(Some(&state), [&link], Some(a), || {}, || {});
+        super::dispatch_deep_links_in_space(Some(&state), [&link], Some(b.clone()), || {}, || {});
+        assert_eq!(state.take_for(&b, false), vec![link]);
+        assert!(state.take().is_empty());
+    }
+    const LISTING: &str = "22222222-2222-4222-8222-222222222222";
+    const INTENT: &str = "33333333-3333-4333-8333-333333333333";
+
+    fn marketplace(query: &str) -> String {
+        format!(
+            "{}://marketplace/{LISTING}?{query}",
+            crate::official_channel::DEEP_LINK_SCHEME
+        )
+    }
+
+    #[test]
+    fn marketplace_contract_crosses_web_native_and_frontend() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let output = std::process::Command::new("node")
+            .current_dir(&root)
+            .args(["--experimental-strip-types", "--input-type=module", "-e", &format!(r#"
+                import {{ buildMarketplaceDeepLink as build }} from './landing-page/src/shared/contracts.ts';
+                const id = '{LISTING}', intent = '{INTENT}';
+                console.log(JSON.stringify([build(id, 'install'), build(id, 'install', intent),
+                  build(id, 'install', undefined, 'web:lost-response-1234'),
+                  build(id, 'install', undefined, '1765000000000-abc-skillhub'),
+                  build(id, 'discuss'), build(id, 'install') + '&versionId=' + intent]));
+            "#)])
+            .output().expect("Node is required for the shared deep-link contract");
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let inputs: Vec<String> = serde_json::from_slice(&output.stdout).unwrap();
+        let links: Vec<String> = inputs
+            .iter()
+            .map(|value| {
+                let value = value.replacen(
+                    "skillhub:",
+                    &format!("{}:", crate::official_channel::DEEP_LINK_SCHEME),
+                    1,
+                );
+                super::normalized_marketplace_link(&value)
+                    .expect("Web link must survive the native whitelist")
+            })
+            .collect();
+        let output = std::process::Command::new("node").current_dir(&root)
+            .args(["--experimental-strip-types", "--input-type=module", "-e", &format!(r#"
+                globalThis.__SKILLHUB_DEV__ = {};
+                const {{ parseMarketplaceDeepLink: parse }} = await import('./desktop/src/lib/marketplace-deep-link.ts');
+                const links = {};
+                for (const link of links) if (!parse(link)) throw Error(link);
+                console.log(links.length);
+            "#, crate::official_channel::CHANNEL == "dev", serde_json::to_string(&links).unwrap())])
+            .output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "6");
+        let state = super::PendingDeepLinks::default();
+        let mut events = Vec::new();
+        let mut focuses = 0;
+        super::dispatch_deep_links(
+            Some(&state),
+            links.iter().chain(links.iter()),
+            || events.push(()),
+            || focuses += 1,
+        );
+        assert_eq!(events, vec![()]);
+        assert_eq!(focuses, 1);
+        // A notification contains no work; the queue is the sole consumer path.
+        assert_eq!(state.take(), links);
+        assert!(state.take().is_empty());
+    }
+
+    #[test]
+    fn live_notifications_take_once_and_a_later_explicit_click_is_new_work() {
+        let state = super::PendingDeepLinks::default();
+        let link = marketplace("action=install");
+        for _ in 0..2 {
+            let mut received = Vec::new();
+            super::dispatch_deep_links(Some(&state), [&link], || received = state.take(), || {});
+            assert_eq!(received, vec![link.clone()]);
+            assert!(
+                state.take().is_empty(),
+                "refresh must not replay the live delivery"
+            );
+        }
+    }
+
+    #[test]
+    fn plugin_url_boundary_enforces_normalized_whitelist_without_claiming_raw_paths() {
+        let valid = marketplace("action=install");
+        for path in [format!("old/../{LISTING}"), format!("old/%2e%2e/{LISTING}")] {
+            let raw = valid.replace(LISTING, &path);
+            assert!(super::normalized_marketplace_link(&raw).is_none());
+            let urls = [super::Url::parse(&raw).unwrap()];
+            let normalized = super::plugin_link_strings(&urls).next().unwrap();
+            assert_eq!(
+                super::normalized_marketplace_link(&normalized),
+                Some(valid.clone())
+            );
+        }
+        for raw in [
+            valid.replace(LISTING, &format!("old/{LISTING}")),
+            valid.replace(LISTING, &format!("%2f{LISTING}")),
+            valid.replace(LISTING, &format!("%2e%2e%2f{LISTING}")),
+            valid.replace("marketplace", "user@marketplace"),
+            valid.replace("marketplace", "marketplace:80"),
+            format!("{valid}&extra=x"),
+            format!("{valid}#fragment"),
+        ] {
+            let state = super::PendingDeepLinks::default();
+            let urls = [super::Url::parse(&raw).unwrap()];
+            super::dispatch_deep_links(
+                Some(&state),
+                super::plugin_link_strings(&urls),
+                || panic!("unsafe normalized URL notified"),
+                || panic!("unsafe URL focused"),
+            );
+            assert!(state.take().is_empty(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn marketplace_invalid_links_never_queue_emit_or_focus() {
+        let valid = marketplace("action=install");
+        let mut invalid = vec![
+            marketplace("action=run"), marketplace("action=install&command=exec"),
+            marketplace("action=install&action=discuss"), marketplace("action=install&intentId="),
+            marketplace("action=install&intentId=bad"), marketplace("action=install&versionId=bad"),
+            marketplace("action=install&intentKey=short"), marketplace("action=install&intentKey=unsafe%3Bcommand-long"),
+            marketplace("action=install&intentKey=1765000000000-abc-skillhub&intentKey=1765000000000-abc-skillhub"),
+            marketplace(&format!("action=install&versionId={INTENT}&versionId={INTENT}")),
+            marketplace(&format!("action=install&intentId={INTENT}&intentId={INTENT}")),
+            marketplace(&format!("action=install&intentKey={}", "a".repeat(129))),
+            marketplace(&format!("action=install&intentKey={}", "a".repeat(4096))),
+            valid.replace(LISTING, "bad"), valid.replace(LISTING, &format!("x/../{LISTING}")),
+            valid.replace(LISTING, &format!("{LISTING}/")), valid.replace(LISTING, &format!("/{LISTING}")),
+            valid.replace("marketplace", "user:pass@marketplace"), valid.replace("marketplace", "marketplace:80"),
+            valid.replace("marketplace", "other"), format!("{valid}#fragment"), format!("{valid}#"),
+            marketplace("intentKey=1765000000000-abc-skillhub"),
+        ];
+        let other = if crate::official_channel::CHANNEL == "dev" {
+            "skillhub"
+        } else {
+            "skillhub-dev"
+        };
+        invalid.push(format!("{other}://marketplace/{LISTING}?action=install"));
+        for value in invalid {
+            assert!(
+                super::normalized_marketplace_link(&value).is_none(),
+                "{value}"
+            );
+            let state = super::PendingDeepLinks::default();
+            super::dispatch_deep_links(
+                Some(&state),
+                [&value],
+                || panic!("invalid event"),
+                || panic!("invalid focus"),
+            );
+            assert!(state.take().is_empty());
+        }
+    }
+
+    #[test]
+    fn marketplace_queue_coexists_with_team_links_and_deduplicates_pending() {
+        let install = marketplace("action=install");
+        let invite = format!(
+            "{}shti1.{}.{}",
+            crate::official_channel::INVITE_PREFIX,
+            "a".repeat(54),
+            "b".repeat(27)
+        );
+        let team = format!(
+            "{}://team-skill/{LISTING}/{INTENT}?server=https%3A%2F%2Fexample.test",
+            crate::official_channel::DEEP_LINK_SCHEME
+        );
+        let state = super::PendingDeepLinks::default();
+        let mut events = Vec::new();
+        let mut focuses = 0;
+        for _ in 0..2 {
+            super::dispatch_deep_links(
+                Some(&state),
+                [&install, &invite, &team, &install],
+                || events.push(()),
+                || focuses += 1,
+            );
+        }
+        assert_eq!(focuses, 2);
+        assert_eq!(events.len(), 2);
+        assert_eq!(state.take().len(), 3);
+        assert!(state.take().is_empty());
+    }
     #[test]
     fn team_skill_links_validate_identity_and_server() {
         let base = format!("{}://team-skill/11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222", super::DEEP_LINK_SCHEME);

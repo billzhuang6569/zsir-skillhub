@@ -28,6 +28,12 @@ const originalConfig = {
 afterEach(() => { Object.assign(config, originalConfig) })
 
 describe('public server information', () => {
+  it.each(['selfhost', 'yitan-official'] as const)('advertises opt-in version and paging contracts on %s', profile => {
+    config.SKILLHUB_PROFILE = profile
+    const capabilities = publicServiceInfo('ok').capabilities
+    expect(capabilities).toEqual(expect.arrayContaining(['skills.formal-version-limits.v1', 'library.receipt-pages.v1']))
+    expect(capabilities.includes('marketplace.presence-delta.v1')).toBe(profile === 'yitan-official')
+  })
   it('advertises device exchange only on an enabled official instance with explicit clients', () => {
     Object.assign(config, { SKILLHUB_PROFILE: 'yitan-official', AUTH_MODE: 'yitan', YITAN_OIDC_DEVICE_ALLOWED_AZP: [] })
     expect(publicServiceInfo('ready').auth.yitanDeviceFlow).toBe(false)
@@ -132,7 +138,7 @@ describe('public server information', () => {
   it('uses the checked-in server package version in public status payloads', () => {
     const now = new Date('2026-08-03T00:00:00.000Z')
 
-    expect(SERVER_VERSION).toBe('0.36.2')
+    expect(SERVER_VERSION).toBe('0.36.4')
     expect(publicServiceInfo('ready', now, releaseMetadata)).toEqual({
       profile: 'yitan-official',
       auth: { password: true, yitanOidc: false, yitanDeviceFlow: false, registration: 'open' },
@@ -140,7 +146,7 @@ describe('public server information', () => {
       features: { marketplace: true, ai: false, avatars: false },
       minClientVersion: null,
       status: 'ready',
-      version: '0.36.2',
+      version: '0.36.4',
       buildId: releaseMetadata.buildId,
       migrationMarker: releaseMetadata.migrationMarker,
       capabilities: [
@@ -161,6 +167,9 @@ describe('public server information', () => {
         'marketplace.discovery.v2',
         'marketplace.discussion.v1',
         'marketplace.metrics.v1',
+        'marketplace.presence-delta.v1',
+        'marketplace.category-counts.v1',
+        'marketplace.install-intent-handoff.v1',
         'web-admin.session.v1',
         'web-admin.yitan-oidc.v1',
         'feedback.intake.v1',
@@ -172,6 +181,8 @@ describe('public server information', () => {
         'skills.scoped-taxonomy.v1',
         'skills.version-policy.v1',
         'skills.auto-revision.v1',
+        'skills.formal-version-limits.v1',
+        'library.receipt-pages.v1',
         'app-updates.manifest.v1',
       ],
       timestamp: now.toISOString(),

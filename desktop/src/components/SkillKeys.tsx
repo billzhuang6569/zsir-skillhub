@@ -9,7 +9,6 @@ import {
   createVaultKeyVariant,
   deleteSkillEnv,
   getKeyVaultSettings,
-  getLocalSkill,
   getSkillEnvSourcePolicy,
   listVaultKeys,
   setSkillEnv,
@@ -22,6 +21,7 @@ import {
   type EnvSuggestion,
   type VaultKeyAliasSuggestion,
 } from '../lib/tauri.js'
+import { captureSessionScope, getSessionLocalSkill as getLocalSkill, requireSessionSpace, sessionSpaceMatches } from '../lib/session-scope.js'
 import { envConfidenceLabel, envEvidenceText } from '../lib/env-declaration.js'
 import { readAuthSpace } from '../store/index.js'
 import { ENV_READINESS_CHANGED_EVENT, type EnvReadinessChange } from '../lib/env-readiness.js'
@@ -402,19 +402,22 @@ export function KeyFillForm({ id, skill, keyName, replaceSkill, onDone, onCancel
   }
 
   const save = async (scope: SkillEnvScope): Promise<void> => {
+    const session = captureSessionScope()
     if (!value || inFlight.current) return
     inFlight.current = true
     setSaving(true)
     setError(null)
     try {
       await setSkillEnv(managedSkillId, keyName, value, accountUserId, scope)
+      await requireSessionSpace(session)
       setValue('')
-      const local = await getLocalSkill(managedSkillId).catch(() => undefined)
+      const local = await getLocalSkill(managedSkillId, session)
+      await requireSessionSpace(session)
       if (local && replaceSkill) replaceSkill(reconcileLocalSkillRefresh(skill, local))
       toast(scope === 'skill' ? t("{keyName} saved for this Skill only", { keyName: keyName }) : t("{keyName} saved to your key vault", { keyName: keyName }))
       onDone()
     } catch (reason: unknown) {
-      setError(userMessage(reason))
+      if (await sessionSpaceMatches(session)) setError(userMessage(reason))
     } finally {
       inFlight.current = false
       setSaving(false)

@@ -52,7 +52,7 @@ test('a changed sort, filter or query resets the feed and drops responses still 
   assert.notEqual(catalogResetKey(DEFAULT_CATALOG_CRITERIA), catalogResetKey({ ...DEFAULT_CATALOG_CRITERIA, sort: 'popular' }))
   assert.notEqual(catalogResetKey(DEFAULT_CATALOG_CRITERIA), catalogResetKey({ ...DEFAULT_CATALOG_CRITERIA, agent: 'claude' }))
   assert.equal(catalogResetKey(DEFAULT_CATALOG_CRITERIA), catalogResetKey({ ...DEFAULT_CATALOG_CRITERIA, query: '  ' }))
-  assert.match(page, /<StoreFeed<LocalSkill> key=\{`\$\{catalogKey\}:\$\{catalogRefresh\}`\} resetKey=/)
+  assert.match(page, /<StoreFeed<LocalSkill> key=\{`\$\{catalogKey\}:\$\{catalogRefresh\}:\$\{sessionEpoch\}`\} resetKey=\{`\$\{catalogKey\}:\$\{catalogRefresh\}:\$\{sessionEpoch\}`\}/)
 })
 
 test('pages load one at a time, de-duplicate rows, and stop auto-loading after five pages', async () => {

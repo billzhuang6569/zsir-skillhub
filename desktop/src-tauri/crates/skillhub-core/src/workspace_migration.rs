@@ -185,13 +185,15 @@ pub fn copy_verified(source: &Path, target: &Path) -> Result<String, String> {
             }
             #[cfg(unix)]
             std::os::unix::fs::symlink(
-                fs::read_link(entry.path()).map_err(|e| e.to_string())?,
+                fs::read_link(entry.path())
+                    .map_err(crate::io_context::io_ctx("read_link", entry.path()))?,
                 &destination,
             )
             .map_err(|e| e.to_string())?;
             #[cfg(windows)]
             crate::platform_fs::unix_fs::symlink(
-                fs::read_link(entry.path()).map_err(|e| e.to_string())?,
+                fs::read_link(entry.path())
+                    .map_err(crate::io_context::io_ctx("read_link", entry.path()))?,
                 &destination,
             )
             .map_err(|e| e.to_string())?;
@@ -212,7 +214,8 @@ pub fn copy_verified(source: &Path, target: &Path) -> Result<String, String> {
             file.write_all(&bytes)
                 .and_then(|()| file.sync_all())
                 .map_err(|e| e.to_string())?;
-            fs::set_permissions(&destination, metadata.permissions()).map_err(|e| e.to_string())?;
+            fs::set_permissions(&destination, metadata.permissions())
+                .map_err(crate::io_context::io_ctx("set_permissions", &destination))?;
             crate::platform_fs::set_private_acl(&destination)?;
             // FlushFileBuffers requires a writable handle on Windows. Keep
             // the creation handle through metadata updates, including when
@@ -224,7 +227,8 @@ pub fn copy_verified(source: &Path, target: &Path) -> Result<String, String> {
     }
     // Directory permissions are restored last so read-only trees can be copied.
     for (destination, permissions) in directories.into_iter().rev() {
-        fs::set_permissions(&destination, permissions).map_err(|e| e.to_string())?;
+        fs::set_permissions(&destination, permissions)
+            .map_err(crate::io_context::io_ctx("set_permissions", &destination))?;
         crate::platform_fs::set_private_acl(&destination)?;
     }
     if fingerprint(source)? != before || fingerprint(target)? != before {
@@ -274,7 +278,7 @@ pub(crate) fn tree_bytes(root: &Path) -> Result<u64, String> {
         let entry = entry.map_err(|_| "Unreadable migration source")?;
         total = total.saturating_add(
             fs::symlink_metadata(entry.path())
-                .map_err(|e| e.to_string())?
+                .map_err(crate::io_context::io_ctx("symlink_metadata", entry.path()))?
                 .len(),
         );
     }
@@ -337,9 +341,12 @@ pub(crate) fn preserve_projection(
     copy_verified(&old, &stage)?;
     let source = home.join("skills").join(id);
     let destination = paths.skills().join(id);
-    let old_source = fs::canonicalize(&source).map_err(|e| e.to_string())?;
-    let new_source = fs::canonicalize(&destination).map_err(|e| e.to_string())?;
-    let old_projection = fs::canonicalize(&old).map_err(|e| e.to_string())?;
+    let old_source =
+        fs::canonicalize(&source).map_err(crate::io_context::io_ctx("canonicalize", &source))?;
+    let new_source = fs::canonicalize(&destination)
+        .map_err(crate::io_context::io_ctx("canonicalize", &destination))?;
+    let old_projection =
+        fs::canonicalize(&old).map_err(crate::io_context::io_ctx("canonicalize", &old))?;
     let final_projection = paths.projections().join(id);
     let mut walk = walkdir::WalkDir::new(&stage)
         .follow_links(false)
@@ -395,9 +402,11 @@ pub(crate) fn preserve_projection(
     // both spellings consistently before rebasing a moved stage.
     #[cfg(windows)]
     let canonical_stage = crate::commands::strip_windows_verbatim_prefix(
-        &fs::canonicalize(&stage).map_err(|e| e.to_string())?,
+        &fs::canonicalize(&stage).map_err(crate::io_context::io_ctx("canonicalize", &stage))?,
     );
-    crate::commands::rename_noreplace(&stage, &final_projection).map_err(|e| e.to_string())?;
+    crate::commands::rename_noreplace(&stage, &final_projection).map_err(
+        crate::io_context::io_ctx2("rename", &stage, &final_projection),
+    )?;
     #[cfg(windows)]
     {
         let mut walk = walkdir::WalkDir::new(&final_projection)
@@ -405,12 +414,16 @@ pub(crate) fn preserve_projection(
             .into_iter();
         while let Some(entry) = walk.next() {
             let entry = entry.map_err(|_| "Unreadable published projection")?;
-            if is_link(&fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?) {
+            if is_link(
+                &fs::symlink_metadata(entry.path())
+                    .map_err(crate::io_context::io_ctx("symlink_metadata", entry.path()))?,
+            ) {
                 if entry.file_type().is_dir() {
                     walk.skip_current_dir();
                 }
                 let target = crate::commands::strip_windows_verbatim_prefix(
-                    &fs::read_link(entry.path()).map_err(|e| e.to_string())?,
+                    &fs::read_link(entry.path())
+                        .map_err(crate::io_context::io_ctx("read_link", entry.path()))?,
                 );
                 if let Ok(relative) = target.strip_prefix(&canonical_stage) {
                     crate::platform_fs::remove_link(entry.path()).map_err(|e| e.to_string())?;
@@ -725,7 +738,11 @@ pub(crate) fn migrate_inner(
         }
         let digest = fingerprint(&paths.deployments())?;
         let snapshot = backup.join(format!("deployment-intent-{}.json", uuid::Uuid::new_v4()));
-        fs::copy(paths.deployments(), &snapshot).map_err(|error| error.to_string())?;
+        fs::copy(paths.deployments(), &snapshot).map_err(crate::io_context::io_ctx2(
+            "copy",
+            &paths.deployments(),
+            &snapshot,
+        ))?;
         if fingerprint(&snapshot)? != digest {
             return Err("Deployment intent changed while preserving its snapshot".into());
         }
@@ -745,8 +762,14 @@ pub(crate) fn migrate_inner(
         }
         journal.deployments_digest = Some(fingerprint(&old_state)?);
         runtime::write_private_json(&journal_path, &journal)?;
-        fs::copy(&old_state, backup.join("deployments.json")).map_err(|e| e.to_string())?;
-        fs::copy(&old_state, paths.deployments()).map_err(|e| e.to_string())?;
+        fs::copy(&old_state, backup.join("deployments.json")).map_err(
+            crate::io_context::io_ctx2("copy", &old_state, &backup.join("deployments.json")),
+        )?;
+        fs::copy(&old_state, paths.deployments()).map_err(crate::io_context::io_ctx2(
+            "copy",
+            &old_state,
+            &paths.deployments(),
+        ))?;
         if fingerprint(&paths.deployments())? != fingerprint(&old_state)? {
             return Err("Deployment intent verification failed".into());
         }
@@ -789,7 +812,8 @@ pub(crate) fn migrate_inner(
                 copy_verified(&source, &stage)?;
             }
             runtime::ensure_private_directory(&paths.skills())?;
-            crate::commands::rename_noreplace(&stage, &destination).map_err(|e| e.to_string())?;
+            crate::commands::rename_noreplace(&stage, &destination)
+                .map_err(crate::io_context::io_ctx2("rename", &stage, &destination))?;
         }
         if fingerprint(&destination)? != item.source_digest {
             return Err("Destination has local changes; migration paused".into());
@@ -827,7 +851,8 @@ pub(crate) fn migrate_inner(
                     Ok(path) => path,
                     Err(_) => continue,
                 };
-                let canonical_source = fs::canonicalize(&source).map_err(|e| e.to_string())?;
+                let canonical_source = fs::canonicalize(&source)
+                    .map_err(crate::io_context::io_ctx("canonicalize", &source))?;
                 let old_generations = fs::canonicalize(&old_projection).ok();
                 if actual != canonical_source
                     && !old_generations
@@ -901,7 +926,8 @@ pub(crate) fn migrate_inner(
         }
         let archive = backup.join("archived-legacy-skills").join(&id);
         runtime::ensure_private_directory(archive.parent().ok_or("Invalid archive")?)?;
-        crate::commands::rename_noreplace(&source, &archive).map_err(|e| e.to_string())?;
+        crate::commands::rename_noreplace(&source, &archive)
+            .map_err(crate::io_context::io_ctx2("rename", &source, &archive))?;
         journal
             .items
             .get_mut(&id)
@@ -932,14 +958,16 @@ pub(crate) fn migrate_inner(
             let stage = backup.join(format!("trash-stage-{}", uuid::Uuid::new_v4()));
             copy_verified(&source, &stage)?;
             runtime::ensure_private_directory(&paths.trash())?;
-            crate::commands::rename_noreplace(&stage, &destination).map_err(|e| e.to_string())?;
+            crate::commands::rename_noreplace(&stage, &destination)
+                .map_err(crate::io_context::io_ctx2("rename", &stage, &destination))?;
         }
         if fingerprint(&destination)? != digest || fingerprint(&source)? != digest {
             return Err("Trash copy verification failed; originals preserved".into());
         }
         let archive = backup.join("archived-legacy-trash").join(&id);
         runtime::ensure_private_directory(archive.parent().ok_or("Invalid Trash archive")?)?;
-        crate::commands::rename_noreplace(&source, &archive).map_err(|e| e.to_string())?;
+        crate::commands::rename_noreplace(&source, &archive)
+            .map_err(crate::io_context::io_ctx2("rename", &source, &archive))?;
         journal
             .trash_items
             .get_mut(&id)
@@ -1025,7 +1053,8 @@ pub fn rollback_at(home: &Path, user_home: &Path, session: &RuntimeSession) -> R
         let original = home.join("skills").join(&item.id);
         let archived = backup.join("archived-legacy-skills").join(&item.id);
         if !original.exists() && archived.exists() {
-            crate::commands::rename_noreplace(&archived, &original).map_err(|e| e.to_string())?;
+            crate::commands::rename_noreplace(&archived, &original)
+                .map_err(crate::io_context::io_ctx2("rename", &archived, &original))?;
         }
         item.archived = false;
     }
@@ -1033,7 +1062,8 @@ pub fn rollback_at(home: &Path, user_home: &Path, session: &RuntimeSession) -> R
         let original = home.join("trash").join(&item.id);
         let archived = backup.join("archived-legacy-trash").join(&item.id);
         if !original.exists() && archived.exists() {
-            crate::commands::rename_noreplace(&archived, &original).map_err(|e| e.to_string())?;
+            crate::commands::rename_noreplace(&archived, &original)
+                .map_err(crate::io_context::io_ctx2("rename", &archived, &original))?;
         }
         item.archived = false;
     }
@@ -1048,7 +1078,9 @@ pub fn rollback_at(home: &Path, user_home: &Path, session: &RuntimeSession) -> R
             &link.new_target,
             &link.old_declared,
         )?;
-        if fs::canonicalize(&slot).map_err(|e| e.to_string())? != link.old_target {
+        if fs::canonicalize(&slot).map_err(crate::io_context::io_ctx("canonicalize", &slot))?
+            != link.old_target
+        {
             return Err("Restored Agent target did not match its snapshot".into());
         }
     }

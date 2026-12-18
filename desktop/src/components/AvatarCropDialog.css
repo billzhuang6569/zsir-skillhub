@@ -8,16 +8,19 @@
 .avatar-crop .avatar-crop-hint { margin-top: 8px; }
 
 /* Detail header avatar: a button only when the account may change it. */
-.sh-avatar-button { position: relative; padding: 0; border: 0; background: none; border-radius: var(--radius-md); cursor: pointer; flex: none; }
+.sh-avatar-button { position: relative; padding: 0; border: 0; background: none; border-radius: 10px; cursor: pointer; flex: none; display: inline-grid; place-items: center; }
 .sh-avatar-button:focus-visible { outline: 2px solid var(--color-iris); outline-offset: 2px; }
-.sh-avatar-button .sh-avatar-badge { position: absolute; right: -4px; bottom: -4px; width: 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; background: var(--color-surface); color: var(--color-ink-secondary); box-shadow: 0 0 0 1px var(--color-line), var(--shadow-sm); opacity: 0; transition: opacity .15s; }
-.sh-avatar-button:focus-visible .sh-avatar-badge, .sh-avatar-button[aria-busy="true"] .sh-avatar-badge { opacity: 1; }
+.sh-avatar-button .sh-avatar-badge { position: absolute; right: -4px; bottom: -4px; width: 18px; height: 18px; display: grid; place-items: center; border-radius: 50%; background: var(--color-surface); color: var(--color-ink-secondary); box-shadow: 0 0 0 1px var(--color-line); opacity: 0; transition: opacity .15s; }
+.sh-avatar-button:focus-visible .sh-avatar-badge { opacity: 1; }
 @media (hover: hover) and (pointer: fine) {
-.sh-avatar-button:hover .sh-avatar-badge { opacity: 1; } }
-.sh-avatar-button .sh-avatar-progress { position: absolute; inset: 0; display: grid; place-items: center; border-radius: inherit; background: color-mix(in srgb, var(--color-surface) 60%, transparent); }
-.sh-avatar-button .sh-avatar-progress::after { content: ""; width: 22px; height: 22px; border-radius: 50%; border: 2px solid color-mix(in srgb, var(--color-iris) 32%, transparent); border-top-color: var(--color-iris); animation: sh-avatar-spin .8s linear infinite; }
-@keyframes sh-avatar-spin { to { transform: rotate(360deg); } }
+  .sh-avatar-button:hover .sh-avatar-badge { opacity: 1; }
+  .sh-avatar-button:hover .skill-av.sm { box-shadow: 0 0 0 2px var(--color-iris-line); }
+}
 @media (prefers-reduced-motion: reduce) {
   .sh-avatar-button .sh-avatar-badge { transition: none; }
-  .sh-avatar-button .sh-avatar-progress::after { animation: none; border-color: var(--color-iris); }
 }
+.sh-avatar-preview { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 6px 0 2px; }
+.skill-av.sh-avatar-preview-image { border-radius: 24px; }
+.sh-avatar-preview p, .sh-avatar-status { color: var(--color-ink-secondary); font-size: 11.5px; }
+.sh-avatar-preview p { text-align: center; margin: 0; }
+.sh-avatar-preview-actions, .sh-avatar-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }

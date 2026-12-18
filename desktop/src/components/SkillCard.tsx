@@ -14,7 +14,8 @@ import AgentEnablementModal from './AgentEnablementModal.js'
 import type { LocalSkill } from '../store/index.js'
 import { useStore } from '../store/index.js'
 import { cardAgentOptions, orderedAgentEntries } from '../lib/agents.js'
-import { enableSkill, disableSkill, getLocalSkill } from '../lib/tauri.js'
+import { enableSkill, disableSkill } from '../lib/tauri.js'
+import { captureSessionScope, getSessionLocalSkill as getLocalSkill, requireSessionSpace, sessionScopeMatches, sessionSpaceMatches } from '../lib/session-scope.js'
 import { useShallow } from 'zustand/react/shallow'
 import { selectSkillCardState } from '../lib/store-selectors.js'
 import type { AgentInfo } from '../lib/tauri.js'
@@ -124,6 +125,7 @@ export default function SkillCard({
   }
 
   const toggleAgent = async (agent: AgentInfo): Promise<void> => {
+    const scope = captureSessionScope()
     if (busyAgent) return
     const status = skill.agents[agent.key]
     if (!skill.localPath) {
@@ -132,10 +134,12 @@ export default function SkillCard({
     }
     setBusyAgent(agent.key)
     try {
-      await (status === 'on' ? disableSkill(managedSkillId, agent.key) : enableSkill(managedSkillId, agent.key))
+      await (status === 'on' ? disableSkill(managedSkillId, agent.key, scope) : enableSkill(managedSkillId, agent.key, scope))
       // Only the affected Skill is read back; the library watch reconciles the
       // whole list in the background without blocking this feedback.
-      const refreshed = await getLocalSkill(managedSkillId)
+      const refreshed = await getLocalSkill(managedSkillId, scope)
+      await requireSessionSpace(scope)
+      if (!sessionScopeMatches(scope)) return
       if (!refreshed) throw new Error(t("Local Skill not found after disabling. Please refresh the list"))
       if (isMarketplace) {
         replaceSkill(skill.id, {
@@ -149,15 +153,16 @@ export default function SkillCard({
           ? reconcileLocalSkillRefresh(item, refreshed)
           : item))
       }
-      toast(status === 'on' ? disabledToastMessage(agent.name, sharedProjectionAgents(agent.key, installedAgents)) : t("{name} · On", { name: agent.name }), 'default', status === 'on' ? async () => { await enableSkill(managedSkillId, agent.key); const restored = await getLocalSkill(managedSkillId); if (restored) setSkills(useStore.getState().skills.map((item) => item.id === managedSkillId ? reconcileLocalSkillRefresh(item, restored) : item)) } : undefined)
+      toast(status === 'on' ? disabledToastMessage(agent.name, sharedProjectionAgents(agent.key, installedAgents)) : t("{name} · On", { name: agent.name }), 'default', status === 'on' ? async () => { await requireSessionSpace(scope); await enableSkill(managedSkillId, agent.key, scope); const restored = await getLocalSkill(managedSkillId, scope); if (restored) setSkills(useStore.getState().skills.map((item) => item.id === managedSkillId ? reconcileLocalSkillRefresh(item, restored) : item)) } : undefined)
     } catch (error: unknown) {
+      if (!await sessionSpaceMatches(scope)) return
       const code = projectionErrorCode(error)
       if (code === 'UNMANAGED_CONFLICT') setConfirmAgent(agent.key)
       else if (code === 'NEEDS_CONSENT') openSkillSheet(skill.id, 'environment', 'env')
       else if (code === 'PROJECTION_BROKEN' || code === 'PROJECTION_THREE_WAY_CONFLICT') setRebuildOpen(true)
       else toast(t("Could not update {name}: {value2}", { name: agent.name, value2: messageOf(error) }), 'error')
     } finally {
-      setBusyAgent(null)
+      if (await sessionSpaceMatches(scope)) setBusyAgent(null)
     }
   }
 

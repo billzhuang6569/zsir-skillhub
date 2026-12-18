@@ -21,6 +21,7 @@ vi.mock('../db.js', () => {
     skill: { findMany: async (): Promise<unknown[]> => [] },
     libraryEntryVersion: { findMany: async (): Promise<unknown[]> => [] },
     $executeRaw: mock.raw,
+    $queryRaw: async (): Promise<unknown[]> => [],
   }
   return { db: { ...tx, $transaction: (fn: (transaction: typeof tx) => Promise<unknown>): Promise<unknown> => fn(tx) } }
 })

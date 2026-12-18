@@ -149,7 +149,7 @@ impl SessionTransition<'_> {
             // Do not hold in-process locks while waiting for CLI/team operations.
             let _switch = crate::spaces::try_lock(&root, "switch.lock")?.ok_or(STALE_SPACE)?;
             let lease = crate::identity_switch::lease_at(&root)
-                .map_err(|error| format!("本机 skillhub 命令同步失败：{error}"))?;
+                .map_err(|error| format!("无法保存本机登录状态：{error}"))?;
             let state = transitions.lock().map_err(|_| STALE_SPACE)?;
             if state.serial != serial || state.pending != Some(serial) {
                 return Err(STALE_SPACE.to_string());
@@ -183,7 +183,9 @@ impl SessionTransition<'_> {
                     )?;
                     crate::identity_switch::prepare(&root, previous.as_ref(), &session)?;
                     crate::runtime_env::write_space_session_at(&root, &session)?;
-                    crate::identity_switch::finish(&root, &session)?;
+                    crate::identity_switch::finish(&root, &session).map_err(|error| {
+                        format!("SESSION_SAVED_RECOVERY_PENDING: 账号已切换，部署待恢复；请修复后重试：{error}")
+                    })?;
                     return Ok(SpaceRegistry::handle(Some(&session)));
                 }
                 let generation = crate::runtime_env::replace_session_locked_at(
@@ -196,10 +198,10 @@ impl SessionTransition<'_> {
                     &lease,
                 )
                 .map_err(|error| {
-                    if error == STALE_SPACE {
+                    if error == STALE_SPACE || error.starts_with("SESSION_SAVED_RECOVERY_PENDING:") {
                         error
                     } else {
-                        format!("本机 skillhub 命令同步失败：{error}")
+                        format!("无法保存本机登录状态：{error}")
                     }
                 })?;
                 Ok(SpaceHandle {
@@ -216,7 +218,7 @@ impl SessionTransition<'_> {
             }
         })
         .await
-        .map_err(|_| "本机 skillhub 命令同步失败：无法完成会话写入")?
+        .map_err(|_| "无法保存本机登录状态：无法完成会话写入")?
     }
 }
 
@@ -1404,7 +1406,7 @@ pub async fn auth_state(state: &SpaceRegistry) -> Result<AuthState, String> {
         let root = state.runtime_root.clone();
         tokio::task::spawn_blocking(move || crate::runtime_env::ensure_runtime_session_at(&root))
             .await
-            .map_err(|_| "本机 skillhub 命令同步失败：无法创建游客会话")??;
+            .map_err(|_| "无法保存本机登录状态：无法创建游客会话")??;
     }
     let (mut session, error) = match state.snapshot(true).await {
         Ok(session) => (session, None),
@@ -2743,6 +2745,67 @@ mod tests {
                 std::fs::read(root.0.join("runtime/session.json")).unwrap(),
                 before
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_login_reports_pending_deployments_and_renewal_recovers_before_new_generation() {
+        for restart in [false, true] {
+            let root = TestRoot::new();
+            crate::runtime_env::ensure_runtime_session_at(&root.0).unwrap();
+            let registry =
+                SpaceRegistry::new(Url::parse("http://127.0.0.1:1").unwrap(), root.0.clone())
+                    .unwrap();
+            let source = registry.snapshot(false).await.unwrap().unwrap();
+            let report = root.0.join("runtime/account-switch-report.json");
+            std::fs::create_dir(&report).unwrap();
+            let user = uuid::Uuid::new_v4().to_string();
+            let error = registry
+                .transition(Some(&source))
+                .await
+                .unwrap()
+                .commit(Some(("saved.jwt", &user)), None)
+                .await
+                .unwrap_err();
+            assert!(
+                error.starts_with("SESSION_SAVED_RECOVERY_PENDING:"),
+                "{error}"
+            );
+            assert!(!error.contains("无法保存本机登录状态"), "{error}");
+            let saved = registry.snapshot(false).await.unwrap().unwrap();
+            assert_eq!(saved.user_id(), user);
+            assert!(crate::identity_switch::pending(&root.0));
+            let error = registry
+                .transition(Some(&saved))
+                .await
+                .unwrap()
+                .commit(Some(("retry.jwt", &user)), None)
+                .await
+                .unwrap_err();
+            assert!(error.contains("账号部署待恢复"), "{error}");
+            assert_eq!(registry.snapshot(false).await.unwrap().unwrap(), saved);
+            std::fs::remove_dir(&report).unwrap();
+            if restart {
+                crate::spaces::recover_cli_startup(&root.0).unwrap();
+            } else {
+                registry
+                    .transition(Some(&saved))
+                    .await
+                    .unwrap()
+                    .commit(Some(("retry.jwt", &user)), None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    registry
+                        .snapshot(false)
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .generation(),
+                    saved.generation() + 1
+                );
+            }
+            assert!(!crate::identity_switch::pending(&root.0));
         }
     }
 

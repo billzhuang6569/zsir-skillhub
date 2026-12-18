@@ -14,7 +14,7 @@ test('team shared page loads real memberships, remote shares, owned metadata, an
   assert.match(page, /apiGetTeams\(expectedSpace \?\? undefined\)/)
   assert.match(page, /membershipTeams\.map\(\(team\) => apiGetTeamSkills\(team\.id, expectedSpace \?\? undefined\)\)/)
   assert.match(page, /apiGetMySkills\(expectedSpace \?\? undefined\)/)
-  assert.match(page, /getLocalSkills\(\)/)
+  assert.match(page, /getLocalSkills\(expectedSpace\)/)
   assert.match(page, /mergeSkillSources\(localSkills, ownedSkills/)
   assert.doesNotMatch(page, /mock|demo/i)
 })

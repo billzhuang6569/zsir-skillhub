@@ -42,10 +42,10 @@ test('the hot components subscribe through the shallow selectors and refresh sin
   assert.match(sheet, /useStore\(useShallow\(selectSkillDetailSheetState\)\)/)
   for (const component of [card, list]) assert.doesNotMatch(component, /= useStore\(\)/)
   // Single-Agent toggles and version flows read back one Skill, not the whole list.
-  assert.match(card, /const refreshed = await getLocalSkill\(managedSkillId\)/)
-  assert.match(card, /const restored = await getLocalSkill\(managedSkillId\)/)
+  assert.match(card, /const refreshed = await getLocalSkill\(managedSkillId, scope\)/)
+  assert.match(card, /const restored = await getLocalSkill\(managedSkillId, scope\)/)
   assert.doesNotMatch(card, /getLocalSkills\(\)/)
-  assert.match(sheet, /const refreshed = await getLocalSkill\(localId\)/)
+  assert.match(sheet, /const refreshed = await getLocalSkill\(localId, await requireSessionSpace\(scope\)\)/)
   assert.doesNotMatch(sheet, /\(await getLocalSkills\(\)\)\.find\(/)
   // The page coalesces refreshes and publishes local results before the cloud answer.
   const page = source('src/pages/SkillsPage.tsx')

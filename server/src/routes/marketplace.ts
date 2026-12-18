@@ -9,13 +9,13 @@ import { lockSkillMutation, lockUserMutation } from '../lib/mutation-lock.js'
 import { loadVersionPackage, prepareCard, registerCard, grantCard, requireCardAuthorship } from '../lib/skill-cards.js'
 import { loadHotSkillIds, marketplaceBadges } from '../lib/marketplace-badges.js'
 import { listingTrend, rankRising, recordListingMetric, trendCounts, type ListingTrend } from '../lib/marketplace-trends.js'
-import { containsSensitiveContent } from '../lib/sensitive-content.js'
 import { SkillSourceUrlSchema } from '../lib/skill-source.js'
 import {
   inspectPublicSkillPackage,
   SKILL_PACKAGE_REVIEW_LIMITS,
   SkillPackageValidationError,
   validatePublicSkillPackage,
+  type InspectedSkillPackage,
 } from '../lib/skill-package.js'
 import { authMiddleware } from '../middleware/auth.js'
 import { catalogAuthMiddleware, catalogTokenCurrent } from '../middleware/catalog-auth.js'
@@ -318,29 +318,6 @@ function jsonArraySnapshot(value: Prisma.JsonValue): Prisma.InputJsonValue {
   return Array.isArray(value) ? value as Prisma.InputJsonValue : []
 }
 
-function containsSensitivePublicValue(value: unknown): boolean {
-  if (typeof value === 'string') return containsSensitiveContent(value)
-  if (Array.isArray(value)) return value.some(containsSensitivePublicValue)
-  if (!value || typeof value !== 'object') return false
-  return Object.values(value as Record<string, unknown>).some(containsSensitivePublicValue)
-}
-
-function containsSensitivePublicMetadata(value: {
-  skillName: string | null
-  displayName: string | null
-  description: string | null
-  category: string | null
-  labels: unknown
-  triggerScenarios: unknown
-  compatibleAgents: unknown
-  envDependencies: unknown
-  sourceContent: string | null
-  changelog: string | null
-  sourceUrl?: string | null
-}): boolean {
-  return containsSensitivePublicValue(value)
-}
-
 function completeProfileSnapshot(version: {
   profileSnapshotVersion: number | null
   skillName: string | null
@@ -520,9 +497,9 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
     id: string
     versionId: string
     version: PackageVersion
-  }): { serialized: string } {
-    const verified = cachedValidatedPackage(submission.version)
-    const inspection = inspectPublicSkillPackage(verified.packageData)
+  }, prepared?: InspectedSkillPackage): { serialized: string } {
+    const verified = verifiedPackageBytes(submission.version)
+    const inspection = prepared ?? inspectPublicSkillPackage(verified.packageData)
     const payload = {
       submissionId: submission.id,
       versionId: submission.versionId,
@@ -614,6 +591,27 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
   // Public Marketplace catalog. Approval and an active Listing, not the legacy
   // Skill visibility strings, are the authorization source of truth.
   if (!agent) {
+  // A single DB aggregate replaces one cold request per category. Null category
+  // rows contribute to total but do not invent a visible category name.
+  fastify.get('/category-counts', async (request, reply): Promise<FastifyReply> => {
+    if (rejectRateLimited(reply, publicReads, `marketplace-counts:${request.ip}`, MARKETPLACE_ABUSE_LIMITS.publicReadsPerMinute, 60_000, 'Too many Marketplace catalog requests. Try again later.')) return reply
+    const [rows, managed] = await Promise.all([
+      db.$queryRaw<Array<{ name: string | null; count: number }>>`
+        SELECT COALESCE(c.name, p.category) AS name, COUNT(*)::int AS count
+        FROM marketplace_listings l JOIN skills s ON s.id = l."skillId"
+        JOIN marketplace_submissions p ON p.id = l."submissionId"
+        LEFT JOIN marketplace_categories c ON c.id = l."categoryId"
+        WHERE l."withdrawnAt" IS NULL AND s."deletedAt" IS NULL AND p.status = 'approved'
+        GROUP BY COALESCE(c.name, p.category)
+      `,
+      db.marketplaceCategory.findMany({ where: { enabled: true }, select: { name: true } }),
+    ])
+    const counts = new Map(managed.map(row => [row.name, 0]))
+    for (const row of rows) if (row.name?.trim()) counts.set(row.name, (counts.get(row.name) ?? 0) + row.count)
+    return reply.send({ total: rows.reduce((total, row) => total + row.count, 0),
+      categories: [...counts].sort(([left], [right]) => left.localeCompare(right, 'zh-CN')).map(([name, count]) => ({ name, count })) })
+  })
+
   fastify.get('/', async (request, reply) => {
     if (rejectRateLimited(
       reply,
@@ -655,9 +653,9 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
     }
     const skip = (query.data.page - 1) * query.data.pageSize
     const orderBy: Prisma.MarketplaceListingOrderByWithRelationInput[] = query.data.sort === 'users'
-      ? [{ activeUserCount: 'desc' }, { installClickCount: 'desc' }, { publishedAt: 'desc' }]
+      ? [{ activeUserCount: 'desc' }, { installClickCount: 'desc' }, { publishedAt: 'desc' }, { skillId: 'asc' }]
       : query.data.sort === 'popular'
-        ? [{ installClickCount: 'desc' }, { activeUserCount: 'desc' }, { publishedAt: 'desc' }]
+        ? [{ installClickCount: 'desc' }, { activeUserCount: 'desc' }, { publishedAt: 'desc' }, { skillId: 'asc' }]
         : query.data.sort === 'downloads'
           ? [{ downloadCount: 'desc' }, { publishedAt: 'desc' }, { skillId: 'asc' }]
         : [{ firstPublishedAt: 'desc' }, { skillId: 'asc' }]
@@ -724,20 +722,21 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
     const requestDigest = createHash('sha256').update(JSON.stringify({ ...body.data, packageBase64: undefined })).digest('hex')
     let packageData: Buffer
     let packageEnv: ReturnType<typeof decodePackageWithEnv>['env']
+    let analysis: NonNullable<ReturnType<typeof decodePackageWithEnv>['analysis']>
     try {
-      const decoded = decodePackageWithEnv(packageBase64, packageSha256, skillMd)
-      if (!decoded.packageFields.packageData) return reply.badRequest('A complete package is required')
+      const decoded = decodePackageWithEnv(packageBase64, packageSha256, skillMd, true)
+      if (!decoded.packageFields.packageData || !decoded.analysis) return reply.badRequest('A complete package is required')
       packageData = decoded.packageFields.packageData
       packageEnv = decoded.env
-      fullyInspectMarketplacePackage({ id: clientOperationId, versionId: clientOperationId, version: { id: clientOperationId, version: body.data.version, packageData, packageSha256 } })
+      analysis = decoded.analysis
+      fullyInspectMarketplacePackage({ id: clientOperationId, versionId: clientOperationId, version: { id: clientOperationId, version: body.data.version, packageData, packageSha256 } }, analysis)
     } catch (error: unknown) {
       return reply.badRequest(error instanceof Error ? error.message : 'Invalid Skill package')
     }
-    const sourceContent = validatePublicSkillPackage(packageData).skillMd
+    const sourceContent = analysis.skillMd
     const outcome = packageEnvOutcome(packageEnv, sourceContent, envDependencies, () => [])
     if (!outcome.ok) return reply.badRequest(outcome.message)
     const snapshot = { skillName: name, ...profile, compatibleAgents, envDependencies: outcome.envDependencies ?? envDependencies, sourceContent }
-    if (containsSensitivePublicMetadata({ ...snapshot, changelog: null })) return reply.badRequest('Sensitive public metadata')
     // A committed response remains recoverable while object storage is unavailable.
     const completed = await db.catalogSubmissionOperation.findUnique({ where: { userId_clientOperationId: { userId: request.user.id, clientOperationId } }, include: { submission: { include: submissionInclude } } })
     if (completed) {
@@ -745,8 +744,10 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
       return reply.send(submissionDto(completed.submission))
     }
     if (rejectRateLimited(reply, submissionWrites, `marketplace-submit:${request.user.id}`, MARKETPLACE_ABUSE_LIMITS.submissionWritesPerHour, 3600000, 'Too many Marketplace submissions. Try again later.')) return reply
-    const card = await prepareCard(packageData).catch(() => null)
+    const card = await prepareCard(packageData, analysis).catch(() => null)
     if (!card) return reply.serviceUnavailable('Skill card storage unavailable')
+    packageData = Buffer.alloc(0)
+    analysis.files = []
     const result = await db.$transaction(async (tx) => {
       await lockUserMutation(tx, request.user.id)
       const user = await tx.user.findUnique({ where: { id: request.user.id } })
@@ -909,21 +910,6 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
       if (!completeProfileSnapshot(version)) {
         return reply.conflict('The selected version has no complete public Profile snapshot; upload it again')
       }
-      if (containsSensitivePublicMetadata({
-        skillName: version.skillName,
-        displayName: version.displayName,
-        description: version.description,
-        category: version.category,
-        labels: version.labels,
-        triggerScenarios: version.triggerScenarios,
-        compatibleAgents: version.compatibleAgents,
-        envDependencies: version.envDependencies,
-        sourceContent: version.sourceContent,
-        sourceUrl: version.sourceUrl,
-        changelog: version.changelog,
-      })) {
-        return reply.conflict('The selected version contains sensitive public metadata')
-      }
       if (!version.packageSha256) {
         return reply.code(409).send({
           error: 'The selected version has no safe installable package',
@@ -932,8 +918,12 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
         })
       }
       try {
-        cachedValidatedPackage(await withPackageBytes(request, version))
+        fullyInspectMarketplacePackage({ id: version.id, versionId: version.id, version: await withPackageBytes(request, version) })
       } catch (error: unknown) {
+        if (isPackageReviewLimitError(error)) return reply.code(413).send({
+          error: 'The selected package is too large for complete Marketplace review; reduce readable text to 1 MiB',
+          code: 'PACKAGE_REVIEW_TOO_LARGE',
+        })
         return reply.code(409).send({
           error: 'The selected version has no safe installable package',
           code: 'PACKAGE_NOT_PUBLISHABLE',
@@ -1102,7 +1092,6 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
       if (!listing || listing.skill.deletedAt) throw fastify.httpErrors.notFound('Skill 不存在')
       if (listing.updatedAt.toISOString() !== body.data.expectedUpdatedAt || listing.withdrawnAt) throw fastify.httpErrors.conflict('记录已变化或已下架，请刷新')
       if (listing.skill.currentVersion !== listing.version.version || await tx.marketplaceSubmission.count({ where: { skillId: listing.skillId, status: { in: [...activeSubmissionStatuses] } } })) throw fastify.httpErrors.conflict('存在未发布版本或待审核投稿，请先处理')
-      if (sourceUrl && containsSensitiveContent(sourceUrl)) throw fastify.httpErrors.badRequest('来源包含敏感信息')
       if (listing.submission.sourceUrl === sourceUrl) return { sourceUrl, versionId: listing.versionId, updatedAt: listing.updatedAt }
       if (await tx.skillVersion.count({ where: { skillId: listing.skillId } }) >= config.SKILL_MAX_VERSIONS_PER_SKILL) throw fastify.httpErrors.conflict('版本数量已达上限')
       if (await tx.marketplaceSubmission.count({ where: { skillId: listing.skillId } }) >= MARKETPLACE_ABUSE_LIMITS.maxSubmissionHistoryPerSkill) throw fastify.httpErrors.conflict('投稿历史已达上限')
@@ -1143,30 +1132,33 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
       const { clientOperationId: skillId, name, version, profile, compatibleAgents, envDependencies, packageBase64, packageSha256 } = body.data
       let packageData: Buffer
       let packageEnv: ReturnType<typeof decodePackageWithEnv>['env']
+      let analysis: NonNullable<ReturnType<typeof decodePackageWithEnv>['analysis']>
       try {
-        const decoded = decodePackageWithEnv(packageBase64, packageSha256)
-        if (!decoded.packageFields.packageData) return reply.badRequest('A complete package is required')
+        const decoded = decodePackageWithEnv(packageBase64, packageSha256, undefined, true)
+        if (!decoded.packageFields.packageData || !decoded.analysis) return reply.badRequest('A complete package is required')
         packageData = decoded.packageFields.packageData
         packageEnv = decoded.env
-        fullyInspectMarketplacePackage({ id: skillId, versionId: skillId, version: { id: skillId, version, packageData, packageSha256 } })
+        analysis = decoded.analysis
+        fullyInspectMarketplacePackage({ id: skillId, versionId: skillId, version: { id: skillId, version, packageData, packageSha256 } }, analysis)
       } catch (error: unknown) {
         if (error instanceof SkillPackageValidationError && error.message.startsWith('SKILL.md metadata.skillhub.env')) {
           return reply.badRequest(error.message)
         }
         return reply.badRequest('Package failed complete Marketplace safety validation')
       }
-      const sourceContent = validatePublicSkillPackage(packageData).skillMd
+      const sourceContent = analysis.skillMd
       // Package declaration ∪ submitted list (#251); the digest stays over the request.
       const envOutcome = packageEnvOutcome(packageEnv, sourceContent, envDependencies, () => [])
       if (!envOutcome.ok) return reply.badRequest(envOutcome.message)
       const storedEnvDependencies = envOutcome.envDependencies ?? envDependencies
       const snapshot = { skillName: name, ...profile, compatibleAgents, envDependencies: storedEnvDependencies, sourceContent }
-      if (containsSensitivePublicMetadata({ ...snapshot, changelog: null })) return reply.badRequest('Sensitive public metadata')
-      const { sourceUrl, ...legacyProfile } = profile
+        const { sourceUrl, ...legacyProfile } = profile
       const digestProfile = sourceUrl ? { ...legacyProfile, sourceUrl } : legacyProfile
       const digest = 'admin-publish:' + createHash('sha256').update(JSON.stringify({ name, version, profile: digestProfile, compatibleAgents, envDependencies, packageSha256 })).digest('hex')
-      const card = await prepareCard(packageData).catch(() => null)
+      const card = await prepareCard(packageData, analysis).catch(() => null)
       if (!card) return reply.serviceUnavailable('Skill card storage unavailable')
+      packageData = Buffer.alloc(0)
+      analysis.files = []
       const result = await db.$transaction(async tx => {
         await lockUserMutation(tx, request.user.id)
         await lockSkillMutation(tx, skillId)
@@ -1389,9 +1381,28 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
       if (agent && (!binding.success || binding.data.expectedStatus !== 'under_review')) return reply.badRequest('A checked version, checksum and under_review status are required')
       const candidate = await db.marketplaceSubmission.findUnique({
         where: { id: request.params.id },
-        select: { skillId: true },
+        include: {
+          version: { select: { id: true, skillId: true, version: true, changelog: true, packageData: true,
+            cardSha256: true, packageSha256: true, packageSize: true } },
+          skill: { select: { id: true, authorId: true, displayName: true, deletedAt: true } },
+        },
       })
-      if (!candidate) return reply.notFound('Marketplace submission not found')
+      if (!candidate || candidate.skill.deletedAt) return reply.notFound('Marketplace submission not found')
+      if (candidate.status !== 'under_review') return reply.conflict('Marketplace submission must be under review before approval')
+      if ((agent && binding.success && !matchesReviewBinding(candidate, binding.data))
+        || candidate.version.skillId !== candidate.skillId
+        || (body.data.expectedVersionId && candidate.versionId !== body.data.expectedVersionId)
+        || (body.data.expectedPackageSha256 && candidate.version.packageSha256?.toLowerCase() !== body.data.expectedPackageSha256.toLowerCase())) {
+        return reply.conflict('Submitted version does not belong to this Skill')
+      }
+      // Storage I/O, inflation and review never hold a database transaction.
+      try {
+        fullyInspectMarketplacePackage({ ...candidate, version: await withPackageBytes(request, candidate.version) })
+      } catch (error: unknown) {
+        if (isPackageReviewLimitError(error)) return reply.code(413).send({ error: 'Submitted Skill package is too large for complete Marketplace review' })
+        return reply.conflict('Submitted Skill package failed safety validation')
+      }
+      candidate.version.packageData = null
       const result = await db.$transaction(async (transaction) => {
         if (variantsMode()) {
           const author = await transaction.skill.findUniqueOrThrow({ where: { id: candidate.skillId }, select: { authorId: true } })
@@ -1407,8 +1418,7 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
                 skillId: true,
                 version: true,
                 changelog: true,
-                packageData: true,
-              cardSha256: true,
+                cardSha256: true,
                 packageSha256: true,
                 packageSize: true,
               },
@@ -1425,28 +1435,10 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
           || (body.data.expectedPackageSha256 && submission.version.packageSha256?.toLowerCase() !== body.data.expectedPackageSha256.toLowerCase())) {
           return { outcome: 'version_mismatch' } as const
         }
-        if (submission.version.skillId !== submission.skillId) return { outcome: 'version_mismatch' } as const
-        if (containsSensitivePublicMetadata({
-          skillName: submission.skillName,
-          displayName: submission.displayName,
-          description: submission.description,
-          category: submission.category,
-          labels: submission.labels,
-          triggerScenarios: submission.triggerScenarios,
-          compatibleAgents: submission.compatibleAgents,
-          envDependencies: submission.envDependencies,
-          sourceContent: submission.sourceContent,
-          changelog: submission.version.changelog,
-        })) return { outcome: 'metadata_invalid' } as const
-        try {
-          fullyInspectMarketplacePackage({
-            ...submission,
-            version: await withPackageBytes(request, submission.version),
-          })
-        } catch (error: unknown) {
-          if (isPackageReviewLimitError(error)) return { outcome: 'package_review_too_large' } as const
-          return { outcome: 'package_invalid' } as const
-        }
+        if (submission.version.skillId !== submission.skillId || submission.skillId !== candidate.skillId
+          || submission.submittedById !== candidate.submittedById || submission.versionId !== candidate.versionId
+          || submission.version.packageSha256 !== candidate.version.packageSha256
+          || submission.version.cardSha256 !== candidate.version.cardSha256) return { outcome: 'version_mismatch' } as const
         const now = new Date()
         const updated = await transaction.marketplaceSubmission.update({
           where: { id: submission.id },
@@ -1479,17 +1471,6 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
         return reply.conflict('Marketplace submission must be under review before approval')
       }
       if (result.outcome === 'version_mismatch') return reply.conflict('Submitted version does not belong to this Skill')
-      if (result.outcome === 'metadata_invalid') {
-        return reply.conflict('Submitted Skill contains sensitive public metadata')
-      }
-      if (result.outcome === 'package_invalid') {
-        return reply.conflict('Submitted Skill package failed safety validation')
-      }
-      if (result.outcome === 'package_review_too_large') {
-        return reply.code(413).send({
-          error: 'Submitted Skill package is too large for complete Marketplace review',
-        })
-      }
       return submissionDto(result.submission)
     }
   )

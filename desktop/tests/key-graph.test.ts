@@ -194,6 +194,11 @@ function harness() {
   let observed = 0, disconnected = 0
   class Observer { observe(): void { observed++ } disconnect(): void { disconnected++ } }
   const mocks: Record<string, unknown> = {
+    '../lib/shared-reads.js': {
+      readTeamSkills: async () => [],
+      readEnvDeclaration: (...args: unknown[]) => (mocks['../lib/tauri.js'] as Record<string, Function>).readSkillEnvDeclaration(...args),
+      readEnvPolicy: (...args: unknown[]) => (mocks['../lib/tauri.js'] as Record<string, Function>).getSkillEnvSourcePolicy(...args),
+    },
     'react-dom': { createPortal: (children: unknown, container: unknown): unknown => { assert.equal(container, dom.body); return children } },
     react: { Children, isValidElement,
       useCallback: (fn: unknown, deps: unknown[]) => { const i = cursor++; const previous = states[i] as { deps: unknown[]; value: unknown } | undefined; if (!previous || deps.some((value, index) => !Object.is(value, previous.deps[index]))) states[i] = { deps, value: fn }; return (states[i] as { value: unknown }).value },

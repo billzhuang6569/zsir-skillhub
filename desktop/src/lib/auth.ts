@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import { isWorkspaceBusy, userMessage } from './user-message.ts'
+import { t } from './i18n.ts'
 export const AUTH_TOKEN_STORAGE_KEY = 'yitan-skillhub.auth-token.v1'
 
 export type AuthUser = {
@@ -75,6 +76,11 @@ export function validateRegisterFields(fields: RegisterFields): AuthFieldErrors 
 export function authErrorMessage(error: unknown): string {
   if (isWorkspaceBusy(error)) return userMessage(error)
   const message = error instanceof Error ? error.message : String(error)
+  if (message === '一探账号登录已取消') return t("Sign-in canceled. You can try again.")
+  if (message === '请先在一探账号门户验证邮箱') return t("Verify your email in the Yitan portal, then sign in again on this device.")
+  if (message === '此邮箱已有 SkillHub 账号，请先用原账号登录后完成一次绑定') return t("This email already has a SkillHub account. Choose Migrate legacy account in the SkillHub sign-in window to link it.")
+  if (message === '一探账号授权未完成，请重新登录') return t("Authorization failed. Sign in again.")
+  if (message.startsWith('等待登录已超时')) return t("Sign-in timed out. Finish any email verification or password reset, then sign in again on this device.")
   if (message === 'Invalid invitation code') return 'Invalid invitation code. Check with your inviter.'
   if (message === 'Invalid email or password') return 'Incorrect email or password'
   if (message === 'Email already registered') return 'This email is already registered. Sign in instead.'

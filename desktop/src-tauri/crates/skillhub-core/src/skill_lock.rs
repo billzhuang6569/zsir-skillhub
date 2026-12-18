@@ -97,6 +97,10 @@ pub(crate) fn acquire_at_path(
     nonblocking: bool,
 ) -> Result<Option<SkillDirLock>, String> {
     ensure_private_directory(&locks_dir_at(skillhub_root))?;
+    acquire_file(path, nonblocking)
+}
+
+pub(crate) fn acquire_file(path: &Path, nonblocking: bool) -> Result<Option<SkillDirLock>, String> {
     for attempt in 0..LOCK_ATTEMPTS {
         let opened = OpenOptions::new()
             .read(true)

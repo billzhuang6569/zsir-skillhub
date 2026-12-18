@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import test from 'node:test'
+import { configureI18n } from '../src/lib/i18n.ts'
 import {
   AUTH_TOKEN_STORAGE_KEY,
   importLegacyAuth,
@@ -78,6 +79,18 @@ test('authentication failures are translated without claiming email verification
   )
 })
 
+test('portal sign-in distinguishes cancellation, failure and email recovery in both languages', () => {
+  for (const language of ['en', 'zh-CN'] as const) {
+    configureI18n({ read: () => language, subscribe: () => () => {} })
+    assert.match(authErrorMessage('一探账号登录已取消'), language === 'en' ? /canceled/ : /已取消/)
+    assert.match(authErrorMessage('请先在一探账号门户验证邮箱'), language === 'en' ? /Verify your email.*this device/ : /验证邮箱.*这台设备/)
+    assert.match(authErrorMessage('此邮箱已有 SkillHub 账号，请先用原账号登录后完成一次绑定'), language === 'en' ? /Migrate legacy account/ : /迁移旧版账号/)
+    assert.match(authErrorMessage('一探账号授权未完成，请重新登录'), language === 'en' ? /Authorization failed/ : /授权未完成/)
+    assert.match(authErrorMessage('等待登录已超时。如需验证邮箱或重置密码，请先完成，再回到这台设备重新登录。'), language === 'en' ? /password reset.*this device/ : /重置密码.*这台设备/)
+  }
+  configureI18n({ read: () => 'en', subscribe: () => () => {} })
+})
+
 test('account avatars have stable initials without relying on demo identity', () => {
   assert.equal(userInitials({ displayName: '庄 Sir', email: 'bill@example.com' }), '庄S')
   assert.equal(userInitials({ displayName: '', email: 'bill@example.com' }), 'B')
@@ -100,7 +113,8 @@ test('login and account settings no longer expose device registration or an Agen
   // v2.3 openAuthDialog: eyebrow + title + one banner + Continue in Browser + legacy link only.
   assert.match(authDialog, /Yitan OIDC/)
   assert.match(authDialog, /Sign in to SkillHub/)
-  assert.match(authDialog, /Opens system browser \(PKCE S256\) and returns automatically\./)
+  assert.match(portalView, /email or Google, create an account, or reset your password/)
+  assert.match(portalView, /3 minutes.*another device.*sign in here again/)
   assert.match(authDialog, /Continue in Browser/)
   assert.doesNotMatch(authDialog, /Forgot password|Use your YiTan account|not saved in the WebView/)
   assert.match(authDialog, /startYitanPortalAuth\('login'\)/)

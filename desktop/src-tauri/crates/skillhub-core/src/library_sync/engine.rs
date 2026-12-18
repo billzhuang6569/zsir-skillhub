@@ -233,6 +233,7 @@ pub struct Engine<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> {
     device: String,
     index: SyncIndex,
     remote: BTreeMap<String, RemoteEntry>,
+    remote_complete: bool,
     report: SyncReport,
     version_policy_supported: bool,
     catalog_install: bool,
@@ -310,6 +311,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             device: device_label(),
             index: SyncIndex::default(),
             remote: BTreeMap::new(),
+            remote_complete: true,
             report: SyncReport::default(),
             version_policy_supported: false,
             catalog_install: false,
@@ -468,8 +470,15 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
     }
 
     async fn refresh_remote(&mut self) -> Result<(), SyncError> {
-        let entries = self.api.list().await.map_err(api_fatal)?;
-        self.local.listed(&entries, &self.index);
+        let snapshot = self.api.list_snapshot().await.map_err(api_fatal)?;
+        self.remote_complete = snapshot.complete;
+        for (entry_id, message) in snapshot.problems {
+            self.problem(None, entry_id.as_deref(), message);
+        }
+        let entries = snapshot.entries;
+        if self.remote_complete {
+            self.local.listed(&entries, &self.index);
+        }
         self.remote = entries
             .into_iter()
             .map(|entry| (entry.id.clone(), entry))
@@ -764,8 +773,8 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         };
         // The run lock excludes this device's deletion; another device can
         // delete or update during download. Do not land a stale account card.
-        let fresh = match self.api.list().await {
-            Ok(entries) => entries,
+        let fresh = match self.api.list_snapshot().await {
+            Ok(snapshot) => snapshot.entries,
             Err(ApiError::Unauthorized) => return Err(SyncError::Unauthorized),
             Err(error) => {
                 self.local
@@ -868,6 +877,9 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
     // ── Bound entries ───────────────────────────────────────────────────────
 
     async fn sync_entry(&mut self, entry_id: &str, depth: u8) -> Result<(), SyncError> {
+        if !self.remote_complete && !self.remote.contains_key(entry_id) {
+            return Ok(());
+        }
         let Some(indexed) = self.index.entries.get(entry_id).cloned() else {
             return Ok(());
         };
@@ -1499,7 +1511,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         };
         if history.entry_id != remote.id
             || history.version_policy != 1
-            || history.receipts.len() > 1000
+            || history.next_cursor.is_some()
             || !(-1..=999).contains(&history.version_high_water)
         {
             return Err(ApiError::Transient(
@@ -1507,7 +1519,10 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             ));
         }
         // A later snapshot must be re-read through the normal CAS path.
-        if history.entry_revision != remote.revision {
+        if history.entry_revision != remote.revision
+            || Some(history.version_high_water) != remote.version_state.version_high_water
+            || history.version_mapping_digest != remote.version_state.version_mapping_digest
+        {
             return Err(ApiError::Transient(
                 "账号版本在读取期间变化，稍后刷新".into(),
             ));
@@ -1520,6 +1535,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         let mut sidecar = library_read_profile(&path).map_err(ApiError::Transient)?;
         let before = sidecar.version_metadata.clone();
         let metadata = &mut sidecar.version_metadata;
+        metadata.revisions.clear();
         if metadata
             .account_id
             .as_deref()
@@ -1535,11 +1551,15 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         metadata.mapping_digest = history.version_mapping_digest;
         crate::version_policy::remember_receipts(metadata);
         for receipt in history.receipts {
-            if crate::version_policy::ordinal(&receipt.label).is_none()
-                || uuid::Uuid::parse_str(&receipt.receipt_id).is_err()
-            {
+            if !receipt.valid() {
                 return Err(ApiError::Transient("版本历史含无效收据".into()));
             }
+            let Some(receipt) = receipt.numbered() else {
+                continue;
+            };
+            metadata.high_water = metadata
+                .high_water
+                .max(crate::version_policy::ordinal(&receipt.label).unwrap_or(-1));
             if let Some(stored) = metadata.receipt_history.get_mut(&receipt.receipt_id) {
                 stored.mapping.label = receipt.label.clone();
                 stored.mapping.formal_version_id = receipt.formal_version_id.clone();
@@ -1818,6 +1838,9 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             let Some(entry_id) = self.bound_to(&local.sidecar) else {
                 continue;
             };
+            if !self.remote_complete && !self.remote.contains_key(&entry_id) {
+                continue;
+            }
             if let Some(indexed) = self.index.entries.get_mut(&entry_id) {
                 if indexed.skill_id.as_deref() != Some(local.skill_id.as_str()) {
                     if indexed
@@ -2532,6 +2555,9 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
     }
 
     async fn advance_operation(&mut self, entry_id: &str) -> Result<(), SyncError> {
+        if !self.remote_complete {
+            return Ok(());
+        }
         for _round in 0..MAX_SNAPSHOT_ROUNDS * 4 {
             let Some(mut operation) = self.index.operations.get(entry_id).cloned() else {
                 return Ok(());
@@ -3068,11 +3094,11 @@ pub(crate) fn new_sidecar(
         acquisition_version: if entry.source_kind == "catalog" {
             entry.source_version_id.clone()
         } else if source != AcquisitionSource::Local {
-            entry.version_state.version.as_ref().map(|receipt| {
+            entry.version_state.version.as_ref().and_then(|receipt| {
                 receipt
                     .formal_label
                     .clone()
-                    .unwrap_or_else(|| receipt.label.clone())
+                    .or_else(|| receipt.label.clone())
             })
         } else {
             None

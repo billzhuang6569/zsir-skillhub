@@ -150,6 +150,19 @@ pub fn compute(
         State::Syncing => ("KEY_SYNCING", "等待完整授权快照和所选值就绪"),
         State::OptionalSkipped => ("KEY_OPTIONAL_SKIPPED", "可选项已跳过"),
     };
+    let cause_code = selected
+        .or_else(|| {
+            (choices.len() == 1)
+                .then(|| choices.keys().next().copied())
+                .flatten()
+        })
+        .and_then(|id| network_failures.get(id))
+        .and_then(|error| failure_info(error).0);
+    let next_action = if cause_code == Some("KEY_ACCESS_DENIED") {
+        "请检查来源团队授权，或重新选择允许的钥匙来源"
+    } else {
+        next_action
+    };
     Resolution {
         env_name: env.into(),
         selected_key_id: selected.map(str::to_string),
@@ -157,17 +170,7 @@ pub fn compute(
         required,
         state,
         reason_code: reason_code.into(),
-        cause_code: selected
-            .or_else(|| {
-                if choices.len() == 1 {
-                    choices.keys().next().copied()
-                } else {
-                    None
-                }
-            })
-            .and_then(|id| network_failures.get(id))
-            .and_then(|error| failure_info(error).0)
-            .map(str::to_string),
+        cause_code: cause_code.map(str::to_string),
         next_action: next_action.into(),
         app_location: serde_json::json!({"skillId":skill,"tab":"keys","envName":env}),
     }
@@ -182,6 +185,7 @@ pub(crate) fn failure_info(error: &str) -> (Option<&str>, &str) {
                 "DECLARATION_MISMATCH",
                 "KEY_RUN_CONFLICT",
                 "KEY_NETWORK_ERROR",
+                "KEY_ACCESS_DENIED",
                 "KEY_SERVICE_UNAVAILABLE",
                 "KEY_INSTANCE_CHANGED",
                 "KEY_REVISION_CHANGED",
@@ -1336,11 +1340,16 @@ pub(crate) async fn revalidate(
                             "KEY_INSTANCE_CHANGED",
                             "KEY_REVISION_CHANGED",
                             "KEY_SERVICE_UNAVAILABLE",
+                            "KEY_ACCESS_DENIED",
                         ]
                         .into_iter()
                         .find(|code| error.contains(code))
                         .unwrap_or("KEY_NETWORK_ERROR");
-                        format!("{code}: 共享权限尚未确认，请登录、联网或同步 Skill 后重试")
+                        if code == "KEY_ACCESS_DENIED" {
+                            format!("{code}: 来源团队已无权使用这把钥匙，请检查原团队授权或重新选择允许的来源")
+                        } else {
+                            format!("{code}: 共享权限尚未确认，请登录、联网或同步 Skill 后重试")
+                        }
                     },
                 );
             }
@@ -1545,7 +1554,19 @@ pub(crate) fn finish_at(
             .get(&c.key_id)
             .is_some_and(|m| m.revision != c.revision || m.env_name != c.env_name)
         {
-            return Err("KEY_CACHE_CHANGED".into());
+            return Err("KEY_AUTHORIZATION_CHANGED: 钥匙修订已变化，请重新运行".into());
+        }
+        if !failures.contains_key(&c.key_id) {
+            if let (Some(before), Some(after)) = (
+                ctx.store.records.get(&c.key_id),
+                current.records.get(&c.key_id),
+            ) {
+                if serde_json::to_value(&before.metadata).map_err(|_| "KEY_CACHE_CHANGED")?
+                    != serde_json::to_value(&after.metadata).map_err(|_| "KEY_CACHE_CHANGED")?
+                {
+                    return Err("KEY_AUTHORIZATION_CHANGED: 钥匙授权来源已变化，请重新运行".into());
+                }
+            }
         }
     }
     let rows = calculate(&current, skill, declaration, legacy, readiness, failures);
@@ -1574,7 +1595,13 @@ pub(crate) fn finish_at(
     }
     let current_profile = runtime_env::read_profile_at(managed, local)?;
     crate::spaces::require_profile(&current_profile, session)?;
-    if SkillContext::new(&current_profile, local, session.user_id())?.identity != skill.identity {
+    let current_skill = SkillContext::new(&current_profile, local, session.user_id())?;
+    if current_skill.identity != skill.identity
+        || current_skill.server != skill.server
+        || current_skill.source_team_id != skill.source_team_id
+        || current_skill.version_id != skill.version_id
+        || current_skill.requires_consent != skill.requires_consent
+    {
         return Err("KEY_SKILL_IDENTITY_CHANGED".into());
     }
     if crate::env_declaration::read(&managed.join(local))?.content_sha256

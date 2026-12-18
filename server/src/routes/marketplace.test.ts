@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockDb = vi.hoisted(() => ({
   $transaction: vi.fn(),
+  $queryRaw: vi.fn(),
   skill: {
     findMany: vi.fn(),
     findUnique: vi.fn(),
@@ -278,6 +279,7 @@ describe('Marketplace routes', () => {
   beforeEach(() => {
     mockDb.cardGrant.findUnique.mockReset()
     vi.clearAllMocks()
+    mockDb.marketplaceSubmission.findUnique.mockReset()
     mockAuth.role = 'user'
     mockConfig.MARKETPLACE_DOWNLOADS_PER_MINUTE = 60
     mockDb.$transaction.mockImplementation(
@@ -600,7 +602,7 @@ describe('Marketplace routes', () => {
     expect(mockDb.marketplaceListingDailyMetric.upsert).not.toHaveBeenCalled()
   })
 
-  it('does not count or return a Marketplace package containing a Google API key', async () => {
+  it('serves a Marketplace package containing a Google API key without scanning', async () => {
     const googleApiKey = `AIza${'A'.repeat(35)}`
     const packageData = createStoredSkillZip(
       `# Unsafe Skill\n${googleApiKey}\n`
@@ -619,8 +621,7 @@ describe('Marketplace routes', () => {
 
     const response = await app.inject({ method: 'GET', url: `/api/marketplace/${SKILL_ID}/package` })
 
-    expect(response.statusCode).toBe(409)
-    expect(mockDb.marketplaceListing.updateMany).not.toHaveBeenCalled()
+    expect(response.statusCode).toBe(200)
   })
 
   it('rate limits anonymous package downloads per client IP', async () => {
@@ -784,6 +785,36 @@ describe('Marketplace routes', () => {
     })
   })
 
+  it('rejects oversized readable text before a version submission takes an active slot', async () => {
+    const packageData = createStoredZip([{ name: 'SKILL.md', data: '# Skill\n' }, { name: 'large.txt', data: Buffer.alloc(1024 * 1024, 0x61) }])
+    mockDb.skill.findUnique.mockResolvedValue(ownedSubmissionSkill(submissionCandidateVersion({ packageData,
+      packageSize: packageData.length, packageSha256: createHash('sha256').update(packageData).digest('hex') })))
+    app = await buildApp()
+    const response = await app.inject({ method: 'POST', url: `/api/marketplace/skills/${SKILL_ID}/submissions`, payload: { versionId: VERSION_ID } })
+    expect(response.statusCode).toBe(413)
+    expect(response.json().code).toBe('PACKAGE_REVIEW_TOO_LARGE')
+    expect(mockDb.$transaction).not.toHaveBeenCalled()
+    expect(mockDb.marketplaceSubmission.create).not.toHaveBeenCalled()
+  })
+
+  it.each(['users', 'popular'])('uses a unique last key for %s pagination', async sort => {
+    app = await buildApp()
+    expect((await app.inject(`/api/marketplace?sort=${sort}`)).statusCode).toBe(200)
+    expect(mockDb.marketplaceListing.findMany.mock.calls[0]?.[0].orderBy.at(-1)).toEqual({ skillId: 'asc' })
+  })
+
+  it('aggregates classification counts and includes managed empty categories', async () => {
+    mockDb.$queryRaw.mockResolvedValue([{ name: '开发', count: 3 }, { name: '旧分类', count: 2 }, { name: null, count: 1 }])
+    mockDb.marketplaceCategory.findMany.mockResolvedValue([{ name: '开发' }, { name: '空分类' }])
+    app = await buildApp()
+    const response = await app.inject('/api/marketplace/category-counts')
+    expect(response.statusCode).toBe(200)
+    expect(response.json().total).toBe(6)
+    expect(response.json().categories).toEqual(expect.arrayContaining([{ name: '开发', count: 3 }, { name: '旧分类', count: 2 }, { name: '空分类', count: 0 }]))
+    expect(mockDb.$queryRaw).toHaveBeenCalledOnce()
+    expect(mockDb.marketplaceListing.findMany).not.toHaveBeenCalled()
+  })
+
   it.each(['tokens.json', 'tokens.mjs', 'missing', 'checksum'])(
     'returns actionable package results for %s', async (kind) => {
       const packageData = createStoredZip([
@@ -803,15 +834,14 @@ describe('Marketplace routes', () => {
         url: `/api/marketplace/skills/${SKILL_ID}/submissions`,
         payload: { versionId: VERSION_ID, note: '请审核这个固定版本' },
       })
-      if (kind === 'tokens.mjs') {
+      if (kind === 'tokens.mjs' || kind === 'tokens.json') {
         expect(response.statusCode).toBe(201)
       } else {
         expect(response.statusCode).toBe(409)
         expect(response.json()).toEqual({
           error: 'The selected version has no safe installable package',
           code: 'PACKAGE_NOT_PUBLISHABLE',
-          reason: kind === 'missing' ? 'missing_package' : kind === 'checksum' ? 'unavailable' : 'forbidden_file',
-          ...(kind === 'tokens.json' ? { path: 'tokens.json' } : {}),
+          reason: kind === 'missing' ? 'missing_package' : 'unavailable',
         })
         expect(mockDb.marketplaceSubmission.create).not.toHaveBeenCalled()
       }
@@ -829,10 +859,11 @@ describe('Marketplace routes', () => {
         required: true,
       }],
     }],
-  ])('rejects sensitive public metadata in %s before opening a transaction', async (_field, overrides) => {
+  ])('accepts key-like public metadata in %s without scanning', async (_field, overrides) => {
     mockDb.skill.findUnique.mockResolvedValue(ownedSubmissionSkill(
       submissionCandidateVersion(overrides)
     ))
+    mockDb.marketplaceSubmission.create.mockResolvedValue(submission())
     app = await buildApp()
 
     const response = await app.inject({
@@ -841,15 +872,11 @@ describe('Marketplace routes', () => {
       payload: { versionId: VERSION_ID },
     })
 
-    expect(response.statusCode).toBe(409)
-    expect(response.json()).toMatchObject({
-      message: 'The selected version contains sensitive public metadata',
-    })
-    expect(mockDb.$transaction).not.toHaveBeenCalled()
-    expect(mockDb.marketplaceSubmission.create).not.toHaveBeenCalled()
+    expect(response.statusCode).toBe(201)
+    expect(mockDb.marketplaceSubmission.create).toHaveBeenCalled()
   })
 
-  it('rejects an unsafe package before opening the Marketplace transaction', async () => {
+  it('accepts a package whose text contains key-like values without scanning', async () => {
     const packageData = createStoredSkillZip(
       `# Unsafe Marketplace Skill\nsk_live_${'A'.repeat(24)}\n`
     )
@@ -860,6 +887,7 @@ describe('Marketplace routes', () => {
         packageSize: packageData.length,
       })
     ))
+    mockDb.marketplaceSubmission.create.mockResolvedValue(submission())
     app = await buildApp()
 
     const response = await app.inject({
@@ -868,8 +896,8 @@ describe('Marketplace routes', () => {
       payload: { versionId: VERSION_ID },
     })
 
-    expect(response.statusCode).toBe(409)
-    expect(mockDb.$transaction).not.toHaveBeenCalled()
+    expect(response.statusCode).toBe(201)
+    expect(mockDb.marketplaceSubmission.create).toHaveBeenCalled()
   })
 
   it('caps Marketplace submission history per Skill', async () => {
@@ -1187,8 +1215,7 @@ describe('Marketplace routes', () => {
     expect(inspection.statusCode).toBe(413)
 
     mockDb.marketplaceSubmission.findUnique
-      .mockResolvedValueOnce({ skillId: SKILL_ID })
-      .mockResolvedValueOnce({
+      .mockResolvedValue({
         ...submission({ status: 'under_review' }),
         version,
         skill: { id: SKILL_ID, displayName: 'Marketplace 助手', deletedAt: null },
@@ -1326,8 +1353,7 @@ describe('Marketplace routes', () => {
   it('requires start-review before approval', async () => {
     mockAuth.role = 'admin'
     mockDb.marketplaceSubmission.findUnique
-      .mockResolvedValueOnce({ skillId: SKILL_ID })
-      .mockResolvedValueOnce({
+      .mockResolvedValue({
         ...submission({ status: 'submitted' }),
         version: { ...publicVersion(), skillId: SKILL_ID, packageData: createStoredSkillZip() },
         skill: { id: SKILL_ID, displayName: 'Marketplace 助手', deletedAt: null },
@@ -1345,13 +1371,12 @@ describe('Marketplace routes', () => {
     expect(mockDb.notification.create).not.toHaveBeenCalled()
   })
 
-  it('rechecks legacy pending submission metadata before approval', async () => {
+  it('approves a pending submission whose changelog contains key-like text', async () => {
     const packageData = createStoredSkillZip()
     const packageSha256 = createHash('sha256').update(packageData).digest('hex')
     mockAuth.role = 'admin'
     mockDb.marketplaceSubmission.findUnique
-      .mockResolvedValueOnce({ skillId: SKILL_ID })
-      .mockResolvedValueOnce({
+      .mockResolvedValue({
         ...submission({ status: 'under_review' }),
         version: {
           id: VERSION_ID,
@@ -1363,6 +1388,7 @@ describe('Marketplace routes', () => {
         },
         skill: { id: SKILL_ID, displayName: 'Marketplace 助手', deletedAt: null },
       })
+    mockDb.marketplaceSubmission.update.mockResolvedValue(submission({ status: 'approved', reviewedAt: NOW }))
     app = await buildApp()
 
     const response = await app.inject({
@@ -1371,12 +1397,33 @@ describe('Marketplace routes', () => {
       payload: {},
     })
 
-    expect(response.statusCode).toBe(409)
-    expect(response.json()).toMatchObject({
-      message: 'Submitted Skill contains sensitive public metadata',
+    expect(response.statusCode).toBe(200)
+    expect(mockDb.marketplaceListing.upsert).toHaveBeenCalled()
+  })
+
+  it.each([false, true])('prepares approval outside the transaction and rechecks immutable identity (changed=%s)', async changed => {
+    const packageData = createStoredSkillZip()
+    const sha = createHash('sha256').update(packageData).digest('hex')
+    let inTransaction = false
+    mockAuth.role = 'admin'
+    mockDb.$transaction.mockImplementation(async callback => {
+      inTransaction = true
+      try { return await callback(mockDb) } finally { inTransaction = false }
     })
-    expect(mockDb.marketplaceListing.upsert).not.toHaveBeenCalled()
-    expect(mockDb.notification.create).not.toHaveBeenCalled()
+    mockDb.marketplaceSubmission.findUnique.mockImplementation(async (query: { include: { version: { select: { packageData?: boolean } } } }) => {
+      expect(Boolean(query.include.version.select.packageData)).toBe(!inTransaction)
+      return { ...submission({ status: 'under_review' }),
+        version: { id: VERSION_ID, skillId: SKILL_ID, version: '0.1.0', cardSha256: null,
+          packageSha256: inTransaction && changed ? 'changed' : sha,
+          get packageData(): Buffer { expect(inTransaction).toBe(false); return packageData },
+          set packageData(_value: Buffer | null) { /* drops the outside transaction copy */ } },
+        skill: { id: SKILL_ID, displayName: 'Skill', deletedAt: null } }
+    })
+    mockDb.marketplaceSubmission.update.mockResolvedValue(submission({ status: 'approved' }))
+    app = await buildApp()
+    const response = await app.inject({ method: 'POST', url: `/api/marketplace/admin/submissions/${SUBMISSION_ID}/approve`, payload: {} })
+    expect(response.statusCode, response.body).toBe(changed ? 409 : 200)
+    expect(mockDb.marketplaceSubmission.update).toHaveBeenCalledTimes(changed ? 0 : 1)
   })
 
   it('atomically promotes the reviewed version and notifies its author', async () => {
@@ -1384,8 +1431,7 @@ describe('Marketplace routes', () => {
     const packageSha256 = createHash('sha256').update(packageData).digest('hex')
     mockAuth.role = 'admin'
     mockDb.marketplaceSubmission.findUnique
-      .mockResolvedValueOnce({ skillId: SKILL_ID })
-      .mockResolvedValueOnce({
+      .mockResolvedValue({
         ...submission({ status: 'under_review' }),
         version: { id: VERSION_ID, skillId: SKILL_ID, version: 'v1.2.0', packageData, packageSha256 },
         skill: { id: SKILL_ID, displayName: 'Marketplace 助手', deletedAt: null },

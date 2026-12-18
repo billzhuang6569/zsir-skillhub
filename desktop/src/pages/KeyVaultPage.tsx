@@ -8,6 +8,7 @@ import { ENV_READINESS_CHANGED_EVENT } from '../lib/env-readiness.js'
 import { acceptsVaultResponse, loadKeyVault } from '../lib/keys.js'
 import { loadFailedMessage } from '../lib/state-copy.js'
 import { createKeyVaultLoader } from '../lib/key-vault-loader.js'
+import { sharedSessionRead } from '../lib/shared-reads.js'
 
 /**
  * Binds the personal key vault (#253) to the 「钥匙」 page (#294): it reads
@@ -23,8 +24,10 @@ function KeyVaultPage() {
   const setKeyVault = useStore((state) => state.setKeyVault)
 
   const loader = useMemo(() => createKeyVaultLoader(async (): Promise<void> => {
-    const next = await loadKeyVault(accountUserId, { listVaultKeys, getKeyVaultSettings })
-    if (useStore.getState().activeSpace === space && acceptsVaultResponse(useStore.getState().currentUser?.id ?? null, next)) setKeyVault(next)
+    try {
+      const next = await sharedSessionRead('legacy-key-vault', () => loadKeyVault(accountUserId, { listVaultKeys, getKeyVaultSettings }))
+      if (useStore.getState().activeSpace === space && acceptsVaultResponse(useStore.getState().currentUser?.id ?? null, next)) setKeyVault(next)
+    } catch { /* Invalidated reads never update the next account's vault. */ }
   }), [accountUserId, space, setKeyVault, currentLanguage()])
   const { reload } = loader
 

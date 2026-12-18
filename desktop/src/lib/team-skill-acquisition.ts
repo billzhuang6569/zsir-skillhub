@@ -14,7 +14,12 @@ export async function acquireTeamSkill(skill: LocalSkill, userId: string, teamId
   if (skill.localPath) return skill
   if (!skill.serverId || !skill.serverOwnerId || !userId) throw new Error('Team Skill ownership information is missing. Refresh and try again.')
   const expectedSpace = space ?? await currentSpace()
+  const requireExpectedSpace = async (): Promise<void> => {
+    const active = await currentSpace()
+    if (active.spaceId !== expectedSpace.spaceId || active.generation !== expectedSpace.generation) throw new Error('Space or account switched; previous request discarded.')
+  }
   const data = await apiDownloadSkillPackage(skill.serverId, expectedSpace, teamId)
+  await requireExpectedSpace()
   const imported = await importSkillPackage({
     skillId: remoteManagedSkillId(skill.name, skill.serverId), name: skill.name,
     packageBase64: data.base64, expectedSha256: data.sha256,
@@ -28,6 +33,7 @@ export async function acquireTeamSkill(skill: LocalSkill, userId: string, teamId
     triggerScenarios: skill.fitScenarios ?? [], compatibleAgents: skill.compatibleAgents,
     envDependencies: skill.envDeps.map(dependency => ({ ...dependency, sharedTeams: dependency.sharedTeams ?? [] })),
   }, expectedSpace)
+  await requireExpectedSpace()
   void syncUnifiedKeys(expectedSpace, userId).catch(() => { /* visible in the unified keys state; acquisition remains successful */ })
   return hydrateDownloadedSkill({ ...skill, teamSharedFrom: teamId }, imported)
 }

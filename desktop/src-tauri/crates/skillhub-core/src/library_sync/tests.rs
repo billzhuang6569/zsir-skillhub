@@ -33,6 +33,53 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 #[test]
+fn large_numbered_history_survives_sync_copy_and_another_device() {
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    let account = user();
+    let mac = ready_device(&account);
+    mac.create_skill("demo", "# initial\n", SkillHubProfile::default());
+    let root = mac.skill("demo");
+    let mut profile = mac.sidecar("demo");
+    crate::profile_storage::tests::numbered_fixture(&root, &mut profile);
+    let expected = profile.version_metadata.clone();
+    let old = serde_json::to_vec_pretty(&crate::SkillHubJson {
+        version: "1.0".into(),
+        skillhub: Some(profile),
+    })
+    .unwrap();
+    assert!(old.len() > 2 * 1024 * 1024);
+    fs::write(root.join(".skillhub.json"), old).unwrap();
+    let report = mac.sync(&server);
+    assert!(report.problems.is_empty(), "{report:?}");
+    let local = mac.sidecar("demo");
+    assert!(local.version_metadata.commits.len() >= 1000);
+    assert_eq!(local.version_metadata.high_water, 999);
+    for (hash, mapping) in &expected.commits {
+        assert!(
+            crate::version_policy::history_for_hash(&local.version_metadata, hash)
+                .iter()
+                .any(|candidate| candidate.content == mapping.content
+                    && candidate.original_label == mapping.original_label)
+        );
+    }
+    let copy = mac.paths.skillhub_root.join("history-copy");
+    crate::commands::library_copy_tree(&root, &copy).unwrap();
+    assert_eq!(
+        crate::commands::library_read_profile_readonly(&copy)
+            .unwrap()
+            .version_metadata,
+        local.version_metadata
+    );
+    let other = second_device(&account, &server);
+    assert_eq!(other.read("demo", "SKILL.md"), mac.read("demo", "SKILL.md"));
+    let report = mac.sync(&server);
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(mac.sidecar("demo").version_metadata.commits.len() >= 1000);
+    assert!(fs::metadata(root.join(".skillhub.json")).unwrap().len() < 16 * 1024);
+}
+
+#[test]
 fn slow_http_network_phases_allow_switch_and_discard_late_local_results() {
     use std::io::Write;
     use std::time::Duration;
@@ -166,6 +213,8 @@ pub(crate) struct FakeServer {
     inherited_source_url: RefCell<Option<String>>,
     receipts: RefCell<BTreeMap<String, Vec<crate::version_policy::VersionReceipt>>>,
     receipt_reads: Cell<u32>,
+    receipt_response: RefCell<Option<(String, serde_json::Value)>>,
+    list_response: RefCell<Option<serde_json::Value>>,
     lose_save_reply: Cell<bool>,
     downloads: Cell<u32>,
     cards: RefCell<BTreeMap<String, StoredCard>>,
@@ -438,6 +487,17 @@ impl LibraryApi for FakeServer {
 
     async fn receipts(&self, id: &str) -> Result<Option<super::api::ReceiptHistory>, ApiError> {
         self.receipt_reads.set(self.receipt_reads.get() + 1);
+        if let Some((entry_id, value)) = self
+            .receipt_response
+            .borrow()
+            .as_ref()
+            .filter(|(entry_id, _)| entry_id == id)
+        {
+            assert_eq!(entry_id, id);
+            return serde_json::from_value(value.clone())
+                .map(Some)
+                .map_err(|_| ApiError::Transient("历史响应格式无效".into()));
+        }
         if !self.version_policy_enabled.get() {
             return Ok(None);
         }
@@ -448,8 +508,29 @@ impl LibraryApi for FakeServer {
             version_policy: 1,
             version_high_water: entry.version_state.version_high_water.unwrap_or(-1),
             version_mapping_digest: entry.version_state.version_mapping_digest.clone(),
-            receipts: self.receipts.borrow().get(id).cloned().unwrap_or_default(),
+            next_cursor: None,
+            receipts: self
+                .receipts
+                .borrow()
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .map(Into::into)
+                .collect(),
         }))
+    }
+
+    async fn list_snapshot(&self) -> Result<super::api::LibrarySnapshot, ApiError> {
+        let entries = self.list().await?;
+        if let Some(response) = self.list_response.borrow().as_ref() {
+            return super::api::decode_snapshot(response.clone());
+        }
+        Ok(super::api::LibrarySnapshot {
+            entries,
+            complete: true,
+            problems: Vec::new(),
+        })
     }
 
     async fn list(&self) -> Result<Vec<RemoteEntry>, ApiError> {
@@ -650,7 +731,7 @@ impl LibraryApi for FakeServer {
                 .cloned()
             {
                 let mut retried = current;
-                retried.accepted_version_receipt = Some(receipt);
+                retried.accepted_version_receipt = Some(receipt.into());
                 return Ok(retried);
             }
         }
@@ -722,7 +803,7 @@ impl LibraryApi for FakeServer {
                             .as_ref()
                             .filter(|r| r.card_sha256 == card.sha256)
                         {
-                            receipt.clone()
+                            receipt.numbered().expect("numbered test receipt")
                         } else {
                             let high = stored.entry.version_state.version_high_water.unwrap_or(-1);
                             let candidate = crate::version_policy::ordinal(label).unwrap();
@@ -795,8 +876,8 @@ impl LibraryApi for FakeServer {
                         .unwrap_or(-1)
                         .max(crate::version_policy::ordinal(&receipt.label).unwrap()),
                 );
-                stored.entry.version_state.version = Some(receipt.clone());
-                stored.entry.accepted_version_receipt = Some(receipt);
+                stored.entry.version_state.version = Some(receipt.clone().into());
+                stored.entry.accepted_version_receipt = Some(receipt.into());
             } else if self.version_policy_enabled.get()
                 && stored
                     .entry
@@ -3579,13 +3660,16 @@ pub(crate) fn published_content_compatibility_requires_formal_identity_only_with
     assert!(super::formal_content_matches(&state, "formal-a"));
     state.version_policy = Some(1);
     assert!(!super::formal_content_matches(&state, "formal-a"));
-    state.version = Some(crate::version_policy::VersionReceipt {
-        receipt_id: uuid::Uuid::new_v4().to_string(),
-        label: "0.1.0".into(),
-        card_sha256: "a".repeat(64),
-        formal_version_id: Some("formal-a".into()),
-        formal_label: Some("0.1.0".into()),
-    });
+    state.version = Some(
+        crate::version_policy::VersionReceipt {
+            receipt_id: uuid::Uuid::new_v4().to_string(),
+            label: "0.1.0".into(),
+            card_sha256: "a".repeat(64),
+            formal_version_id: Some("formal-a".into()),
+            formal_label: Some("0.1.0".into()),
+        }
+        .into(),
+    );
     assert!(super::formal_content_matches(&state, "formal-a"));
     assert!(!super::formal_content_matches(&state, "formal-b"));
 }
@@ -3629,7 +3713,7 @@ pub(crate) fn same_card_formal_identities_survive_metadata_sync_and_later_conten
     let install = |receipt: &crate::version_policy::VersionReceipt| {
         let mut entries = server.entries.borrow_mut();
         let entry = &mut entries.get_mut(&id).unwrap().entry;
-        entry.version_state.version = Some(receipt.clone());
+        entry.version_state.version = Some(receipt.clone().into());
         entry.version_state.version_high_water =
             Some(crate::version_policy::ordinal(&receipt.label).unwrap());
         entry.accepted_version_receipt = None;
@@ -3853,7 +3937,7 @@ pub(crate) fn version_metadata_only_converges_without_packages_copies_or_git_com
     {
         let mut entries = server.entries.borrow_mut();
         let remote = &mut entries.get_mut(&id).unwrap().entry;
-        remote.version_state.version.as_mut().unwrap().label = "0.5.0".into();
+        remote.version_state.version.as_mut().unwrap().label = Some("0.5.0".into());
         remote.version_state.version_high_water = Some(50);
         remote.version_state.version_mapping_digest = Some("a".repeat(64));
         remote.revision += 1;
@@ -3966,8 +4050,14 @@ pub(crate) fn offline_auto_save_converges_after_other_device_consumes_its_candid
     assert!(report.problems.is_empty(), "{report:?}");
     let id = mac.entry_id("demo");
     assert_eq!(
-        server.entry(&id).version_state.version.unwrap().label,
-        "0.1.2"
+        server
+            .entry(&id)
+            .version_state
+            .version
+            .unwrap()
+            .label
+            .as_deref(),
+        Some("0.1.2")
     );
     assert_eq!(
         mac.sidecar("demo").version_metadata.commits[&hash].label,
@@ -4029,8 +4119,14 @@ pub(crate) fn replacing_a_rejected_manual_save_intent_resumes_without_changing_c
     assert_eq!(crate::version_policy::head(&mac.skill("demo")), Some(hash));
     assert_eq!(mac.read("demo", "SKILL.md"), "# offline edit\n");
     assert_eq!(
-        server.entry(&id).version_state.version.unwrap().label,
-        "0.1.2"
+        server
+            .entry(&id)
+            .version_state
+            .version
+            .unwrap()
+            .label
+            .as_deref(),
+        Some("0.1.2")
     );
 }
 
@@ -4071,6 +4167,132 @@ pub(crate) fn invalid_entry_receipt_blocks_only_that_entry_and_the_pass_continue
         .version_state
         .version
         .is_some());
+}
+
+#[test]
+fn server_json_unnumbered_current_and_more_than_1000_mixed_receipts_sync() {
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    let mac = ready_device(&user());
+    mac.create_skill("demo", "# initial\n", SkillHubProfile::default());
+    mac.sync(&server);
+    save_fixture_version(&mac, "demo", Some("0.1.0"));
+    mac.sync(&server);
+    let id = mac.entry_id("demo");
+    let mut entry = super::api::tests::server_entry(&server.entry(&id));
+    let numbered = entry["version"].clone();
+    let mut revisions = Vec::new();
+    for _index in 0..30_000 {
+        revisions.push(serde_json::json!({
+            "receiptId":uuid::Uuid::new_v4().to_string(), "label":null,
+            "cardSha256":entry["card"]["sha256"], "formalVersionId":null, "formalLabel":null,
+            "source":"agent_session", "publishable":false, "publishError":"INVALID_SKILL_MD",
+            "deviceLabel":"测".repeat(32),
+        }));
+    }
+    entry["revision"] = serde_json::json!(server.entry(&id).revision + 1);
+    entry["version"] = revisions.last().unwrap().clone();
+    revisions.push(numbered);
+    let decoded: super::api::RawEntry = serde_json::from_value(entry.clone()).unwrap();
+    server.entries.borrow_mut().get_mut(&id).unwrap().entry = decoded.into();
+    let pages = revisions.chunks(500).enumerate().map(|(page, receipts)| {
+        let cursor = ((page + 1) * 500 < revisions.len()).then(|| format!("page-{}", page + 1));
+        let path = if page == 0 { format!("/api/library/{id}/receipts?limit=500") } else { format!("/api/library/{id}/receipts?limit=500&cursor=page-{page}") };
+        (path, 200, serde_json::json!({
+            "entryId":id, "entryRevision":entry["revision"], "versionPolicy":1,
+            "versionHighWater":10, "versionMappingDigest":null, "receipts":receipts, "nextCursor":cursor,
+        }))
+    }).collect();
+    let fetched = super::api::tests::read_history_for(&id, pages)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fetched.receipts.len(), 30_001);
+    assert!(serde_json::to_vec(&fetched).unwrap().len() > super::api::MAX_JSON_BYTES);
+    *server.receipt_response.borrow_mut() =
+        Some((id.clone(), serde_json::to_value(fetched).unwrap()));
+    let report = mac.sync(&server);
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(
+        std::fs::metadata(mac.skill("demo").join(".skillhub.json"))
+            .unwrap()
+            .len()
+            < 16 * 1024
+    );
+    let stored: serde_json::Value =
+        serde_json::from_str(&mac.read("demo", ".skillhub.json")).unwrap();
+    assert!(stored["skillhub"]["versionMetadata"]
+        .get("revisions")
+        .is_none());
+    let metadata = mac.sidecar("demo").version_metadata;
+    assert_eq!(metadata.high_water, 10);
+    assert!(metadata.revisions.is_empty());
+    assert!(metadata.current_receipt.is_none());
+    assert_eq!(
+        serde_json::to_value(metadata.current_revision).unwrap(),
+        entry["version"]
+    );
+    assert_eq!(mac.read("demo", "SKILL.md"), "# initial\n");
+    // A second pass does not turn the unnumbered current revision into a save.
+    let uploads = server.uploads.get();
+    assert!(mac.sync(&server).problems.is_empty());
+    assert_eq!(server.uploads.get(), uploads);
+    assert!(server
+        .entry(&id)
+        .version_state
+        .version
+        .unwrap()
+        .label
+        .is_none());
+}
+
+#[test]
+fn malformed_server_json_preserves_binding_while_healthy_entries_sync() {
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    let account = user();
+    let mac = ready_device(&account);
+    for skill in ["bad", "healthy"] {
+        mac.create_skill(skill, "# initial\n", SkillHubProfile::default());
+    }
+    mac.sync(&server);
+    let bad = mac.entry_id("bad");
+    let healthy = mac.entry_id("healthy");
+    let before = mac.index().entries[&bad].clone();
+    let mut invalid = super::api::tests::server_entry(&server.entry(&bad));
+    invalid["version"] = serde_json::json!({"receiptId":uuid::Uuid::new_v4().to_string(), "label":42, "cardSha256":"a".repeat(64)});
+    *server.list_response.borrow_mut() = Some(serde_json::json!({"entries":[
+        invalid, super::api::tests::server_entry(&server.entry(&healthy)), null,
+    ]}));
+    mac.write("healthy", "SKILL.md", "# healthy edit\n");
+    let report = mac.sync(&server);
+    assert!(
+        report
+            .problems
+            .iter()
+            .any(|problem| problem.entry_id.as_deref() == Some(&bad)),
+        "{report:?}"
+    );
+    assert_eq!(mac.index().entries[&bad], before);
+    assert_eq!(
+        mac.sidecar("bad").library_entry_id.as_deref(),
+        Some(bad.as_str())
+    );
+    assert_eq!(mac.read("bad", "SKILL.md"), "# initial\n");
+    assert_ne!(
+        server.entry(&healthy).card.unwrap().sha256,
+        server.entry(&bad).card.unwrap().sha256
+    );
+    assert_eq!(server.active().len(), 2);
+    server.list_response.borrow_mut().as_mut().unwrap()["entries"][1] =
+        super::api::tests::server_entry(&server.entry(&healthy));
+    let second = ready_device(&account);
+    let report = second.sync(&server);
+    assert!(report
+        .problems
+        .iter()
+        .any(|problem| problem.entry_id.as_deref() == Some(&bad)));
+    assert_eq!(second.read("healthy", "SKILL.md"), "# healthy edit\n");
+    assert!(!second.skill("bad").exists());
 }
 
 #[test]

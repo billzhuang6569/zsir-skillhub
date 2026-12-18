@@ -55,6 +55,67 @@ pub struct VersionReceipt {
     pub formal_label: Option<String>,
 }
 
+/// Server `receiptDto`: a revision has an identity even without a number.
+/// Keep this wire contract separate from numbered local commit metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RevisionReceipt {
+    pub receipt_id: String,
+    pub label: Option<String>,
+    pub card_sha256: String,
+    pub formal_version_id: Option<String>,
+    pub formal_label: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub publishable: Option<bool>,
+    #[serde(default)]
+    pub publish_error: Option<String>,
+    #[serde(default)]
+    pub device_label: Option<String>,
+}
+
+impl RevisionReceipt {
+    pub fn numbered(&self) -> Option<VersionReceipt> {
+        Some(VersionReceipt {
+            receipt_id: self.receipt_id.clone(),
+            label: self.label.clone()?,
+            card_sha256: self.card_sha256.clone(),
+            formal_version_id: self.formal_version_id.clone(),
+            formal_label: self.formal_label.clone(),
+        })
+    }
+
+    pub fn valid(&self) -> bool {
+        uuid::Uuid::parse_str(&self.receipt_id).is_ok()
+            && self
+                .label
+                .as_deref()
+                .is_none_or(|value| ordinal(value).is_some())
+            && self.card_sha256.len() == 64
+            && self
+                .card_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+    }
+}
+
+impl From<VersionReceipt> for RevisionReceipt {
+    fn from(receipt: VersionReceipt) -> Self {
+        Self {
+            receipt_id: receipt.receipt_id,
+            label: Some(receipt.label),
+            card_sha256: receipt.card_sha256,
+            formal_version_id: receipt.formal_version_id,
+            formal_label: receipt.formal_label,
+            source: None,
+            publishable: None,
+            publish_error: None,
+            device_label: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -83,7 +144,7 @@ pub struct RemoteVersion {
     pub version_policy: Option<u8>,
     pub version_high_water: Option<i32>,
     pub version_mapping_digest: Option<String>,
-    pub version: Option<VersionReceipt>,
+    pub version: Option<RevisionReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,6 +182,12 @@ pub struct VersionMetadata {
     #[serde(default)]
     pub history_reviews: BTreeMap<String, String>,
     pub current_receipt: Option<VersionReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_revision: Option<RevisionReceipt>,
+    // Server history is fetched on demand. Accept legacy sidecars, but never
+    // duplicate the unbounded remote history in the frequently-read profile.
+    #[serde(default, skip_serializing)]
+    pub revisions: BTreeMap<String, RevisionReceipt>,
 }
 
 impl Default for VersionMetadata {
@@ -136,6 +203,8 @@ impl Default for VersionMetadata {
             source_cards: BTreeMap::new(),
             history_reviews: BTreeMap::new(),
             current_receipt: None,
+            current_revision: None,
+            revisions: BTreeMap::new(),
         }
     }
 }
@@ -166,6 +235,13 @@ pub(crate) const PINNED_REPOSITORY_CONFIG: &[(&str, &str)] = &[
 /// missing or inherited with another value. Idempotent; existing histories are
 /// upgraded on their next snapshot or restore.
 pub fn pin_repository_config(repo: &git2::Repository) -> Result<(), git2::Error> {
+    if let Some(root) = repo.workdir() {
+        crate::profile_storage::prepare_git_write(root).map_err(|e| git2::Error::from_str(&e))?;
+    }
+    pin_config(repo)
+}
+
+fn pin_config(repo: &git2::Repository) -> Result<(), git2::Error> {
     let mut config = repo.config()?;
     for (key, value) in PINNED_REPOSITORY_CONFIG {
         if config.get_string(key).ok().as_deref() != Some(*value) {
@@ -190,7 +266,8 @@ pub fn pin_repository_config(repo: &git2::Repository) -> Result<(), git2::Error>
     }
     current.push_str(PINNED_ATTRIBUTES);
     current.push('\n');
-    std::fs::write(&attributes, current).map_err(|error| git2::Error::from_str(&error.to_string()))
+    crate::commands::write_private_text_file(&attributes, &current)
+        .map_err(|error| git2::Error::from_str(&error.to_string()))
 }
 
 /// Disables every content filter for all paths (see `pin_repository_config`).
@@ -199,8 +276,11 @@ pub(crate) const PINNED_ATTRIBUTES: &str = "* -text -ident";
 /// `git2::Repository::init` plus the pinned configuration. Use it wherever a
 /// Skill history is created or written to.
 pub fn init_repository(root: &Path) -> Result<git2::Repository, git2::Error> {
+    if root.exists() {
+        crate::profile_storage::prepare_git_write(root).map_err(|e| git2::Error::from_str(&e))?;
+    }
     let repo = git2::Repository::init(root)?;
-    pin_repository_config(&repo)?;
+    pin_config(&repo)?;
     Ok(repo)
 }
 
@@ -558,7 +638,7 @@ pub fn accept(
     account: &str,
     entry: &str,
     remote: &RemoteVersion,
-    accepted: Option<&VersionReceipt>,
+    accepted: Option<&RevisionReceipt>,
     identity: Option<&ContentIdentity>,
 ) -> Result<(), String> {
     if remote.version_policy != Some(1) {
@@ -576,6 +656,8 @@ pub fn accept(
         }
         metadata.receipt_history.clear();
         metadata.source_cards.clear();
+        metadata.revisions.clear();
+        metadata.current_revision = None;
     }
     metadata.account_id = Some(account.into());
     metadata.entry_id = Some(entry.into());
@@ -586,13 +668,27 @@ pub fn accept(
     remember_receipts(metadata);
     let current_hash = head(root);
     for receipt in accepted.into_iter().chain(remote.version.as_ref()) {
-        if ordinal(&receipt.label).is_none() || uuid::Uuid::parse_str(&receipt.receipt_id).is_err()
-        {
+        if !receipt.valid() {
             return Err("Server 版本收据无效".into());
         }
+        let Some(numbered) = receipt.numbered() else {
+            // Legacy save requests can reuse the current unnumbered receipt
+            // for identical bytes. Acknowledge that save without inventing a
+            // numbered receipt or repeatedly resending the same request.
+            for (hash, mapped) in &mut metadata.commits {
+                if current_hash.as_ref() == Some(hash)
+                    && remote.version.as_ref() == Some(receipt)
+                    && identity == Some(&mapped.content)
+                    && matches!(mapped.pending, Some(VersionIntent::Save { .. }))
+                {
+                    mapped.pending = None;
+                }
+            }
+            continue;
+        };
         metadata.high_water = metadata
             .high_water
-            .max(ordinal(&receipt.label).unwrap_or(-1));
+            .max(ordinal(&numbered.label).unwrap_or(-1));
         for (hash, mapped) in &mut metadata.commits {
             let by_request = matches!(&mapped.pending, Some(VersionIntent::Save { request_id, .. }) if request_id == &receipt.receipt_id);
             let by_identity = current_hash.as_ref() == Some(hash)
@@ -609,14 +705,14 @@ pub fn accept(
                 _ => true,
             };
             if (by_request || by_identity || by_receipt) && formal_matches {
-                mapped.label = receipt.label.clone();
-                mapped.receipt = Some(receipt.clone());
+                mapped.label = numbered.label.clone();
+                mapped.receipt = Some(numbered.clone());
                 mapped.formal_version_id = receipt.formal_version_id.clone();
                 mapped.pending = None;
             }
         }
     }
-    metadata.current_receipt = remote.version.clone().filter(|receipt| {
+    metadata.current_revision = remote.version.clone().filter(|receipt| {
         identity.is_some_and(|expected| {
             local_identity(root, Some(&expected.executable_paths))
                 .is_ok_and(|(current, _)| &current == expected)
@@ -634,6 +730,10 @@ pub fn accept(
                     _ => true,
                 })
     });
+    metadata.current_receipt = metadata
+        .current_revision
+        .as_ref()
+        .and_then(RevisionReceipt::numbered);
     if let (Some(hash), Some(receipt), Some(content)) =
         (head(root), &metadata.current_receipt, identity)
     {
@@ -780,7 +880,7 @@ mod tests {
         let receipt = VersionReceipt {
             receipt_id: uuid::Uuid::new_v4().to_string(),
             label: "0.1.0".into(),
-            card_sha256: "fixture-card".into(),
+            card_sha256: "a".repeat(64),
             formal_version_id: Some(uuid::Uuid::new_v4().to_string()),
             formal_label: Some("0.1.0".into()),
         };
@@ -862,7 +962,7 @@ mod tests {
         let receipt = VersionReceipt {
             receipt_id: request_id,
             label: "0.2.0".into(),
-            card_sha256: "fixture-card".into(),
+            card_sha256: "a".repeat(64),
             formal_version_id: None,
             formal_label: None,
         };
@@ -875,9 +975,9 @@ mod tests {
                 version_policy: Some(1),
                 version_high_water: Some(20),
                 version_mapping_digest: None,
-                version: Some(receipt.clone()),
+                version: Some(receipt.clone().into()),
             },
-            Some(&receipt),
+            Some(&receipt.clone().into()),
             Some(&saved.content),
         )
         .unwrap();
@@ -1322,6 +1422,63 @@ mod tests {
     }
 
     #[test]
+    fn server_unnumbered_receipt_preserves_identity_and_acknowledges_legacy_save_without_numbering()
+    {
+        let (home, root) = fixture();
+        fs::write(root.join("SKILL.md"), "# revision\n").unwrap();
+        let (identity, _) = local_identity(&root, None).unwrap();
+        let remote: RemoteVersion = serde_json::from_value(serde_json::json!({
+            "versionPolicy":1, "versionHighWater":-1, "versionMappingDigest":null,
+            "version": {"receiptId":uuid::Uuid::new_v4().to_string(), "label":null,
+                "cardSha256":"a".repeat(64), "formalVersionId":null, "formalLabel":null,
+                "source":"agent_session", "publishable":false,
+                "publishError":"INVALID_SKILL_MD", "deviceLabel":"Mac"},
+        }))
+        .unwrap();
+        let mut profile = crate::SkillHubProfile::default();
+        accept(
+            &root,
+            &mut profile.version_metadata,
+            "account",
+            "entry",
+            &remote,
+            None,
+            Some(&identity),
+        )
+        .unwrap();
+        assert_eq!(profile.version_metadata.high_water, -1);
+        assert!(profile.version_metadata.commits.is_empty());
+        assert!(profile.version_metadata.current_receipt.is_none());
+        assert_eq!(profile.version_metadata.current_revision, remote.version);
+        assert_eq!(
+            allocate(profile.version_metadata.high_water, None).unwrap(),
+            DEFAULT_LABEL
+        );
+
+        create_numbered_snapshot_at(&root, &mut profile, "0.1.0", "auto", "save").unwrap();
+        let hash = head(&root).unwrap();
+        assert!(profile.version_metadata.commits[&hash].pending.is_some());
+        accept(
+            &root,
+            &mut profile.version_metadata,
+            "account",
+            "entry",
+            &remote,
+            remote.version.as_ref(),
+            Some(&identity),
+        )
+        .unwrap();
+        assert!(profile.version_metadata.commits[&hash].pending.is_none());
+        assert!(profile.version_metadata.commits[&hash].receipt.is_none());
+        assert_eq!(profile.version_metadata.high_water, 10);
+        let roundtrip: VersionMetadata =
+            serde_json::from_value(serde_json::to_value(&profile.version_metadata).unwrap())
+                .unwrap();
+        assert_eq!(roundtrip, profile.version_metadata);
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn offline_history_displays_only_current_matching_save_as_pending() {
         let (home, root) = fixture();
         let _lock = crate::skill_lock::lock_skill_dir_at(
@@ -1565,7 +1722,7 @@ mod tests {
             "account",
             "entry",
             &remote,
-            Some(&old),
+            Some(&old.clone().into()),
             None,
         )
         .unwrap();
@@ -1589,7 +1746,7 @@ mod tests {
             ..old
         };
         let remote = RemoteVersion {
-            version: Some(unrelated),
+            version: Some(unrelated.into()),
             ..remote
         };
         accept(

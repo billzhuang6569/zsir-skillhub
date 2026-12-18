@@ -3,7 +3,7 @@
 
 use super::content::ContentIdentity;
 use super::profile::SyncProfile;
-use crate::version_policy::{RemoteVersion, VersionIntent, VersionReceipt};
+use crate::version_policy::{RemoteVersion, RevisionReceipt, VersionIntent};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ pub struct RemoteEntry {
     pub source_origin: Option<String>,
     pub source_version_id: Option<String>,
     pub version_state: RemoteVersion,
-    pub accepted_version_receipt: Option<VersionReceipt>,
+    pub accepted_version_receipt: Option<RevisionReceipt>,
     pub id: String,
     pub name: String,
     pub revision: u64,
@@ -66,7 +66,7 @@ pub struct RawEntry {
     #[serde(flatten)]
     version_state: RemoteVersion,
     #[serde(default)]
-    accepted_version_receipt: Option<VersionReceipt>,
+    accepted_version_receipt: Option<RevisionReceipt>,
     id: String,
     name: String,
     revision: u64,
@@ -115,6 +115,59 @@ impl From<RawEntry> for RemoteEntry {
             card: raw.card,
         }
     }
+}
+
+/// Decode rows independently, but never treat an incomplete read as deletion.
+pub struct LibrarySnapshot {
+    pub entries: Vec<RemoteEntry>,
+    pub problems: Vec<(Option<String>, String)>,
+    pub complete: bool,
+}
+
+pub(crate) fn decode_snapshot(value: Value) -> Result<LibrarySnapshot, ApiError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct List {
+        entries: Vec<Value>,
+        #[serde(default)]
+        next_cursor: Option<String>,
+        #[serde(default)]
+        has_more: bool,
+    }
+    let list: List = serde_json::from_value(value)
+        .map_err(|_| ApiError::Transient("SkillHub Server 响应格式无效".into()))?;
+    let mut snapshot = LibrarySnapshot {
+        entries: Vec::new(),
+        problems: Vec::new(),
+        complete: !list.has_more && list.next_cursor.is_none(),
+    };
+    if !snapshot.complete {
+        // The current API is unpaged. Do not guess a future server's cursor or
+        // accept a partial account snapshot as the full set of live entries.
+        snapshot.problems.push((
+            None,
+            "账号列表尚未完整加载，已保留未读取条目的本机状态".into(),
+        ));
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for row in list.entries {
+        let id = row.get("id").and_then(Value::as_str).map(str::to_owned);
+        let unique = id.as_ref().is_some_and(|id| ids.insert(id.clone()));
+        match serde_json::from_value::<RawEntry>(row) {
+            Ok(raw) if unique => snapshot.entries.push(raw.into()),
+            _ => {
+                snapshot.complete = false;
+                snapshot
+                    .problems
+                    .push((id.clone(), "账号条目响应格式无效，已保留本机状态".into()));
+                // Duplicate IDs must not make either conflicting row usable.
+                if let Some(id) = id {
+                    snapshot.entries.retain(|entry| entry.id != id);
+                }
+            }
+        }
+    }
+    Ok(snapshot)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -279,7 +332,7 @@ pub struct FormalVersion {
     pub version_mapping_digest: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReceiptHistory {
     pub entry_id: String,
@@ -287,7 +340,9 @@ pub struct ReceiptHistory {
     pub version_policy: u8,
     pub version_high_water: i32,
     pub version_mapping_digest: Option<String>,
-    pub receipts: Vec<VersionReceipt>,
+    pub receipts: Vec<RevisionReceipt>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,6 +412,13 @@ pub trait LibraryApi {
     }
     async fn capabilities(&self) -> Result<Vec<String>, ApiError>;
     async fn list(&self) -> Result<Vec<RemoteEntry>, ApiError>;
+    async fn list_snapshot(&self) -> Result<LibrarySnapshot, ApiError> {
+        Ok(LibrarySnapshot {
+            entries: self.list().await?,
+            problems: Vec::new(),
+            complete: true,
+        })
+    }
     async fn upload_card(&self, package: &[u8]) -> Result<RemoteCard, ApiError>;
     async fn download_card(&self, sha256: &str) -> Result<Vec<u8>, ApiError>;
     async fn download_card_progress(
@@ -515,10 +577,81 @@ impl HttpLibraryApi {
     }
 
     fn url(&self, path: &str) -> Url {
+        let (path, query) = path
+            .split_once('?')
+            .map_or((path, None), |(path, query)| (path, Some(query)));
         let mut url = self.origin.clone();
         let base = url.path().trim_end_matches('/').to_string();
         url.set_path(&format!("{base}/{path}"));
+        url.set_query(query);
         url
+    }
+
+    async fn receipt_snapshot(&self, id: &str) -> Result<ReceiptHistory, ApiError> {
+        let path = format!("{}/receipts", entry_path(id)?);
+        let mut cursor: Option<String> = None;
+        let mut cursors = std::collections::BTreeSet::new();
+        let mut receipt_ids = std::collections::BTreeSet::new();
+        let mut history: Option<ReceiptHistory> = None;
+        let mut pages = 0;
+        loop {
+            let mut url = self.url(&path);
+            url.query_pairs_mut().append_pair("limit", "500");
+            if let Some(cursor) = &cursor {
+                url.query_pairs_mut().append_pair("cursor", cursor);
+            }
+            let paged_path = format!("{path}?{}", url.query().unwrap_or_default());
+            let page: ReceiptHistory = match self.json(Method::GET, &paged_path, None).await {
+                // Strict older selfhost servers may reject the new query.
+                Err(ApiError::Rejected {
+                    status: 400 | 422, ..
+                }) if history.is_none() => self.json(Method::GET, &path, None).await?,
+                result => result?,
+            };
+            pages += 1;
+            // Each HTTP response is already bounded by MAX_JSON_BYTES. Bound
+            // the aggregate by the server's maximum quota, not one page's bytes.
+            if pages > 1000
+                || receipt_ids.len().saturating_add(page.receipts.len()) > 100_000
+                || page.entry_id != id
+                || page
+                    .receipts
+                    .iter()
+                    .any(|receipt| !receipt_ids.insert(receipt.receipt_id.clone()))
+            {
+                return Err(ApiError::Transient("版本历史完整性异常，稍后刷新".into()));
+            }
+            if let Some(previous) = &history {
+                if previous.entry_revision != page.entry_revision
+                    || previous.version_policy != page.version_policy
+                    || previous.version_high_water != page.version_high_water
+                    || previous.version_mapping_digest != page.version_mapping_digest
+                {
+                    return Err(ApiError::Conflict {
+                        code: Some("RECEIPT_SNAPSHOT_CHANGED".into()),
+                        message: "版本历史在读取期间变化，稍后刷新".into(),
+                        entry: None,
+                    });
+                }
+            }
+            cursor = page.next_cursor.clone();
+            if cursor
+                .as_ref()
+                .is_some_and(|cursor| cursor.is_empty() || !cursors.insert(cursor.clone()))
+                || (cursor.is_some() && page.receipts.is_empty())
+            {
+                return Err(ApiError::Transient("版本历史分页游标无效".into()));
+            }
+            if let Some(history) = &mut history {
+                history.receipts.extend(page.receipts);
+                history.next_cursor = cursor.clone();
+            } else {
+                history = Some(page);
+            }
+            if cursor.is_none() {
+                return history.ok_or_else(|| ApiError::Transient("版本历史缺失".into()));
+            }
+        }
     }
 
     pub async fn author_version_identity(
@@ -792,9 +925,12 @@ impl LibraryApi for HttpLibraryApi {
         self.card_meta(&package).await
     }
     async fn receipts(&self, id: &str) -> Result<Option<ReceiptHistory>, ApiError> {
-        self.json(Method::GET, &format!("api/library/{id}/receipts"), None)
-            .await
-            .map(Some)
+        match self.receipt_snapshot(id).await {
+            Err(ApiError::Conflict {
+                code: Some(code), ..
+            }) if code == "RECEIPT_SNAPSHOT_CHANGED" => self.receipt_snapshot(id).await.map(Some),
+            result => result.map(Some),
+        }
     }
     async fn capabilities(&self) -> Result<Vec<String>, ApiError> {
         #[derive(Deserialize)]
@@ -817,12 +953,15 @@ impl LibraryApi for HttpLibraryApi {
     }
 
     async fn list(&self) -> Result<Vec<RemoteEntry>, ApiError> {
-        #[derive(Deserialize)]
-        struct List {
-            entries: Vec<RawEntry>,
+        let snapshot = self.list_snapshot().await?;
+        if !snapshot.complete {
+            return Err(ApiError::Transient("账号列表不完整，请稍后重试".into()));
         }
-        let list: List = self.json(Method::GET, "api/library", None).await?;
-        Ok(list.entries.into_iter().map(RemoteEntry::from).collect())
+        Ok(snapshot.entries)
+    }
+
+    async fn list_snapshot(&self) -> Result<LibrarySnapshot, ApiError> {
+        decode_snapshot(self.json(Method::GET, "api/library", None).await?)
     }
 
     async fn upload_card(&self, package: &[u8]) -> Result<RemoteCard, ApiError> {
@@ -997,8 +1136,318 @@ impl LibraryApi for HttpLibraryApi {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Mirrors library.ts entryDto (including fields the client ignores).
+    pub(crate) fn server_entry(entry: &RemoteEntry) -> Value {
+        serde_json::json!({
+            "id": entry.id, "name": entry.name, "revision": entry.revision,
+            "profile": entry.profile, "sourceKind": entry.source_kind,
+            "sourceOrigin": entry.source_origin, "sourceSkillId": entry.source_skill_id,
+            "sourceVersionId": entry.source_version_id, "authorSkillId": entry.author_skill_id,
+            "migrationKey": entry.migration_key, "deletedAt": null,
+            "updatedByDevice": "macOS", "createdAt": "2026-12-14T00:00:00.000Z",
+            "updatedAt": "2026-12-14T00:00:00.000Z",
+            "versionPolicy": entry.version_state.version_policy,
+            "versionHighWater": entry.version_state.version_high_water,
+            "versionMappingDigest": entry.version_state.version_mapping_digest,
+            "version": entry.version_state.version,
+            "card": entry.card.as_ref().map(|card| serde_json::json!({
+                "sha256": card.sha256, "size": card.size, "contentHash": card.content_hash,
+                "executablePaths": card.executable_paths,
+            })),
+        })
+    }
+
+    #[test]
+    fn old_server_and_slim_current_receipt_lists_keep_the_same_contract() {
+        let revision = serde_json::json!({
+            "receiptId": "00000000-0000-4000-8000-000000000001", "label": null,
+            "cardSha256": "a".repeat(64), "formalVersionId": null, "formalLabel": null,
+            "source": "agent_session", "publishable": false,
+            "publishError": "INVALID_SKILL_MD", "deviceLabel": "Mac",
+        });
+        let snapshot = decode_snapshot(serde_json::json!({"entries": [
+            {"id":"legacy", "name":"old", "revision":1},
+            {"id":"deleted", "name":"gone", "displayName":"Gone", "revision":2, "deletedAt":"2026-12-14T00:00:00.000Z"},
+            {"id":"current", "name":"new", "revision":3, "versionPolicy":1,
+             "versionHighWater":10, "versionMappingDigest":null,
+             "version":revision, "acceptedVersionReceipt":revision},
+        ]})).unwrap();
+        assert!(snapshot.complete);
+        assert!(snapshot.entries[0].version_state.version.is_none());
+        assert!(snapshot.entries[1].deleted);
+        let entry = &snapshot.entries[2];
+        let receipt = entry.version_state.version.as_ref().unwrap();
+        assert!(receipt.label.is_none());
+        assert!(receipt.numbered().is_none());
+        assert_eq!(serde_json::to_value(receipt).unwrap(), revision);
+        assert_eq!(entry.accepted_version_receipt.as_ref(), Some(receipt));
+    }
+
+    #[test]
+    fn incomplete_lists_and_bad_rows_never_become_deletion_evidence() {
+        for extra in [
+            serde_json::json!({"hasMore":true}),
+            serde_json::json!({"nextCursor":"next"}),
+            serde_json::json!({}),
+        ] {
+            let mut list = extra;
+            list["entries"] = serde_json::json!([
+                {"id":"healthy", "name":"demo", "revision":1},
+                {"id":"bad", "name":"demo", "revision":1, "version":{"label":42}},
+                null,
+            ]);
+            let snapshot = decode_snapshot(list).unwrap();
+            assert!(!snapshot.complete);
+            assert_eq!(snapshot.entries.len(), 1);
+            assert_eq!(snapshot.entries[0].id, "healthy");
+            assert!(snapshot
+                .problems
+                .iter()
+                .any(|(id, _)| id.as_deref() == Some("bad")));
+        }
+        let duplicate = serde_json::json!({"id":"same", "name":"demo", "revision":1});
+        let snapshot =
+            decode_snapshot(serde_json::json!({"entries":[duplicate, duplicate]})).unwrap();
+        assert!(!snapshot.complete);
+        assert!(snapshot.entries.is_empty());
+    }
+
+    fn history_page(ids: &[u128], next: Option<&str>) -> Value {
+        serde_json::json!({
+            "entryId":"00000000-0000-4000-8000-000000000001", "entryRevision":4,
+            "versionPolicy":1, "versionHighWater":10, "versionMappingDigest":null,
+            "nextCursor":next,
+            "receipts":ids.iter().map(|id| serde_json::json!({
+                "receiptId":uuid::Uuid::from_u128(*id).to_string(), "label":null,
+                "cardSha256":"a".repeat(64), "formalVersionId":null, "formalLabel":null,
+                "source":"local_edit", "publishable":true, "publishError":null, "deviceLabel":null,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
+    fn receipt_server(
+        responses: Vec<(String, u16, Value)>,
+    ) -> (HttpLibraryApi, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for (path, status, response) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = [0; 8192];
+                let count = stream.read(&mut request).unwrap();
+                let request = std::str::from_utf8(&request[..count]).unwrap();
+                assert!(
+                    request.starts_with(&format!("GET {path} HTTP/1.1")),
+                    "{request}"
+                );
+                let body = response.to_string();
+                // Oversize-response tests intentionally close before reading
+                // the whole body; a broken pipe is expected in that case.
+                let _ = write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        (
+            HttpLibraryApi {
+                session: None,
+                client: Client::builder()
+                    .no_proxy()
+                    .timeout(Duration::from_secs(5))
+                    .build()
+                    .unwrap(),
+                origin: Url::parse(&format!("http://{address}")).unwrap(),
+                token: "test-only".into(),
+            },
+            server,
+        )
+    }
+
+    fn read_history(
+        responses: Vec<(String, u16, Value)>,
+    ) -> Result<Option<ReceiptHistory>, ApiError> {
+        read_history_for("00000000-0000-4000-8000-000000000001", responses)
+    }
+
+    pub(crate) fn read_history_for(
+        id: &str,
+        responses: Vec<(String, u16, Value)>,
+    ) -> Result<Option<ReceiptHistory>, ApiError> {
+        let (api, server) = receipt_server(responses);
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(api.receipts(id));
+        server.join().unwrap();
+        result
+    }
+
+    const FIRST_PAGE: &str = "/api/library/00000000-0000-4000-8000-000000000001/receipts?limit=500";
+
+    #[test]
+    fn receipt_pages_support_100000_revisions_beyond_one_response_budget() {
+        let mut responses = Vec::new();
+        let mut total = 0;
+        for page in 0..200_u128 {
+            let ids = (page * 500 + 1..=page * 500 + 500).collect::<Vec<_>>();
+            let cursor = (page < 199).then(|| format!("page-{}", page + 1));
+            let mut body = history_page(&ids, cursor.as_deref());
+            for receipt in body["receipts"].as_array_mut().unwrap() {
+                receipt["deviceLabel"] = serde_json::json!("测".repeat(32));
+            }
+            let size = body.to_string().len();
+            assert!(size < MAX_JSON_BYTES);
+            total += size;
+            responses.push((
+                if page == 0 {
+                    FIRST_PAGE.into()
+                } else {
+                    format!("{FIRST_PAGE}&cursor=page-{page}")
+                },
+                200,
+                body,
+            ));
+        }
+        assert!(total > MAX_JSON_BYTES);
+        let history = read_history(responses).unwrap().unwrap();
+        assert_eq!(history.receipts.len(), 100_000);
+        assert!(history.next_cursor.is_none());
+    }
+
+    #[test]
+    fn receipt_single_response_still_rejects_more_than_8_mib() {
+        let mut body = history_page(&[1], None);
+        body["padding"] = serde_json::json!("x".repeat(MAX_JSON_BYTES));
+        assert!(read_history(vec![(FIRST_PAGE.into(), 200, body)]).is_err());
+    }
+
+    #[test]
+    fn receipt_pagination_preserves_opaque_cursors_and_all_revisions() {
+        let history = read_history(vec![
+            (
+                FIRST_PAGE.into(),
+                200,
+                history_page(&[1], Some("opaque+/=")),
+            ),
+            (
+                format!("{FIRST_PAGE}&cursor=opaque%2B%2F%3D"),
+                200,
+                history_page(&[2], None),
+            ),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(history.receipts.len(), 2);
+        assert!(history.next_cursor.is_none());
+        assert!(history
+            .receipts
+            .iter()
+            .all(|receipt| receipt.label.is_none()));
+    }
+
+    #[test]
+    fn receipt_snapshot_change_discards_old_pages_before_retrying() {
+        let history = read_history(vec![
+            (FIRST_PAGE.into(), 200, history_page(&[1], Some("next"))),
+            (
+                format!("{FIRST_PAGE}&cursor=next"),
+                409,
+                serde_json::json!({"code":"RECEIPT_SNAPSHOT_CHANGED", "error":"changed"}),
+            ),
+            (FIRST_PAGE.into(), 200, history_page(&[2], Some("new"))),
+            (
+                format!("{FIRST_PAGE}&cursor=new"),
+                200,
+                history_page(&[3], None),
+            ),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            history
+                .receipts
+                .iter()
+                .map(|receipt| receipt.receipt_id.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                uuid::Uuid::from_u128(2).to_string(),
+                uuid::Uuid::from_u128(3).to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn receipt_pages_require_matching_metadata_and_retry_only_once() {
+        for field in [
+            "entryRevision",
+            "versionHighWater",
+            "versionPolicy",
+            "versionMappingDigest",
+        ] {
+            let mut changed = history_page(&[2], None);
+            changed[field] = if field == "versionMappingDigest" {
+                serde_json::json!("b".repeat(64))
+            } else {
+                serde_json::json!(99)
+            };
+            assert!(
+                read_history(vec![
+                    (FIRST_PAGE.into(), 200, history_page(&[1], Some("next"))),
+                    (format!("{FIRST_PAGE}&cursor=next"), 200, changed.clone()),
+                    (FIRST_PAGE.into(), 200, history_page(&[1], Some("next"))),
+                    (format!("{FIRST_PAGE}&cursor=next"), 200, changed),
+                ])
+                .is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_pages_reject_malformed_rows_duplicate_ids_and_repeated_cursors() {
+        for second in [
+            history_page(&[1], None),
+            history_page(&[2], Some("next")),
+            {
+                let mut page = history_page(&[2], None);
+                page["receipts"][0]["label"] = serde_json::json!(42);
+                page
+            },
+        ] {
+            assert!(read_history(vec![
+                (FIRST_PAGE.into(), 200, history_page(&[1], Some("next"))),
+                (format!("{FIRST_PAGE}&cursor=next"), 200, second),
+            ])
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn old_receipt_responses_allow_more_than_1000_rows_and_strict_query_fallback() {
+        let mut legacy = history_page(&(1..=1500).collect::<Vec<_>>(), None);
+        legacy.as_object_mut().unwrap().remove("nextCursor");
+        let history = read_history(vec![(FIRST_PAGE.into(), 200, legacy.clone())])
+            .unwrap()
+            .unwrap();
+        assert_eq!(history.receipts.len(), 1500);
+        let history = read_history(vec![
+            (
+                FIRST_PAGE.into(),
+                400,
+                serde_json::json!({"error":"unknown query"}),
+            ),
+            (FIRST_PAGE.split('?').next().unwrap().into(), 200, legacy),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(history.receipts.len(), 1500);
+    }
 
     #[test]
     fn source_url_is_explicit_only_for_a_deliberate_clear_on_a_supporting_server() {

@@ -1,4 +1,5 @@
 import MotionPresence from '../components/MotionPresence.js'
+import { readTeamSkills, readEnvDeclaration as readSkillEnvDeclaration, readEnvPolicy as getSkillEnvSourcePolicy } from '../lib/shared-reads.js'
 import { t, useI18n } from '../lib/i18n.js'
 import { useShallow } from 'zustand/react/shallow'
 import { useEffect, useState, type ReactNode } from 'react'
@@ -11,9 +12,8 @@ import { BlankDragSpacer } from '../components/WindowDragRegion.js'
 import { KeysVault } from '../components/KeysVault.js'
 import { VaultKeyReplaceForm } from '../components/SkillKeys.js'
 import { Icon } from '../components/Icon.js'
-import { apiGetTeamSkills } from '../lib/api.js'
 import { mergeApiSkill } from '../lib/skills.js'
-import { getSkillEnvSourcePolicy, readSkillEnvDeclaration, syncUnifiedKeys, type KeyResolution, type UnifiedKey, type UnifiedKeyContext, type VaultKey } from '../lib/tauri.js'
+import { syncUnifiedKeys, type KeyResolution, type UnifiedKey, type UnifiedKeyContext, type VaultKey } from '../lib/tauri.js'
 import { canReadKeyRelations, declaredGraphVariables, emptyKeyRelationError, graphSkillId, type KeyGraphTarget } from '../lib/key-graph.js'
 import { useUnifiedKeys } from '../lib/use-unified-keys.js'
 import { matchesKeyFilter, affectedKeySkills, keyError, keyErrorCode, keyRelationsRevision, keySkillRefs, uniqueKeys } from '../lib/unified-keys.js'
@@ -45,12 +45,12 @@ export async function loadKeyGraphTarget(skill: LocalSkill, account: string): Pr
   // Skills without declarations still show, so a value can be wired to them; system Skills stay out.
   const undeclared = skill.isSystem ? null : { skill, envNames: [], rows: [] }
   try {
-    const snapshot = await readSkillEnvDeclaration(graphSkillId(skill))
+    const snapshot = await readSkillEnvDeclaration(graphSkillId(skill), skill.workingCopyHash)
     if (snapshot.state === 'invalid') return null
     if (snapshot.state !== 'declared' || !snapshot.entries.length) return undeclared
     envNames = snapshot.entries.map(entry => entry.key)
     skill = { ...skill, envDeps: snapshot.entries.map(entry => ({ ...entry, configured: false, sharePolicy: 'none' as const, origin: 'declared' as const })) }
-    const policies = await getSkillEnvSourcePolicy(graphSkillId(skill), account)
+    const policies = await getSkillEnvSourcePolicy(graphSkillId(skill), account, true, skill.workingCopyHash)
     return { skill, envNames, rows: policies.flatMap(policy => policy.resolution ? [policy.resolution] : []) }
   } catch (error: unknown) {
     if (emptyKeyRelationError(error)) return keyErrorCode(error) === 'ENV_UNDECLARED' ? undeclared : null
@@ -89,7 +89,7 @@ export function UnifiedKeysPage({ context, refresh, contextError, syncError, clo
   const relationRevision = keyRelationsRevision(context)
   const localSkills = [...new Map([...state.skills, ...Object.values(state.teamSkills).flat()].filter(skill => canReadKeyRelations(skill, context.accountUserId)).map(skill => [graphSkillId(skill), skill])).values()]
   const skillInventory = JSON.stringify(localSkills.map(s => [graphSkillId(s), s.sourceVersionId, s.teamVersionId, s.workingCopyHash, envReadinessSignature(s)]).sort())
-  const teamInventory = JSON.stringify(state.teams.map(t => t.id).sort())
+  const teamInventory = JSON.stringify(state.teams.map(t => [t.id, t.role, t.memberCount]).sort())
   const refSkills = [...new Map([...state.skills, ...targets.map(target => target.skill)].map(skill => [graphSkillId(skill), skill])).values()]
   const currentRefs = current ? keySkillRefs(current, refSkills, state.teams, teamSkills, resolutions) : []
   const reloadRelations = (): void => { refresh(); setRelationRetry(value => value + 1) }
@@ -106,12 +106,12 @@ export function UnifiedKeysPage({ context, refresh, contextError, syncError, clo
       if (next.some(target => target.rows.some(row => row.state === 'selection_invalid' && ['KEY_ACCESS_LOST', 'KEY_REVOKED', 'KEY_DELETED'].includes(row.causeCode ?? '') && context.keys.some(key => key.keyId === row.previousKeyId)))) refresh()
     }).catch((e: unknown) => { if (active) { setRelationFailure(true); setTargets(previous => previous.map(target => ({ ...target, loading: false, error: keyError(e) }))) } }).finally(() => { if (active) setRelationsLoading(false) })
     return () => { active = false }
-  }, [relationRevision, skillInventory, relationRetry, context.accountUserId])
+  }, [relationRevision, skillInventory, relationRetry, context.accountUserId, teamInventory])
   useEffect(() => { if (deletedKey && !all.some(k => k.keyId === deletedKey)) { document.getElementById('unified-add-key')?.focus(); setDeletedKey(null) } }, [all, deletedKey])
   useEffect(() => {
     if (context.local || !state.currentUser) return
     let active = true
-    void Promise.allSettled(state.teams.map(async (team): Promise<[string, LocalSkill[]]> => { const skills = await apiGetTeamSkills(team.id, context.space); return [team.id, skills.map(remote => mergeApiSkill(remote, undefined, team.id, context.accountUserId))] })).then(results => { if (active) { setTeamSkills(Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))); setTeamSkillsError(results.some(r => r.status === 'rejected') ? t("Some team Skills could not be loaded, so available labels may be incomplete. Please retry.") : null) } })
+    void Promise.allSettled(state.teams.map(async (team): Promise<[string, LocalSkill[]]> => { const skills = await readTeamSkills(team.id, context.space); return [team.id, skills.map(remote => mergeApiSkill(remote, undefined, team.id, context.accountUserId))] })).then(results => { if (active) { setTeamSkills(Object.fromEntries(results.flatMap(r => r.status === 'fulfilled' ? [r.value] : []))); setTeamSkillsError(results.some(r => r.status === 'rejected') ? t("Some team Skills could not be loaded, so available labels may be incomplete. Please retry.") : null) } })
     return () => { active = false }
   }, [context.space.spaceId, context.space.generation, context.local, context.accountUserId, teamInventory, Boolean(state.currentUser), teamRetry])
   useEffect(() => {

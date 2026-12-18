@@ -8,6 +8,16 @@ import { isWorkspaceBusy, userMessage } from '../src/lib/user-message.ts'
 import { authErrorMessage } from '../src/lib/auth.ts'
 import { keyError } from '../src/lib/unified-keys.ts'
 import { withDeploymentStates, matchesDeploymentAgents } from '../src/lib/deployment-skills.ts'
+import type { DeploymentSnapshot } from '../src/lib/deployments.ts'
+
+function scopeModule(state: { activeSpace: { spaceId: string; generation: number }; spacePending: boolean; currentUser?: { id: string } }) {
+  const exports: Record<string, Function> = {}
+  const source = readFileSync(new URL('../src/lib/session-scope.ts', import.meta.url), 'utf8')
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, {
+    exports, require: () => ({ useStore: { getState: () => state, subscribe: () => () => {} } }),
+  })
+  return exports
+}
 
 test('workspace and deployment contention have accurate bilingual copy in auth and keys', () => {
   let language = 'en'
@@ -40,6 +50,7 @@ test('concurrent deployment snapshots coalesce per Space; failures preserve cach
     if (id === '@tauri-apps/api/core') return { invoke: () => new Promise((resolve, reject) => calls.push({ resolve, reject })) }
     if (id === '../store/index.js') return { useStore: { getState: () => state, setState: (value: object) => Object.assign(state, value) } }
     if (id === './deployment-skills.js') return { withDeploymentStates: (skills: unknown) => skills }
+    if (id === './session-scope.js') return scopeModule(state)
     throw new Error(id)
   } })
   const first = exports.refreshDeployments()
@@ -103,6 +114,7 @@ test('deployment writes merge targeted state and invalidate a slow pre-write sna
     if (id === '@tauri-apps/api/core') return { invoke: (command: string) => new Promise(resolve => calls.push({ command, resolve })) }
     if (id === '../store/index.js') return { useStore: { getState: () => state, setState: (value: object) => Object.assign(state, value) } }
     if (id === './deployment-skills.js') return { withDeploymentStates }
+    if (id === './session-scope.js') return scopeModule(state)
     throw new Error(id)
   } })
   const read = exports.refreshDeployments()
@@ -122,4 +134,32 @@ test('deployment writes merge targeted state and invalidate a slow pre-write sna
   calls[2].resolve({ generation: 1, rows: [row('claude', 'off')] })
   await disable
   assert.equal(state.skills[0].agents.claude, 'off')
+})
+
+test('old account undo cannot enable the same local ID in the new account', async () => {
+  const state = { activeSpace: { spaceId: 'official', generation: 1 }, spacePending: false, currentUser: { id: 'A' }, skills: [{ id: 'same-store-local-id', agents: { claude: 'on' } }], deployments: null as DeploymentSnapshot | null }
+  const scopes = scopeModule(state)
+  const original = scopes.captureSessionScope()
+  const calls: Array<{ space: unknown; enabled: boolean }> = []
+  const exports: Record<string, Function> = {}
+  const source = readFileSync(new URL('../src/lib/deployments.ts', import.meta.url), 'utf8')
+  vm.runInNewContext(ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports, require: (id: string) => {
+    if (id === '@tauri-apps/api/core') return { invoke: async (_command: string, args: { space: { generation: number }; enabled: boolean }) => { calls.push(args); return { generation: args.space.generation, rows: [] } } }
+    if (id === '../store/index.js') return { useStore: { getState: () => state, setState: (value: object) => Object.assign(state, value) } }
+    if (id === './deployment-skills.js') return { withDeploymentStates }
+    if (id === './session-scope.js') return scopes
+    throw new Error(id)
+  } })
+  await exports.batchDeployments(['same-store-local-id'], ['claude'], false, original)
+  state.currentUser = { id: 'B' }
+  state.activeSpace = { spaceId: 'official', generation: 2 }
+  state.skills = [{ id: 'same-store-local-id', agents: { claude: 'off' } }]
+  state.deployments = { generation: 2, devicePolicy: { autoEnableMode: 'library_only', defaultAgents: [] }, rows: [{ skillId: 'same-store-local-id', assetKey: 'local:same-store-local-id', agentKey: 'claude', state: 'off', intent: 'disabled', slot: 'same-store-local-id', error: null }] }
+  const beforeUndo = state.deployments
+  await assert.rejects(exports.batchDeployments(['same-store-local-id'], ['claude'], true, original), /Workspace changed/)
+  assert.equal(calls.length, 1)
+  assert.strictEqual(state.deployments, beforeUndo)
+  assert.equal(state.skills[0].agents.claude, 'off')
+  assert.equal(state.deployments.rows[0].state, 'off')
+  assert.equal(scopes.sessionScopeMatches(original), false)
 })

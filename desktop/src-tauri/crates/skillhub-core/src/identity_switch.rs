@@ -129,12 +129,16 @@ pub(crate) fn prepare_with_migration_at(
     target: &RuntimeSession,
     migrate: bool,
 ) -> Result<(), String> {
+    // Even a renewal advances the generation. Replay the old transaction under
+    // the caller's exclusive session lease before allowing any new session write.
+    if pending(home) {
+        let source = source.ok_or("身份转换待恢复，但本机登录状态缺失；请修复后重试")?;
+        finish_with_migration_at(home, user_home, &crate::detect_agents(), source, migrate)
+            .map_err(|error| format!("账号部署待恢复，尚未更新登录状态：{error}"))?;
+    }
     let Some(source) = source else { return Ok(()) };
     if same_identity(source, target) {
         return Ok(());
-    }
-    if pending(home) {
-        return Err("An identity switch needs recovery. Restart SkillHub.".into());
     }
     if migrate {
         crate::workspace_migration::migrate_at(home, user_home, source)?;
@@ -143,8 +147,12 @@ pub(crate) fn prepare_with_migration_at(
     }
     let _lock = crate::spaces::try_lock(home, "deployments.lock")?
         .ok_or("Deployments busy; retry switching")?;
-    deployments::verify_switch_sources_at(home, user_home, source)?;
-    let state = deployments::bootstrap_at(home, user_home, source)?;
+    let inventory = deployments::Inventory::capture(home, user_home, source)?;
+    deployments::verify_switch_sources_indexed_at(home, user_home, source, &inventory)?;
+    let state = deployments::load_indexed_at(home, user_home, source, &inventory)?;
+    if !deployments::path(home, source).exists() {
+        deployments::save_at(home, source, &state)?;
+    }
     let mut skill_locks = Vec::new();
     for id in state
         .managed_links
@@ -215,6 +223,16 @@ pub fn finish_without_workspace_migration(
     )
 }
 
+/// Delete the journal; an already-missing file means a concurrent or repeated
+/// finish (or a scanner) got there first, which is the desired end state.
+fn remove_journal(journal: &Path) -> Result<(), String> {
+    match fs::remove_file(journal) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("remove_file {}: {error}", journal.display())),
+    }
+}
+
 pub(crate) fn finish_with_migration_at(
     home: &Path,
     user_home: &Path,
@@ -275,8 +293,9 @@ pub(crate) fn finish_with_migration_at(
     report.skills_count = skills.len();
     report.pending_download_count = downloads.len();
     report.refresh_running_agents = !journal.links.is_empty();
+    checkpoint("report")?;
     runtime_env::write_private_json(&home.join("runtime/account-switch-report.json"), &report)?;
-    fs::remove_file(path(home)).map_err(|e| e.to_string())?;
+    remove_journal(&path(home))?;
     Ok(report)
 }
 
@@ -453,7 +472,7 @@ mod tests {
 
     #[test]
     fn every_deployment_journal_phase_can_be_replayed_after_an_injected_crash() {
-        for phase in ["journal", "detached", "activating", "reconciled"] {
+        for phase in ["journal", "detached", "activating", "reconciled", "report"] {
             let f = Fixture::new();
             f.legacy_link("claude", "demo");
             let target = target(&f);
@@ -477,6 +496,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn saved_target_report_failure_recovers_before_same_account_renewal_or_restart() {
+        for renew in [false, true] {
+            let f = Fixture::new();
+            let _lease = lease_at(&f.root).unwrap();
+            let target = target(&f);
+            prepare_at(&f.root, &f.home, Some(&f.session), &target).unwrap();
+            runtime_env::write_space_session_at(&f.root, &target).unwrap();
+            FAIL_AT.with(|at| at.set(Some("report")));
+            assert!(finish_at(&f.root, &f.home, &f.agents, &target).is_err());
+            FAIL_AT.with(|at| at.set(None));
+            assert!(pending(&f.root));
+            if renew {
+                let renewal = runtime_env::new_space_session_at(
+                    &f.root,
+                    target.deployment().clone(),
+                    Some(("renewed.token", target.user_id())),
+                    target.generation(),
+                )
+                .unwrap();
+                prepare_at(&f.root, &f.home, Some(&target), &renewal).unwrap();
+                assert!(!pending(&f.root));
+                runtime_env::write_space_session_at(&f.root, &renewal).unwrap();
+                finish_at(&f.root, &f.home, &f.agents, &renewal).unwrap();
+                assert_eq!(
+                    runtime_env::read_session_for_recovery_at(&f.root)
+                        .unwrap()
+                        .generation(),
+                    renewal.generation()
+                );
+            } else {
+                drop(_lease);
+                crate::spaces::recover_cli_startup(&f.root).unwrap();
+            }
+            assert!(!pending(&f.root));
+        }
+    }
+
+    #[test]
+    fn damaged_target_ledger_blocks_renewal_without_advancing_or_discarding_recovery() {
+        let f = Fixture::new();
+        let _lease = lease_at(&f.root).unwrap();
+        let target = target(&f);
+        prepare_at(&f.root, &f.home, Some(&f.session), &target).unwrap();
+        runtime_env::write_space_session_at(&f.root, &target).unwrap();
+        let ledger = deployments::path(&f.root, &target);
+        runtime_env::ensure_private_directory(ledger.parent().unwrap()).unwrap();
+        runtime_env::write_private_json(&ledger, &serde_json::json!({"broken":true})).unwrap();
+        assert!(finish_at(&f.root, &f.home, &f.agents, &target).is_err());
+        let renewal = runtime_env::new_space_session_at(
+            &f.root,
+            target.deployment().clone(),
+            Some(("renewed.token", target.user_id())),
+            target.generation(),
+        )
+        .unwrap();
+        for _ in 0..2 {
+            let error = prepare_at(&f.root, &f.home, Some(&target), &renewal).unwrap_err();
+            assert!(error.contains("账号部署待恢复"), "{error}");
+            assert!(!error.contains("generation does not match"));
+            assert_eq!(
+                runtime_env::read_session_for_recovery_at(&f.root).unwrap(),
+                target
+            );
+            assert!(pending(&f.root));
+        }
+        fs::remove_file(ledger).unwrap();
+        prepare_at(&f.root, &f.home, Some(&target), &renewal).unwrap();
+        assert!(!pending(&f.root));
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_old_link_that_cannot_be_unlinked_blocks_session_commit_and_can_roll_back() {
@@ -495,5 +585,62 @@ mod tests {
         );
         finish_at(&f.root, &f.home, &f.agents, &f.session).unwrap();
         assert!(f.slot("claude", "demo").exists());
+    }
+}
+
+#[cfg(test)]
+mod enoent_tests {
+    use super::*;
+    use crate::deployments::tests::Fixture;
+
+    #[test]
+    fn switch_commits_when_an_agent_projection_dangles() {
+        let f = Fixture::new();
+        f.legacy_link("claude", "demo");
+        f.legacy_link("codex", "demo");
+        // Claude's projection target was deleted behind SkillHub's back.
+        let slot = f.slot("claude", "demo");
+        let generation = crate::workspace::WorkspacePaths::new(&f.root, &f.session)
+            .unwrap()
+            .projections()
+            .join("demo")
+            .join(format!("generation-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&generation).unwrap();
+        crate::platform_fs::remove_link(&slot).unwrap();
+        crate::deployments::create_link(&generation, &slot).unwrap();
+        fs::remove_dir_all(&generation).unwrap();
+        assert!(fs::metadata(&slot).is_err());
+        let target = runtime_env::new_space_session_at(
+            &f.root,
+            f.session.deployment().clone(),
+            Some(("target.token", uuid::Uuid::new_v4().to_string().as_str())),
+            f.session.generation(),
+        )
+        .unwrap();
+        prepare_at(&f.root, &f.home, Some(&f.session), &target).unwrap();
+        runtime_env::write_space_session_at(&f.root, &target).unwrap();
+        finish_at(&f.root, &f.home, &f.agents, &target).unwrap();
+        // The healthy projection is detached; the dangling SkillHub link is
+        // left untouched rather than blocking (or being guessed at by) the switch.
+        assert!(fs::symlink_metadata(f.slot("codex", "demo")).is_err());
+        assert!(fs::symlink_metadata(&slot).is_ok());
+        assert!(!pending(&f.root));
+    }
+
+    #[test]
+    fn a_missing_journal_is_not_an_error_but_other_failures_name_the_path() {
+        let dir = std::env::temp_dir().join(format!("skillhub-journal-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join("switch-deployment-journal.json");
+        remove_journal(&journal).unwrap();
+        fs::write(&journal, "{}").unwrap();
+        remove_journal(&journal).unwrap();
+        assert!(!journal.exists());
+        remove_journal(&journal).unwrap();
+        // A directory in place of the file is a real failure and must name the path.
+        fs::create_dir(&journal).unwrap();
+        let error = remove_journal(&journal).unwrap_err();
+        assert!(error.contains("switch-deployment-journal.json"), "{error}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -31,6 +31,9 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'marketplace.discovery.v2',
   'marketplace.discussion.v1',
   'marketplace.metrics.v1',
+  'marketplace.presence-delta.v1',
+  'marketplace.category-counts.v1',
+  'marketplace.install-intent-handoff.v1',
   'web-admin.session.v1',
   'web-admin.yitan-oidc.v1',
   'feedback.intake.v1',
@@ -42,6 +45,8 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'skills.scoped-taxonomy.v1',
   'skills.version-policy.v1',
   'skills.auto-revision.v1',
+  'skills.formal-version-limits.v1',
+  'library.receipt-pages.v1',
   'app-updates.manifest.v1',
 ] as const)
 

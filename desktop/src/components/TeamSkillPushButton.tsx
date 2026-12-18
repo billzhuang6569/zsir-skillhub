@@ -2,9 +2,9 @@ import MotionPresence from './MotionPresence.js'
 import { t, useI18n } from '../lib/i18n.js'
 import { useEffect, useRef, useState } from 'react'
 import { useStore, type LocalSkill, type Team } from '../store/index.js'
-import { ApiError, apiCreateSkillVersion, apiGetSkillVersions, apiPushTeamVersion, apiTeamPushInfo, apiDownloadSkillPackage, sameSpace } from '../lib/api.js'
+import { ApiError, apiCreateSkillVersion, apiGetSkillVersionLimits, apiPushTeamVersion, apiTeamPushInfo, apiDownloadSkillPackage, sameSpace } from '../lib/api.js'
 import { createSkillPackage, readSkillMd, inspectSkillMarkdown, getLocalSkills, getSkillVersionState, getSkillTree, recordSkillFormalVersion, getSkillPackageFileDiffs, type SkillPackageFileDiff, type SkillTreeEntry } from '../lib/tauri.js'
-import { matchesPushContent, teamPushError, teamPushPlan } from '../lib/team-push-plan.js'
+import { matchesPushContent, teamPushError, teamPushPlan, teamVersionLimitReached } from '../lib/team-push-plan.js'
 import ConfirmModal from './ConfirmModal.js'
 import FileDiffReview from './FileDiffReview.js'
 import VersionChange from './VersionChange.js'
@@ -56,11 +56,14 @@ export default function TeamSkillPushButton({ skill, team }: { skill: LocalSkill
     setVersion(null); setFileDiffs(null); setTree([])
     setOpen(true); setReviewOpen(false); setBusy(true); setError('')
     try {
-      const [versions, state, local, currentInfo, skills] = await Promise.all([apiGetSkillVersions(skill.serverId), getSkillVersionState(skill.id), createSkillPackage(skill.id), apiTeamPushInfo(skill.serverId, team.id, space), getLocalSkills()])
+      const [history, state, local, currentInfo, skills] = await Promise.all([apiGetSkillVersionLimits(skill.serverId, space), getSkillVersionState(skill.id, space), createSkillPackage(skill.id), apiTeamPushInfo(skill.serverId, team.id, space), getLocalSkills(space)])
+      if (session.current !== sessionKey()) return
+      const { versions, maxFormalVersions } = history
+      currentInfo.versionLimit = maxFormalVersions
       setPack(local)
       setInfo(currentInfo)
       const fresh = skills.find(item => item.id === skill.id)
-      const plan = teamPushPlan(versions, local, state, fresh?.version ?? skill.version, currentInfo.versionId, Boolean(fresh && !fresh.hasWorkingCopy))
+      const plan = teamPushPlan(versions, local, state, fresh?.version ?? skill.version, currentInfo.versionId, Boolean(fresh && !fresh.hasWorkingCopy), currentInfo.version)
       let existing = plan.existing
       receiptId.current = plan.receiptId
       published.current = existing?.id ?? null
@@ -79,7 +82,7 @@ export default function TeamSkillPushButton({ skill, team }: { skill: LocalSkill
       }
       if (session.current !== sessionKey()) throw new Error(t("Account changed. Reopen the push confirmation."))
       setVersion(existing?.version ?? plan.version)
-      setFull(!existing && versions.length >= 30)
+      setFull(teamVersionLimitReached(Boolean(existing), versions.length, currentInfo.versionLimit))
       if (!existing && state.pending) setError(t("The local version has not finished syncing with your account. Sync it, then reopen the push window."))
     } catch (reason) { setError(teamPushError(reason)) }
     finally { setBusy(false) }
@@ -100,7 +103,7 @@ export default function TeamSkillPushButton({ skill, team }: { skill: LocalSkill
       if (!current()) throw new Error(t("Account changed"))
       if (!published.current) published.current = (await apiCreateSkillVersion(skill.serverId, request.current)).id
       if (!current()) throw new Error(t("Account changed"))
-      await recordSkillFormalVersion(skill.id, published.current)
+      await recordSkillFormalVersion(skill.id, published.current, activeSpace)
       if (!current()) throw new Error(t("Account changed"))
       await apiPushTeamVersion(skill.serverId, team.id, published.current, info.versionId, activeSpace)
       if (!current()) return
@@ -130,13 +133,13 @@ export default function TeamSkillPushButton({ skill, team }: { skill: LocalSkill
         <InfoRows rows={[{ label: t("Changed files"), value: fileDiffs ? t("{length} files", { length: fileDiffs.length }) : '—' }, { label: t("Recipients"), value: t("{value} people", { value: info?.recipientCount ?? 0 }) }]} />
         <button type="button" className="btn btn-soft team-push-review-link" onClick={() => setReviewOpen(true)} disabled={busy || !fileDiffs}>{t("View changes")}</button>
         <div className="form-stack"><label>{t("Release notes (optional)")}<textarea autoFocus value={note} onChange={event => setNote(event.target.value)} disabled={busy || Boolean(request.current) || Boolean(published.current)} maxLength={500} rows={3} /></label></div>
-        {full && <div className="banner banner-warn" role="alert">{t("The 30-version limit has been reached. Cannot publish.")}</div>}{error && <div role="alert" className="banner banner-error">{error}</div>}
+        {full && <div className="banner banner-warn" role="alert">{t("The {limit}-version limit has been reached. Cannot publish.", { limit: info?.versionLimit ?? '' })}</div>}{error && <div role="alert" className="banner banner-error">{error}</div>}
       </div>
     </ConfirmModal>}</MotionPresence>
     <MotionPresence>{open && reviewOpen && fileDiffs && <FileDiffReview title={t("Review update")} eyebrow={t("Team push")} files={fileDiffs} tree={tree}
       summary={<><VersionChange current={info?.version ?? '—'} next={version ?? '—'} /><InfoRows rows={[{ label: t("Changed files"), value: t("{length} files", { length: fileDiffs.length }) }, { label: t("Recipients"), value: t("{value} people", { value: info?.recipientCount ?? 0 }) }]} /></>}
       form={<div className="form-stack"><label>{t("Release notes (optional)")}<textarea value={note} onChange={event => setNote(event.target.value)} disabled={busy || Boolean(request.current) || Boolean(published.current)} maxLength={500} rows={2} /></label></div>}
-      notices={<>{error && <div role="alert" className="banner banner-error">{error}</div>}{full && <div role="alert" className="banner banner-warn">{t("The 30-version limit has been reached. Cannot publish.")}</div>}</>}
+      notices={<>{error && <div role="alert" className="banner banner-error">{error}</div>}{full && <div role="alert" className="banner banner-warn">{t("The {limit}-version limit has been reached. Cannot publish.", { limit: info?.versionLimit ?? '' })}</div>}</>}
       busy={busy} submitDisabled={full || !version || same} submitLabel="Publish and push"
       onBack={() => setReviewOpen(false)} onCancel={() => { setReviewOpen(false); setOpen(false) }} onSubmit={() => void push()} /> }</MotionPresence>
   </>

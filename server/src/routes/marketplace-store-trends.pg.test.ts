@@ -18,6 +18,7 @@ describePostgres('store trends with real PostgreSQL', () => {
   const otherAuthorId = randomUUID()
   const tag = `trend-${randomUUID().slice(0, 8)}`
   const ids = { steady: randomUUID(), rising: randomUUID(), keyed: randomUUID(), withdrawn: randomUUID() }
+  const categoryIds = [randomUUID(), randomUUID(), randomUUID()]
   let cookie: string
   let storeDay: (instant: Date) => string
   let storeDayValue: (day: string) => Date
@@ -75,9 +76,33 @@ describePostgres('store trends with real PostgreSQL', () => {
   afterAll(async () => {
     await app?.close()
     await prisma?.skill.deleteMany({ where: { id: { in: Object.values(ids) } } })
+    await prisma?.marketplaceCategory.deleteMany({ where: { id: { in: categoryIds } } })
     await prisma?.user.deleteMany({ where: { id: { in: [adminId, authorId, otherAuthorId] } } })
     await prisma?.$disconnect()
     vi.doUnmock('../db.js')
+  })
+
+  it('aggregates managed/fallback categories and paginates tied popular/user counts deterministically', async () => {
+    await prisma.marketplaceCategory.createMany({ data: [
+      { id: categoryIds[0]!, slug: `${tag}-managed`, name: `${tag}-managed` },
+      { id: categoryIds[1]!, slug: `${tag}-empty`, name: `${tag}-empty` },
+      { id: categoryIds[2]!, slug: `${tag}-disabled`, name: `${tag}-disabled`, enabled: false },
+    ] })
+    await prisma.marketplaceListing.update({ where: { skillId: ids.keyed }, data: { categoryId: categoryIds[0] } })
+    await prisma.marketplaceSubmission.updateMany({ where: { skillId: { in: [ids.steady, ids.rising, ids.withdrawn] } }, data: { category: `${tag}-legacy` } })
+    const counts = await app.inject('/api/marketplace/category-counts')
+    expect(counts.statusCode, counts.body).toBe(200)
+    expect(counts.json().total).toBeGreaterThanOrEqual(3)
+    expect(counts.json().categories).toEqual(expect.arrayContaining([
+      { name: `${tag}-managed`, count: 1 }, { name: `${tag}-legacy`, count: 2 }, { name: `${tag}-empty`, count: 0 },
+    ]))
+    expect(counts.json().categories.some((row: { name: string }) => row.name === `${tag}-disabled`)).toBe(false)
+    await prisma.marketplaceListing.updateMany({ where: { skillId: { in: Object.values(ids) } }, data: { activeUserCount: 7, installClickCount: 9, publishedAt: new Date('2026-01-01T00:00:00Z') } })
+    for (const sort of ['users', 'popular']) {
+      const first = (await app.inject(`/api/marketplace?query=${tag}&sort=${sort}&pageSize=2`)).json()
+      const second = (await app.inject(`/api/marketplace?query=${tag}&sort=${sort}&pageSize=2&page=2`)).json()
+      expect([...first.items, ...second.items].map((row: { id: string }) => row.id)).toEqual([ids.steady, ids.rising, ids.keyed].sort())
+    }
   })
 
   it('ranks, filters, counts and marks listings from real rows', async () => {

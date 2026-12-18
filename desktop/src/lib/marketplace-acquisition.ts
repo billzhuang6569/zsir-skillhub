@@ -16,9 +16,14 @@ export async function acquireMarketplaceSkill(
     localSkills: () => Promise<LocalSkill[]>
     download: (id: string) => Promise<Package>
     importPackage: (input: ImportInput) => Promise<LocalSkill>
+    isCurrent?: () => boolean
   },
   update = false,
 ): Promise<LocalSkill> {
+  const requireCurrent = (): void => {
+    if (dependencies.isCurrent && !dependencies.isCurrent()) throw new Error('Session changed')
+  }
+  requireCurrent()
   if (!skill.serverId || !skill.serverOwnerId || skill.marketplaceStatus !== 'approved') {
     throw new Error('Store information is incomplete. Refresh and try again.')
   }
@@ -26,10 +31,12 @@ export async function acquireMarketplaceSkill(
   const official = !dependencies.spaceId || dependencies.spaceId === 'official'
   const existing = (await dependencies.localSkills()).find(item => item.serverId === skill.serverId && item.localPath
     && (official || item.catalogOrigin === catalogOrigin))
+  requireCurrent()
   if (existing && (!update || !isMarketplaceUpgrade(skill.version, existing.acquisitionVersion ?? existing.version))) return existing
   if (update && !existing) throw new Error('The local Skill has changed. Refresh and try again.')
   if (!skill.marketplacePackageSha256) throw new Error('Package checksum is missing. Refresh and try again.')
   const pkg = await dependencies.download(skill.serverId)
+  requireCurrent()
   if (pkg.sha256.toLowerCase() !== skill.marketplacePackageSha256.toLowerCase() || pkg.version !== skill.version) {
     throw new Error('The Store version has changed. Refresh and try again.')
   }

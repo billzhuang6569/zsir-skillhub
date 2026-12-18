@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import type { LibraryEntry, Prisma } from '@prisma/client'
+import { Prisma, type LibraryEntry } from '@prisma/client'
 import { z } from 'zod'
 import { config } from '../config.js'
 import { lockSkillMutation, lockTeamMutation } from './mutation-lock.js'
@@ -97,21 +97,46 @@ export type EntryVersionMetadata = {
 
 export async function entryVersionMetadataBatch(tx: Prisma.TransactionClient, entries: LibraryEntry[]): Promise<Map<string, EntryVersionMetadata>> {
   if (!entries.length) return new Map()
-  const authorIds = [...new Set(entries.flatMap((entry) => entry.authorSkillId ? [entry.authorSkillId] : []))]
-  const [receipts, skills] = await Promise.all([
-    tx.libraryEntryVersion.findMany({ where: { entryId: { in: entries.map((entry) => entry.id) } }, include: receiptInclude }),
-    authorIds.length ? tx.skill.findMany({ where: { id: { in: authorIds } }, select: highWaterSelect }) : Promise.resolve([]),
+  const entryIds = entries.map(entry => entry.id)
+  const [receipts, highs, aliases] = await Promise.all([
+    tx.libraryEntryVersion.findMany({ where: { id: { in: entries.flatMap(entry => entry.currentVersionReceiptId ? [entry.currentVersionReceiptId] : []) }, entryId: { in: entryIds } }, include: receiptInclude }),
+    // Historical labels are reduced in PostgreSQL, including imported labels
+    // and aliases that predate the persisted high-water fields. Null and old
+    // noncanonical labels do not take part in the numbered domain.
+    tx.$queryRaw<Array<{ entryId: string; highWater: number }>>`
+      WITH requested AS (SELECT id, "authorSkillId", "versionHighWater" FROM library_entries WHERE id IN (${Prisma.join(entryIds)})),
+      authors AS (SELECT DISTINCT "authorSkillId" AS id FROM requested WHERE "authorSkillId" IS NOT NULL),
+      author_values AS (
+        SELECT s.id, s."versionHighWater" AS n FROM skills s JOIN authors a ON a.id = s.id
+        UNION ALL SELECT v."skillId", CASE WHEN v.version ~ '^[0-9]\\.[0-9]\\.[0-9]$' THEN replace(v.version, '.', '')::int ELSE -1 END
+          FROM skill_versions v JOIN authors a ON a.id = v."skillId"
+        UNION ALL SELECT v."skillId", CASE WHEN v."oldLabel" ~ '^[0-9]\\.[0-9]\\.[0-9]$' THEN replace(v."oldLabel", '.', '')::int ELSE -1 END
+          FROM skill_version_label_aliases v JOIN authors a ON a.id = v."skillId"
+        UNION ALL SELECT e."authorSkillId", e."versionHighWater" FROM library_entries e JOIN authors a ON a.id = e."authorSkillId"
+        UNION ALL SELECT e."authorSkillId", CASE WHEN r.label ~ '^[0-9]\\.[0-9]\\.[0-9]$' THEN replace(r.label, '.', '')::int ELSE -1 END
+          FROM library_entries e JOIN authors a ON a.id = e."authorSkillId" JOIN library_entry_versions r ON r."entryId" = e.id
+      ), author_high AS (SELECT id, MAX(n) AS n FROM author_values GROUP BY id),
+      own_high AS (SELECT r."entryId", MAX(CASE WHEN r.label ~ '^[0-9]\\.[0-9]\\.[0-9]$' THEN replace(r.label, '.', '')::int ELSE -1 END) AS n
+        FROM library_entry_versions r JOIN requested e ON e.id = r."entryId" GROUP BY r."entryId")
+      SELECT e.id AS "entryId", GREATEST(e."versionHighWater", COALESCE(o.n, -1), COALESCE(a.n, -1))::int AS "highWater"
+      FROM requested e LEFT JOIN own_high o ON o."entryId" = e.id LEFT JOIN author_high a ON a.id = e."authorSkillId"
+    `,
+    tx.$queryRaw<Array<{ entryId: string; versionId: string; oldLabel: string; newLabel: string; planDigest: string }>>`
+      SELECT r."entryId", a."versionId", a."oldLabel", a."newLabel", a."planDigest"
+      FROM library_entry_versions r JOIN skill_version_label_aliases a ON a."versionId" = r."formalVersionId"
+      WHERE r."entryId" IN (${Prisma.join(entryIds)})
+    `,
   ])
-  const highs = new Map(skills.map((skill) => [skill.id, completeSkillHighWater(skill)]))
-  const groups = new Map<string, Receipt[]>()
-  for (const receipt of receipts) { const group = groups.get(receipt.entryId) ?? []; group.push(receipt); groups.set(receipt.entryId, group) }
+  const highByEntry = new Map(highs.map(row => [row.entryId, row.highWater]))
+  const currentById = new Map(receipts.map(receipt => [receipt.id, receipt]))
+  const groups = new Map<string, typeof aliases>()
+  for (const alias of aliases) { const group = groups.get(alias.entryId) ?? []; group.push(alias); groups.set(alias.entryId, group) }
   return new Map(entries.map((entry) => {
-    const own = groups.get(entry.id) ?? []
-    const current = own.find((row) => row.id === entry.currentVersionReceiptId)
-    if (entry.currentVersionReceiptId && (!current || current.cardSha256 !== entry.cardSha256)) throw new VersionPolicyError('VERSION_INTEGRITY_ERROR', 'Version receipt integrity check failed', 500)
+    const current = currentById.get(entry.currentVersionReceiptId ?? '')
+    if (entry.currentVersionReceiptId && (!current || current.entryId !== entry.id || current.cardSha256 !== entry.cardSha256)) throw new VersionPolicyError('VERSION_INTEGRITY_ERROR', 'Version receipt integrity check failed', 500)
     return [entry.id, { versionPolicy: 1 as const,
-      versionHighWater: Math.max(entry.versionHighWater, highs.get(entry.authorSkillId ?? '') ?? -1, ...own.map((receipt) => versionOrdinal(receipt.label) ?? -1)),
-      versionMappingDigest: mappingDigest(own.flatMap((receipt) => receipt.formalVersion?.aliases ?? [])), version: current ? receiptDto(current) : null }]
+      versionHighWater: highByEntry.get(entry.id) ?? entry.versionHighWater,
+      versionMappingDigest: mappingDigest(groups.get(entry.id) ?? []), version: current ? receiptDto(current) : null }]
   }))
 }
 

@@ -542,11 +542,16 @@ pub fn summarize_entries(
 
 /// Lightweight account inventory for the unified list and settings recycle
 /// bin. A failed read is an error, never an empty list.
-pub async fn library_list_entries() -> Result<LibraryEntryList, String> {
+pub async fn library_list_entries(
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<LibraryEntryList, String> {
     in_background(move || {
+        let _lease = crate::commands::expected_session_lease(space.as_ref())?;
         let session = signed_in_session().map_err(|error| error.message())?;
         let api = HttpLibraryApi::new(&session)?;
+        drop(_lease);
         let remote = block_on(api.list())?.map_err(api_message)?;
+        let _lease = crate::commands::expected_session_lease(space.as_ref())?;
         let current = signed_in_session().map_err(|error| error.message())?;
         if current != session {
             return Err("账号已切换，请重新打开列表".into());
@@ -638,13 +643,18 @@ pub const SYNCED_DEVICE_DELETE_REFUSED: &str =
     "这个 Skill 在当前账号的同步库中，只删除这台电脑上的副本会在下一次同步时重新下载；请在 SkillHub 中选择「从我的账号删除」";
 
 /// Restores an entry from the account recycle bin; every device downloads it again.
-pub async fn library_restore_entry(entry_id: String) -> Result<SyncReport, String> {
+pub async fn library_restore_entry(
+    entry_id: String,
+    space: Option<crate::server_request::SpaceHandle>,
+) -> Result<SyncReport, String> {
     in_background(move || {
+        let _lease = crate::commands::expected_session_lease(space.as_ref())?;
         let session = signed_in_session().map_err(|error| error.message())?;
         if uuid::Uuid::parse_str(&entry_id).is_err() {
             return Err("条目标识无效".into());
         }
         let api = HttpLibraryApi::new(&session)?;
+        drop(_lease);
         block_on(async {
             let entry = api
                 .list()
@@ -654,13 +664,15 @@ pub async fn library_restore_entry(entry_id: String) -> Result<SyncReport, Strin
                 .find(|entry| entry.id == entry_id)
                 .ok_or("账号回收站中没有这个 Skill")?;
             if entry.deleted {
+                drop(crate::commands::expected_session_lease(space.as_ref())?);
                 api.restore_entry(&entry_id, entry.revision, &device_label())
                     .await
                     .map_err(api_message)?;
             }
             Ok::<(), String>(())
         })??;
-        block_on(run_sync(false))?.map_err(|error| error.message())
+        drop(crate::commands::expected_session_lease(space.as_ref())?);
+        block_on(run_sync_for_session(session, false, None))?.map_err(|error| error.message())
     })
     .await
 }
@@ -1148,21 +1160,26 @@ pub async fn record_skill_formal_version(
     version_id: String,
     git_hash: Option<String>,
     frozen_token: Option<String>,
+    space: Option<crate::server_request::SpaceHandle>,
 ) -> Result<(), String> {
     in_background(move || {
+        let expected = crate::commands::expected_session_lease(space.as_ref())?;
         crate::commands::validate_skill_id_for_lock(&skill_id)?;
         uuid::Uuid::parse_str(&version_id).map_err(|_| "正式版本标识无效")?;
         let initial = signed_in_session().map_err(|e| e.message())?;
         if let Some(token) = frozen_token.as_deref() {
             let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
-            let _lease = acquire_current_session_lease(&initial)?.ok_or("账号已切换")?;
+            let _lease = acquire_current_session_lease(&initial)?.ok_or(crate::spaces::STALE)?;
             let frozen = crate::commands::frozen_version::checked(token, &skill_id)?;
             // The existing account binding API requires the current library card.
             frozen.require_matching_working_tree(&crate::skills_dir().join(&skill_id))?;
         }
         let initial_profile = library_read_profile_readonly(&crate::skills_dir().join(&skill_id))?;
+        // Sync and HTTP calls must not hold a shared session lock.
+        drop(expected);
         if initial_profile.library_account_id.as_deref() == Some(initial.user_id()) {
             let report = match block_on(run_sync_for_session(initial.clone(), false, None))? {
+                Err(SyncError::AccountChanged) => return Err(crate::spaces::STALE.into()),
                 Err(SyncError::Busy) => SyncReport::default(),
                 other => other.map_err(|e| e.message())?,
             };
@@ -1174,14 +1191,11 @@ pub async fn record_skill_formal_version(
                 return Err("正式版本已创建，本机同步仍待处理，请处理后补全记录".into());
             }
         }
-        let session = signed_in_session().map_err(|e| e.message())?;
-        if session != initial {
-            return Err("正式版本记录期间账号已切换".into());
-        }
+        let session = initial;
         let root = session.storage_root(&crate::skillhub_dir());
         let _run = lock_skill_dir_at(&root, &format!("library-sync-{}", session.user_id()))?;
         let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
-        let _lease = acquire_current_session_lease(&session)?.ok_or("账号已切换")?;
+        let _lease = acquire_current_session_lease(&session)?.ok_or(crate::spaces::STALE)?;
         let path = crate::skills_dir().join(&skill_id);
         let frozen = frozen_token
             .as_deref()
@@ -1229,7 +1243,7 @@ pub async fn record_skill_formal_version(
         .map_err(api_message)?
         .ok_or("正式版本内容未获授权")?;
         let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
-        let _lease = acquire_current_session_lease(&session)?.ok_or("账号已切换")?;
+        let _lease = acquire_current_session_lease(&session)?.ok_or(crate::spaces::STALE)?;
         if fs::read(path.join(".skillhub.json")).map_err(|e| e.to_string())? != before {
             return Err("本机记录已变化，请重新核验正式版本".into());
         }
@@ -1341,7 +1355,7 @@ pub async fn record_skill_formal_version(
         }
         let label = receipt
             .as_ref()
-            .map(|r| r.label.clone())
+            .and_then(|r| r.label.clone())
             .unwrap_or(formal.version.clone());
         if crate::version_policy::ordinal(&label).is_none() {
             return Err("VERSION_LABEL_MIGRATION_REQUIRED: 来源版本待规范化".into());
@@ -1365,7 +1379,9 @@ pub async fn record_skill_formal_version(
                 label: label.clone(),
                 original_label,
                 content: identity,
-                receipt: receipt.clone(),
+                receipt: receipt
+                    .as_ref()
+                    .and_then(crate::version_policy::RevisionReceipt::numbered),
                 formal_version_id: Some(version_id.clone()),
                 pending: receipt
                     .is_none()

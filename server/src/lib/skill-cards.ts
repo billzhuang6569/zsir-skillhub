@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Prisma } from '@prisma/client'
 import { db } from '../db.js'
-import { describeSkillPackage, SkillPackageValidationError } from './skill-package.js'
+import { describeSkillPackage, SkillPackageValidationError, type DescribedSkillPackage } from './skill-package.js'
 import { CardIntegrityError, cardStorageProvider, cardStorageNamespace, readCardBytes, storeCardBytes } from './card-store.js'
 import { ObjectMissingError } from '../providers/object-storage.js'
 import type { ObjectStorage } from '../providers/object-storage.js'
@@ -44,9 +44,10 @@ export type CardMetadata = {
  * durably writes the immutable file. Database rows may reference the card
  * only after this resolves, so a failed transaction can at most leave an
  * unreferenced file behind.
+ * Public submission callers may reuse analysis of these same bytes from this
+ * request, avoiding another inflation and content-hash pass.
  */
-export async function prepareCard(data: Buffer): Promise<PreparedCard> {
-  const described = describeSkillPackage(data)
+export async function prepareCard(data: Buffer, described: DescribedSkillPackage = describeSkillPackage(data)): Promise<PreparedCard> {
   const sha256 = createHash('sha256').update(data).digest('hex')
   const storageKey = await storeCardBytes(data, sha256)
   return {

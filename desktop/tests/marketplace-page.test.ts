@@ -20,8 +20,8 @@ const storeFeed = readFileSync(resolve(desktopRoot, 'src/components/store/StoreF
 
 test('Marketplace loads a real public catalog without gating guest browsing', () => {
   assert.match(page, /apiGetMarketplace\(\{/)
-  assert.match(page, /apiGetMarketplaceSkill\(skill\.serverId\)/)
-  assert.match(page, /getLocalSkills\(\)/)
+  assert.match(page, /apiGetMarketplaceSkill\(skill\.serverId, space\)/)
+  assert.match(page, /getLocalSkills\(space\)/)
   assert.match(page, /mergeMarketplaceSkill/)
   assert.doesNotMatch(page, /mock|demo|即将上线/i)
   assert.match(api, /preserveSessionOn401: true/)
@@ -38,7 +38,7 @@ test('Marketplace supports search, stable Skill directories, sorting, filters an
   assert.match(page, /setKnownCategories/)
   // Phase 2: 场景分类 options come from /marketplace/categories, with the page facet and directories as fallback.
   assert.match(page, /result\.categories\?\.length/)
-  assert.match(page, /apiGetMarketplaceCategories\(\)/)
+  assert.match(page, /apiGetMarketplaceCategories\(space\)/)
   assert.match(api, /categories\?: string\[\]/)
   assert.match(page, /aria-label="Skill Store Catalog"/)
   // The Agent filter is back per #209 §C, built only from the platform's detected agents (never AGENT_KEYS).
@@ -91,8 +91,8 @@ test('Marketplace keeps public, author, and admin surfaces separate and fully st
   assert.match(page, /apiStartMarketplaceReview/)
   assert.match(page, /apiApproveMarketplaceSubmission/)
   assert.match(page, /apiRejectMarketplaceSubmission/)
-  assert.match(page, /apiGetMarketplaceAdminSubmission\(submissionId\)/)
-  assert.match(page, /apiGetMarketplacePackageInspection\(submissionId\)/)
+  assert.match(page, /apiGetMarketplaceAdminSubmission\(submissionId, space\)/)
+  assert.match(page, /apiGetMarketplacePackageInspection\(submissionId, space\)/)
   assert.match(page, /packageInspection\.versionId !== detail\.version\.id/)
   assert.match(page, /reviewPackage\.packageSha256/)
   assert.match(page, /Pinned package file tree/)
@@ -118,7 +118,7 @@ test('Marketplace keeps public, author, and admin surfaces separate and fully st
 })
 
 test('Marketplace clears and render-gates private author and reviewer state on account changes', () => {
-  assert.match(page, /const privilegeScope = `\$\{currentUser\?\.id \?\? 'guest'\}:\$\{isMarketplaceAdmin \? 'admin' : 'user'\}`/)
+  assert.match(page, /const privilegeScope = `\$\{sessionEpoch\}:\$\{currentUser\?\.id \?\? 'guest'\}:\$\{isMarketplaceAdmin \? 'admin' : 'user'\}`/)
   assert.match(page, /const privilegedStateIsCurrent = privilegedStateScope === privilegeScope/)
   assert.match(page, /accountGenerationRef\.current \+= 1/)
   assert.match(page, /mineGenerationRef\.current \+= 1/)

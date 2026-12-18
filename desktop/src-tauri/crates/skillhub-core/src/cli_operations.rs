@@ -55,12 +55,34 @@ pub(crate) const ENV_SET_COMMAND: &str = "env set";
 pub(crate) const MAX_ENV_REQUEST_REASON_CHARS: usize = 200;
 pub(crate) const DEFAULT_ENV_REQUEST_REASON: &str = "Agent 运行时发现需要";
 pub(crate) const PLAN_SCHEMA_VERSION: u8 = 1;
-pub(crate) const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_SKILL_MD_BYTES: u64 = 100_000;
 pub(crate) const MAX_API_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 pub(crate) const MAX_ENV_FILE_BYTES: u64 = 8 * 1024 * 1024;
 pub(crate) const MAX_POLICY_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_ENV_SKILLS: usize = 100;
+
+pub(crate) fn origin_failure(args: &[String], error: String) -> CliCommandOutput {
+    let command = match (
+        args.first().map(String::as_str),
+        args.get(1).map(String::as_str),
+    ) {
+        (Some("env"), Some("request")) => ENV_REQUEST_COMMAND,
+        (Some("env"), Some("select")) => "env select",
+        (Some("env"), Some("grant")) => "env grant",
+        (Some("env"), Some("revoke")) => "env revoke",
+        (Some("env"), Some("set")) => ENV_SET_COMMAND,
+        (Some(command), _) => command,
+        _ => "unknown",
+    };
+    CliCommandOutput::failure(
+        command,
+        CliAccount::state(CliAccountState::Unknown),
+        CliErrorCode::WorkspaceIdentityMismatch,
+        error,
+        EXIT_CONFLICT,
+        vec!["刷新或重新启动 Agent，加载当前账号的 Skill 指令后重试".into()],
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnalyzeMode {
@@ -1214,8 +1236,9 @@ pub(crate) fn read_profile_snapshot_at(
         }
         Err(_) => return Err(ProfileReadError::Unsafe),
     }
-    let bytes = read_bounded_regular(&profile_path, MAX_PROFILE_BYTES, false)
-        .map_err(|_| ProfileReadError::Unsafe)?;
+    let bytes = crate::commands::read_profile_bytes(&profile_path)
+        .map_err(|_| ProfileReadError::Unsafe)?
+        .ok_or(ProfileReadError::Missing)?;
     let profile_sha256 = format!("{:x}", Sha256::digest(&bytes));
     let json =
         serde_json::from_slice::<SkillHubJson>(&bytes).map_err(|_| ProfileReadError::Malformed)?;

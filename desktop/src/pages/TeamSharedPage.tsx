@@ -20,14 +20,15 @@ import { CLEAR_FILTERS_LABEL, EMPTY_COPY, LOADING_COPY, RETRY_LABEL, loadFailedM
 import { BlankDragSpacer } from '../components/WindowDragRegion.js'
 import { PageHeading } from '../components/PageHeading.js'
 import { useStore, type PendingCommentNavigation } from '../store/index.js'
-import { ApiError, apiGetMySkills, apiGetTeams, apiGetTeamSkills, sameSpace } from '../lib/api.js'
+import { ApiError, apiGetMySkills, sameSpace } from '../lib/api.js'
+import { readTeams as apiGetTeams, readTeamSkills as apiGetTeamSkills, readEnvPolicy as getSkillEnvSourcePolicy } from '../lib/shared-reads.js'
 import { readAuthSpace } from '../store/index.js'
 import {
   orderTeamSharedSkills, summarizeRequiredEnvRows, teamSkillHasUpdate, type EnvKeySummary,
   type TeamSkillAvailability, type TeamSkillSort,
 } from '../lib/skill-library.js'
 import { mergeSkillSources, mergeApiSkill, reconcileTeamAccess, type TeamSkillSource } from '../lib/skills.js'
-import { getLocalSkills, getSkillEnvSourcePolicy } from '../lib/tauri.js'
+import { getLocalSkills } from '../lib/tauri.js'
 import { reconcileLocalSkillRefresh } from '../lib/ui-helpers.js'
 import './TeamSharedPage.css'
 import { TEAM_SKILL_UNAVAILABLE } from '../lib/team-skill-link.js'
@@ -120,6 +121,7 @@ function TeamSharedPage() {
     }
     const expectedUserId = currentUser.id
     const expectedSpace = readAuthSpace()
+    if (!expectedSpace) return
     const navigation = useStore.getState().pendingCommentNavigation
     const generation = ++loadGenerationRef.current
     if (silent) setRefreshing(true)
@@ -127,7 +129,7 @@ function TeamSharedPage() {
 
     try {
       const [localResult, ownedResult, teamsResult] = await Promise.allSettled([
-        getLocalSkills(),
+        getLocalSkills(expectedSpace),
         apiGetMySkills(expectedSpace ?? undefined),
         apiGetTeams(expectedSpace ?? undefined),
       ])
@@ -386,7 +388,7 @@ function TeamSharedPage() {
     void Promise.allSettled(candidates.map(async (skill) => ({
       skillId: skill.id,
       keys: summarizeRequiredEnvRows(
-        await getSkillEnvSourcePolicy(skill.id, expectedUserId, capabilities.teamKeys),
+        await getSkillEnvSourcePolicy(skill.id, expectedUserId, capabilities.teamKeys, skill.workingCopyHash),
       ),
     }))).then((results) => {
       if (

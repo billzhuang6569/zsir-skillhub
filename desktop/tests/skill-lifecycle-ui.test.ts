@@ -39,17 +39,17 @@ test('single-Agent disable runs directly, stays busy through the read-back and o
   // Sheet: installed → disable directly via Switch; broken → repair; busy covers the state read-back; undo re-enables.
   assert.match(sheet, /onChange=\{\(\) => void toggleAgent\(agent, checked\)\}/)
   assert.match(sheet, /onClick=\{\(\) => onRepairAgent\(agent\)\}/)
-  assert.match(sheet, /await \(enabled \? disableSkill\(managedSkillId, agent\) : enableSkill\(managedSkillId, agent\)\)\s*\n\s*if \(!enabled\) refreshTeamSkillKeys[^\n]*\n\s*await onRefresh\(\)/)
+  assert.match(sheet, /await \(enabled \? disableSkill\(managedSkillId, agent, scope\) : enableSkill\(managedSkillId, agent, scope\)\)\s*\n\s*if \(!sessionScopeMatches\(scope\)\) return\s*\n\s*if \(!enabled\) refreshTeamSkillKeys[^\n]*\n\s*await onRefresh\(\)/)
   assert.match(sheet, /onRefresh: \(\) => Promise<void>/)
   assert.match(sheet, /onRefresh=\{\(\) => refreshLocal\(\)\}/)
-  assert.match(sheet, /enabled \? async \(\) => \{ await enableSkill\(managedSkillId, agent\); await onRefresh\(\) \} : undefined/)
+  assert.match(sheet, /enabled \? async \(\) => \{ await enableSkill\(managedSkillId, agent, scope\); if \(sessionScopeMatches\(scope\)\) await onRefresh\(\) \} : undefined/)
   assert.match(sheet, /if \(busyAgent \|\| skill\.isSystem\) return/)
   assert.match(sheet, /disabled=\{!skill\.localPath \|\| busyAgent !== null \|\| skill\.isSystem\}/)
   // Card: direct disable, state read back from the real list before busy clears, undo present.
   assert.match(card, /onClick=\{\(event\) => \{ event\.stopPropagation\(\); void toggleAgent\(agent\) \}\}/)
   // The state is read back before busy clears: by the single-Skill command once #147 lands, by the list until then.
-  assert.match(card, /await \(status === 'on' \? disableSkill\(managedSkillId, agent\.key\) : enableSkill\(managedSkillId, agent\.key\)\)\s*\n(?:\s*\/\/[^\n]*\n)*\s*const refreshed = await getLocalSkill\(managedSkillId\)/)
-  assert.match(card, /toast\(status === 'on' \? disabledToastMessage\(agent\.name, sharedProjectionAgents\(agent\.key, installedAgents\)\)[\s\S]*?'default', status === 'on' \? async \(\) => \{ await enableSkill\(managedSkillId, agent\.key\)/)
+  assert.match(card, /await \(status === 'on' \? disableSkill\(managedSkillId, agent\.key, scope\) : enableSkill\(managedSkillId, agent\.key, scope\)\)\s*\n(?:\s*\/\/[^\n]*\n)*\s*const refreshed = await getLocalSkill\(managedSkillId, scope\)/)
+  assert.match(card, /toast\(status === 'on' \? disabledToastMessage\(agent\.name, sharedProjectionAgents\(agent\.key, installedAgents\)\)[\s\S]*?'default', status === 'on' \? async \(\) => \{ await requireSessionSpace\(scope\); await enableSkill\(managedSkillId, agent\.key, scope\)/)
   // The whole-Skill actions keep their confirmations.
   assert.match(sheet, /confirmation === 'uninstall' && <ConfirmModal/)
   assert.match(sheet, /confirmation === 'delete' && <DeleteSkillDialog/)

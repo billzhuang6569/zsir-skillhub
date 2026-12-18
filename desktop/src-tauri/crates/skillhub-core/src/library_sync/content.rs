@@ -8,6 +8,7 @@ use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+#[cfg(all(test, unix))]
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -129,10 +130,7 @@ pub fn local_identity(
     let files = library_tree_files(root)?;
     let mut contents = Vec::with_capacity(files.len());
     for file in &files {
-        contents.push((
-            file.path.clone(),
-            fs::read(&file.absolute).map_err(|error| error.to_string())?,
-        ));
+        contents.push((file.path.clone(), file.read()?));
     }
     let identity = ContentIdentity {
         content_hash: content_hash(&contents),

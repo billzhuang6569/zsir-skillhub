@@ -144,16 +144,21 @@ describePostgres('Admin Marketplace on existing APIs with real PostgreSQL', () =
     expect((await prisma.adminAgentKey.findFirstOrThrow({ where: { issuerAdminId: adminId, scopes: { has: 'marketplace:publish' } } })).lastUsedAt).not.toBeNull()
   })
 
-  it('rejects invalid packages, sensitive Profile, version and quota failures without creating a Listing', async () => {
+  it('rejects invalid packages, version and quota failures without creating a Listing', async () => {
     const id = randomUUID()
     expect((await publish({ ...publishPayload(id, `invalid-${id}`), packageSha256: '0'.repeat(64) })).statusCode).toBe(400)
     expect((await publish({ ...publishPayload(id, `invalid-${id}`), version: '1.10.0' })).statusCode).toBe(400)
-    expect((await publish({ ...publishPayload(id, `invalid-${id}`), profile: { displayName: 'Secret', description: `sk_live_${'A'.repeat(24)}`, category: '开发与工程', labels: ['测试验证', 'Skill管理'], triggerScenarios: [] } })).statusCode).toBe(400)
     const oldQuota = config.SKILL_MAX_STORAGE_BYTES_PER_USER
     config.SKILL_MAX_STORAGE_BYTES_PER_USER = 0
     try { expect((await publish(publishPayload(id, `quota-${id}`))).statusCode).toBe(413) }
     finally { config.SKILL_MAX_STORAGE_BYTES_PER_USER = oldQuota }
     expect(await prisma.marketplaceListing.count({ where: { skillId: id } })).toBe(0)
+  })
+
+  it('publishes key-like Profile text without a sensitive-content scan', async () => {
+    const id = randomUUID()
+    const response = await publish({ ...publishPayload(id, `keylike-${id}`), profile: { displayName: 'Key-like', description: `sk_live_${'A'.repeat(24)}`, category: '开发与工程', labels: ['测试验证', 'Skill管理'], triggerScenarios: [] } })
+    expect(response.statusCode, response.body).toBe(201)
   })
 
   it('preserves each source through mixed uploads, retries, approved snapshots and versioned edits', async () => {

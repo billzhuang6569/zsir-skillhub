@@ -199,6 +199,7 @@ describe('web admin session', () => {
     expect(location.searchParams.get('state')).toHaveLength(43)
     expect(location.searchParams.get('nonce')).toHaveLength(43)
     expect(location.searchParams.get('code_challenge_method')).toBe('S256')
+    expect(location.searchParams.has('prompt')).toBe(false)
     expect(location.toString()).not.toContain(mockConfig.YITAN_WEB_CLIENT_SECRET)
     expect(response.headers['set-cookie']).toContain('skillhub_admin_oidc=')
     expect(response.headers['set-cookie']).toContain('HttpOnly')
@@ -257,6 +258,19 @@ describe('web admin session', () => {
     await app.close()
   })
 
+  it('handles expired sign-ins without calling the portal or issuing cookies', async () => {
+    mockConfig.AUTH_MODE = 'yitan'
+    const app = await buildApp()
+    const callback = await app.inject({
+      method: 'GET',
+      url: `/api/web-admin/yitan/callback?code=old-code&state=${'x'.repeat(43)}`,
+    })
+    expect(callback.headers.location).toContain('authError=invalid_transaction')
+    expect(callback.headers['set-cookie']).toBeUndefined()
+    expect(fetch).not.toHaveBeenCalled()
+    await app.close()
+  })
+
   it('rejects callback state mismatch before sending the code or secret to the portal', async () => {
     mockConfig.AUTH_MODE = 'dual'
     const app = await buildApp()
@@ -271,7 +285,32 @@ describe('web admin session', () => {
     expect(callback.statusCode).toBe(302)
     expect(callback.headers.location).toContain('authError=invalid_transaction')
     expect(fetch).not.toHaveBeenCalled()
+    expect(callback.headers['set-cookie']).toBeUndefined()
+    await app.close()
+  })
+
+  it.each([
+    ['error=access_denied&error_description=private', 'cancelled', true],
+    ['error=server_error', 'authorization_failed', true],
+    ['error=access_denied&code=mixed', 'invalid_request', false],
+    ['code=unused&iss=https%3A%2F%2Fother.example', 'invalid_request', false],
+  ] as const)('handles %s without exchanging a code or issuing an admin session', async (params, reason, clear) => {
+    mockConfig.AUTH_MODE = 'yitan'
+    const app = await buildApp()
+    const start = await app.inject({ method: 'GET', url: '/api/web-admin/yitan/start?switchAccount=1' })
+    const auth = new URL(start.headers.location!)
+    expect(auth.searchParams.get('prompt')).toBe('login')
+    const callback = await app.inject({
+      method: 'GET',
+      url: `/api/web-admin/yitan/callback?${params}&state=${auth.searchParams.get('state')}`,
+      headers: { cookie: start.headers['set-cookie'] },
+    })
+    expect(callback.statusCode).toBe(302)
+    expect(callback.headers.location).toBe(`${mockConfig.YITAN_WEB_SUCCESS_URL}?authError=${reason}`)
+    if (clear) expect(callback.headers['set-cookie']).toContain('Max-Age=0')
+    else expect(callback.headers['set-cookie']).toBeUndefined()
     expect(String(callback.headers['set-cookie'])).not.toContain('skillhub_admin_session=')
+    expect(fetch).not.toHaveBeenCalled()
     await app.close()
   })
 

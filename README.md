@@ -77,7 +77,9 @@ SkillHub 不会替你安装 Agent。先装好要用的 Agent，再在 APP「设�
 
 ## 下载安装
 
-1. 打开 [官网下载区](https://sk.woe.show/#download)，按电脑选择：**macOS**（Apple Silicon / Intel）或 **Windows**（x64 / ARM64）。
+从 v0.36.3 起，Windows 版仅支持 x64。Windows ARM64 最后一个版本是 v0.36.2，今后不再提供安装包更新和安全修复。已安装的版本不会自动切换到 x64。请在受支持的设备上使用新版。
+
+1. 打开 [官网下载区](https://sk.woe.show/#download)，按电脑选择 **macOS**（Apple Silicon / Intel）或 **Windows x64**。
 2. 安装后打开 APP，在「我的 Skills」里导入已有的 Skill，选择要装到哪些 Agent。
 3. 有新版本时，APP 会自动提示升级。
 

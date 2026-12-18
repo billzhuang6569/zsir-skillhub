@@ -13,14 +13,17 @@ describe('version migration projections and bounded metadata reads', () => {
     expect(JSON.stringify(tx.skill.findMany.mock.calls)).not.toMatch(/packageData|sourceContent|description|updatedAt|installCount/)
   })
 
-  it('loads all entry receipts and author high-water metadata in two batch calls', async () => {
-    const tx = { libraryEntryVersion: { findMany: vi.fn().mockResolvedValue([]) }, skill: { findMany: vi.fn().mockResolvedValue([{ id: 'author', versionHighWater: 42, versions: [], libraryEntries: [] }]) } }
+  it('loads only current receipts and aggregates historical high-water and mapping metadata in batches', async () => {
+    const tx = { libraryEntryVersion: { findMany: vi.fn().mockResolvedValue([]) }, $queryRaw: vi.fn()
+      .mockResolvedValueOnce(Array.from({ length: 1000 }, (_, i) => ({ entryId: String(i), highWater: 42 })))
+      .mockResolvedValueOnce([]) }
     const entries = Array.from({ length: 1000 }, (_, i) => ({ id: String(i), authorSkillId: 'author', versionHighWater: -1, currentVersionReceiptId: null }))
     const metadata = await entryVersionMetadataBatch(tx as unknown as Parameters<typeof entryVersionMetadataBatch>[0], entries as Parameters<typeof entryVersionMetadataBatch>[1])
     expect(metadata.size).toBe(1000)
     expect(metadata.get('999')?.versionHighWater).toBe(42)
     expect(tx.libraryEntryVersion.findMany).toHaveBeenCalledOnce()
-    expect(tx.skill.findMany).toHaveBeenCalledOnce()
+    expect(tx.libraryEntryVersion.findMany.mock.calls[0]?.[0].where.id).toEqual({ in: [] })
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2)
     expect(JSON.stringify(tx.libraryEntryVersion.findMany.mock.calls)).not.toContain('packageData')
   })
 })

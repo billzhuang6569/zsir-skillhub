@@ -88,7 +88,7 @@ test('cloud list has no secondary account panel and settings retains account-lib
   const page = source('src/pages/SkillsPage.tsx')
   assert.doesNotMatch(page, /AccountLibraryPanel|账号中、尚未下载|只在这台电脑、未加入账号/)
   const settings = source('src/pages/SettingsPage.tsx')
-  assert.match(settings, /await libraryRestoreEntry\(entry\.entryId\)/)
+  assert.match(settings, /await libraryRestoreEntry\(entry\.entryId, await requireSessionSpace\(scope\)\)/)
   assert.match(settings, /libraryTrashList\.userId === currentUser\?\.id/)
 })
 

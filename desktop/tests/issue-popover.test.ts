@@ -34,6 +34,7 @@ function harness(language: 'en' | 'zh-CN' = 'en') {
     '../lib/agents.js': { agentDisplayName: (key: string) => key, orderedAgentEntries: (agents: object) => Object.entries(agents) },
     '../lib/skill-library.js': { issueTooltipParts: (issue: { title?: string }) => ({ body: issue.title?.split('\n').slice(1).join('\n') || null }) },
     '../lib/tauri.js': { openSkillDir: async (...args: unknown[]) => { calls.push(['folder', ...args]) }, getLocalSkill: async () => ({ id: 'local' }) },
+    '../lib/session-scope.js': { getSessionLocalSkill: async () => ({ id: 'local' }) },
     '../lib/user-message.js': { userMessage: String },
     './AnchoredPopover.js': { default: stub }, './AgentBrandIcon.js': { default: stub }, './Icon.js': { Icon: stub },
     './ProjectionRebuildModal.js': { default: stub }, './Toast.js': { toast: (...args: unknown[]) => calls.push(['toast', ...args]) }, './IssuePopover.css': {},

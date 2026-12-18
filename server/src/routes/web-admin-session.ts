@@ -18,10 +18,14 @@ const LoginBody = z.object({
   password: z.string().min(6).max(128),
 })
 
-const CallbackQuery = z.object({
-  code: z.string().min(1).max(8_192),
+const CallbackState = z.object({
   state: z.string().min(32).max(512),
-}).passthrough()
+  iss: z.string().optional(),
+})
+const CallbackQuery = z.union([
+  CallbackState.extend({ code: z.string().min(1).max(8_192), error: z.undefined() }),
+  CallbackState.extend({ error: z.string().min(1).max(256), code: z.undefined() }),
+])
 
 const TokenResponse = z.object({
   access_token: z.string().min(1).max(16_384),
@@ -222,7 +226,7 @@ export const webAdminSessionRoutes: FastifyPluginAsync = async (fastify) => {
     }
   })
 
-  fastify.get('/yitan/start', async (request, reply) => {
+  fastify.get<{ Querystring: { switchAccount?: string } }>('/yitan/start', async (request, reply: FastifyReply) => {
     if (!yitanWebAuthEnabled()) return reply.notFound('Yitan web authentication is disabled')
     if (!config.YITAN_WEB_CLIENT_SECRET) return reply.serviceUnavailable('Yitan web authentication is not configured')
     const retryAfter = attempts.consume(`web-admin-yitan:${request.ip}`, 30, 15 * 60 * 1_000)
@@ -258,6 +262,7 @@ export const webAdminSessionRoutes: FastifyPluginAsync = async (fastify) => {
       code_challenge: codeChallenge,
       code_challenge_method: 'S256',
     }).toString()
+    if (request.query.switchAccount === '1') authorizationUrl.searchParams.set('prompt', 'login')
 
     reply.header('Cache-Control', 'no-store')
     reply.header('Referrer-Policy', 'no-referrer')
@@ -265,7 +270,7 @@ export const webAdminSessionRoutes: FastifyPluginAsync = async (fastify) => {
     return reply.code(302).redirect(authorizationUrl.toString())
   })
 
-  fastify.get('/yitan/callback', async (request, reply) => {
+  fastify.get<{ Querystring: Record<string, unknown> }>('/yitan/callback', async (request, reply: FastifyReply) => {
     reply.header('Cache-Control', 'no-store')
     reply.header('Referrer-Policy', 'no-referrer')
     if (!yitanWebAuthEnabled() || !config.YITAN_WEB_CLIENT_SECRET) {
@@ -273,13 +278,17 @@ export const webAdminSessionRoutes: FastifyPluginAsync = async (fastify) => {
     }
     const query = CallbackQuery.safeParse(request.query)
     const transactionCookie = cookieValue(request.headers.cookie, OIDC_TRANSACTION_COOKIE_NAME)
-    if (!query.success || !transactionCookie) return failOidcCallback(request, reply, 'invalid_request')
+    // An old tab may now send the cookie of a newer sign-in. Only consume a matching transaction.
+    if (!query.success || (query.data.iss !== undefined && query.data.iss !== config.YITAN_OIDC_ISSUER)) {
+      return reply.code(302).redirect(callbackFailureUrl('invalid_request'))
+    }
+    if (!transactionCookie) return reply.code(302).redirect(callbackFailureUrl('invalid_transaction'))
 
     let transaction: OidcTransaction
     try {
       transaction = fastify.jwt.verify<OidcTransaction>(transactionCookie)
     } catch {
-      return failOidcCallback(request, reply, 'invalid_transaction')
+      return reply.code(302).redirect(callbackFailureUrl('invalid_transaction'))
     }
     if (
       transaction.kind !== 'skillhub-web-admin-oidc'
@@ -289,7 +298,13 @@ export const webAdminSessionRoutes: FastifyPluginAsync = async (fastify) => {
       || transaction.nonce.length < 16
       || transaction.codeVerifier.length < 43
     ) {
-      return failOidcCallback(request, reply, 'invalid_transaction')
+      return reply.code(302).redirect(callbackFailureUrl('invalid_transaction'))
+    }
+
+    if (query.data.error !== undefined) {
+      if (query.data.error !== 'access_denied') return failOidcCallback(request, reply, 'authorization_failed')
+      clearOidcTransaction(reply)
+      return reply.code(302).redirect(callbackFailureUrl('cancelled'))
     }
 
     try {

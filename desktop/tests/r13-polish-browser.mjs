@@ -4,11 +4,12 @@ import { createServer } from 'vite'
 import react from '@vitejs/plugin-react'
 import ts from 'typescript'
 import { mkdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const output = process.argv[2] || '/Users/billzhuang/.orca/bots/neon/scratch/gates/feat-r13-polish-ui'
+const output = process.argv[2] || join(tmpdir(), 'feat-r13-polish-ui')
 await mkdir(output, { recursive: true })
 const { chromium } = await import(pathToFileURL(process.env.R10C_PLAYWRIGHT_MODULE || '/tmp/r10c-browser/node_modules/playwright/index.mjs').href)
 const results = { checks: [], errors: [], screenshots: [], environment: 'system Chrome channel: chrome; Vite; real pages and CSS; simulated native/API transports; no production writes' }

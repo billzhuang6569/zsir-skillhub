@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from 'react'
 import { Icon, type IconName } from './Icon.js'
 import './Toast.css'
 import { createPortal } from 'react-dom'
+import { useStore } from '../store/index.js'
+import { captureSessionScope, sessionScopeMatches, type SessionScope } from '../lib/session-scope.js'
 
 export type ToastKind = 'default' | 'ok' | 'warn' | 'error' | 'iris'
 
@@ -13,6 +15,7 @@ export type ToastItem = {
   kind?: ToastKind
   icon?: IconName
   undo?: () => Promise<void>
+  scope?: SessionScope
   durationMs: number
   /** Controls CSS transition enter/exit (interruptible, never blocking @keyframes). */
   visible?: boolean
@@ -28,9 +31,11 @@ type ToastController = {
 
 let _controller: ToastController | null = null
 
-export function toast(message: string, kind: ToastKind = 'default', undo?: () => Promise<void>, icon?: IconName) {
+export function toast(message: string, kind: ToastKind = 'default', undo?: () => Promise<void>, icon?: IconName, scope?: SessionScope) {
+  const boundScope = scope ?? captureSessionScope()
+  if ((undo || scope) && !sessionScopeMatches(boundScope)) return
   const id = Math.random().toString(36).slice(2)
-  _controller?.push({ id, message, kind, icon, undo, durationMs: undo ? 9000 : 4200, visible: false })
+  _controller?.push({ id, message, kind, icon, undo, scope: boundScope, durationMs: undo ? 9000 : 4200, visible: false })
 }
 
 function toastIconName(item: ToastItem): IconName {
@@ -80,6 +85,18 @@ export default function ToastContainer() {
   }
 
   useEffect(() => {
+    const unsubscribe = useStore.subscribe((state, previous) => {
+      if (state.activeSpace?.spaceId === previous.activeSpace?.spaceId
+        && state.activeSpace?.generation === previous.activeSpace?.generation
+        && state.currentUser?.id === previous.currentUser?.id && state.spacePending === previous.spacePending) return
+      setToasts(previous => previous.filter(item => {
+        if (!item.undo || (item.scope && sessionScopeMatches(item.scope))) return true
+        const entry = timers.current.get(item.id)
+        if (entry) window.clearTimeout(entry.timer)
+        timers.current.delete(item.id)
+        return false
+      }))
+    })
     _controller = {
       push: (item) => {
         setToasts((prev) => [...prev.slice(-(MAX_VISIBLE_TOASTS - 1)), item])
@@ -90,6 +107,7 @@ export default function ToastContainer() {
       },
     }
     return () => {
+      unsubscribe()
       _controller = null
       for (const entry of timers.current.values()) window.clearTimeout(entry.timer)
       timers.current.clear()
@@ -115,7 +133,7 @@ export default function ToastContainer() {
               onClick={() => {
                 const action = item.undo
                 dismiss(item.id)
-                void action?.().catch(() => toast(t("Could not undo action"), 'error'))
+                if (item.scope && sessionScopeMatches(item.scope)) void action?.().catch(() => toast(t("Could not undo action"), 'error', undefined, undefined, item.scope))
               }}
             >
               {t("Undo")}

@@ -130,6 +130,7 @@ test('env review ignores concurrent opens and releases the guard on completion, 
     const noop = (): void => {}
     const context: Record<string, unknown> = {
       canManage: true, busy: false, snapshotOpen: false, snapshotOpening,
+      captureSessionScope: () => 1, requireSessionSpace: async () => ({ spaceId: 'official', generation: 1 }), sessionSpaceMatches: async () => true,
       skill: { hasWorkingCopy: true, envDeps: [] }, currentUser: { id: 'user' },
       currentOwnedServerSkillId: () => 'server', managedSkillId: 'one',
       reviewEnvDeclarations: () => { reviews += 1; return pending },

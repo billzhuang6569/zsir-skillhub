@@ -561,6 +561,7 @@ pub(crate) async fn exchange_with_skillhub(
 pub enum CallbackDecision {
     Complete(SecretString),
     Cancel,
+    Rejected,
     Ignore,
 }
 
@@ -691,8 +692,13 @@ pub(crate) fn parse_callback_request(request: &[u8], expected_state: &str) -> Ca
     {
         return CallbackDecision::Ignore;
     }
-    if values.contains_key("error") {
-        return CallbackDecision::Cancel;
+    if let Some(error) = values.get("error") {
+        return match error.as_str() {
+            _ if values.contains_key("code") => CallbackDecision::Ignore,
+            "" => CallbackDecision::Ignore,
+            "access_denied" => CallbackDecision::Cancel,
+            _ => CallbackDecision::Rejected,
+        };
     }
     match values.get("code") {
         Some(code)
@@ -736,18 +742,37 @@ pub(crate) async fn read_callback_headers(stream: &mut TcpStream) -> Result<Secr
     }
 }
 
-pub(crate) async fn write_callback_page(stream: &mut TcpStream, success: bool) {
-    let (status, body) = if success {
-        (
+async fn write_callback_page(stream: &mut TcpStream, decision: &CallbackDecision) {
+    // The product session is established only after both exchanges succeed.
+    let (status, title, message, english) = match decision {
+        CallbackDecision::Complete(_) => (
             "200 OK",
-            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>登录完成</title><style>body{font:16px system-ui;margin:12vh auto;max-width:34rem;padding:2rem;color:#20242c}small{color:#69707d}</style><h1>已返回一探 SkillHub</h1><small>可以关闭此页面，继续使用 APP。</small>",
-        )
-    } else {
-        (
+            "已收到授权",
+            "请返回一探 SkillHub 查看登录结果。",
+            "Authorization received. Return to SkillHub to check your sign-in.",
+        ),
+        CallbackDecision::Cancel => (
+            "200 OK",
+            "已取消登录",
+            "可以关闭此页，返回一探 SkillHub 重新登录。",
+            "Sign-in canceled. You can retry in SkillHub.",
+        ),
+        CallbackDecision::Rejected => (
             "400 Bad Request",
-            "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>回调无效</title><style>body{font:16px system-ui;margin:12vh auto;max-width:34rem;padding:2rem;color:#20242c}small{color:#69707d}</style><h1>这不是有效的登录回调</h1><small>请返回一探 SkillHub 重试。</small>",
-        )
+            "未完成授权",
+            "请返回一探 SkillHub 重新登录。",
+            "Authorization failed. Start again in SkillHub.",
+        ),
+        CallbackDecision::Ignore => (
+            "400 Bad Request",
+            "登录链接无效",
+            "请关闭此页，从一探 SkillHub 重新登录。",
+            "Invalid sign-in link. Start again in SkillHub.",
+        ),
     };
+    let body = format!(
+        "<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content='width=device-width'><title>{title}</title><style>body{{font:16px system-ui;margin:12vh auto;max-width:34rem;padding:2rem;color:#20242c}}small{{color:#55585c}}</style><h1>{title}</h1><p>{message}</p><small lang=en>{english}</small></html>"
+    );
     let headers = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
@@ -772,20 +797,17 @@ pub(crate) async fn wait_for_callback(
         let request = match read_callback_headers(&mut stream).await {
             Ok(request) => request,
             Err(_) => {
-                write_callback_page(&mut stream, false).await;
+                write_callback_page(&mut stream, &CallbackDecision::Ignore).await;
                 continue;
             }
         };
-        match parse_callback_request(request.as_slice(), expected_state) {
-            CallbackDecision::Complete(code) => {
-                write_callback_page(&mut stream, true).await;
-                return Ok(code);
-            }
-            CallbackDecision::Cancel => {
-                write_callback_page(&mut stream, true).await;
-                return Err("一探账号登录已取消".into());
-            }
-            CallbackDecision::Ignore => write_callback_page(&mut stream, false).await,
+        let decision = parse_callback_request(request.as_slice(), expected_state);
+        write_callback_page(&mut stream, &decision).await;
+        match decision {
+            CallbackDecision::Complete(code) => return Ok(code),
+            CallbackDecision::Cancel => return Err("一探账号登录已取消".into()),
+            CallbackDecision::Rejected => return Err("一探账号授权未完成，请重新登录".into()),
+            CallbackDecision::Ignore => continue,
         }
     }
 }
@@ -917,7 +939,7 @@ pub(crate) async fn portal_credentials_with(
         biased;
         _ = cancel.changed() => return Err("一探账号登录已取消".into()),
         result = tokio::time::timeout(AUTH_TIMEOUT, callback) => {
-            result.map_err(|_| "一探账号登录已超时，请重试".to_string())??
+            result.map_err(|_| "等待登录已超时。如需验证邮箱或重置密码，请先完成，再回到这台设备重新登录。".to_string())??
         }
     };
 
@@ -1275,6 +1297,7 @@ mod tests {
             b"GET /oauth2/callback?code=one-time-code&state=wrong HTTP/1.1\r\n\r\n".as_slice(),
             b"POST /oauth2/callback?code=one-time-code&state=expected HTTP/1.1\r\n\r\n".as_slice(),
             b"GET /oauth2/callback?code=first&code=second&state=expected HTTP/1.1\r\n\r\n".as_slice(),
+            b"GET /oauth2/callback?code=first&error=access_denied&state=expected HTTP/1.1\r\n\r\n".as_slice(),
             b"GET //evil.example/oauth2/callback?code=one-time-code&state=expected HTTP/1.1\r\n\r\n".as_slice(),
         ] {
             assert!(matches!(
@@ -1325,12 +1348,35 @@ mod tests {
 
         let accepted = send(addr, "/oauth2/callback?code=one-time-code&state=expected").await;
         assert!(String::from_utf8_lossy(&accepted).starts_with("HTTP/1.1 200"));
+        let page = String::from_utf8_lossy(&accepted);
+        assert!(page.contains("已收到授权"));
+        assert!(!page.contains("登录完成") && !page.contains("one-time-code"));
         let code = callback
             .await
             .expect("callback task")
             .expect("valid callback");
         assert_eq!(code.as_str(), "one-time-code");
         assert!(TcpStream::connect(addr).await.is_err());
+
+        for (error, title, reason) in [
+            ("access_denied", "已取消登录", "一探账号登录已取消"),
+            (
+                "server_error",
+                "未完成授权",
+                "一探账号授权未完成，请重新登录",
+            ),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let task = tokio::spawn(async move { wait_for_callback(listener, "expected").await });
+            let target = format!(
+                "/oauth2/callback?error={error}&error_description=private-detail&state=expected"
+            );
+            let page = String::from_utf8(send(addr, &target).await).unwrap();
+            assert!(page.contains(title) && page.contains("Cache-Control: no-store"));
+            assert!(!page.contains("登录完成") && !page.contains("private-detail"));
+            assert_eq!(task.await.unwrap().err().as_deref(), Some(reason));
+        }
     }
 
     #[test]
