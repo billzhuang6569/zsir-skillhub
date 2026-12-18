@@ -115,6 +115,7 @@ pub fn run() {
             operation_runner::operation_retry,
             operation_runner::operation_share_state,
             operation_runner::operation_avatar_preview,
+            operation_runner::operation_avatar_identity,
             operation_runner::operation_wake,
             local_inference::local_inference_probe,
             local_inference::worker::local_inference_worker_configure,

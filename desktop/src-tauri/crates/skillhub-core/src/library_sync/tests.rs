@@ -128,6 +128,9 @@ fn targeted_request(device: &Device, server: &FakeServer, skill: &str) -> Target
         package,
         package_sha256: frozen.sha256,
         join_profile,
+        share_preparation: None,
+        expected_label: None,
+        confirmed_git_hash: None,
     }
 }
 
@@ -211,6 +214,97 @@ fn targeted_save_keeps_frozen_files_and_merges_only_the_current_index_row() {
     assert_eq!(retry.receipt, prepared.receipt);
     assert_eq!(retry.entry_revision, prepared.entry_revision);
     assert_eq!(server.uploads.get(), before + 1);
+}
+
+#[test]
+fn targeted_personal_share_recovers_one_binding_and_syncs_the_original_folder() {
+    let account = user();
+    let device = ready_device(&account);
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    device.create_skill("demo", "# saved Git\n", SkillHubProfile::default());
+    device.sync(&server);
+    let entry_id = device.entry_id("demo");
+    let previous = user();
+    device.edit_sidecar("demo", |profile| {
+        profile.server_id = Some(previous.clone());
+        profile.server_owner_id = Some(account.clone());
+    });
+    let mut request = targeted_request(&device, &server, "demo");
+    let initial = server.entry(&entry_id);
+    assert!(initial.author_skill_id.is_none());
+    assert!(initial.version_state.version.is_none());
+    request.version = SavedVersion::PendingSave {
+        request_id: user(),
+        allocation: "manual".into(),
+        label: "0.1.0".into(),
+    };
+    request.expected_label = Some("0.1.0".into());
+    request.share_preparation = Some(crate::operation_outbox::PersonalSharePreparation {
+        team_id: uuid::Uuid::new_v4(),
+        membership_id: uuid::Uuid::new_v4(),
+        previous_skill_id: Some(uuid::Uuid::parse_str(&previous).unwrap()),
+    });
+    assert!(matches!(
+        prepare_target(&device, &server, &request),
+        Err(SyncError::Unsupported)
+    ));
+    assert_eq!(server.entry(&entry_id).revision, initial.revision);
+    server.personal_share_enabled.set(true);
+    *server.verified_previous_author.borrow_mut() = Some(previous.clone());
+    device.edit_sidecar("demo", |profile| profile.server_id = Some(user()));
+    assert!(matches!(
+        prepare_target(&device, &server, &request),
+        Err(SyncError::Fatal(_))
+    ));
+    assert_eq!(server.entry(&entry_id).revision, initial.revision);
+    device.edit_sidecar("demo", |profile| profile.server_id = Some(previous.clone()));
+    server.lose_personal_share_reply.set(true);
+    assert!(matches!(
+        prepare_target(&device, &server, &request),
+        Err(SyncError::Offline(_))
+    ));
+    let bound = server.entry(&entry_id);
+    assert_eq!(bound.revision, initial.revision + 2);
+    let prepared = prepare_target(&device, &server, &request).unwrap();
+    assert!(prepared.local_projection.is_ok());
+    assert_eq!(prepared.entry_id, entry_id);
+    assert_eq!(
+        bound.author_skill_id.as_deref(),
+        Some(prepared.author_skill_id.as_str())
+    );
+    assert_ne!(prepared.author_skill_id, previous);
+    assert_eq!(server.personal_share_writes.get(), 1);
+    assert_eq!(
+        device.sidecar("demo").server_id.as_deref(),
+        bound.author_skill_id.as_deref()
+    );
+    assert_eq!(
+        server.card_bytes(&prepared.receipt.card_sha256),
+        request.package
+    );
+    assert_eq!(
+        prepare_target(&device, &server, &request).unwrap().receipt,
+        prepared.receipt
+    );
+
+    server.own_skills.borrow_mut().push(
+        serde_json::from_value(serde_json::json!({
+            "id": prepared.author_skill_id, "name": "demo",
+        }))
+        .unwrap(),
+    );
+    let next_device = Device::new(&account);
+    next_device.sync(&server);
+    next_device.sync(&server);
+    assert_eq!(next_device.entry_id("demo"), entry_id);
+    assert_eq!(next_device.read("demo", "SKILL.md"), "# saved Git\n");
+    assert_eq!(
+        next_device.sidecar("demo").server_id.as_deref(),
+        bound.author_skill_id.as_deref()
+    );
+    assert_eq!(next_device.index().entries.len(), 1);
+    assert_eq!(server.entries.borrow().len(), 1);
 }
 
 #[test]
@@ -734,6 +828,10 @@ pub(crate) struct FakeServer {
     catalog_enabled: Cell<bool>,
     catalog_fault: RefCell<Option<ApiError>>,
     version_policy_enabled: Cell<bool>,
+    personal_share_enabled: Cell<bool>,
+    verified_previous_author: RefCell<Option<String>>,
+    lose_personal_share_reply: Cell<bool>,
+    personal_share_writes: Cell<u32>,
     /// An older server without `skills.source-url.v1` (strict profile schema).
     source_url_unsupported: Cell<bool>,
     /// Source a created entry inherits from its source version when the
@@ -977,9 +1075,13 @@ impl FakeServer {
 
 impl LibraryApi for FakeServer {
     async fn verify_author(&self, skill_id: &str, _user_id: &str) -> Result<(), ApiError> {
-        assert!(self.entries.borrow().values().any(|stored| {
-            stored.entry.author_skill_id.as_deref() == Some(skill_id) && !stored.entry.deleted
-        }));
+        assert!(
+            self.verified_previous_author.borrow().as_deref() == Some(skill_id)
+                || self.entries.borrow().values().any(|stored| {
+                    stored.entry.author_skill_id.as_deref() == Some(skill_id)
+                        && !stored.entry.deleted
+                })
+        );
         Ok(())
     }
 
@@ -1013,6 +1115,9 @@ impl LibraryApi for FakeServer {
         let mut capabilities = vec![LIBRARY_SYNC_CAPABILITY.into()];
         if self.version_policy_enabled.get() {
             capabilities.push(crate::version_policy::CAPABILITY.into());
+        }
+        if self.personal_share_enabled.get() {
+            capabilities.push(super::targeted::PERSONAL_SHARE_CAPABILITY.into());
         }
         if !self.source_url_unsupported.get() {
             capabilities.push(super::profile::SOURCE_URL_CAPABILITY.into());
@@ -1575,6 +1680,40 @@ impl LibraryApi for FakeServer {
         }
         Ok(self.own_skills.borrow().clone())
     }
+
+    async fn prepare_personal_share_asset(
+        &self,
+        id: &str,
+        body: &serde_json::Value,
+    ) -> Result<AuthorAsset, ApiError> {
+        let saved = self.entry(id);
+        let receipt = saved.version_state.version.as_ref().unwrap();
+        let intent = &body["sharePreparation"];
+        assert_eq!(
+            intent["previousSkillId"],
+            self.verified_previous_author
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .as_str()
+        );
+        assert_eq!(intent["receiptId"], receipt.receipt_id);
+        assert_eq!(intent["cardSha256"], receipt.card_sha256);
+        assert_eq!(intent["label"], receipt.label.as_deref().unwrap());
+        assert_eq!(
+            intent["contentHash"],
+            saved.card.as_ref().unwrap().content_hash
+        );
+        let result = self
+            .author_asset_at_revision(id, body["baseRevision"].as_u64().unwrap(), None)
+            .await?;
+        self.personal_share_writes
+            .set(self.personal_share_writes.get() + 1);
+        if self.lose_personal_share_reply.replace(false) {
+            return Err(ApiError::Transient("lost preparation response".into()));
+        }
+        Ok(result)
+    }
 }
 
 // ── Fake account and local environment ──────────────────────────────────────
@@ -1622,8 +1761,18 @@ pub(crate) struct Device {
 }
 
 impl LocalOps for Device {
-    fn listed(&self, _entries: &[RemoteEntry], _index: &SyncIndex) {
-        self.ui_events.borrow_mut().push("list".into());
+    fn listed(&self, entries: &[RemoteEntry], index: &SyncIndex) {
+        let mut events = self.ui_events.borrow_mut();
+        events.push("list".into());
+        for entry in entries {
+            if let Some(skill_id) = index
+                .entries
+                .get(&entry.id)
+                .and_then(|entry| entry.skill_id.as_deref())
+            {
+                events.push(format!("listed:{skill_id}"));
+            }
+        }
     }
     fn progress(
         &self,
@@ -2832,6 +2981,30 @@ pub(crate) fn a_folder_removed_outside_skillhub_comes_back_on_the_next_pass() {
     assert_eq!(mac.skill_ids(), vec!["demo".to_string()]);
     assert_eq!(mac.entry_id("demo"), entry_id);
     assert!(!server.entry(&entry_id).deleted, "the account is untouched");
+}
+
+#[test]
+pub(crate) fn first_binding_republishes_the_account_inventory_with_the_local_directory() {
+    let server = FakeServer::new();
+    let account = user();
+    let mac = ready_device(&account);
+    mac.ui_events.borrow_mut().clear();
+    mac.create_skill("just-imported", "# New Skill\n", SkillHubProfile::default());
+    assert_eq!(mac.sync(&server).bound, 1);
+    let events = mac.ui_events.borrow();
+    let lists: Vec<_> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event.as_str() == "list")
+        .map(|(position, _)| position)
+        .collect();
+    assert_eq!(lists.len(), 2);
+    assert!(!events[..lists[1]]
+        .iter()
+        .any(|event| event == "listed:just-imported"));
+    assert!(events[lists[1] + 1..]
+        .iter()
+        .any(|event| event == "listed:just-imported"));
 }
 
 #[test]

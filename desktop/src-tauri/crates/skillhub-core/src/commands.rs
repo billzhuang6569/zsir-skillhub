@@ -9287,6 +9287,8 @@ pub(crate) fn import_skill_blocking(
             // Never trust a stamp carried in the imported folder.
             profile.added_by_account_id = attribution.account_id().map(str::to_string);
             profile.scope = attribution.scope();
+            profile.avatar_local_id = Some(uuid::Uuid::new_v4().to_string());
+            profile.avatar_local_proof = None;
             write_profile_at_path(&staged_destination, &profile)
                 .map_err(|error| format!("无法写入待导入 Skill Profile: {error}"))?;
             create_skill_snapshot_at_path(&staged_destination, &format!("{version} · 首次导入"))
@@ -14698,6 +14700,8 @@ pub fn land_library_package_at(
         extract_marketplace_package_to_stage(package, &stage)?;
         if existing {
             copy_git_history(&destination, &stage)?;
+            // Avatar bookkeeping must not block an otherwise valid content sync.
+            let _ = crate::avatar_draft::carry_proof(&destination, &stage, &mut profile);
         }
         crate::env_detect::annotate_declared_dependencies(
             &mut profile.env_dependencies,

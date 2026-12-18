@@ -142,6 +142,19 @@ pub async fn operation_enqueue(
 }
 
 #[tauri::command]
+pub async fn operation_avatar_identity(
+    registry: State<'_, Arc<SpaceRegistry>>,
+    space: SpaceHandle,
+    skill_id: String,
+    expected_avatar_local_id: Option<Uuid>,
+) -> Result<Uuid, String> {
+    with_queue(&registry, space, move |queue| {
+        queue.ensure_avatar_identity(&skill_id, expected_avatar_local_id)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn operation_jobs(
     registry: State<'_, Arc<SpaceRegistry>>,
     space: SpaceHandle,

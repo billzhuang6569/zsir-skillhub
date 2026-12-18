@@ -8,8 +8,8 @@ Release target: aarch64-apple-darwin
 Production npm packages: 24
 Reachable non-development Cargo packages: 348
 Unique license and notice texts: 239
-desktop/package-lock.json SHA-256: 53dacc17f930ebed7437e11f55f08ab2061edc2f2158fcb685010fe9b8e342e3
-desktop/src-tauri/Cargo.lock SHA-256: 27b397e8248157dca7232e497ea26d43867d33654f0c25d75d827fd86e438c40
+desktop/package-lock.json SHA-256: b428f71a88cafe0e58ff30cad941dc550aa48599321580132537a7a8298ff881
+desktop/src-tauri/Cargo.lock SHA-256: 9bb62861517adeda135f9a24bbbff69b7687002ad892c9b504e175bf6968da91
 
 The inventory records every production npm package and every non-development
 Cargo package reachable for aarch64-apple-darwin, including build dependencies. Package-specific

@@ -1,5 +1,6 @@
 use super::http::{Failure, Reply, Transport};
 use super::receipt::{self, Kind, Recovery, ResultRef, ResultState, View};
+use crate::operation_outbox::{AvatarDraftBinding, AvatarTarget};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
@@ -57,6 +58,7 @@ pub(super) enum Mutation {
         team: Uuid,
         membership: Uuid,
         revision: u64,
+        previous: Option<crate::operation_outbox::PreviousShare>,
     },
 }
 
@@ -115,6 +117,12 @@ pub struct ShareState {
     membership_id: Uuid,
 }
 
+impl ShareState {
+    pub(super) fn can_share_as_new(&self, membership: Uuid) -> bool {
+        !self.shared && self.membership_id == membership
+    }
+}
+
 pub async fn read_share_state(
     home: &Path,
     session: &crate::runtime_env::RuntimeSession,
@@ -132,7 +140,7 @@ pub async fn read_share_state(
         .map_err(|_| message.into())
 }
 
-async fn read_share(
+pub(super) async fn read_share(
     transport: &Transport<'_>,
     skill: Uuid,
     team: Uuid,
@@ -181,6 +189,17 @@ impl Mutation {
             Self::Avatar { .. } => AVATAR_CAPABILITY,
             Self::Pin { .. } => PIN_CAPABILITY,
         };
+        if matches!(
+            self,
+            Self::Pin {
+                previous: Some(_),
+                ..
+            }
+        ) {
+            transport
+                .require_capabilities(&[crate::library_sync::targeted::PERSONAL_SHARE_CAPABILITY])
+                .await?;
+        }
         transport
             .require_capabilities(&[receipt::CAPABILITY, capability])
             .await
@@ -240,12 +259,21 @@ impl Mutation {
                 team,
                 membership,
                 revision,
+                previous,
             } => {
                 if *revision > SAFE_INTEGER {
                     return Err(Failure::Stop);
                 }
-                let body = json!({ "clientOperationId": id, "teamId": team, "versionId": version,
+                let mut body = json!({ "clientOperationId": id, "teamId": team, "versionId": version,
                     "expectedShareRevision": revision, "membershipId": membership });
+                if let Some(previous) = previous {
+                    if previous.expected_share_revision > SAFE_INTEGER
+                        || previous.skill_id == *skill
+                    {
+                        return Err(Failure::Stop);
+                    }
+                    body["previousShare"] = json!(previous);
+                }
                 transport
                     .request(
                         Method::POST,
@@ -382,11 +410,91 @@ impl Mutation {
     }
 }
 
-fn check_read_status(reply: &Reply) -> Result<(), Failure> {
+pub(super) fn check_read_status(reply: &Reply) -> Result<(), Failure> {
     match reply.status {
         200 => Ok(()),
         408 | 429 | 500..=599 => Err(Failure::Retry(reply.retry_after)),
         _ => Err(Failure::Stop),
+    }
+}
+
+pub(super) async fn read_avatar_revision(
+    transport: &Transport<'_>,
+    target: &Target,
+) -> Result<u64, Failure> {
+    let (kind, id) = target.parts();
+    let reply = transport
+        .request(
+            Method::GET,
+            &["api", "skill-avatars", "selection", kind, &id.to_string()],
+            None,
+        )
+        .await?;
+    if reply.status == 404 {
+        return Err(Failure::Retry(Duration::ZERO));
+    }
+    check_read_status(&reply)?;
+    let current: AvatarState = serde_json::from_value(reply.body).map_err(|_| Failure::Stop)?;
+    Ok(current.selection_revision)
+}
+
+pub(super) async fn read_draft_target(
+    transport: &Transport<'_>,
+    binding: &AvatarDraftBinding,
+) -> Result<AvatarTarget, Failure> {
+    transport
+        .require_capabilities(&[receipt::CAPABILITY, AVATAR_CAPABILITY])
+        .await?;
+    match *binding {
+        AvatarDraftBinding::Entry { id, index_revision } => {
+            let reply = transport
+                .request(Method::GET, &["api", "library"], None)
+                .await?;
+            check_read_status(&reply)?;
+            let snapshot = crate::library_sync::api::decode_snapshot(reply.body)
+                .map_err(|_| Failure::Retry(Duration::ZERO))?;
+            if !snapshot.complete {
+                return Err(Failure::Retry(Duration::ZERO));
+            }
+            let entry = snapshot
+                .entries
+                .into_iter()
+                .find(|entry| Uuid::parse_str(&entry.id).ok() == Some(id))
+                .ok_or(Failure::Retry(Duration::ZERO))?;
+            if entry.deleted || entry.source_kind != "local" {
+                return Err(Failure::Stop);
+            }
+            if entry.revision < index_revision || entry.revision == 0 {
+                return Err(Failure::Retry(Duration::ZERO));
+            }
+            Ok(AvatarTarget::LibraryEntry {
+                entry_id: id,
+                author_skill_id: entry
+                    .author_skill_id
+                    .as_deref()
+                    .map(Uuid::parse_str)
+                    .transpose()
+                    .map_err(|_| Failure::Stop)?,
+                entry_revision: entry.revision,
+            })
+        }
+        AvatarDraftBinding::Author(id) => {
+            let reply = transport
+                .request(Method::GET, &["api", "skills"], None)
+                .await?;
+            check_read_status(&reply)?;
+            let own: Vec<crate::library_sync::api::OwnSkill> =
+                serde_json::from_value(reply.body).map_err(|_| Failure::Retry(Duration::ZERO))?;
+            if own
+                .iter()
+                .filter(|skill| Uuid::parse_str(&skill.id).ok() == Some(id))
+                .count()
+                != 1
+            {
+                return Err(Failure::Retry(Duration::ZERO));
+            }
+            Ok(AvatarTarget::Author { skill_id: id })
+        }
     }
 }
 
@@ -425,6 +533,7 @@ mod tests {
             team,
             membership,
             revision: 1,
+            previous: None,
         };
         for (status, code) in [
             (400, "VERSION_NOT_OWNED_BY_SKILL"),
@@ -472,6 +581,7 @@ mod tests {
             team,
             membership,
             revision: 1,
+            previous: None,
         };
         let receipt = |actual| {
             json!({ "kind": "share.pin", "clientOperationId": id,

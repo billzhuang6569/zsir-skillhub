@@ -375,6 +375,12 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             })
             .count() as u32;
         self.save()?;
+        if self.remote_complete && self.report.bound > 0 {
+            self.local.listed(
+                &self.remote.values().cloned().collect::<Vec<_>>(),
+                &self.index,
+            );
+        }
         Ok(self.report)
     }
 
@@ -2159,10 +2165,14 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         }
         let id = new_uuid();
         let assigned = id.clone();
+        let keep_avatar = crate::avatar_draft::independent_id(&current).is_some_and(|avatar_id| {
+            crate::avatar_draft::unique(&self.paths.skill(&local.skill_id), avatar_id)
+                .unwrap_or(false)
+        });
         self.write_sidecar(&local.skill_id, |sidecar| {
             sidecar.id = Some(assigned);
             // A duplicate stable id is a distinct copy, not an avatar alias.
-            if current.id.as_deref().is_some_and(is_uuid) {
+            if current.id.as_deref().is_some_and(is_uuid) && !keep_avatar {
                 sidecar.avatar_local_id = None;
             }
         })?;

@@ -9,6 +9,7 @@ import { EnvDeclarationError, EnvObtainSchema, parseEnvDeclarations, type EnvDec
 import type { EnvSuggestion } from '../lib/env-detect.js'
 import { redactSensitiveContent } from '../lib/sensitive-content.js'
 import { notifyTeamCredentialHoldersOfNewScope } from '../lib/credential-lifecycle.js'
+import { personalShareAssetName, sharedPackageName } from '../lib/personal-share-name.js'
 import {
   lockSkillMutation,
   lockSkillTeamMutation,
@@ -184,6 +185,7 @@ const pinnedShareBody = z.object({
   versionId: shareUuid,
   clientOperationId: shareUuid,
   ...shareConfirmation,
+  previousShare: z.object({ skillId: shareUuid, expectedShareRevision: shareConfirmation.expectedShareRevision }).strict().optional(),
 }).strict()
 const shareParams = z.object({ id: shareUuid, teamId: shareUuid })
 
@@ -318,7 +320,7 @@ type PreparedTeamVersion = { version: TeamVersionPackage; envDependencies: EnvDe
 type PreparedLegacyShare = PreparedTeamVersion & { baseline: TeamShareState }
 type ShareConfirmation = { expectedShareRevision: number; membershipId: string }
 type ShareOperation = { clientOperationId: string; versionId: string } & (
-  | { kind: 'share.pin'; confirmation: ShareConfirmation }
+  | { kind: 'share.pin'; confirmation: ShareConfirmation; previousShare?: z.infer<typeof pinnedShareBody>['previousShare'] }
   | { kind: 'share.push'; confirmation?: ShareConfirmation; push: PushVersionIntent }
 )
 type SharePreparation = { status: 200; prepared: PreparedTeamVersion }
@@ -462,6 +464,7 @@ async function runShareOperation(
   const digest = operationDigest(operation.confirmation ? 'team-share.v1' : 'cli-team-push.v0', {
     skillId, teamId, versionId: operation.versionId,
     ...(operation.confirmation ?? {}),
+    ...(operation.kind === 'share.pin' && operation.previousShare ? { previousShare: operation.previousShare } : {}),
     ...(operation.kind === 'share.push' ? {
       expectedVersionId: operation.push.expectedVersionId, mergedProposalIds: operation.push.mergedProposalIds,
     } : {}),
@@ -490,7 +493,14 @@ async function runShareOperation(
 
   const result = await db.$transaction(async tx => {
     await lockUserMutation(tx, userId)
-    await lockSkillTeamMutation(tx, skillId, teamId)
+    const previous = operation.kind === 'share.pin' ? operation.previousShare : undefined
+    const previousId = previous?.skillId
+    if (previousId && previousId !== skillId) {
+      for (const id of [previousId, skillId].sort()) await lockSkillMutation(tx, id)
+      await lockTeamMutation(tx, teamId)
+    } else {
+      await lockSkillTeamMutation(tx, skillId, teamId)
+    }
     const context = await readShareContext(tx, skillId, teamId, userId)
     if (context.status !== 200) return context
     const { skill, membership } = context
@@ -513,7 +523,16 @@ async function runShareOperation(
     const finalized: { mutation?: ShareMutation; current: TeamShareState } = { current: state }
     const receipt = await completeOperation(tx, claim.lease, async () => {
       try {
-        finalized.mutation = await mutateExactShare(tx, context, state, teamId, userId, operation, confirmation, preparation)
+        if (previousId) {
+          const prior = await readShareContext(tx, previousId, teamId, userId)
+          const priorState = prior.status === 200
+            ? await readTeamShareState(tx, previousId, teamId, prior.skill.shareLifecycleRevision, membership.membershipId)
+            : undefined
+          if (!priorState || priorState.shared || previousId === skillId || priorState.shareRevision !== previous?.expectedShareRevision) {
+            finalized.mutation = { status: 409, code: 'TEAM_SHARE_CHANGED', outcome: 'conflict' }
+          }
+        }
+        finalized.mutation ??= await mutateExactShare(tx, context, state, teamId, userId, operation, confirmation, preparation)
       } catch (error: unknown) {
         if (!(error instanceof CatalogAuthorshipError)) throw error
         finalized.mutation = { status: 409, code: error.code, outcome: 'conflict' }
@@ -948,9 +967,12 @@ export { redactSensitiveContent }
 type SkillDto = Pick<Skill, keyof typeof skillDtoSelect> & { avatarSource?: 'generated' | 'custom'; selectionRevision?: number; restorePending?: boolean }
 async function toSkillDto(skill: Skill): Promise<SkillDto> {
   const display = await projectSkillAvatar(skill)
+  const savedName = skill.name === personalShareAssetName(skill.id)
+    ? (await db.skillVersion.findUnique({ where: { skillId_version: { skillId: skill.id, version: skill.currentVersion } },
+        select: { skillName: true } }))?.skillName : undefined
   return {
     id: skill.id,
-    name: skill.name,
+    name: sharedPackageName(skill, savedName),
     displayName: skill.displayName,
     description: skill.description,
     sourceUrl: skill.sourceUrl ?? null,
@@ -1464,7 +1486,7 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
         select: {
           sharedById: true,
           createdAt: true,
-          version: { select: { id: true, version: true, ...teamVersionDependencySelect, sourceContent: true, sourceUrl: true, changelog: true } },
+          version: { select: { id: true, version: true, ...teamVersionDependencySelect, sourceContent: true, sourceUrl: true, changelog: true, skillName: true } },
           skill: {
             select: {
               ...skillDtoSelect,
@@ -1491,6 +1513,7 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
         const sharer = sharerById.get(share.sharedById)
         return {
           ...withoutPrivateSkillFields(displayed.get(share.skill.id)!),
+          name: sharedPackageName(share.skill, share.version?.skillName),
           sourceUrl: sharedSources.get(share.skill.id) ?? null,
           ...(share.version ? { currentVersion: share.version.version, teamVersionId: share.version.id,
             envDependencies: teamVersionDependencies(share.version), sourceContent: share.version.sourceContent,
@@ -1513,7 +1536,14 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
       },
       orderBy: { updatedAt: 'desc' },
     })
-    return (await projectSkillAvatars(skills)).map(withoutPrivateSkillFields)
+    const personal = skills.filter(skill => skill.name === personalShareAssetName(skill.id))
+    const snapshots = personal.length ? await db.skillVersion.findMany({ where: {
+      OR: personal.map(skill => ({ skillId: skill.id, version: skill.currentVersion })),
+    }, select: { skillId: true, skillName: true } }) : []
+    const names = new Map(snapshots.map(version => [version.skillId, version.skillName]))
+    return (await projectSkillAvatars(skills)).map(skill => ({
+      ...withoutPrivateSkillFields(skill), name: sharedPackageName(skill, names.get(skill.id)),
+    }))
   })
 
   // GET /api/skills/trash — owner-only recoverable Skill tombstones.
@@ -1797,6 +1827,7 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
             gitHash: true,
             packageSha256: true,
             packageSize: true,
+            skillName: true,
             createdAt: true,
           },
           orderBy: { createdAt: 'desc' },
@@ -1822,6 +1853,7 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
       const sharedVersion = selected.version
       return withoutPrivateSkillFields({
         ...await projectSkillAvatar(skill),
+        name: sharedPackageName(skill, sharedVersion.skillName),
         sourceUrl: sharedVersion?.sourceUrl ?? null,
         currentVersion: sharedVersion.version,
         teamVersionId: sharedVersion.id,
@@ -1832,7 +1864,10 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
         ...(req.query.teamId ? { teamClassification: (await teamClassifications(selected.teamId, [skill.id])).get(skill.id) ?? null } : {}),
       })
     }
-    return withoutPrivateSkillFields(await projectSkillAvatar(skill))
+    return withoutPrivateSkillFields({
+      ...await projectSkillAvatar(skill),
+      name: sharedPackageName(skill, skill.versions.find(version => version.version === skill.currentVersion)?.skillName),
+    })
   })
 
   // GET /api/skills/:id/source — redacted SKILL.md for an owner or a member
@@ -2084,7 +2119,7 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
         ...(selected ? { id: selected.version.id } : { version: skill.currentVersion }),
         OR: [{ packageData: { not: null } }, { cardSha256: { not: null } }],
       },
-      select: { id: true, version: true, packageData: true, packageSha256: true, cardSha256: true },
+      select: { id: true, version: true, packageData: true, packageSha256: true, cardSha256: true, skillName: true },
     })
     const packageData = version
       ? await loadVersionPackage(version, (error) => {
@@ -2134,7 +2169,7 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
     await db.skill.update({ where: { id: skill.id }, data: { installCount: { increment: 1 } } })
     reply
       .header('Content-Type', 'application/zip')
-      .header('Content-Disposition', skillPackageContentDisposition(skill.name))
+      .header('Content-Disposition', skillPackageContentDisposition(sharedPackageName(skill, version.skillName)))
       .header('X-Skill-Version', version.version)
       .header('X-Skill-Version-Id', version.id)
       .header('X-Checksum-Sha256', packageSha256)
@@ -2273,6 +2308,11 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
             })
             if (!lockedEnv.ok) throw new SkillQuotaError(lockedEnv.message, 400)
             const envDependencies = lockedEnv.envDependencies
+            const savedName = reserved?.entry.name ?? (lockedSkill.name === personalShareAssetName(lockedSkill.id)
+              ? (await transaction.skillVersion.findUnique({
+                  where: { skillId_version: { skillId: lockedSkill.id, version: lockedSkill.currentVersion } },
+                  select: { skillName: true },
+                }))?.skillName : undefined)
             const version = await transaction.skillVersion.create({
               data: {
                 skillId: req.params.id,
@@ -2281,7 +2321,7 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
                 ...(versionCard ? { cardSha256: versionCard.sha256 } : {}),
                 mutationDigest,
                 profileSnapshotVersion: 1,
-                skillName: lockedSkill.name,
+                skillName: sharedPackageName(lockedSkill, savedName),
                 displayName: lockedSkill.displayName,
                 description: lockedSkill.description,
                 sourceUrl: lockedSkill.sourceUrl,
@@ -2439,9 +2479,9 @@ export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }
       const id = shareUuid.safeParse(req.params.id)
       const body = pinnedShareBody.safeParse(req.body)
       if (!id.success || !body.success) return reply.badRequest('Invalid pinned share request')
-      const { teamId, versionId, clientOperationId, expectedShareRevision, membershipId } = body.data
+      const { teamId, versionId, clientOperationId, expectedShareRevision, membershipId, previousShare } = body.data
       return runShareOperation(reply, req.user.id, id.data, teamId, {
-        kind: 'share.pin', versionId, clientOperationId, confirmation: { expectedShareRevision, membershipId },
+        kind: 'share.pin', versionId, clientOperationId, confirmation: { expectedShareRevision, membershipId }, previousShare,
       })
     },
   )

@@ -31,6 +31,12 @@ export function isPersonalAvatarSource(skill: LocalSkill): boolean {
     && !skill.isSystem && !skill.isOrphan && !skill.catalogOrigin && !skill.teamSharedFrom
 }
 
+export function canDraftLocalAvatar(skill: LocalSkill, userId: string): boolean {
+  return Boolean(skill.localPath) && isPersonalAvatarSource(skill)
+    && (!skill.libraryAccountId || skill.libraryAccountId === userId)
+    && (!skill.addedByAccountId || skill.addedByAccountId === userId)
+}
+
 /** Exact current inventory bindings are the only source of entry targets. */
 export function avatarSelectionTarget(skill: LocalSkill, userId: string, library: LibraryEntryList | null): AvatarSelectionTarget | null {
   if (!isPersonalAvatarSource(skill)) return null

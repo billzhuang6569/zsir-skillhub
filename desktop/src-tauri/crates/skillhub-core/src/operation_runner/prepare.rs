@@ -4,6 +4,7 @@ use crate::library_sync::api::{ApiError, HttpLibraryApi, LibraryApi, LIBRARY_SYN
 use crate::library_sync::content::ContentIdentity;
 use crate::library_sync::targeted::{
     self, FormalReadiness, PreparedAuthorAsset, SavedVersion, TargetEntry, TargetedPreparation,
+    PERSONAL_SHARE_CAPABILITY,
 };
 use crate::library_sync::SyncError;
 use crate::operation_outbox::{
@@ -27,6 +28,8 @@ struct Formal {
     #[serde(flatten)]
     prepared: PreparationCheckpoint,
     version_id: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    personal_share: Option<crate::operation_outbox::PersonalSharePreparation>,
 }
 
 pub(super) async fn execute(
@@ -35,13 +38,50 @@ pub(super) async fn execute(
     claim: &Claim,
 ) -> Result<Outcome, Failure> {
     let transport = Transport::new(home, session)?;
-    transport
-        .require_capabilities(&[LIBRARY_SYNC_CAPABILITY, crate::version_policy::CAPABILITY])
-        .await?;
     let Some(Input::Frozen(frozen)) = &claim.input else {
         return Err(Failure::Stop);
     };
     let id = claim.job.client_operation_id;
+    let Intent::PrepareVersion {
+        target,
+        version_label,
+        local_skill_id,
+    } = &claim.job.intent
+    else {
+        return Err(Failure::Stop);
+    };
+    let personal_share = match target {
+        VersionTarget::LibraryEntry {
+            share_preparation, ..
+        } => share_preparation.as_ref(),
+        _ => None,
+    };
+    if let VersionTarget::ExistingAuthor { skill_id } = target {
+        if claim.action == Action::Project {
+            return Ok(Outcome::Projected);
+        }
+        let input = claim.preparation.as_ref().ok_or(Failure::Stop)?;
+        if input.author_skill_id != Some(*skill_id) {
+            return Err(Failure::Stop);
+        }
+        let version = existing_author_version(
+            home,
+            session,
+            local_skill_id,
+            input.local_id,
+            *skill_id,
+            version_label,
+            content(frozen),
+        )
+        .await?;
+        return Ok(Outcome::Committed(Receipt {
+            client_operation_id: id,
+            result: json!({ "skillId": skill_id, "versionId": version }),
+        }));
+    }
+    transport
+        .require_capabilities(&[LIBRARY_SYNC_CAPABILITY, crate::version_policy::CAPABILITY])
+        .await?;
     if claim.action == Action::Project {
         let receipt = claim.job.receipt.as_ref().ok_or(Failure::Stop)?;
         let formal: Formal =
@@ -71,7 +111,7 @@ pub(super) async fn execute(
     }
     if let Some(prepared) = &claim.checkpoint {
         if let Some(formal) = read_formal(home, session, prepared, content(frozen)).await? {
-            return committed(id, formal);
+            return committed(id, formal, personal_share);
         }
         if prepared.readback_only
             || !super::inside_recovery_window(claim.job.first_dispatch_at_ms, super::now_ms())
@@ -83,10 +123,36 @@ pub(super) async fn execute(
             result => result?,
         }
         let formal = prepare_formal(&transport, prepared, frozen).await?;
-        return committed(id, formal);
+        return committed(id, formal, personal_share);
     }
     if !super::inside_recovery_window(claim.job.first_dispatch_at_ms, super::now_ms()) {
         return Err(Failure::Stop);
+    }
+    if let Some(share) = personal_share {
+        transport
+            .require_capabilities(&[PERSONAL_SHARE_CAPABILITY])
+            .await?;
+        let reply = transport
+            .request(Method::GET, &["api", "teams"], None)
+            .await?;
+        let team = share.team_id.to_string();
+        let membership = share.membership_id.to_string();
+        if reply.status == 401 {
+            return Err(Failure::Departed);
+        }
+        super::protocol::check_read_status(&reply)?;
+        if !reply.body.as_array().is_some_and(|rows| {
+            rows.iter()
+                .any(|row| row["id"] == team && row["membershipId"] == membership)
+        }) {
+            return Err(Failure::Stop);
+        }
+        if let Some(previous) = share.previous_skill_id {
+            let state = super::protocol::read_share(&transport, previous, share.team_id).await?;
+            if !state.can_share_as_new(share.membership_id) {
+                return Err(Failure::Stop);
+            }
+        }
     }
     let prepared = targeted::prepare_author_asset_at(
         home.to_owned(),
@@ -102,10 +168,88 @@ pub(super) async fn execute(
             Formal {
                 prepared: checkpoint,
                 version_id,
+                personal_share: None,
             },
+            personal_share,
         ),
         None => Ok(Outcome::Prepared(checkpoint)),
     }
+}
+
+async fn existing_author_version(
+    home: &Path,
+    session: &RuntimeSession,
+    local_skill: &str,
+    local_id: Uuid,
+    author: Uuid,
+    label: &str,
+    expected: ContentIdentity,
+) -> Result<Uuid, Failure> {
+    let (home, session, local_skill, label) = (
+        home.to_owned(),
+        session.clone(),
+        local_skill.to_owned(),
+        label.to_owned(),
+    );
+    tokio::task::spawn_blocking(move || {
+        let check_local = || {
+            let _lock = crate::skill_lock::try_lock_skill_dir_at(&home, &local_skill)
+                .map_err(|_| Failure::Stop)?
+                .ok_or(Failure::Wait(Duration::from_secs(2)))?;
+            let _lease = crate::runtime_env::acquire_current_session_lease_at(&home, &session)
+                .map_err(|_| Failure::Stop)?
+                .ok_or(Failure::Departed)?;
+            let root = crate::workspace::WorkspacePaths::new(&home, &session)
+                .map_err(|_| Failure::Stop)?
+                .skills()
+                .join(&local_skill);
+            crate::workspace::WorkspacePaths::validate_components(&home, &root)
+                .map_err(|_| Failure::Stop)?;
+            let profile =
+                crate::commands::library_read_profile_readonly(&root).map_err(|_| Failure::Stop)?;
+            crate::spaces::require_profile(&profile, &session).map_err(|_| Failure::Departed)?;
+            if profile.id.as_deref() != Some(local_id.to_string().as_str())
+                || profile.library_entry_id.is_some()
+                || profile.library_account_id.is_some()
+                || profile.server_id.as_deref() != Some(author.to_string().as_str())
+                || profile.server_owner_id.as_deref() != Some(session.user_id())
+                || profile.is_system
+                || profile.catalog_origin.is_some()
+                || crate::commands::library_acquisition_source(&profile)
+                    != crate::AcquisitionSource::Local
+            {
+                return Err(Failure::Stop);
+            }
+            Ok(())
+        };
+        check_local()?;
+        let api = HttpLibraryApi::for_targeted(&session, &home).map_err(|_| Failure::Stop)?;
+        let author = author.to_string();
+        let version = crate::library_sync::block_on(async {
+            api.verify_author(&author, session.user_id())
+                .await
+                .map_err(api_failure)?;
+            let version = api
+                .formal_version_by_label(&author, &label)
+                .await
+                .map_err(api_failure)?;
+            let package = version.package_sha256.as_deref().ok_or(Failure::Stop)?;
+            let card = api
+                .card_meta(package)
+                .await
+                .map_err(api_failure)?
+                .ok_or(Failure::Stop)?;
+            if card.identity() != expected || card.sha256 != package {
+                return Err(Failure::Stop);
+            }
+            Uuid::parse_str(&version.id).map_err(|_| Failure::Stop)
+        })
+        .map_err(|_| Failure::Stop)??;
+        check_local()?;
+        Ok(version)
+    })
+    .await
+    .map_err(|_| Failure::Retry(Duration::ZERO))?
 }
 
 fn request(
@@ -122,7 +266,7 @@ fn request(
         return Err(Failure::Stop);
     };
     let input = claim.preparation.as_ref().ok_or(Failure::Stop)?;
-    let (target, version) = if let Some(prepared) = checkpoint {
+    let (entry_target, version) = if let Some(prepared) = checkpoint {
         (
             TargetEntry::Bound {
                 id: prepared.entry_id.to_string(),
@@ -143,6 +287,7 @@ fn request(
                 author_skill_id: input.author_skill_id.map(|id| id.to_string()),
             },
             VersionTarget::CreateLibraryEntry => TargetEntry::Join,
+            VersionTarget::ExistingAuthor { .. } => return Err(Failure::Stop),
         };
         let version = match &input.selection {
             SavedSelection::Receipt { id } => SavedVersion::Receipt(id.to_string()),
@@ -157,7 +302,7 @@ fn request(
     Ok(TargetedPreparation {
         skill_id: local_skill_id.clone(),
         local_id: input.local_id.to_string(),
-        target,
+        target: entry_target,
         version,
         content: content(frozen),
         package: STANDARD
@@ -165,6 +310,21 @@ fn request(
             .map_err(|_| Failure::Stop)?,
         package_sha256: frozen.package.sha256.clone(),
         join_profile: input.join_profile.clone(),
+        share_preparation: match target {
+            VersionTarget::LibraryEntry {
+                share_preparation, ..
+            } if checkpoint.is_none() => share_preparation.clone(),
+            _ => None,
+        },
+        expected_label: matches!(
+            target,
+            VersionTarget::LibraryEntry {
+                share_preparation: Some(_),
+                ..
+            }
+        )
+        .then(|| version_label.clone()),
+        confirmed_git_hash: input.confirmed_git_hash.clone(),
     })
 }
 
@@ -262,6 +422,7 @@ fn formal_response(
             ..prepared.clone()
         },
         version_id,
+        personal_share: None,
     })
 }
 
@@ -354,10 +515,16 @@ async fn published(
             ..prepared.clone()
         },
         version_id,
+        personal_share: None,
     }))
 }
 
-fn committed(id: Uuid, formal: Formal) -> Result<Outcome, Failure> {
+fn committed(
+    id: Uuid,
+    mut formal: Formal,
+    personal_share: Option<&crate::operation_outbox::PersonalSharePreparation>,
+) -> Result<Outcome, Failure> {
+    formal.personal_share = personal_share.cloned();
     let result = serde_json::to_value(formal).map_err(|_| Failure::Stop)?;
     Ok(Outcome::Committed(Receipt {
         client_operation_id: id,
@@ -374,7 +541,7 @@ fn content(frozen: &FrozenPackage) -> ContentIdentity {
 
 fn api_failure(error: ApiError) -> Failure {
     match error {
-        ApiError::AccountChanged => Failure::Departed,
+        ApiError::AccountChanged | ApiError::Unauthorized => Failure::Departed,
         ApiError::Transient(_) | ApiError::Rejected { status: 429, .. } => {
             Failure::Retry(Duration::ZERO)
         }
@@ -427,6 +594,17 @@ mod tests {
             prepared.version_receipt_id
         );
         assert_eq!(restored.version_id, version);
+        let scope = crate::operation_outbox::PersonalSharePreparation {
+            team_id: Uuid::new_v4(),
+            membership_id: Uuid::new_v4(),
+            previous_skill_id: Some(Uuid::new_v4()),
+        };
+        let Ok(Outcome::Committed(recovered)) = committed(Uuid::new_v4(), restored, Some(&scope))
+        else {
+            panic!("readback could not be committed")
+        };
+        assert_eq!(recovered.result["versionId"], json!(version));
+        assert_eq!(recovered.result["personalShare"], json!(scope));
         let mut mismatched = result;
         mismatched["versionReceiptId"] = json!(Uuid::new_v4());
         assert!(matches!(

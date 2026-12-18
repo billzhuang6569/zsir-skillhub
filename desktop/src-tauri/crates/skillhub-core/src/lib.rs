@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use windows_agent_discovery::{find_windows_executable, DetectionIssue, DetectionIssueSource};
 
 pub mod account_vault;
+mod avatar_draft;
 pub mod catalog;
 pub mod catalog_publish;
 pub mod catalog_session;
@@ -456,6 +457,8 @@ pub struct SkillHubProfile {
     pub version_metadata: crate::version_policy::VersionMetadata,
     pub id: Option<String>,
     pub avatar_local_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_local_proof: Option<avatar_draft::LocalProof>,
     pub server_id: Option<String>,
     pub server_owner_id: Option<String>,
     pub is_own: Option<bool>,

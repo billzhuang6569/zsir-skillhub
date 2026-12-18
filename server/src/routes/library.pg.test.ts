@@ -921,15 +921,15 @@ describePostgres('PostgreSQL Skill card library', () => {
     return { statusCode: response.statusCode, body: response.json() }
   }
 
-  async function legacySkill(authorId: string, name: string, data: Buffer): Promise<{ skillId: string; versionId: string }> {
+  async function legacySkill(authorId: string, name: string, data: Buffer, version = 'v1.0'): Promise<{ skillId: string; versionId: string }> {
     const skill = await prisma.skill.create({
       data: {
         name,
         displayName: name,
         authorId,
-        currentVersion: 'v1.0',
+        currentVersion: version,
         versions: {
-          create: { version: 'v1.0', packageData: data, packageSha256: sha256(data), packageSize: data.length },
+          create: { version, packageData: data, packageSha256: sha256(data), packageSize: data.length },
         },
       },
       include: { versions: true },
@@ -1462,6 +1462,112 @@ describePostgres('PostgreSQL Skill card library', () => {
     expect(response.json()).toMatchObject({ code: 'AUTHOR_ASSET_NAME_CONFLICT', error: expect.stringContaining('different name') })
     expect(await prisma.libraryEntry.findUniqueOrThrow({ where: { id } })).toMatchObject({ authorSkillId: null, revision: 1 })
     expect(await prisma.skill.findUniqueOrThrow({ where: { id: existing.skillId } })).toMatchObject({ currentVersion: 'v1.0' })
+    expect(await prisma.skillVersion.findUniqueOrThrow({ where: { id: existing.versionId } })).toMatchObject({ cardSha256: null })
+  })
+
+  it.each(['yitan-official', 'selfhost'] as const)('#860 prepares a personal entry with a same-name legacy asset on %s', async (instance) => {
+    mockConfig.SKILLHUB_PROFILE = instance
+    const name = 'same-name'
+    const displayName = 'Renamed in My Skills'
+    const oldData = skillZip(name, [{ path: 'notes.txt', content: 'old asset' }])
+    const old = await legacySkill(AUTHOR, name, oldData, '0.1.0')
+    const data = skillZip(name, [{ path: 'notes.txt', content: 'confirmed personal bytes' }])
+    const card = await uploadCard(AUTHOR, data)
+    const entryId = randomUUID()
+    const added = await createEntry(AUTHOR, { id: entryId, name, profile, source: { kind: 'card', cardSha256: card.body.sha256 } })
+    expect(added.statusCode).toBe(201)
+    expect(added.body).toMatchObject({ authorSkillId: null, version: null, name })
+    const renamed = await patchEntry(entryId, { baseRevision: added.body.revision, profile: { ...profile, displayName } })
+    expect(renamed.body).toMatchObject({ name, profile: { displayName }, authorSkillId: null })
+    expect((await app.inject({ method: 'POST', url: `/api/library/${entryId}/author-asset`, headers: as(AUTHOR),
+      payload: { baseRevision: renamed.body.revision } })).json()).toMatchObject({ code: 'AUTHOR_ASSET_NAME_CONFLICT' })
+    const versionReceiptId = randomUUID()
+    const saved = await patchEntry(entryId, { baseRevision: renamed.body.revision,
+      versionIntent: { kind: 'save', requestId: versionReceiptId, allocation: 'manual', label: '0.1.0', cardSha256: sha256(data) } })
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+    const { membershipId } = await prisma.teamMember.findUniqueOrThrow({ where: { teamId_userId: { teamId: TEAM_ID, userId: AUTHOR } } })
+    const intent = { teamId: TEAM_ID, membershipId, previousSkillId: old.skillId, receiptId: versionReceiptId,
+      label: '0.1.0', cardSha256: sha256(data), contentHash: card.body.contentHash, executablePaths: card.body.executablePaths }
+    const prepare = (changes = {}, revision = saved.body.revision, user = AUTHOR, token = 0) => app.inject({
+      method: 'POST', url: `/api/library/${entryId}/author-asset`,
+      headers: { ...as(user), 'x-test-token-version': String(token) },
+      payload: { baseRevision: revision, sharePreparation: { ...intent, ...changes } },
+    })
+    for (const [response, status] of [
+      [await prepare({}, saved.body.revision, MEMBER), 404],
+      [await prepare({}, saved.body.revision, AUTHOR, 9), 401],
+      [await prepare({ membershipId: randomUUID() }), 403],
+      [await prepare({ contentHash: 'a'.repeat(64) }), 409],
+      [await prepare({ receiptId: randomUUID() }), 409],
+      [await prepare({}, renamed.body.revision), 409],
+    ] as const) expect(response.statusCode, response.body).toBe(status)
+    expect(await prisma.skill.count({ where: { authorId: AUTHOR } })).toBe(1)
+    expect(await prisma.skillVersion.findUniqueOrThrow({ where: { id: old.versionId } })).toMatchObject({ cardSha256: null })
+
+    const attempts = await Promise.all([prepare(), prepare()])
+    expect(attempts.map(result => result.statusCode).sort()).toEqual([201, 409])
+    const prepared = attempts.find(result => result.statusCode === 201)!.json()
+    const skillId = prepared.skill.id as string
+    const versionId = prepared.skill.versions[0].id as string
+    expect(prepared).toMatchObject({
+      skill: { name, currentVersion: '0.1.0' },
+      entry: { id: entryId, name, authorSkillId: skillId, profile: { displayName }, version: { receiptId: versionReceiptId, formalVersionId: versionId } },
+    })
+    expect(skillId).not.toBe(old.skillId)
+    expect(await prisma.skill.findUniqueOrThrow({ where: { id: skillId } })).toMatchObject({ name: `skill-${skillId}`, displayName })
+    const own = await app.inject({ method: 'GET', url: '/api/skills', headers: as(AUTHOR) })
+    expect(own.json()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: old.skillId, name }),
+      expect.objectContaining({ id: skillId, name, displayName }),
+    ]))
+    const direct = await app.inject({ method: 'GET', url: `/api/skills/${skillId}/package`, headers: as(AUTHOR) })
+    expect(direct.headers['content-disposition']).toContain(`${name}.zip`)
+    expect(sha256(direct.rawPayload)).toBe(sha256(data))
+    expect(await prisma.libraryEntry.count({ where: { userId: AUTHOR } })).toBe(1)
+    expect(await prisma.skillVersion.findUniqueOrThrow({ where: { id: old.versionId } })).toMatchObject({ cardSha256: null, packageSha256: sha256(oldData) })
+
+    const state = async (id: string) => (await app.inject({ method: 'GET', url: `/api/skills/${id}/share-state/${TEAM_ID}`, headers: as(AUTHOR) })).json()
+    const { shareRevision: oldRevision } = await state(old.skillId)
+    const oldShare = await app.inject({ method: 'POST', url: `/api/skills/${old.skillId}/shares`, headers: as(AUTHOR), payload: { teamId: TEAM_ID } })
+    expect(oldShare.statusCode, oldShare.body).toBe(201)
+    const pin = { teamId: TEAM_ID, membershipId, versionId, clientOperationId: randomUUID(), expectedShareRevision: 0,
+      previousShare: { skillId: old.skillId, expectedShareRevision: oldRevision } }
+    const share = (payload: typeof pin) => app.inject({ method: 'POST', url: `/api/skills/${skillId}/shares/pinned`, headers: as(AUTHOR), payload })
+    const blocked = await share(pin)
+    expect(blocked.statusCode, blocked.body).toBe(409)
+    expect(await prisma.skillTeamShare.count({ where: { skillId } })).toBe(0)
+    const unshared = await app.inject({ method: 'DELETE', url: `/api/skills/${old.skillId}/shares/${TEAM_ID}`, headers: as(AUTHOR) })
+    expect(unshared.statusCode, unshared.body).toBeLessThan(300)
+    expect((await share({ ...pin, clientOperationId: randomUUID() })).statusCode).toBe(409)
+
+    const confirmation = { ...pin, clientOperationId: randomUUID(), previousShare: { skillId: old.skillId, expectedShareRevision: (await state(old.skillId)).shareRevision } }
+    const pinned = await share(confirmation)
+    expect(pinned.statusCode, pinned.body).toBe(201)
+    expect((await share(confirmation)).statusCode).toBe(200)
+    expect(await prisma.skillTeamShare.count({ where: { skillId } })).toBe(1)
+    expect(await prisma.teamActivity.count({ where: { teamId: TEAM_ID, type: 'skill_shared',
+      payload: { path: ['skillId'], equals: skillId } } })).toBe(1)
+    const list = await app.inject({ method: 'GET', url: `/api/skills?scope=team&teamId=${TEAM_ID}`, headers: as(MEMBER) })
+    expect(list.json()).toEqual([expect.objectContaining({ id: skillId, name, displayName, teamVersionId: versionId })])
+    const detail = await app.inject({ method: 'GET', url: `/api/skills/${skillId}?teamId=${TEAM_ID}`, headers: as(MEMBER) })
+    expect(detail.json()).toMatchObject({ id: skillId, name, displayName, teamVersionId: versionId })
+    const download = () => app.inject({ method: 'GET', url: `/api/skills/${skillId}/package?teamId=${TEAM_ID}`, headers: as(MEMBER) })
+    const downloaded = await download()
+    expect(downloaded.statusCode).toBe(200)
+    expect(downloaded.headers['content-disposition']).toContain(`${name}.zip`)
+    expect(downloaded.headers['x-skill-version-id']).toBe(versionId)
+    expect(sha256(downloaded.rawPayload)).toBe(sha256(data))
+
+    const nextData = skillZip(name, [{ path: 'notes.txt', content: 'the next saved version' }])
+    const next = await reserveVersion(entryId, '0.1.1', nextData)
+    const published = await prepareReceipt(entryId, next)
+    expect(published.statusCode, published.body).toBe(201)
+    expect(published.json()).toMatchObject({ skillId, entryId, version: '0.1.1' })
+    expect(await prisma.skillVersion.findUniqueOrThrow({ where: { id: published.json().versionId } }))
+      .toMatchObject({ skillId, skillName: name, displayName, packageSha256: sha256(nextData) })
+    expect(sha256((await download()).rawPayload)).toBe(sha256(data))
+    expect(await prisma.skill.count({ where: { authorId: AUTHOR } })).toBe(2)
+    expect(await prisma.libraryEntry.count({ where: { userId: AUTHOR } })).toBe(1)
   })
 
   it('refuses damaged card files and falls back to the database copy on legacy routes', async () => {

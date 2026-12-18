@@ -102,7 +102,7 @@ export type NotificationEntry = {
 export function operationNotificationEntries(jobs: readonly OperationJob[], online: boolean,
   name: (job: OperationJob, preparation?: OperationJob) => { skill: string; team?: string; version?: string; localSkillId?: string }): NotificationEntry[] {
   return jobs.flatMap(job => {
-    if (job.intent.type === 'prepareVersion' || job.phase === 'cancelled') return []
+    if (job.intent.type === 'prepareVersion' || job.phase === 'cancelled' || job.attentionReason === 'avatarBindingRequired') return []
     const preparation = preparationFor(job, jobs)
     const status = operationDisplayState(job, preparation, online)
     const retry = retryableOperation(job, preparation)

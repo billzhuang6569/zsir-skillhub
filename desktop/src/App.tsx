@@ -92,6 +92,7 @@ import { refreshAgentCapabilities } from './lib/agent-detection.js'
 import { syncMarketplaceManagedPresence } from './lib/marketplace-presence.js'
 import { resetSkillAvatarCache, syncSkillAvatars, refreshSkillAvatarSelections, AVATAR_SELECTIONS_CHANGED_EVENT } from './lib/skill-avatars.js'
 import { useSkillAvatarOperations } from './lib/skill-avatar-operations.js'
+import { wakeOperations } from './lib/operation-runner.js'
 import {
   LIBRARY_SYNC_CAPABILITY,
   LIBRARY_ENTRIES_CHANGED_EVENT,
@@ -167,11 +168,16 @@ function AppContent() {
     let disposed = false
     let unlisten: (() => void) | undefined
     const refresh = (): void => { void refreshDeployments().catch(() => {}) }
+    const libraryChanged = (): void => {
+      refresh()
+      const space = readAuthSpace()
+      if (space) void wakeOperations(space).catch(() => {})
+    }
     refresh()
     void listen<SpaceHandle>('deployments-changed', ({ payload }) => { if (!disposed && sameSpace(payload, useStore.getState().activeSpace)) refresh() }).then(stop => { if (disposed) stop(); else unlisten = stop }).catch(() => {})
     window.addEventListener('skillhub:deployments-changed', refresh)
-    window.addEventListener(LIBRARY_ENTRIES_CHANGED_EVENT, refresh)
-    return () => { disposed = true; unlisten?.(); window.removeEventListener('skillhub:deployments-changed', refresh); window.removeEventListener(LIBRARY_ENTRIES_CHANGED_EVENT, refresh) }
+    window.addEventListener(LIBRARY_ENTRIES_CHANGED_EVENT, libraryChanged)
+    return () => { disposed = true; unlisten?.(); window.removeEventListener('skillhub:deployments-changed', refresh); window.removeEventListener(LIBRARY_ENTRIES_CHANGED_EVENT, libraryChanged) }
   }, [activeSpace?.spaceId, activeSpace?.generation, spacePending])
   useEffect(() => {
     if (activeSpace && !spacePending && deploymentAgentStatus === 'success') void refreshDeployments(true).catch(() => {})
@@ -307,6 +313,7 @@ function AppContent() {
         const state = useStore.getState()
         state.setLibraryEntries(payload)
         if (useStore.getState().libraryEntries === state.libraryEntries) return
+        if (payload.space) void wakeOperations(payload.space).catch(() => {})
         const cloud = cloudLibrarySkills(state.skills, payload, expectedUserId, state.libraryTransfers)
         state.setSkills([...state.skills.filter(skill => skill.localPath), ...cloud.filter(skill => !skill.localPath)])
       })
@@ -485,6 +492,10 @@ function AppContent() {
           if (!current()) return
           const ownStatus = status?.userId === expectedUserId ? status : null
           dispatchLibrarySync({ type: 'result', report, error, followUp, offline: !navigator.onLine, status: ownStatus, baseline })
+          if (report && report.bound > 0) {
+            window.dispatchEvent(new Event('skillhub-local-changed'))
+            void wakeOperations(space).catch(() => {})
+          }
           const state = useStore.getState()
           state.setSkills(state.skills.map(skill => {
             if (!skill.cloudDownload) return skill

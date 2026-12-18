@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+mod avatar_drafts;
+
 const FORMAT: u8 = 1;
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
 // Includes the ZIP's base64, original SKILL.md and the frozen manifest.
@@ -35,6 +37,10 @@ const LEASE_LOST: &str = "本机操作租约已失效";
     deny_unknown_fields
 )]
 pub enum AvatarTarget {
+    Local {
+        skill_id: String,
+        avatar_local_id: Uuid,
+    },
     LibraryEntry {
         entry_id: Uuid,
         author_skill_id: Option<Uuid>,
@@ -59,9 +65,29 @@ pub enum VersionTarget {
         expected_revision: u64,
         #[serde(default)]
         expected_author_skill_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        share_preparation: Option<PersonalSharePreparation>,
+    },
+    ExistingAuthor {
+        skill_id: Uuid,
     },
     // Callers supply this only after user confirmation to add to the library.
     CreateLibraryEntry,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PersonalSharePreparation {
+    pub team_id: Uuid,
+    pub membership_id: Uuid,
+    pub previous_skill_id: Option<Uuid>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviousShare {
+    pub skill_id: Uuid,
+    pub expected_share_revision: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +106,8 @@ pub enum ShareSource {
         operation_id: Uuid,
         #[serde(default)]
         expected_skill_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_share: Option<PreviousShare>,
     },
 }
 
@@ -149,14 +177,37 @@ impl Intent {
 }
 
 impl AvatarTarget {
-    fn write_key(&self) -> (bool, Uuid) {
+    fn same_asset(&self, other: &Self) -> bool {
+        self.write_key() == other.write_key()
+            || matches!((self, other), (Self::LibraryEntry { entry_id: a, .. }, Self::LibraryEntry { entry_id: b, .. }) if a == b)
+    }
+    fn write_key(&self) -> (u8, Uuid) {
         match self {
+            Self::Local {
+                avatar_local_id, ..
+            } => (2, *avatar_local_id),
             Self::Author { skill_id }
             | Self::LibraryEntry {
                 author_skill_id: Some(skill_id),
                 ..
-            } => (true, *skill_id),
-            Self::LibraryEntry { entry_id, .. } => (false, *entry_id),
+            } => (1, *skill_id),
+            Self::LibraryEntry { entry_id, .. } => (0, *entry_id),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum AvatarDraftBinding {
+    Entry { id: Uuid, index_revision: u64 },
+    Author(Uuid),
+}
+
+impl AvatarDraftBinding {
+    fn matches(&self, target: &AvatarTarget) -> bool {
+        match (self, target) {
+            (Self::Entry { id, .. }, AvatarTarget::LibraryEntry { entry_id, .. }) => id == entry_id,
+            (Self::Author(id), AvatarTarget::Author { skill_id }) => id == skill_id,
+            _ => false,
         }
     }
 }
@@ -173,6 +224,8 @@ pub(crate) struct PreparationInput {
     pub author_skill_id: Option<Uuid>,
     pub selection: SavedSelection,
     pub join_profile: Option<crate::library_sync::profile::SyncProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_git_hash: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -255,6 +308,8 @@ struct Lease {
 pub struct Job {
     pub client_operation_id: Uuid,
     pub intent: Intent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_avatar_target: Option<AvatarTarget>,
     pub receipt: Option<Receipt>,
     pub phase: Phase,
     pub attempts: u32,
@@ -276,6 +331,7 @@ pub struct Job {
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum AttentionReason {
+    AvatarBindingRequired,
     SelectionRevisionRequired,
     FormalVersionRequired,
     Conflict,
@@ -298,6 +354,8 @@ struct Record {
     scope: String,
     job: Job,
     input_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    avatar_source_proof: Option<String>,
     consecutive_failures: u8,
     lease: Option<Lease>,
     #[serde(default)]
@@ -500,7 +558,14 @@ impl Outbox {
                     (None, Some(snapshot_hash.as_str()))
                 }
             };
-            frozen_version::saved_for_outbox(&self.home, &self.session, &intent, receipt, git_hash)?
+            frozen_version::saved_for_outbox(
+                &self.home,
+                &self.session,
+                &intent,
+                receipt,
+                git_hash,
+                id,
+            )?
         };
         self.enqueue_record(
             id,
@@ -569,12 +634,37 @@ impl Outbox {
             let draft = intent
                 .avatar()
                 .is_some_and(|(_, revision)| revision.is_none());
+            let avatar_source_proof = match intent.avatar() {
+                Some((
+                    AvatarTarget::Local {
+                        skill_id,
+                        avatar_local_id,
+                    },
+                    revision,
+                )) => {
+                    if revision.is_some() || !matches!(intent, Intent::SetAvatar { .. }) {
+                        return Err("本机头像草稿请求无效".into());
+                    }
+                    Some(
+                        crate::avatar_draft::proof(
+                            &self.home,
+                            &self.session,
+                            skill_id,
+                            *avatar_local_id,
+                            true,
+                        )?
+                        .0,
+                    )
+                }
+                _ => None,
+            };
             let record = Record {
                 format: FORMAT,
                 scope: self.scope.clone(),
                 job: Job {
                     client_operation_id: id,
                     intent,
+                    bound_avatar_target: None,
                     receipt: None,
                     phase: if draft {
                         Phase::NeedsAttention
@@ -588,9 +678,14 @@ impl Outbox {
                     first_dispatch_at_ms: None,
                     dispatch_revision: None,
                     retryable: false,
-                    attention_reason: draft.then_some(AttentionReason::SelectionRevisionRequired),
+                    attention_reason: if avatar_source_proof.is_some() {
+                        Some(AttentionReason::AvatarBindingRequired)
+                    } else {
+                        draft.then_some(AttentionReason::SelectionRevisionRequired)
+                    },
                 },
                 input_sha256: digest,
+                avatar_source_proof,
                 consecutive_failures: 0,
                 lease: None,
                 preparation,
@@ -683,6 +778,8 @@ impl Outbox {
             let record = self.required_record(id)?;
             if !matches!(record.job.intent, Intent::SetAvatar { .. })
                 || !record.job.phase.keeps_input()
+                || (record.avatar_source_proof.is_some()
+                    && self.avatar_draft_profile(&record).is_none())
             {
                 return Ok(None);
             }
@@ -713,6 +810,34 @@ impl Outbox {
             };
             if action == Action::Dispatch && !self.order_avatar(&mut record)? {
                 return Ok(None);
+            }
+            if action == Action::Dispatch && record.job.first_dispatch_at_ms.is_none() {
+                if let Some(target) = &record.job.bound_avatar_target {
+                    let Some(_source) = self.draft_source_lock(&record)? else {
+                        return Ok(None);
+                    };
+                    let profile = self.avatar_draft_profile(&record);
+                    let binding = profile
+                        .as_ref()
+                        .map(|profile| self.current_avatar_binding(&record, profile))
+                        .transpose()?
+                        .flatten();
+                    if binding
+                        .as_ref()
+                        .is_none_or(|binding| !binding.matches(target))
+                    {
+                        record.job.bound_avatar_target = None;
+                        record.job.dispatch_revision = None;
+                        record.job.phase = Phase::NeedsAttention;
+                        record.job.attention_reason = Some(if profile.is_some() {
+                            AttentionReason::AvatarBindingRequired
+                        } else {
+                            AttentionReason::InputUnavailable
+                        });
+                        self.write_record(&record)?;
+                        return Ok(None);
+                    }
+                }
             }
             let dependency_receipt = if let Some(dependency) = record.job.intent.dependency() {
                 let dependency = match self.required_record(dependency) {
@@ -918,20 +1043,33 @@ impl Outbox {
     /// Run under the same cross-process lock as claim. Only an unsent intent
     /// can be superseded. The effective revision is fixed with its first lease.
     fn order_avatar(&self, record: &mut Record) -> Result<bool, String> {
-        let Some((target, Some(selected_revision))) = record.job.intent.avatar() else {
+        let Some((intent_target, selected_revision)) = record.job.intent.avatar() else {
             return Ok(true);
         };
-        let peers: Vec<Job> =
-            self.readable_records()?
-                .into_iter()
-                .map(|peer| peer.job)
-                .filter(|peer| {
-                    peer.client_operation_id != record.job.client_operation_id
-                        && peer.intent.avatar().is_some_and(|(candidate, _)| {
-                            candidate.write_key() == target.write_key()
-                        })
-                })
-                .collect();
+        let target = record
+            .job
+            .bound_avatar_target
+            .as_ref()
+            .unwrap_or(intent_target);
+        let Some(selected_revision) = selected_revision.or(record.job.dispatch_revision) else {
+            return Ok(true);
+        };
+        let peers: Vec<Job> = self
+            .readable_records()?
+            .into_iter()
+            .map(|peer| peer.job)
+            .filter(|peer| {
+                peer.client_operation_id != record.job.client_operation_id
+                    && peer.intent.avatar().is_some_and(|(candidate, _)| {
+                        candidate.same_asset(intent_target)
+                            || peer
+                                .bound_avatar_target
+                                .as_ref()
+                                .unwrap_or(candidate)
+                                .same_asset(target)
+                    })
+            })
+            .collect();
         let unsent = record.job.first_dispatch_at_ms.is_none();
         let sequence = record.job.sequence;
         if unsent
@@ -960,7 +1098,14 @@ impl Outbox {
             .iter()
             .filter(|peer| peer.sequence < sequence && peer.first_dispatch_at_ms.is_some())
             .max_by_key(|peer| peer.sequence)
-            .filter(|peer| peer.intent.avatar() == Some((target, Some(selected_revision))))
+            .filter(|peer| {
+                peer.intent.avatar() == Some((target, Some(selected_revision)))
+                    || (selected_revision == 0
+                        && peer
+                            .bound_avatar_target
+                            .as_ref()
+                            .is_some_and(|bound| bound.write_key() == target.write_key()))
+            })
             .and_then(|peer| peer.receipt.as_ref())
             .and_then(|receipt| {
                 let result = &receipt.result["resultRef"];
@@ -969,10 +1114,9 @@ impl Outbox {
                     _ => None,
                 }
             });
-        record
-            .job
-            .dispatch_revision
-            .get_or_insert(previous.unwrap_or(selected_revision));
+        if unsent {
+            record.job.dispatch_revision = Some(previous.unwrap_or(selected_revision));
+        }
         Ok(true)
     }
 

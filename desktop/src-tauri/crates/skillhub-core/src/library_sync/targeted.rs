@@ -14,6 +14,7 @@ use super::index::{load_index, Baseline, IndexEntry, IndexWriter, SyncIndex, IND
 use super::profile::{SyncEnvDependency, SyncProfile, SOURCE_URL_CAPABILITY};
 use super::{block_on, SyncError};
 use crate::commands::{library_read_profile_readonly, write_version_profile_at};
+use crate::operation_outbox::PersonalSharePreparation;
 use crate::runtime_env::{acquire_current_session_lease_at, RuntimeSession};
 use crate::skill_lock::{lock_skill_dir_at, try_lock_skill_dir_at};
 use crate::version_policy::{self, RevisionReceipt, VersionIntent};
@@ -34,7 +35,12 @@ pub struct TargetedPreparation {
     pub package_sha256: String,
     /// Frozen profile from the confirmation. Used for an explicitly approved join.
     pub join_profile: Option<SyncProfile>,
+    pub(crate) share_preparation: Option<PersonalSharePreparation>,
+    pub(crate) expected_label: Option<String>,
+    pub(crate) confirmed_git_hash: Option<String>,
 }
+
+pub(crate) const PERSONAL_SHARE_CAPABILITY: &str = "library.prepare-personal-share.v1";
 
 pub enum TargetEntry {
     Bound {
@@ -274,6 +280,19 @@ pub(super) async fn prepare(
     {
         return Err(SyncError::Unsupported);
     }
+    if let Some(share) = &request.share_preparation {
+        if !capabilities
+            .iter()
+            .any(|cap| cap == PERSONAL_SHARE_CAPABILITY)
+        {
+            return Err(SyncError::Unsupported);
+        }
+        if let Some(previous) = share.previous_skill_id {
+            api.verify_author(&previous.to_string(), guard.user_id())
+                .await
+                .map_err(api_fatal)?;
+        }
+    }
     let source_url_synced = capabilities.iter().any(|cap| cap == SOURCE_URL_CAPABILITY);
     let mut remote = operation
         .remote_saved_entry(&local, source_url_synced)
@@ -282,6 +301,13 @@ pub(super) async fn prepare(
         .exact_receipt(&remote)
         .await?
         .ok_or_else(|| SyncError::Fatal("找不到已确认的版本收据".into()))?;
+    if request
+        .expected_label
+        .as_ref()
+        .is_some_and(|label| receipt.label.as_ref() != Some(label))
+    {
+        return Err(changed());
+    }
     if remote.author_skill_id.is_none() {
         // The legacy author endpoint only converts the current entry. A
         // historical receipt can be reused only when it already has a formal UUID.
@@ -301,12 +327,36 @@ pub(super) async fn prepare(
             .copy_origin
             .as_ref()
             .and_then(|origin| origin.server_skill_id.as_deref());
-        let asset = api
-            .author_asset_at_revision(entry_id, remote.revision, inherit_from)
-            .await
-            .map_err(api_fatal)?;
+        let asset = if let Some(share) = &request.share_preparation {
+            let mut body = serde_json::json!({
+                "baseRevision": remote.revision,
+                "device": device_label(),
+                "sharePreparation": {
+                    "teamId": share.team_id,
+                    "membershipId": share.membership_id,
+                    "receiptId": receipt.receipt_id,
+                    "label": receipt.label,
+                    "cardSha256": receipt.card_sha256,
+                    "contentHash": request.content.content_hash,
+                    "executablePaths": request.content.executable_paths,
+                },
+            });
+            if let Some(previous) = share.previous_skill_id {
+                body["sharePreparation"]["previousSkillId"] = serde_json::json!(previous);
+            }
+            api.prepare_personal_share_asset(entry_id, &body).await
+        } else {
+            api.author_asset_at_revision(entry_id, remote.revision, inherit_from)
+                .await
+        }
+        .map_err(api_fatal)?;
         operation.check_remote(&asset.entry)?;
         if asset.entry.author_skill_id.as_deref() != Some(&asset.skill.id)
+            || request
+                .share_preparation
+                .as_ref()
+                .and_then(|share| share.previous_skill_id)
+                .is_some_and(|previous| asset.skill.id == previous.to_string())
             || asset.entry.revision != remote.revision.saturating_add(1)
         {
             return Err(changed());
@@ -456,6 +506,14 @@ impl<A: LibraryApi, G: AccountGuard> Preparation<'_, A, G> {
         if !authorable || entry.version_state.version_policy != Some(1) {
             return Err(changed());
         }
+        if self.request.share_preparation.is_some()
+            && (entry.source_kind != "local"
+                || entry.source_skill_id.is_some()
+                || entry.source_version_id.is_some()
+                || entry.source_origin.is_some())
+        {
+            return Err(changed());
+        }
         Ok(())
     }
 
@@ -504,6 +562,18 @@ impl<A: LibraryApi, G: AccountGuard> Preparation<'_, A, G> {
                 {
                     return Err(changed());
                 }
+                if let Some(share) = &request.share_preparation {
+                    let previous = share.previous_skill_id.map(|id| id.to_string());
+                    if (local.profile.server_id != previous
+                        && !(promoted_advance && local.profile.server_id == entry.author_skill_id))
+                        || (local.profile.server_id.is_some()
+                            && local.profile.server_owner_id.as_deref()
+                                != Some(self.guard.user_id()))
+                        || (previous.is_some() && previous == entry.author_skill_id)
+                    {
+                        return Err(changed());
+                    }
+                }
                 if self.exact_receipt(&entry).await?.is_some() {
                     return Ok(entry);
                 }
@@ -512,14 +582,12 @@ impl<A: LibraryApi, G: AccountGuard> Preparation<'_, A, G> {
                 }
                 // Do not overwrite independently changed contents just because
                 // the caller refreshed the revision before confirmation.
-                let indexed = local
-                    .indexed
-                    .as_ref()
-                    .filter(|entry| entry.skill_id.is_some())
-                    .ok_or_else(changed)?;
                 let remote_content = entry.card.as_ref().map(|card| card.identity());
-                if remote_content.as_ref() != Some(&indexed.baseline.content)
-                    && remote_content.as_ref() != Some(&request.content)
+                if remote_content.as_ref() != Some(&request.content)
+                    && !local.indexed.as_ref().is_some_and(|indexed| {
+                        indexed.skill_id.is_some()
+                            && remote_content.as_ref() == Some(&indexed.baseline.content)
+                    })
                 {
                     return Err(changed());
                 }
@@ -790,10 +858,17 @@ impl<A: LibraryApi, G: AccountGuard> Preparation<'_, A, G> {
         current.profile.server_owner_id = Some(self.guard.user_id().to_owned());
         current.profile.is_own = Some(true);
         let metadata = &mut current.profile.version_metadata;
+        let same_confirmed_head = self
+            .request
+            .confirmed_git_hash
+            .as_ref()
+            .is_some_and(|hash| version_policy::head(&root).as_ref() == Some(hash));
         let current_is_target = version_policy::saved_current(&root, metadata).is_some_and(|saved| {
             saved.content == self.request.content
-                && (saved.receipt.is_some_and(|known| known.receipt_id == receipt.receipt_id)
-                    || matches!(saved.pending, Some(VersionIntent::Save { request_id, .. }) if request_id == receipt.receipt_id))
+                && (saved.receipt.as_ref().is_some_and(|known| known.receipt_id == receipt.receipt_id)
+                    || matches!(&saved.pending, Some(VersionIntent::Save { request_id, .. }) if request_id == &receipt.receipt_id)
+                    || (same_confirmed_head && saved.receipt.is_none() && saved.pending.is_none()
+                        && receipt.label.as_deref() == Some(&saved.label)))
         });
         let other_current = (!current_is_target
             && metadata.account_id.as_deref() == Some(self.guard.user_id())

@@ -55,6 +55,24 @@ pub async fn run_lane_pass(
     .await?;
     let now = super::now_ms().unsigned_abs();
     let changed = advance(home, session, &outbox, &jobs, lane, now).await?;
+    let changed = if !changed && lane == Lane::Avatar {
+        let mut changed = false;
+        for job in jobs.iter().filter(|job| {
+            job.attention_reason
+                == Some(crate::operation_outbox::AttentionReason::AvatarBindingRequired)
+        }) {
+            if resume_avatar_draft(home, session, &outbox, job.client_operation_id)
+                .await
+                .unwrap_or(false)
+            {
+                changed = true;
+                break;
+            }
+        }
+        changed
+    } else {
+        changed
+    };
     let check_after = if changed {
         Duration::ZERO
     } else {
@@ -73,6 +91,43 @@ pub async fn run_lane_pass(
         changed,
         check_after,
     })
+}
+
+async fn resume_avatar_draft(
+    home: &Path,
+    session: &RuntimeSession,
+    outbox: &Arc<Outbox>,
+    id: Uuid,
+) -> Result<bool, String> {
+    let queue = Arc::clone(outbox);
+    let Some(binding) = blocking(move || queue.avatar_draft_binding(id)).await? else {
+        return Ok(outbox
+            .jobs()?
+            .iter()
+            .find(|job| job.client_operation_id == id)
+            .is_some_and(|job| {
+                job.attention_reason
+                    != Some(crate::operation_outbox::AttentionReason::AvatarBindingRequired)
+            }));
+    };
+    let transport = Transport::new(home, session).map_err(|_| "无法核对头像归属")?;
+    let target = match super::protocol::read_draft_target(&transport, &binding).await {
+        Ok(target) => target,
+        Err(Failure::Stop) => return outbox.reject_avatar_draft(id, &binding),
+        Err(_) => return Ok(false),
+    };
+    let revision = match super::protocol::read_avatar_revision(
+        &transport,
+        &avatar_target(&target).map_err(|_| "头像归属无效")?,
+    )
+    .await
+    {
+        Ok(revision) => revision,
+        Err(Failure::Stop) => return outbox.reject_avatar_draft(id, &binding),
+        Err(_) => return Ok(false),
+    };
+    let queue = Arc::clone(outbox);
+    blocking(move || queue.bind_avatar_draft(id, &binding, target, revision)).await
 }
 
 async fn advance(
@@ -224,7 +279,7 @@ fn mutation(claim: &Claim) -> Result<Mutation, Failure> {
             target,
             expected_revision,
         } => Ok(Mutation::Avatar {
-            target: avatar_target(target),
+            target: avatar_target(claim.job.bound_avatar_target.as_ref().unwrap_or(target))?,
             selection_revision: claim
                 .job
                 .dispatch_revision
@@ -241,7 +296,7 @@ fn mutation(claim: &Claim) -> Result<Mutation, Failure> {
             expected_revision,
             history_id,
         } => Ok(Mutation::Avatar {
-            target: avatar_target(target),
+            target: avatar_target(target)?,
             selection_revision: *expected_revision,
             action: AvatarAction::History(*history_id),
         }),
@@ -251,14 +306,15 @@ fn mutation(claim: &Claim) -> Result<Mutation, Failure> {
             expected_share_revision,
             membership_id,
         } => {
-            let (skill, version) = match source {
+            let (skill, version, previous) = match source {
                 ShareSource::Formal {
                     skill_id,
                     version_id,
-                } => (*skill_id, *version_id),
+                } => (*skill_id, *version_id, None),
                 ShareSource::Prepared {
                     operation_id,
                     expected_skill_id,
+                    previous_share,
                 } => {
                     // A newly prepared author asset may have reused an existing
                     // UUID. Only a relation confirmed at revision zero is eligible.
@@ -268,12 +324,33 @@ fn mutation(claim: &Claim) -> Result<Mutation, Failure> {
                         .filter(|receipt| receipt.client_operation_id == *operation_id)
                         .ok_or(Failure::Stop)?;
                     let skill = result_id(&receipt.result, "skillId")?;
+                    let personal = receipt
+                        .result
+                        .get("personalShare")
+                        .map(|value| {
+                            serde_json::from_value::<
+                                crate::operation_outbox::PersonalSharePreparation,
+                            >(value.clone())
+                            .map_err(|_| Failure::Stop)
+                        })
+                        .transpose()?;
+                    if personal.as_ref().is_some_and(|scope| {
+                        scope.team_id != *team_id || scope.membership_id != *membership_id
+                    }) || personal.and_then(|scope| scope.previous_skill_id)
+                        != previous_share.as_ref().map(|previous| previous.skill_id)
+                    {
+                        return Err(Failure::Stop);
+                    }
                     if expected_skill_id.is_some_and(|expected| expected != skill)
                         || (expected_skill_id.is_none() && *expected_share_revision != 0)
                     {
                         return Err(Failure::Stop);
                     }
-                    (skill, result_id(&receipt.result, "versionId")?)
+                    (
+                        skill,
+                        result_id(&receipt.result, "versionId")?,
+                        previous_share.clone(),
+                    )
                 }
             };
             Ok(Mutation::Pin {
@@ -282,14 +359,16 @@ fn mutation(claim: &Claim) -> Result<Mutation, Failure> {
                 team: *team_id,
                 membership: *membership_id,
                 revision: *expected_share_revision,
+                previous,
             })
         }
         Intent::PrepareVersion { .. } => Err(Failure::Stop),
     }
 }
 
-fn avatar_target(target: &AvatarTarget) -> Target {
-    match target {
+fn avatar_target(target: &AvatarTarget) -> Result<Target, Failure> {
+    Ok(match target {
+        AvatarTarget::Local { .. } => return Err(Failure::Stop),
         AvatarTarget::Author { skill_id } => Target::Author(*skill_id),
         AvatarTarget::LibraryEntry {
             entry_id,
@@ -300,7 +379,7 @@ fn avatar_target(target: &AvatarTarget) -> Target {
             revision: *entry_revision,
             author: *author_skill_id,
         },
-    }
+    })
 }
 
 pub(super) fn result_id(result: &Value, key: &str) -> Result<Uuid, Failure> {

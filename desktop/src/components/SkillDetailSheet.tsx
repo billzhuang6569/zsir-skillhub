@@ -101,7 +101,7 @@ import AvatarCropDialog from './AvatarCropDialog.js'
 import AvatarHistoryRail from './AvatarHistoryRail.js'
 import { pickAvatarSource, type AvatarSource } from '../lib/tauri.js'
 import type { AvatarHistoryItem, CustomAvatarImage } from '../lib/api.js'
-import { avatarSelectionTarget } from '../lib/avatar-selection.js'
+import { avatarSelectionTarget, canDraftLocalAvatar } from '../lib/avatar-selection.js'
 import { avatarPreviewUrl, readAvatarHistory, readAvatarReview, saveAvatarSelection, usePendingAvatarJob, useSkillAvatarDisplay, type AvatarHistory, type AvatarReview } from '../lib/skill-avatar-operations.js'
 import { useOperationJobsReady } from '../lib/use-operation-jobs.js'
 import { useShallow } from 'zustand/react/shallow'
@@ -2983,7 +2983,7 @@ function SkillAvatarControl({ skill, hasUpdate = false, statusOnly = false }: {
     setReviewFailed(false)
     setBusy(false)
     return () => { open.current = null }
-  }, [present, space, sessionEpoch, skill.id])
+  }, [present, space, sessionEpoch, skill.id, skill.avatarLocalId])
   const personal = !isTeamDetailSkill(skill)
   const display = useSkillAvatarDisplay(skill, personal)
   const reviewId = display.review?.id
@@ -3023,11 +3023,11 @@ function SkillAvatarControl({ skill, hasUpdate = false, statusOnly = false }: {
       if (!request.signal.aborted) setReview(result)
     }, () => { if (!request.signal.aborted) setReviewFailed(true) })
     return () => request.abort()
-  }, [draft, historyReview, present, reviewAttempt, reviewId, reviewReset, settingsOpen, skill.id, skill.serverId, space])
+  }, [draft, historyReview, present, reviewAttempt, reviewId, reviewReset, settingsOpen, skill.id, skill.serverId, space, targetSignature])
   const icon = <SkillAvatarIcon className="skill-av sm" avatarUrl={display.avatarUrl} previewUrl={display.previewUrl}
     instanceMedia={display.instanceMedia} size={32} hasUpdate={hasUpdate} />
   const customAvatar = skill.avatarSource === 'custom' && skill.avatarStatus === 'ready'
-  const queued = capabilities.avatarSelection && Boolean(target)
+  const queued = capabilities.avatarSelection && Boolean(currentUser && (target || canDraftLocalAvatar(skill, currentUser.id)))
   const legacy = capabilities.avatarUpload && !capabilities.avatarSelection && canChangeSkillAvatar(skill, currentUser?.id)
   if (!currentUser || (!queued && !legacy)) return statusOnly ? null : icon
   if (statusOnly && !customAvatar && !reviewId && !restoreOpen && !settingsOpen) return null

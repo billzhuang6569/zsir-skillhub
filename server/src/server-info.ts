@@ -53,6 +53,7 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'operations.receipts.v1',
   'app-updates.manifest.v1',
   'library.prepare-receipt-version.v1',
+  'library.prepare-personal-share.v1',
 ] as const)
 
 export function serverCapabilities(profile: Config['SKILLHUB_PROFILE']): readonly string[] {

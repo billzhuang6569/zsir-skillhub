@@ -424,6 +424,7 @@ pub(crate) fn saved_for_outbox(
     intent: &crate::operation_outbox::Intent,
     expected_receipt: Option<uuid::Uuid>,
     expected_hash: Option<&str>,
+    operation_id: uuid::Uuid,
 ) -> Result<(FrozenPackage, crate::operation_outbox::PreparationInput), String> {
     use crate::operation_outbox::{Intent, PreparationInput, SavedSelection, VersionTarget};
     use crate::version_policy::{CommitVersion, VersionIntent};
@@ -462,16 +463,29 @@ pub(crate) fn saved_for_outbox(
             entry_id,
             expected_revision,
             expected_author_skill_id,
+            share_preparation,
         } if *expected_revision > 0
             && profile.library_account_id.as_deref() == Some(session.user_id())
             && profile.library_entry_id.as_deref() == Some(entry_id.to_string().as_str()) =>
         {
-            let local = profile
-                .server_id
-                .as_deref()
-                .and_then(|id| uuid::Uuid::parse_str(id).ok());
-            if profile.server_owner_id.as_deref() == Some(session.user_id())
-                && local != *expected_author_skill_id
+            let local = profile.server_id.as_deref();
+            let owned = profile.server_owner_id.as_deref() == Some(session.user_id());
+            let expected_local = if let Some(share) = share_preparation {
+                if expected_author_skill_id.is_some() {
+                    return Err(stale());
+                }
+                share.previous_skill_id
+            } else {
+                *expected_author_skill_id
+            };
+            if (local.is_some()
+                && (local != expected_local.map(|id| id.to_string()).as_deref()
+                    || profile
+                        .server_owner_id
+                        .as_deref()
+                        .is_some_and(|owner| owner != session.user_id())
+                    || (share_preparation.is_some() && !owned)))
+                || (share_preparation.is_some() && expected_local.is_some() && local.is_none())
             {
                 return Err(stale());
             }
@@ -482,6 +496,16 @@ pub(crate) fn saved_for_outbox(
                 return Err(stale());
             }
             *expected_author_skill_id
+        }
+        VersionTarget::ExistingAuthor { skill_id }
+            if profile.library_entry_id.is_none()
+                && profile.library_account_id.is_none()
+                && profile.server_id.as_deref() == Some(skill_id.to_string().as_str())
+                && profile.server_owner_id.as_deref() == Some(session.user_id())
+                && profile.catalog_origin.is_none()
+                && library_acquisition_source(&profile) == crate::AcquisitionSource::Local =>
+        {
+            Some(*skill_id)
         }
         VersionTarget::CreateLibraryEntry
             if profile.library_entry_id.is_none()
@@ -537,8 +561,47 @@ pub(crate) fn saved_for_outbox(
         )
         .filter(|(hash, _)| expected_hash.is_none_or(|expected| expected == hash.as_str()))
         .filter_map(|(hash, mapped)| Some((hash, mapped, selection(mapped)?)));
-    let (hash, mapped, selection) = candidates.next().ok_or_else(stale)?;
-    if candidates.any(|(other, mapping, _)| other != hash || mapping.content != mapped.content) {
+    let strict_head = matches!(
+        target,
+        VersionTarget::ExistingAuthor { .. }
+            | VersionTarget::LibraryEntry {
+                share_preparation: Some(_),
+                ..
+            }
+    );
+    let head = crate::version_policy::head(&root);
+    let normalized;
+    let (hash, mapped, selection) = if let Some((hash, mapped, selection)) = candidates.next() {
+        if candidates.any(|(other, mapping, other_selection)| {
+            other != hash || mapping.content != mapped.content || other_selection != selection
+        }) {
+            return Err(stale());
+        }
+        (hash, mapped, selection)
+    } else if strict_head && expected_receipt.is_none() && expected_hash.is_some() {
+        normalized = crate::version_policy::saved_current(&root, &profile.version_metadata)
+            .filter(|mapped| {
+                mapped.label == *version_label
+                    && mapped.receipt.is_none()
+                    && mapped.pending.is_none()
+            })
+            .ok_or_else(stale)?;
+        // This request UUID belongs to the durable operation. Replaying the
+        // same frozen confirmation cannot allocate a second receipt.
+        (
+            head.as_ref().ok_or_else(stale)?,
+            &normalized,
+            SavedSelection::PendingSave {
+                id: operation_id,
+                allocation: "manual".into(),
+            },
+        )
+    } else {
+        return Err(stale());
+    };
+    if strict_head
+        && (head.as_ref() != Some(hash) || expected_hash.is_some_and(|expected| expected != hash))
+    {
         return Err(stale());
     }
     if matches!(target, VersionTarget::CreateLibraryEntry)
@@ -576,6 +639,7 @@ pub(crate) fn saved_for_outbox(
             author_skill_id,
             selection,
             join_profile,
+            confirmed_git_hash: strict_head.then(|| hash.clone()),
         },
     ))
 }

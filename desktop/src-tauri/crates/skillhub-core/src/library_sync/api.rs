@@ -430,6 +430,17 @@ pub trait LibraryApi {
         }
         Ok(entry)
     }
+    async fn prepare_personal_share_asset(
+        &self,
+        _id: &str,
+        _body: &Value,
+    ) -> Result<AuthorAsset, ApiError> {
+        Err(ApiError::Rejected {
+            status: 409,
+            code: None,
+            message: "Server 不支持准备个人库共享".into(),
+        })
+    }
     async fn list_snapshot(&self) -> Result<LibrarySnapshot, ApiError> {
         Ok(LibrarySnapshot {
             entries: self.list().await?,
@@ -1033,6 +1044,28 @@ pub(crate) fn to_value<T: Serialize>(value: &T) -> Result<Value, ApiError> {
 impl LibraryApi for HttpLibraryApi {
     async fn verify_author(&self, skill_id: &str, user_id: &str) -> Result<(), ApiError> {
         self.author_share_state(skill_id, user_id).await.map(|_| ())
+    }
+    async fn prepare_personal_share_asset(
+        &self,
+        id: &str,
+        body: &Value,
+    ) -> Result<AuthorAsset, ApiError> {
+        #[derive(Deserialize)]
+        struct Raw {
+            skill: AuthorAssetSkill,
+            entry: RawEntry,
+        }
+        let raw: Raw = self
+            .json(
+                Method::POST,
+                &format!("{}/author-asset", entry_path(id)?),
+                Some(body),
+            )
+            .await?;
+        Ok(AuthorAsset {
+            skill: raw.skill,
+            entry: raw.entry.into(),
+        })
     }
 
     async fn catalog_install(&self) -> Result<bool, ApiError> {

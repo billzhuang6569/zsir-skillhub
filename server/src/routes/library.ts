@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify'
 import { ensurePersonalClassification } from '../lib/scoped-taxonomy.js'
 import { Prisma, type LibraryEntry, type SkillCard } from '@prisma/client'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { config } from '../config.js'
 import { CatalogError, createCatalogVerifier, type CatalogVerifier } from '../lib/catalog.js'
@@ -12,12 +12,14 @@ import { CardIntegrityError, readCardBytes } from '../lib/card-store.js'
 import {
   lockSkillMutation,
   lockSkillTeamMutation,
+  lockTeamMutation,
   lockUserMutation,
 } from '../lib/mutation-lock.js'
 import { redactSensitiveContent } from '../lib/sensitive-content.js'
 import { bindCloudAvatarToEntry } from '../lib/skill-avatars.js'
 import { inheritAvatarChoice, projectEntryAvatarChoices } from '../lib/avatar-selection.js'
 import { inheritAuthorAsset } from '../lib/author-asset-inheritance.js'
+import { personalShareAssetName, sharedPackageName } from '../lib/personal-share-name.js'
 import {
   cardMetadata,
   CatalogAuthorshipError,
@@ -29,7 +31,7 @@ import {
   type CardGrantReason,
   type PreparedCard,
 } from '../lib/skill-cards.js'
-import { describeSkillPackage, SkillPackageValidationError } from '../lib/skill-package.js'
+import { describeSkillPackage, SKILL_PACKAGE_LIMITS, SkillPackageValidationError } from '../lib/skill-package.js'
 import { authMiddleware } from '../middleware/auth.js'
 import { registerReceiptVersionPreparation } from './library-receipt-version.js'
 import { pruneQuickAccessAfterEntryDelete } from './library-organizer.js'
@@ -112,7 +114,52 @@ const RevisionBody = z.object({
 }).strict()
 const AuthorAssetBody = RevisionBody.extend({
   inheritFrom: z.object({ serverSkillId: ResourceIdSchema }).strict().optional(),
-})
+  sharePreparation: z.object({
+    teamId: z.string().uuid(),
+    membershipId: z.string().uuid(),
+    previousSkillId: z.string().uuid().optional(),
+    receiptId: z.string().uuid(),
+    label: z.string().regex(/^[0-9]\.[0-9]\.[0-9]$/),
+    cardSha256: Sha256Schema,
+    contentHash: Sha256Schema,
+    executablePaths: z.array(z.string().min(1).max(SKILL_PACKAGE_LIMITS.maxPathBytes)).max(SKILL_PACKAGE_LIMITS.maxFiles),
+  }).strict().optional(),
+}).strict().refine(body => !body.sharePreparation || body.baseRevision !== undefined)
+
+type SharePreparation = NonNullable<z.infer<typeof AuthorAssetBody>['sharePreparation']>
+
+async function verifySharePreparation(
+  tx: Prisma.TransactionClient, entry: EntryWithCard, baseRevision: number, intent: SharePreparation,
+): Promise<void> {
+  const unavailable = () => new LibraryRequestError(409, 'The confirmed personal Skill changed. Reopen sharing and verify the saved version.', entry)
+  if (entry.deletedAt || entry.revision !== baseRevision || entry.authorSkillId || entry.sourceKind !== 'local'
+    || entry.sourceSkillId || entry.sourceVersionId || entry.sourceOrigin || entry.cardSha256 !== intent.cardSha256
+    || entry.currentVersionReceiptId !== intent.receiptId || entry.card.contentHash !== intent.contentHash
+    || JSON.stringify(entry.card.executablePaths) !== JSON.stringify(intent.executablePaths)) throw unavailable()
+  const [receipt, grant, member] = await Promise.all([
+    tx.libraryEntryVersion.findUnique({ where: { id: intent.receiptId } }),
+    tx.cardGrant.findUnique({ where: { userId_cardSha256: { userId: entry.userId, cardSha256: entry.cardSha256 } } }),
+    tx.teamMember.findUnique({ where: { teamId_userId: { teamId: intent.teamId, userId: entry.userId } },
+      include: { team: { select: { dissolvedAt: true } } } }),
+  ])
+  if (!receipt?.publishable || receipt.entryId !== entry.id || receipt.formalVersionId
+    || receipt.label !== intent.label || receipt.cardSha256 !== entry.cardSha256) throw unavailable()
+  if (!grant || !['upload', 'authored'].includes(grant.reason) || member?.membershipId !== intent.membershipId
+    || member.team.dissolvedAt) throw new LibraryRequestError(403, 'The package or team is no longer authorized')
+  const foreignVersion = await tx.skillVersion.findFirst({ where: {
+    skill: { authorId: { not: entry.userId } },
+    OR: [
+      { packageSha256: intent.cardSha256 },
+      { card: { contentHash: intent.contentHash, executablePaths: { equals: intent.executablePaths } } },
+    ],
+  }, select: { id: true } })
+  if (foreignVersion) throw unavailable()
+  if (intent.previousSkillId) {
+    const previous = await tx.skill.findFirst({ where: { id: intent.previousSkillId, authorId: entry.userId, deletedAt: null },
+      select: { teamShares: { where: { teamId: intent.teamId }, select: { teamId: true } } } })
+    if (!previous || previous.teamShares.length) throw unavailable()
+  }
+}
 
 const UploadCardBody = z.object({
   packageBase64: z.string().min(4).max(28_000_000),
@@ -1026,6 +1073,7 @@ export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter 
   // POST /api/library/:id/author-asset — idempotently publish an entry as the user's own Skill.
   fastify.post<{ Params: { id: string }; Body: unknown }>(
     '/library/:id/author-asset',
+    { bodyLimit: 5 * 1024 * 1024 },
     async (request: FastifyRequest<{ Params: { id: string }; Body: unknown }>, reply: FastifyReply): Promise<FastifyReply> => {
       const userId = request.user.id
       const body = AuthorAssetBody.safeParse(request.body ?? {})
@@ -1039,6 +1087,11 @@ export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter 
         requireAuthorable(entry)
         await requireCardAuthorship(db, entry.userId, entry.cardSha256)
         if (entry.deletedAt) return reply.conflict('Library entry was deleted')
+        const share = body.data.sharePreparation
+        if (share) {
+          if (!request.verifiedAuthToken || request.verifiedAuthToken.sub !== userId) return reply.unauthorized()
+          await verifySharePreparation(db, entry, body.data.baseRevision!, share)
+        }
         if (entry.authorSkillId) {
           const existing = await db.skill.findUnique({
             where: { id: entry.authorSkillId },
@@ -1046,11 +1099,14 @@ export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter 
           })
           if (existing && existing.authorId === userId && !existing.deletedAt) {
             return reply.send({
-              skill: { id: existing.id, name: existing.name, currentVersion: existing.currentVersion },
+              skill: { id: existing.id, name: sharedPackageName(existing, entry.name), currentVersion: existing.currentVersion },
               entry: await entryDto(entry),
               created: false,
             })
           }
+        }
+        if (body.data.baseRevision !== undefined && entry.revision !== body.data.baseRevision) {
+          throw new LibraryRequestError(409, 'Library entry changed; retry', entry)
         }
         // Based on server facts, not client provenance: content that is a
         // version of another author's Skill stays that author's.
@@ -1063,19 +1119,32 @@ export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter 
         }
         // Older personal assets may still have only legacy package bytes.
         // Materialize their current card with the same path used for acquisition.
-        const legacyCandidate = await db.skill.findFirst({
+        const legacyCandidate = share ? null : await db.skill.findFirst({
           where: { authorId: userId, name: entry.name, deletedAt: null },
           select: authorAssetSelect,
         })
         if (legacyCandidate && (!entry.sourceSkillId || entry.sourceSkillId === legacyCandidate.id)) {
           const legacyVersion = await db.skillVersion.findUnique({
             where: { skillId_version: { skillId: legacyCandidate.id, version: legacyCandidate.currentVersion } },
-            select: { id: true, cardSha256: true },
+            select: { id: true, cardSha256: true, packageData: true },
           })
-          if (legacyVersion && !legacyVersion.cardSha256) await ensureVersionCard(legacyVersion.id)
+          if (legacyVersion?.packageData && !legacyVersion.cardSha256) {
+            const receipt = entry.currentVersionReceiptId
+              ? await db.libraryEntryVersion.findUnique({ where: { id: entry.currentVersionReceiptId } }) : null
+            const legacy = describeSkillPackage(Buffer.from(legacyVersion.packageData))
+            if ((!receipt?.formalVersionId || receipt.formalVersionId === legacyVersion.id)
+              && legacy.contentHash === entry.card.contentHash
+              && JSON.stringify(legacy.executablePaths) === JSON.stringify(entry.card.executablePaths)) {
+              await ensureVersionCard(legacyVersion.id)
+            }
+          }
         }
         const data = await readCardBytes(entry.card.storageKey, entry.card.sha256, entry.card)
         const described = describeSkillPackage(data)
+        if (share && (described.contentHash !== share.contentHash
+          || JSON.stringify(described.executablePaths) !== JSON.stringify(share.executablePaths))) {
+          throw new LibraryRequestError(409, 'The stored package does not match the confirmed version', entry)
+        }
         const parsedProfile = LibraryProfileSchema.safeParse(entry.profile)
         if (!parsedProfile.success) return reply.conflict('Library entry Profile is invalid; update it first')
         const profile: LibraryProfile = parsedProfile.data
@@ -1090,7 +1159,17 @@ export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter 
             || current.cardSha256 !== entry.cardSha256 || current.authorSkillId !== entry.authorSkillId) {
             throw new LibraryRequestError(409, 'Library entry changed; retry', current)
           }
-          const sameName = await transaction.skill.findFirst({
+          if (share) {
+            const session = request.verifiedAuthToken!
+            const user = await transaction.user.findUnique({ where: { id: userId }, select: { tokenVersion: true } })
+            if (user?.tokenVersion !== session.ver || (session.exp !== undefined && session.exp <= Date.now() / 1000)) {
+              throw new LibraryRequestError(401, 'Unauthorized')
+            }
+            if (share.previousSkillId) await lockSkillTeamMutation(transaction, share.previousSkillId, share.teamId)
+            else await lockTeamMutation(transaction, share.teamId)
+            await verifySharePreparation(transaction, current, body.data.baseRevision!, share)
+          }
+          const sameName = share ? null : await transaction.skill.findFirst({
             where: { authorId: userId, name: current.name, deletedAt: null },
             select: { id: true },
           })
@@ -1145,9 +1224,23 @@ export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter 
           const highWater = await entryHighWater(transaction, current)
           const version = currentReceipt?.label ?? allocateVersion(highWater)
           const nextHighWater = Math.max(highWater, requireVersion(version))
+          // The scoped preparation never recovers an author ID by name. Only
+          // the exact personal entry and its receipt identify the new asset.
+          let assetName = current.name
+          let assetId: string | undefined
+          if (share) {
+            const taken = (name: string) => transaction.skill.findFirst({ where: { authorId: userId, name }, select: { id: true } })
+            if (await taken(assetName)) {
+              do {
+                assetId = randomUUID()
+                assetName = personalShareAssetName(assetId)
+              } while (await taken(assetName))
+            }
+          }
           const skill = await transaction.skill.create({
             data: {
-              name: current.name,
+              ...(assetId ? { id: assetId } : {}),
+              name: assetName,
               displayName: profile.displayName,
               description: profile.description ?? null,
               sourceUrl: profile.sourceUrl ?? null,
@@ -1166,7 +1259,7 @@ export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter 
                   version,
                   changelog: '从我的 Skill 发布',
                   profileSnapshotVersion: 1,
-                  skillName: current.name,
+                  skillName: share ? current.name : assetName,
                   displayName: profile.displayName,
                   description: profile.description ?? null,
                   sourceUrl: profile.sourceUrl ?? null,
@@ -1213,7 +1306,10 @@ export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter 
           await bindCloudAvatarToEntry(userId, result.skill.id, result.entry.id)
             .catch(() => { request.log.warn('Skill avatar binding deferred') })
         }
-        return reply.code(result.created ? 201 : 200).send({ skill: result.skill, entry: await entryDto(result.entry), created: result.created })
+        return reply.code(result.created ? 201 : 200).send({
+          skill: { ...result.skill, name: sharedPackageName(result.skill, result.entry.name) },
+          entry: await entryDto(result.entry), created: result.created,
+        })
       } catch (error: unknown) {
         if (isUniqueConstraintError(error)) {
           return reply.conflict('The asset changed during preparation. Refresh My Skills and try again.')

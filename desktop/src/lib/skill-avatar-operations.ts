@@ -3,8 +3,8 @@ import { invoke } from '@tauri-apps/api/core'
 import { useStore, type LocalSkill } from '../store/index.js'
 import { toast } from '../components/Toast.js'
 import { apiGetAvatarHistory, apiGetAvatarSelection, type ApiAvatarHistory, type ApiAvatarSelection, type CustomAvatarImage } from './api.js'
-import { avatarDisplayKey, avatarReadTarget, avatarSelectionKey, avatarSelectionTarget, isPersonalAvatarSource, preferAvatarSelection, readAvatarHistoryResponse, readAvatarSelection, type AvatarSelectionTarget } from './avatar-selection.js'
-import { cancelOperation, enqueueOperation, type OperationIntent, type OperationJob } from './operation-runner.js'
+import { avatarDisplayKey, avatarReadTarget, avatarSelectionKey, avatarSelectionTarget, canDraftLocalAvatar, isPersonalAvatarSource, preferAvatarSelection, readAvatarHistoryResponse, readAvatarSelection, type AvatarSelectionTarget } from './avatar-selection.js'
+import { cancelOperation, enqueueOperation, type OperationIntent, type OperationJob, type OperationLocalAvatarTarget } from './operation-runner.js'
 import { refreshOperationJobs, useOperationJobs } from './use-operation-jobs.js'
 import { captureSessionScope, requireSessionSpace, sessionScopeMatches, type SessionScope } from './session-scope.js'
 import { cacheConfirmedAvatarSelection } from './skill-avatars.js'
@@ -14,8 +14,8 @@ import { spaceCapabilities } from './space-capabilities.js'
 
 type PreviewImage = { avatarUrl: string | null } | { cropUrl: string }
 type Preview = { id: string; image: PreviewImage }
-type ReviewDraft = { id: string; reset: boolean; history?: true }
-type Selection = { confirmed?: ApiAvatarSelection; preview?: Preview; review?: ReviewDraft; unsentDraftId?: string; pendingId?: string }
+type ReviewDraft = { id: string; reset: boolean; history?: true; boundTarget?: AvatarSelectionTarget }
+type Selection = { confirmed?: ApiAvatarSelection; preview?: Preview; review?: ReviewDraft; unsentDraftId?: string; pendingId?: string; sequence?: number }
 export type AvatarReview = { draftId: string; target: AvatarSelectionTarget; selection: ApiAvatarSelection; image?: CustomAvatarImage }
 export type AvatarHistory = ApiAvatarHistory & { target: AvatarSelectionTarget; session: SessionScope }
 
@@ -39,12 +39,24 @@ function beginSession(session: SessionScope): void {
   publish()
 }
 
+function operationAvatarKey(target: AvatarSelectionTarget | OperationLocalAvatarTarget): string {
+  return target.type === 'local' ? `local:${target.avatarLocalId}:${target.skillId}` : avatarSelectionKey(target)
+}
+
 function useSelection(skill: LocalSkill): Selection | undefined {
   const userId = useStore(state => state.currentUser?.id)
   const space = useStore(state => state.spacePending ? null : state.authSpace)
   const key = useStore(state => userId && space ? avatarDisplayKey(skill, userId, state.libraryEntries) : null)
+  const localKey = userId && space && skill.avatarLocalId && canDraftLocalAvatar(skill, userId)
+    ? operationAvatarKey({ type: 'local', skillId: skill.id, avatarLocalId: skill.avatarLocalId }) : null
   return useSyncExternalStore(subscribe,
-    () => key && scope && sessionScopeMatches(scope) ? selections.get(key) : undefined,
+    () => {
+      if (!scope || !sessionScopeMatches(scope)) return undefined
+      const remote = key ? selections.get(key) : undefined
+      const local = localKey ? selections.get(localKey) : undefined
+      if (local && (local.sequence ?? -1) > (remote?.sequence ?? -1)) return local
+      return remote ?? local
+    },
     () => undefined)
 }
 
@@ -105,7 +117,10 @@ function confirm(key: string, next: ApiAvatarSelection, session: SessionScope): 
 export async function readAvatarReview(skill: LocalSkill, draft: ReviewDraft, signal: AbortSignal): Promise<AvatarReview> {
   const session = captureSessionScope()
   const space = await requireSessionSpace(session)
-  const target = session.accountId && avatarSelectionTarget(skill, session.accountId, useStore.getState().libraryEntries)
+  const localKey = skill.avatarLocalId && operationAvatarKey({ type: 'local', skillId: skill.id, avatarLocalId: skill.avatarLocalId })
+  const localReview = localKey ? selections.get(localKey)?.review : undefined
+  const target = session.accountId && (avatarSelectionTarget(skill, session.accountId, useStore.getState().libraryEntries)
+    ?? (localReview?.id === draft.id ? localReview.boundTarget : undefined))
   if (!target) throw new Error('Cannot identify this Skill’s avatar')
   const key = avatarSelectionKey(target)
   const [selection, image] = await Promise.all([
@@ -113,7 +128,8 @@ export async function readAvatarReview(skill: LocalSkill, draft: ReviewDraft, si
     draft.reset ? undefined : readPreview(space, draft.id),
   ])
   await requireSessionSpace(session)
-  if (signal.aborted || selections.get(key)?.review?.id !== draft.id || !selection || (!draft.reset && !image)) {
+  if (signal.aborted || (selections.get(key)?.review?.id !== draft.id
+    && (!localKey || selections.get(localKey)?.review?.id !== draft.id)) || !selection || (!draft.reset && !image)) {
     throw new Error('Cannot identify this Skill’s avatar')
   }
   confirm(key, selection, session)
@@ -147,14 +163,42 @@ export async function saveAvatarSelection(
   const session = historyChoice?.history.session ?? captureSessionScope()
   const { space, accountId: userId } = session
   if (!userId || !space || !sessionScopeMatches(session)) throw new Error('Cannot identify this Skill’s avatar')
-  const latest = useStore.getState()
-  const target = avatarSelectionTarget(skill, userId, latest.libraryEntries)
-  if (!target) throw new Error('Cannot identify this Skill’s avatar')
-  const key = avatarSelectionKey(target)
   beginSession(session)
+  const localKey = skill.avatarLocalId && operationAvatarKey({ type: 'local', skillId: skill.id, avatarLocalId: skill.avatarLocalId })
+  const localReview = localKey ? selections.get(localKey)?.review : undefined
+  const target = avatarSelectionTarget(skill, userId, useStore.getState().libraryEntries)
+    ?? (review && localReview?.id === review.draftId ? localReview.boundTarget : undefined)
+  let localTarget: OperationLocalAvatarTarget | undefined
+  const firstEntryWithoutRevision = target?.type === 'libraryEntry' && target.entryRevision === 1
+    && !target.authorSkillId && (skill.avatarAccountUserId !== userId || skill.avatarSelectionRevision === undefined)
+  if ((!target || firstEntryWithoutRevision) && !review && !historyChoice && image && canDraftLocalAvatar(skill, userId)) {
+    const avatarLocalId = await invoke<string>('operation_avatar_identity', {
+      space, skillId: skill.id, expectedAvatarLocalId: skill.avatarLocalId ?? null,
+    })
+    if (!sessionScopeMatches(session)) throw new Error('Cannot identify this Skill’s avatar')
+    const latest = useStore.getState()
+    const current = latest.skills.find(item => item.id === skill.id)
+    if (!current || current.localPath !== skill.localPath || current.avatarLocalId !== skill.avatarLocalId
+      || !canDraftLocalAvatar(current, userId)) {
+      throw new Error('Cannot identify this Skill’s avatar')
+    }
+    latest.setSkills(latest.skills.map(item => item === current ? { ...item, avatarLocalId } : item))
+    localTarget = { type: 'local', skillId: skill.id, avatarLocalId }
+  }
+  const operationTarget = localTarget ?? target
+  if (!operationTarget) throw new Error('Cannot identify this Skill’s avatar')
+  const key = operationAvatarKey(operationTarget)
   const previous = selections.get(key)
-  if (review && (previous?.review?.id !== review.draftId || JSON.stringify(target) !== JSON.stringify(review.target))) {
+  if (review && ((previous?.review?.id !== review.draftId && localReview?.id !== review.draftId)
+    || JSON.stringify(target) !== JSON.stringify(review.target))) {
     throw new Error('Cannot identify this Skill’s avatar')
+  }
+  if (review && localReview?.id === review.draftId) {
+    const retained = await readPreview(space, review.draftId)
+    if (!retained || !sessionScopeMatches(session)
+      || (localKey && selections.get(localKey)?.review?.id !== review.draftId)) {
+      throw new Error('Cannot identify this Skill’s avatar')
+    }
   }
   const historyItem = historyChoice?.history.items.find(item => item.id === historyChoice.historyId)
   const known = Math.max(previous?.confirmed?.selectionRevision ?? -1,
@@ -168,16 +212,23 @@ export async function saveAvatarSelection(
   const expectedRevision = review ? review.selection.selectionRevision : known < 0 ? null : known
   const id = crypto.randomUUID()
   const draft = review ? review.image : image
-  const intent: OperationIntent = historyChoice
-    ? { type: 'selectAvatarHistory', target, expectedRevision: historyChoice.history.selectionRevision, historyId: historyChoice.historyId }
-    : { type: draft ? 'setAvatar' : 'restoreAvatar', target, expectedRevision }
+  let intent: Extract<OperationIntent, { type: 'setAvatar' | 'restoreAvatar' | 'selectAvatarHistory' }>
+  if (historyChoice && target) {
+    intent = { type: 'selectAvatarHistory', target, expectedRevision: historyChoice.history.selectionRevision, historyId: historyChoice.historyId }
+  } else if (draft && localTarget) {
+    intent = { type: 'setAvatar', target: localTarget, expectedRevision: null }
+  } else if (target) {
+    intent = { type: draft ? 'setAvatar' : 'restoreAvatar', target, expectedRevision }
+  } else {
+    throw new Error('Cannot identify this Skill’s avatar')
+  }
   const previewImage = historyItem ? { avatarUrl: historyItem.url } : draft ? { cropUrl: avatarPreviewUrl(draft) } : undefined
   submitted.set(id, { key, image: previewImage })
   // Publication happens in the confirmation call stack, without a network
   // read. The native queue preserves a missing-revision draft without dispatch.
   selections.set(key, {
     ...previous, preview: previewImage ? { id, image: previewImage } : undefined, review: undefined, pendingId: id,
-    unsentDraftId: intent.expectedRevision === null ? id : undefined,
+    unsentDraftId: intent.expectedRevision === null ? id : undefined, sequence: Number.POSITIVE_INFINITY,
   })
   publish()
   const enqueue = (enqueueTails.get(key) ?? Promise.resolve()).catch(() => undefined).then(async () => {
@@ -189,8 +240,8 @@ export async function saveAvatarSelection(
     await enqueueOperation(space, id, intent, intent.type === 'setAvatar' && draft
       ? { type: 'avatar', imageBase64: draft.dataBase64 } : undefined)
     if (!sessionScopeMatches(session)) return
-    if (previous?.unsentDraftId) {
-      const previousId = previous.unsentDraftId
+    const previousId = previous?.unsentDraftId ?? (review?.draftId === localReview?.id ? localReview?.id : undefined)
+    if (previousId) {
       await cancelOperation(space, previousId).then(() => {
         if (sessionScopeMatches(session)) submitted.delete(previousId)
       }).catch(() => undefined)
@@ -202,9 +253,7 @@ export async function saveAvatarSelection(
     if (sessionScopeMatches(session)) {
       submitted.delete(id)
       if (enqueueTails.get(key) === enqueue) {
-        selections.set(key, {
-          ...selections.get(key), preview: undefined, review: previous?.review, unsentDraftId: previous?.review?.id, pendingId: previous?.pendingId,
-        })
+        selections.set(key, { ...previous, confirmed: selections.get(key)?.confirmed ?? previous?.confirmed })
         publish()
         refreshOperationJobs()
       }
@@ -215,7 +264,7 @@ export async function saveAvatarSelection(
   }
 }
 
-function isAvatarIntent(intent: OperationIntent): intent is Extract<OperationIntent, { target: AvatarSelectionTarget }> {
+function isAvatarIntent(intent: OperationIntent): intent is Extract<OperationIntent, { type: 'setAvatar' | 'restoreAvatar' | 'selectAvatarHistory' }> {
   return intent.type === 'setAvatar' || intent.type === 'restoreAvatar' || intent.type === 'selectAvatarHistory'
 }
 
@@ -224,7 +273,7 @@ export function usePendingAvatarJob(target: AvatarSelectionTarget | null): strin
   if (!target) return undefined
   const key = avatarSelectionKey(target)
   return jobs.find(job => (job.phase === 'pending' || job.phase === 'verify' || job.phase === 'project')
-    && isAvatarIntent(job.intent) && avatarSelectionKey(job.intent.target) === key)?.clientOperationId
+    && isAvatarIntent(job.intent) && operationAvatarKey(job.boundAvatarTarget ?? job.intent.target) === key)?.clientOperationId
 }
 
 function applyJobs(jobs: readonly OperationJob[], session: SessionScope, current: () => boolean): void {
@@ -234,13 +283,18 @@ function applyJobs(jobs: readonly OperationJob[], session: SessionScope, current
   const saving = new Set([...submitted].filter(([id]) => !retained.has(id)).map(([, draft]) => draft.key))
   for (const job of jobs) {
     if (!isAvatarIntent(job.intent)) continue
-    const key = avatarSelectionKey(job.intent.target)
+    const key = operationAvatarKey(job.intent.target)
     if (job.phase !== 'cancelled' && job.sequence >= (latest.get(key)?.sequence ?? -1)) latest.set(key, job)
     const result = job.receipt?.result
     if (job.receipt?.clientOperationId !== job.clientOperationId || !result || typeof result !== 'object' || !('current' in result)) continue
     const confirmed = readAvatarSelection(result.current)
-    const previous = results.get(key)
-    if (confirmed) results.set(key, previous ? preferAvatarSelection(previous, confirmed) : confirmed)
+    const confirmedKey = operationAvatarKey(job.boundAvatarTarget ?? job.intent.target)
+    const previous = results.get(confirmedKey)
+    if (confirmed) results.set(confirmedKey, previous ? preferAvatarSelection(previous, confirmed) : confirmed)
+    if (confirmed && key !== confirmedKey) {
+      const prior = results.get(key)
+      results.set(key, prior ? preferAvatarSelection(prior, confirmed) : confirmed)
+    }
   }
   for (const [key, confirmed] of results) confirm(key, confirmed, session)
   let changed = false
@@ -261,14 +315,17 @@ function applyJobs(jobs: readonly OperationJob[], session: SessionScope, current
     const pendingId = !needsAttention && job.phase !== 'complete' ? id : undefined
     const unsent = needsAttention && job.attentionReason === 'selectionRevisionRequired'
     const review: ReviewDraft | undefined = unsent || (needsAttention && job.attentionReason === 'conflict')
-      ? { id, reset: intent.type === 'restoreAvatar', history: intent.type === 'selectAvatarHistory' ? true : undefined }
+      ? { id, reset: intent.type === 'restoreAvatar', history: intent.type === 'selectAvatarHistory' ? true : undefined, boundTarget: job.boundAvatarTarget }
       : undefined
-    const pendingImage = intent.type === 'setAvatar' && (unsent || (!needsAttention && job.phase !== 'complete'))
+    const waitingForBinding = job.attentionReason === 'avatarBindingRequired'
+    const pendingImage = intent.type === 'setAvatar' && (unsent || waitingForBinding || (!needsAttention && job.phase !== 'complete'))
     const pendingHistory = intent.type === 'selectAvatarHistory' && !needsAttention && job.phase !== 'complete'
     const image = draft?.image ?? (previewId === id ? selection?.preview?.image : undefined)
     const preview = (pendingImage || pendingHistory) && image ? { id, image } : undefined
-    if (preview?.id !== previewId || review?.id !== selection?.review?.id || pendingId !== selection?.pendingId) {
-      selections.set(key, { ...selection, preview, review, pendingId, unsentDraftId: unsent ? id : undefined })
+    if (preview?.id !== previewId || review?.id !== selection?.review?.id || pendingId !== selection?.pendingId
+      || job.sequence !== selection?.sequence) {
+      selections.set(key, { ...selection, preview, review, pendingId, sequence: job.sequence,
+        unsentDraftId: unsent || waitingForBinding ? id : undefined })
       changed = true
     }
     if (pendingImage && !preview && session.space) {
@@ -278,12 +335,12 @@ function applyJobs(jobs: readonly OperationJob[], session: SessionScope, current
         publish()
       }).catch(() => undefined)
     }
-    if (job.phase === 'complete' && draft && !results.get(key)?.restorePending) {
+    if (job.phase === 'complete' && draft && !results.get(operationAvatarKey(job.boundAvatarTarget ?? intent.target))?.restorePending) {
       const message = intent.type === 'restoreAvatar' ? t('Restored default avatar') : t('Avatar updated')
       toast(message, 'default', undefined, undefined, session)
     }
   }
-  for (const job of jobs) if (job.phase === 'complete' || job.phase === 'needsAttention' || job.phase === 'cancelled') {
+  for (const job of jobs) if (job.phase === 'complete' || (job.phase === 'needsAttention' && job.attentionReason !== 'avatarBindingRequired') || job.phase === 'cancelled') {
     submitted.delete(job.clientOperationId)
   }
   if (changed) publish()

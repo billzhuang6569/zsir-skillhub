@@ -5,17 +5,22 @@ import type { SpaceHandle } from './tauri.js'
 export type OperationAvatarTarget =
   | { type: 'author'; skillId: string }
   | { type: 'libraryEntry'; entryId: string; authorSkillId?: string | null; entryRevision: number }
+export type OperationLocalAvatarTarget = { type: 'local'; skillId: string; avatarLocalId: string }
 
 export type OperationVersionTarget =
-  | { type: 'libraryEntry'; entryId: string; expectedRevision: number; expectedAuthorSkillId?: string | null }
+  | { type: 'libraryEntry'; entryId: string; expectedRevision: number; expectedAuthorSkillId?: string | null;
+      sharePreparation?: { teamId: string; membershipId: string; previousSkillId?: string } }
+  | { type: 'existingAuthor'; skillId: string }
   | { type: 'createLibraryEntry' }
 
 export type OperationShareSource =
   | { type: 'formal'; skillId: string; versionId: string }
-  | { type: 'prepared'; operationId: string; expectedSkillId?: string }
+  | { type: 'prepared'; operationId: string; expectedSkillId?: string;
+      previousShare?: { skillId: string; expectedShareRevision: number } }
 
 export type OperationIntent =
-  | { type: 'setAvatar' | 'restoreAvatar'; target: OperationAvatarTarget; expectedRevision: number | null }
+  | { type: 'setAvatar'; target: OperationAvatarTarget | OperationLocalAvatarTarget; expectedRevision: number | null }
+  | { type: 'restoreAvatar'; target: OperationAvatarTarget; expectedRevision: number | null }
   | { type: 'selectAvatarHistory'; target: OperationAvatarTarget; expectedRevision: number; historyId: string }
   | { type: 'prepareVersion'; localSkillId: string; target: OperationVersionTarget; versionLabel: string }
   | { type: 'shareVersion'; source: OperationShareSource; teamId: string; expectedShareRevision: number; membershipId: string }
@@ -28,6 +33,7 @@ export type OperationPayload =
 export type OperationJob = {
   clientOperationId: string
   intent: OperationIntent
+  boundAvatarTarget?: OperationAvatarTarget
   receipt: { clientOperationId: string; result: unknown } | null
   phase: 'pending' | 'verify' | 'project' | 'complete' | 'cancelled' | 'needsAttention'
   attempts: number

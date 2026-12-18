@@ -1,10 +1,11 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { useStore, type LocalSkill } from '../store/index.js'
-import { sameSpace } from '../lib/api.js'
+import { apiGetSkillVersions, sameSpace } from '../lib/api.js'
 import { cloudSelectionId } from '../lib/cloud-selection.js'
 import { t, useI18n } from '../lib/i18n.js'
 import { enqueueOperation, listOperationJobs, readOperationShareState, type OperationShareState } from '../lib/operation-runner.js'
-import { canShareSkill, createShareSubmission, isShareJobForSkill, preparationFor, shareAuthorSkillId, shareVersionChoice, submitShare, supportsPinnedShare, type ShareSubmission } from '../lib/team-share-operation.js'
+import { canShareSkill, createShareSubmission, isShareJobForSkill, preparationFor, PERSONAL_SHARE_PREPARATION, shareVersionChoice, submitShare, supportsPinnedShare, type ShareSubmission } from '../lib/team-share-operation.js'
+import type { LibraryEntryList } from '../lib/library-sync.js'
 import { libraryListEntries, type SpaceHandle } from '../lib/tauri.js'
 import { refreshOperationJobs, useOperationJobs, useOperationOnline } from '../lib/use-operation-jobs.js'
 import FocusTrapDialog from './FocusTrapDialog.js'
@@ -12,7 +13,7 @@ import { Icon } from './Icon.js'
 import { TeamAvatar } from './TeamSwitcher.js'
 import './SkillControls.css'
 
-type Baseline = { skillId: string; teamId: string; membershipId: string; state: OperationShareState }
+type Baseline = { skillId: string; teamId: string; membershipId: string; state: OperationShareState; publishedLabels?: Set<string> }
 const shareBaselines = new WeakMap<SpaceHandle, Map<string, Baseline>>()
 
 export default function TeamShareDialog({ skills, onClose, onShared }: { skills: LocalSkill[]; onClose: () => void; onShared?: () => void }) {
@@ -27,7 +28,7 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
   const activeUserId = useStore(state => state.currentUser?.id)
   const spacePending = useStore(state => state.spacePending)
   const teams = useStore(state => state.teams)
-  const inventory = useStore(state => state.libraryEntries)
+  const cachedInventory = useStore(state => state.libraryEntries)
   const capabilities = useStore(state => state.serverInfo?.capabilities)
   const jobs = useOperationJobs()
   const online = useOperationOnline()
@@ -35,6 +36,7 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
   const teamDescriptionId = useId()
   const [preflight, setPreflight] = useState<{ teamId: string; states: Map<string, Baseline>; failures: Set<string> }>()
   const [attempt, setAttempt] = useState(0)
+  const [inventoryRead, setInventoryRead] = useState<{ attempt: number; value: LibraryEntryList | null }>()
   const [allowEntryCreation, setAllowEntryCreation] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [failures, setFailures] = useState<Set<string>>(new Set())
@@ -48,21 +50,30 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
   const supported = supportsPinnedShare(capabilities)
   const team = teams.find(item => item.id === teamId)
   const membershipId = team?.membershipId
+  const personalPreparation = capabilities?.includes(PERSONAL_SHARE_PREPARATION) === true
+  const needsInventory = selected.some(skill => skill.libraryEntryId || skill.libraryAccountId)
+  const offlineInventory = !online && cachedInventory?.userId === userId && cachedInventory?.space
+    && sameSpace(space, cachedInventory.space) ? cachedInventory : null
+  const inventory = inventoryRead?.attempt === attempt ? inventoryRead.value : offlineInventory
+  const inventoryFailed = needsInventory && inventoryRead?.attempt === attempt && !inventory
 
   useEffect(() => {
     if (spacePending || activeUserId !== userId || !sameSpace(activeSpace, space)) onClose()
   }, [activeSpace, activeUserId, spacePending, onClose, userId, space])
 
   useEffect(() => {
-    if (!space || !online || !userId || !supported) return
-    const needsEntry = selected.some(skill => skill.libraryEntryId && !shareVersionChoice(skill, userId, inventory)?.versionId)
-    if (!needsEntry) return
+    if (!space || !online || !userId || !supported || !needsInventory) return
     let active = true
     void libraryListEntries(space).then(result => {
-      if (active && matchesScope() && result.userId === userId) useStore.getState().setLibraryEntries(result)
-    }).catch(() => { /* Native validation remains required when using an existing baseline. */ })
+      if (!active || !matchesScope()) return
+      if (result.userId !== userId || (result.space && !sameSpace(space, result.space))) throw new Error('Account changed')
+      setInventoryRead({ attempt, value: result })
+      if (result.space) useStore.getState().setLibraryEntries(result)
+    }).catch(() => {
+      if (active && matchesScope()) setInventoryRead({ attempt, value: null })
+    })
     return () => { active = false }
-  }, [space, online, userId, supported, selected])
+  }, [space, online, userId, supported, needsInventory, attempt])
 
   useEffect(() => {
     if (!space || !userId || !teamId || !membershipId || !supported) return
@@ -73,10 +84,13 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
       shareBaselines.set(space, cache)
     }
     const previous = cache
-    const ids = [...new Set(selected.flatMap(skill => {
-      const id = shareAuthorSkillId(skill, userId, inventory)
-      return id ? [id] : []
-    }))]
+    const targets = new Map<string, boolean>()
+    for (const skill of selected) {
+      const version = shareVersionChoice(skill, userId, inventory, personalPreparation)
+      const id = version?.skillId ?? version?.previousSkillId
+      if (id) targets.set(id, Boolean(targets.get(id) || (version?.versionId === undefined && version?.target.type === 'existingAuthor')))
+    }
+    const ids = [...targets.keys()]
     setPreflight(undefined)
     void (async (): Promise<void> => {
       const states = new Map<string, Baseline>()
@@ -84,20 +98,25 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
       // Bound concurrent requests for large selections. No account sync or package work here.
       for (let start = 0; start < ids.length && active && matchesScope(); start += 5) {
         await Promise.all(ids.slice(start, start + 5).map(async skillId => {
-          const key = JSON.stringify([skillId, teamId, membershipId])
+          const key = JSON.stringify([userId, skillId, teamId, membershipId])
           try {
             if (!online) {
               const cached = previous.get(key)
-              if (cached) { states.set(skillId, cached); return }
+              if (cached && (!targets.get(skillId) || cached.publishedLabels)) { states.set(skillId, cached); return }
               errors.add(skillId)
               return
             }
-            const state = await readOperationShareState(space, skillId, teamId)
+            const [state, versions] = await Promise.all([
+              readOperationShareState(space, skillId, teamId),
+              targets.get(skillId) ? apiGetSkillVersions(skillId, undefined, space) : undefined,
+            ])
             if (!active || !matchesScope()) return
             if (state.membershipId !== membershipId || !Number.isSafeInteger(state.shareRevision) || state.shareRevision < 0) {
               throw new Error('Team membership changed')
             }
-            const baseline = { skillId, teamId, membershipId, state }
+            const publishedLabels = versions ? new Set(versions.filter(version => version.packageSha256
+              && versions.filter(candidate => candidate.version === version.version).length === 1).map(version => version.version)) : undefined
+            const baseline = { skillId, teamId, membershipId, state, publishedLabels }
             previous.set(key, baseline)
             states.set(skillId, baseline)
           } catch { errors.add(skillId) }
@@ -106,12 +125,13 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
       if (active && matchesScope()) setPreflight({ teamId, states, failures: errors })
     })()
     return () => { active = false }
-  }, [space, userId, teamId, membershipId, supported, online, selected, attempt, inventory])
+  }, [space, userId, teamId, membershipId, supported, online, selected, attempt, inventory, personalPreparation])
 
   const rows = selected.map(skill => {
     const id = cloudSelectionId(skill)
-    const version = userId ? shareVersionChoice(skill, userId, inventory) : null
-    const candidate = version?.skillId ? preflight?.states.get(version.skillId) : undefined
+    const version = userId ? shareVersionChoice(skill, userId, inventory, personalPreparation) : null
+    const baselineId = version?.skillId ?? version?.previousSkillId
+    const candidate = baselineId ? preflight?.states.get(baselineId) : undefined
     const baseline = candidate?.teamId === teamId && candidate?.membershipId === membershipId ? candidate : undefined
     const job = jobs.find(item => item.intent.type === 'shareVersion' && item.intent.teamId === teamId
       && (item.phase !== 'needsAttention' ? !['complete', 'cancelled'].includes(item.phase) : item.retryable)
@@ -120,18 +140,35 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
     if (submitted.current.has(id)) reason = t('Sharing…')
     else if (skill.hasWorkingCopy) reason = t('Resolve unsaved changes first')
     else if (skill.cloudDownload || !skill.localPath) reason = t('Download is not complete')
+    else if (!online && (skill.libraryEntryId || skill.libraryAccountId) && !version?.skillId && !submissions.current.has(id)) {
+      reason = t('Connect to verify sharing status.')
+    }
+    else if ((skill.libraryEntryId || skill.libraryAccountId) && !inventory && !submissions.current.has(id)) {
+      reason = t(!online ? 'Connect to verify sharing status.' : inventoryFailed
+        ? 'Could not verify sharing status.' : 'Checking team access and sharing status')
+    }
+    else if (skill.libraryEntryId && inventory && !inventory.entries.some(entry => entry.entryId === skill.libraryEntryId && !entry.deleted)
+      && !submissions.current.has(id)) {
+      reason = t('This Skill is missing from your account library. Refresh My Skills and reopen sharing.')
+    }
     else if (!userId || !canShareSkill(skill, userId, inventory)) {
       reason = t('The current account does not have author permissions')
     } else if (submissions.current.has(id)) {
       // The retry uses the already-confirmed submission even if a newer receipt arrives.
       reason = undefined
+    } else if (!version && !personalPreparation
+      && inventory?.entries.some(entry => entry.entryId === skill.libraryEntryId && entry.authorSkillId === null && !entry.deleted)) {
+      reason = t('Update the server to share this Skill from your account library.')
     } else if (!version) reason = t('A saved version could not be verified.')
     else if (job) reason = t(job.phase === 'needsAttention' || preparationFor(job, jobs)?.phase === 'needsAttention' ? 'Check this task in Notifications' : 'Already queued')
     else if (baseline?.state.shared) reason = t('Already shared')
-    else if (version.skillId && team && !baseline) {
-      reason = preflight?.failures.has(version.skillId)
+    else if (baselineId && team && !baseline) {
+      reason = preflight?.failures.has(baselineId)
         ? t(online ? 'Could not verify sharing status.' : 'Connect to verify sharing status.')
         : t('Checking team access and sharing status')
+    } else if (version.versionId === undefined && version.target.type === 'existingAuthor' && baseline
+      && !baseline.publishedLabels?.has(version.label)) {
+      reason = t('Publish this saved version from the Skill details, then reopen sharing.')
     } else if (version.versionId === undefined && version.target.type === 'createLibraryEntry' && !allowEntryCreation) {
       reason = t('Account library approval required')
     }
@@ -157,11 +194,15 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
           const baseline = row.baseline
           const live = useStore.getState().skills.find(skill => cloudSelectionId(skill) === row.id)
           if (live && (live.hasWorkingCopy || live.version !== row.skill.version
-            || live.formalVersionId !== row.skill.formalVersionId || live.versionReceiptId !== row.skill.versionReceiptId)) {
+            || live.formalVersionId !== row.skill.formalVersionId || live.versionReceiptId !== row.skill.versionReceiptId
+            || live.libraryEntryId !== row.skill.libraryEntryId || live.libraryAccountId !== row.skill.libraryAccountId
+            || live.serverId !== row.skill.serverId || live.serverOwnerId !== row.skill.serverOwnerId
+            || (version.versionId === undefined && version.payload.expectedGitHash
+              && !live.versions.some(item => item.isCurrent && item.gitHash === version.payload.expectedGitHash)))) {
             failed.add(row.id)
             continue
           }
-          if (version.skillId && (!baseline || baseline.teamId !== team.id || baseline.membershipId !== membershipId)) {
+          if ((version.skillId || version.previousSkillId) && (!baseline || baseline.teamId !== team.id || baseline.membershipId !== membershipId)) {
             failed.add(row.id)
             continue
           }
@@ -221,7 +262,7 @@ export default function TeamShareDialog({ skills, onClose, onShared }: { skills:
       {supported && !teams.length && <p className="modal-copy">{t('No teams available')}</p>}
       <div className="modal-actions">
         <button className="btn btn-ghost" disabled={submitting} onClick={onClose}>{t(submissions.current.size ? 'Close' : 'Cancel')}</button>
-        {online && Boolean(preflight?.failures.size) && !submitting && <button className="btn btn-white" onClick={() => setAttempt(value => value + 1)}>{t('Retry verification')}</button>}
+        {online && (inventoryFailed || Boolean(preflight?.failures.size)) && !submitting && <button className="btn btn-white" onClick={() => setAttempt(value => value + 1)}>{t('Retry verification')}</button>}
         <button className="btn btn-obsidian" disabled={submitting || !supported || !membershipId || !eligible.length} onClick={() => void submit()}>
           <Icon name="share-2" size={12} />{t(submitting ? 'Queueing shares…' : failures.size ? 'Retry' : 'Share')}
         </button>

@@ -256,7 +256,19 @@ pub(crate) fn available_bytes(path: &Path) -> Result<u64, String> {
 #[cfg(windows)]
 pub(crate) fn available_bytes(path: &Path) -> Result<u64, String> {
     use std::os::windows::ffi::OsStrExt;
-    let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let disk_error = |error| format!("Unable to verify free disk space: {error}");
+    // Canonicalizing an existing directory gives Win32 an absolute extended-length
+    // path and keeps the query on the volume that actually stores the data.
+    let directory = fs::canonicalize(path).map_err(disk_error)?;
+    if !fs::metadata(&directory).map_err(disk_error)?.is_dir() {
+        return Err("Unable to verify free disk space: expected a directory".into());
+    }
+    let mut path: Vec<u16> = directory.as_os_str().encode_wide().collect();
+    // UNC directory names require the trailing separator.
+    if path.last() != Some(&(b'\\' as u16)) {
+        path.push(b'\\' as u16);
+    }
+    path.push(0);
     let mut available = 0;
     if unsafe {
         windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
@@ -267,7 +279,7 @@ pub(crate) fn available_bytes(path: &Path) -> Result<u64, String> {
         )
     } == 0
     {
-        return Err("Unable to verify free disk space".into());
+        return Err(disk_error(std::io::Error::last_os_error()));
     }
     Ok(available)
 }
@@ -1092,6 +1104,27 @@ pub fn rollback_at(home: &Path, user_home: &Path, session: &RuntimeSession) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn available_bytes_checks_an_existing_long_directory() {
+        use std::os::windows::ffi::OsStrExt;
+
+        let fixture = Fixture::new();
+        let component = "queue".repeat(24);
+        let directory = fixture
+            .root
+            .join(&component)
+            .join(&component)
+            .join("inputs");
+        assert!(directory.as_os_str().encode_wide().count() > 260);
+        assert!(available_bytes(&directory).is_err());
+        fs::create_dir_all(&directory).unwrap();
+        available_bytes(&directory).unwrap();
+        let file = directory.join("record");
+        fs::write(&file, b"queue record").unwrap();
+        assert!(available_bytes(&file).is_err());
+    }
 
     #[test]
     fn fast_path_snapshot_switch_race_initializes_the_latest_identity() {

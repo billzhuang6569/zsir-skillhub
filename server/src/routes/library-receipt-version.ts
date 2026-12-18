@@ -6,6 +6,7 @@ import { db } from '../db.js'
 import type { AttemptLimiter } from '../lib/attempt-limiter.js'
 import { CardIntegrityError, readCardBytes } from '../lib/card-store.js'
 import { lockSkillMutation, lockUserMutation } from '../lib/mutation-lock.js'
+import { sharedPackageName } from '../lib/personal-share-name.js'
 import { redactSensitiveContent } from '../lib/sensitive-content.js'
 import { ensurePersonalClassification } from '../lib/scoped-taxonomy.js'
 import { CatalogAuthorshipError, grantCard } from '../lib/skill-cards.js'
@@ -160,7 +161,7 @@ export function registerReceiptVersionPreparation(
           const version = await tx.skillVersion.create({ data: {
             skillId: skill.id, version: intent.label, cardSha256: receipt.cardSha256,
             packageSha256: receipt.cardSha256, packageSize: data.length, packageData: data,
-            profileSnapshotVersion: 1, skillName: skill.name, displayName: skill.displayName,
+            profileSnapshotVersion: 1, skillName: sharedPackageName(skill, entry.name), displayName: skill.displayName,
             description: skill.description, sourceUrl: skill.sourceUrl, category: skill.category,
             labels: jsonArray(skill.labels), triggerScenarios: jsonArray(skill.triggerScenarios),
             compatibleAgents: jsonArray(skill.compatibleAgents), envDependencies, sourceContent,

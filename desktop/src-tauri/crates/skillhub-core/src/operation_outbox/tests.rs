@@ -45,6 +45,380 @@ fn avatar() -> Intent {
     }
 }
 
+fn local_avatar_draft(queue: &Outbox) -> (PathBuf, Uuid, Intent) {
+    let root = queue.workspace.join("skills/demo");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("SKILL.md"), "# My Skill\n").unwrap();
+    let legacy_id = Uuid::new_v4().to_string();
+    crate::commands::library_write_profile(
+        &root,
+        &crate::SkillHubProfile {
+            id: Some(legacy_id.clone()),
+            avatar_local_id: Some(legacy_id.clone()),
+            scope: Some(crate::spaces::SidecarScope::for_session(&queue.session)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let fingerprint = crate::commands::library_tree_fingerprint(&root).unwrap();
+    let avatar_local_id = queue.ensure_avatar_identity("demo", None).unwrap();
+    assert_ne!(avatar_local_id.to_string(), legacy_id);
+    assert_eq!(
+        fingerprint,
+        crate::commands::library_tree_fingerprint(&root).unwrap()
+    );
+    (
+        root,
+        avatar_local_id,
+        Intent::SetAvatar {
+            target: AvatarTarget::Local {
+                skill_id: "demo".into(),
+                avatar_local_id,
+            },
+            expected_revision: None,
+        },
+    )
+}
+
+fn bind_local_avatar_fixture(queue: &Outbox, root: &Path, entry: Uuid, revision: u64) {
+    let mut profile = crate::commands::library_read_profile_readonly(root).unwrap();
+    profile.library_entry_id = Some(entry.to_string());
+    profile.library_account_id = Some(queue.session.user_id().to_owned());
+    crate::commands::library_write_profile(root, &profile).unwrap();
+    let index = crate::library_sync::index::index_path(
+        &queue.session.storage_root(&queue.home),
+        queue.session.user_id(),
+    )
+    .unwrap();
+    fs::create_dir_all(index.parent().unwrap()).unwrap();
+    fs::write(index, serde_json::to_vec(&serde_json::json!({
+        "version": 2, "userId": queue.session.user_id(), "entries": {
+            (entry.to_string()): { "skillId": "demo", "revision": revision, "cardSha256": "card", "baseline": {
+                "contentHash": "unchanged", "executablePaths": [], "profile": { "displayName": "My Skill" }
+            } }
+        }
+    })).unwrap()).unwrap();
+}
+
+#[test]
+fn avatar_draft_retains_the_newest_image_across_switch_and_restart_and_binds_once() {
+    let fixture = Fixture::new();
+    let queue = fixture.official();
+    let user = queue.session.user_id().to_owned();
+    let (root, _, intent) = local_avatar_draft(&queue);
+    let [first, second, entry] = std::array::from_fn(|_| Uuid::new_v4());
+    queue
+        .enqueue_avatar(first, intent.clone(), b"crop A")
+        .unwrap();
+    queue
+        .enqueue_avatar(second, intent.clone(), b"crop B")
+        .unwrap();
+    assert!(queue
+        .enqueue_avatar(second, intent, b"other bytes")
+        .is_err());
+    assert!(queue.claim(second).unwrap().is_none());
+    let other = fixture.sign_in(Deployment::Official, &Uuid::new_v4().to_string(), 1);
+    assert!(other.jobs().unwrap().is_empty());
+    assert!(queue.retained_avatar(second).is_err());
+
+    let recovered = fixture.sign_in(Deployment::Official, &user, 2);
+    assert_eq!(
+        recovered.retained_avatar(second).unwrap().as_deref(),
+        Some(b"crop B".as_slice())
+    );
+    assert!(recovered.avatar_draft_binding(first).unwrap().is_none());
+    assert_eq!(recovered.job_phase(first).unwrap(), Some(Phase::Cancelled));
+    assert!(recovered.avatar_draft_binding(second).unwrap().is_none());
+    bind_local_avatar_fixture(&recovered, &root, entry, 1);
+    let binding = recovered.avatar_draft_binding(second).unwrap().unwrap();
+    let target = AvatarTarget::LibraryEntry {
+        entry_id: entry,
+        author_skill_id: None,
+        entry_revision: 1,
+    };
+    assert!(recovered
+        .bind_avatar_draft(second, &binding, target.clone(), 0)
+        .unwrap());
+    assert!(!recovered
+        .bind_avatar_draft(second, &binding, target, 0)
+        .unwrap());
+    let claim = recovered.claim(second).unwrap().unwrap();
+    assert_eq!(claim.job.client_operation_id, second);
+    assert_eq!(claim.job.dispatch_revision, Some(0));
+    assert!(matches!(claim.input, Some(Input::Avatar(bytes)) if bytes == b"crop B"));
+}
+
+#[test]
+fn avatar_draft_rechecks_binding_and_later_author_choice_after_network_read() {
+    let fixture = Fixture::new();
+    let queue = fixture.official();
+    let (root, _, intent) = local_avatar_draft(&queue);
+    let [a, b, entry, author] = std::array::from_fn(|_| Uuid::new_v4());
+    queue.enqueue_avatar(a, intent, b"A").unwrap();
+    bind_local_avatar_fixture(&queue, &root, entry, 1);
+    let stale = queue.avatar_draft_binding(a).unwrap().unwrap();
+    let target = AvatarTarget::LibraryEntry {
+        entry_id: entry,
+        author_skill_id: Some(author),
+        entry_revision: 2,
+    };
+    bind_local_avatar_fixture(&queue, &root, entry, 2);
+    assert!(!queue
+        .bind_avatar_draft(a, &stale, target.clone(), 0)
+        .unwrap());
+    let current = queue.avatar_draft_binding(a).unwrap().unwrap();
+    queue
+        .enqueue_avatar(
+            b,
+            Intent::SetAvatar {
+                target: AvatarTarget::Author { skill_id: author },
+                expected_revision: Some(1),
+            },
+            b"B",
+        )
+        .unwrap();
+    assert!(queue.bind_avatar_draft(a, &current, target, 0).unwrap());
+    assert_eq!(queue.job_phase(a).unwrap(), Some(Phase::Cancelled));
+    assert!(queue.claim(b).unwrap().is_some());
+}
+
+#[test]
+fn avatar_draft_unknown_revision_requires_review_and_recreated_sources_cannot_read_it() {
+    let fixture = Fixture::new();
+    let queue = fixture.official();
+    let (root, local_id, intent) = local_avatar_draft(&queue);
+    let [draft, entry] = std::array::from_fn(|_| Uuid::new_v4());
+    queue
+        .enqueue_avatar(draft, intent, b"original crop")
+        .unwrap();
+    let copied = queue.workspace.join("skills/copied");
+    fs::create_dir(&copied).unwrap();
+    fs::copy(root.join("SKILL.md"), copied.join("SKILL.md")).unwrap();
+    fs::copy(root.join(".skillhub.json"), copied.join(".skillhub.json")).unwrap();
+    assert!(queue.retained_avatar(draft).unwrap().is_some());
+    assert_ne!(
+        queue
+            .ensure_avatar_identity("copied", Some(local_id))
+            .unwrap(),
+        local_id
+    );
+    assert!(queue
+        .ensure_avatar_identity("copied", Some(local_id))
+        .is_err());
+    assert!(queue.retained_avatar(draft).unwrap().is_some());
+
+    bind_local_avatar_fixture(&queue, &root, entry, 1);
+    let binding = queue.avatar_draft_binding(draft).unwrap().unwrap();
+    let target = AvatarTarget::LibraryEntry {
+        entry_id: entry,
+        author_skill_id: None,
+        entry_revision: 1,
+    };
+    assert!(queue.bind_avatar_draft(draft, &binding, target, 7).unwrap());
+    assert!(queue.claim(draft).unwrap().is_none());
+    assert_eq!(
+        queue.jobs().unwrap()[0].attention_reason,
+        Some(AttentionReason::SelectionRevisionRequired)
+    );
+    let old_root = queue.workspace.join("old-demo");
+    fs::rename(&root, &old_root).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::copy(old_root.join("SKILL.md"), root.join("SKILL.md")).unwrap();
+    fs::copy(old_root.join(".skillhub.json"), root.join(".skillhub.json")).unwrap();
+    assert!(queue.retained_avatar(draft).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn avatar_draft_runner_reads_exact_binding_and_only_uploads_an_untouched_selection() {
+    use crate::operation_runner::{run_lane_pass, Lane};
+    use serde_json::{json, Value};
+    for (selection_revision, legacy_author) in [(0, false), (7, false), (0, true)] {
+        let fixture = Fixture::new();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (deployment, health) = history_test_server(&listener);
+        let queue = fixture.sign_in(deployment, &Uuid::new_v4().to_string(), 1);
+        let (root, _, intent) = local_avatar_draft(&queue);
+        let [id, entry, author] = std::array::from_fn(|_| Uuid::new_v4());
+        let image = b"\xff\xd8\xffcrop";
+        queue.enqueue_avatar(id, intent, image).unwrap();
+        assert!(
+            !run_lane_pass(&fixture.0, &queue.session, Lane::Avatar)
+                .await
+                .unwrap()
+                .changed
+        );
+        if legacy_author {
+            let mut profile = crate::commands::library_read_profile_readonly(&root).unwrap();
+            profile.server_id = Some(author.to_string());
+            profile.server_owner_id = Some(queue.session.user_id().to_owned());
+            profile.is_own = Some(true);
+            crate::commands::library_write_profile(&root, &profile).unwrap();
+        } else {
+            bind_local_avatar_fixture(&queue, &root, entry, 1);
+        }
+        let server = tokio::spawn(async move {
+            let (kind, target_id, lookup, listing, target) = if legacy_author {
+                (
+                    "author",
+                    author,
+                    "/api/skills",
+                    json!([{"id":author,"name":"demo"}]),
+                    json!({"kind":"author","skillId":author}),
+                )
+            } else {
+                (
+                    "entry",
+                    entry,
+                    "/api/library",
+                    json!({"entries":[{"id":entry,"name":"demo","revision":1,"sourceKind":"local","authorSkillId":author}]}),
+                    json!({"kind":"entry","entryId":entry,"expectedRevision":1,"expectedAuthorSkillId":author}),
+                )
+            };
+            let selection_path = format!("/api/skill-avatars/selection/{kind}/{target_id}");
+            let check = json!({"avatarUrl":null,"avatarStatus":"none","avatarSource":"generated",
+                "selectionRevision":selection_revision,"restorePending":false});
+            let missing = if legacy_author {
+                ("GET", lookup, Value::Null, Some(("200 OK", json!([]))))
+            } else {
+                history_request(
+                    &listener,
+                    "GET",
+                    "/health",
+                    Value::Null,
+                    Some(("200 OK", health.clone())),
+                )
+                .await;
+                history_request(
+                    &listener,
+                    "GET",
+                    lookup,
+                    Value::Null,
+                    Some(("200 OK", listing.clone())),
+                )
+                .await;
+                (
+                    "GET",
+                    selection_path.as_str(),
+                    Value::Null,
+                    Some(("404 Not Found", json!({}))),
+                )
+            };
+            if legacy_author {
+                history_request(
+                    &listener,
+                    "GET",
+                    "/health",
+                    Value::Null,
+                    Some(("200 OK", health.clone())),
+                )
+                .await;
+            }
+            history_request(&listener, missing.0, missing.1, missing.2, missing.3).await;
+            let mut traffic = vec![
+                ("GET", "/health", Value::Null, health.clone()),
+                ("GET", lookup, Value::Null, listing),
+                ("GET", selection_path.as_str(), Value::Null, check),
+            ];
+            if selection_revision == 0 {
+                traffic.extend([
+                    ("GET", "/health", Value::Null, health.clone()),
+                    ("POST", "/api/skill-avatars/selection/upload",
+                        json!({"clientOperationId":id,"expectedRevision":0,
+                            "target":target,
+                            "image":{"mimeType":"image/jpeg","dataBase64":BASE64.encode(image)}}),
+                        json!({"clientOperationId":id,"status":"completed","resultRef":{"targetId":target_id,"outcome":"applied","revision":1}})),
+                    ("GET", "/health", Value::Null, health),
+                    ("GET", selection_path.as_str(), Value::Null,
+                        json!({"avatarUrl":"/chosen.png","avatarStatus":"ready","avatarSource":"custom","selectionRevision":2,"restorePending":false})),
+                ]);
+            }
+            for (method, path, body, response) in traffic {
+                history_request(&listener, method, path, body, Some(("200 OK", response))).await;
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        assert!(
+            !run_lane_pass(&fixture.0, &queue.session, Lane::Avatar)
+                .await
+                .unwrap()
+                .changed
+        );
+        assert_eq!(
+            queue.jobs().unwrap()[0].attention_reason,
+            Some(AttentionReason::AvatarBindingRequired)
+        );
+        let expected = if selection_revision == 0 {
+            vec![Phase::Pending, Phase::Project, Phase::Complete]
+        } else {
+            vec![Phase::NeedsAttention]
+        };
+        for phase in expected {
+            assert!(
+                run_lane_pass(&fixture.0, &queue.session, Lane::Avatar)
+                    .await
+                    .unwrap()
+                    .changed
+            );
+            assert_eq!(queue.job_phase(id).unwrap(), Some(phase));
+        }
+        server.await.unwrap();
+        let job = queue.jobs().unwrap().pop().unwrap();
+        if selection_revision == 0 {
+            assert_eq!(
+                job.receipt.unwrap().result["current"]["selectionRevision"],
+                2
+            );
+        } else {
+            assert_eq!(
+                job.attention_reason,
+                Some(AttentionReason::SelectionRevisionRequired)
+            );
+            assert_eq!(
+                queue.retained_avatar(id).unwrap().as_deref(),
+                Some(image.as_slice())
+            );
+        }
+    }
+}
+
+#[test]
+fn avatar_draft_survives_guarded_replacement_but_not_a_copy_of_the_replaced_sidecar() {
+    let fixture = Fixture::new();
+    let queue = fixture.official();
+    let (root, local_id, intent) = local_avatar_draft(&queue);
+    let draft = Uuid::new_v4();
+    queue.enqueue_avatar(draft, intent, b"local crop").unwrap();
+    let stage = queue.workspace.join("skills/.staged");
+    fs::create_dir(&stage).unwrap();
+    fs::write(stage.join("SKILL.md"), "# Synced contents\n").unwrap();
+    let mut next = crate::commands::library_read_profile_readonly(&root).unwrap();
+    crate::avatar_draft::carry_proof(&root, &stage, &mut next).unwrap();
+    crate::commands::library_write_profile(&stage, &next).unwrap();
+    assert_eq!(
+        queue
+            .ensure_avatar_identity("demo", Some(local_id))
+            .unwrap(),
+        local_id
+    );
+    let old = queue.workspace.join("old");
+    fs::rename(&root, &old).unwrap();
+    fs::rename(&stage, &root).unwrap();
+    assert_eq!(
+        queue.retained_avatar(draft).unwrap().as_deref(),
+        Some(b"local crop".as_slice())
+    );
+    let synced = queue.workspace.join("synced");
+    fs::rename(&root, &synced).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::copy(synced.join("SKILL.md"), root.join("SKILL.md")).unwrap();
+    fs::copy(synced.join(".skillhub.json"), root.join(".skillhub.json")).unwrap();
+    assert!(queue.retained_avatar(draft).unwrap().is_none());
+}
+
 fn restore() -> Intent {
     Intent::RestoreAvatar {
         target: AvatarTarget::Author {
@@ -61,6 +435,7 @@ fn preparation() -> Intent {
             entry_id: Uuid::new_v4(),
             expected_revision: 1,
             expected_author_skill_id: None,
+            share_preparation: None,
         },
         version_label: "1.0.0".into(),
     }
@@ -155,6 +530,7 @@ fn dependency_waits_for_original_receipt_and_formal_share_needs_no_local_input()
                 source: ShareSource::Prepared {
                     operation_id: prepare,
                     expected_skill_id: None,
+                    previous_share: None,
                 },
                 team_id,
                 expected_share_revision: 0,
@@ -722,6 +1098,7 @@ fn idempotent_saved_admission_reads_the_original_before_a_changed_worktree() {
             entry_id: entry,
             expected_revision: 1,
             expected_author_skill_id: None,
+            share_preparation: None,
         },
     };
     let original = queue
@@ -740,6 +1117,86 @@ fn idempotent_saved_admission_reads_the_original_before_a_changed_worktree() {
         panic!("missing snapshot")
     };
     assert_eq!(snapshot.skill_md, "# First saved content\n");
+}
+
+#[test]
+fn targeted_personal_share_admission_requires_saved_head_and_retains_the_previous_author() {
+    let fixture = Fixture::new();
+    let queue = fixture.official();
+    let root = queue.workspace.join("skills/demo");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("SKILL.md"), "# Legacy saved content\n").unwrap();
+    crate::source_edits::snapshot(&root, "external snapshot").unwrap();
+    let [local, entry, previous, id] = std::array::from_fn(|_| Uuid::new_v4());
+    let profile = crate::SkillHubProfile {
+        id: Some(local.to_string()),
+        scope: Some(crate::spaces::SidecarScope::for_session(&queue.session)),
+        library_entry_id: Some(entry.to_string()),
+        library_account_id: Some(queue.session.user_id().to_owned()),
+        server_id: Some(previous.to_string()),
+        server_owner_id: Some(queue.session.user_id().to_owned()),
+        ..Default::default()
+    };
+    crate::commands::write_version_profile_at(&root, &profile).unwrap();
+    let (hash, _) =
+        frozen_version::capture_at(&root, "legacy save", "0.1.0", &profile.version_metadata)
+            .unwrap();
+    let repo = git2::Repository::open(&root).unwrap();
+    repo.head()
+        .unwrap()
+        .set_target(git2::Oid::from_str(&hash).unwrap(), "save fixture HEAD")
+        .unwrap();
+    let stored = crate::commands::library_read_profile_readonly(&root).unwrap();
+    let saved = crate::version_policy::saved_current(&root, &stored.version_metadata).unwrap();
+    assert_eq!(saved.label, "0.1.0");
+    assert!(saved.receipt.is_none() && saved.pending.is_none());
+    let intent = |share_preparation| Intent::PrepareVersion {
+        local_skill_id: "demo".into(),
+        version_label: "0.1.0".into(),
+        target: VersionTarget::LibraryEntry {
+            entry_id: entry,
+            expected_revision: 6,
+            expected_author_skill_id: None,
+            share_preparation,
+        },
+    };
+    let share = PersonalSharePreparation {
+        team_id: Uuid::new_v4(),
+        membership_id: Uuid::new_v4(),
+        previous_skill_id: Some(previous),
+    };
+    assert!(queue
+        .enqueue_saved(id, intent(None), None, Some(&hash))
+        .is_err());
+    assert!(queue
+        .enqueue_saved(id, intent(Some(share.clone())), None, None)
+        .is_err());
+    assert!(queue
+        .enqueue_saved(id, intent(Some(share.clone())), None, Some(&"0".repeat(40)))
+        .is_err());
+    fs::write(root.join("SKILL.md"), "# Draft\n").unwrap();
+    assert!(queue
+        .enqueue_saved(id, intent(Some(share.clone())), None, Some(&hash))
+        .is_err());
+    fs::write(root.join("SKILL.md"), "# Legacy saved content\n").unwrap();
+    queue
+        .enqueue_saved(id, intent(Some(share)), None, Some(&hash))
+        .unwrap();
+    let claim = queue.claim(id).unwrap().unwrap();
+    let saved = claim.preparation.unwrap();
+    assert_eq!(saved.author_skill_id, None);
+    assert!(
+        matches!(saved.selection, SavedSelection::PendingSave { id: request, ref allocation }
+        if request == id && allocation == "manual")
+    );
+    let Some(Input::Frozen(package)) = claim.input else {
+        panic!("missing frozen package")
+    };
+    assert_eq!(package.skill_md, "# Legacy saved content\n");
+    assert_eq!(
+        crate::version_policy::head(&root).as_deref(),
+        Some(hash.as_str())
+    );
 }
 
 #[tokio::test]
@@ -1128,6 +1585,7 @@ async fn strict_formal_preparation_recovers_a_lost_reply_without_a_second_write(
                     entry_id: entry,
                     expected_revision: 3,
                     expected_author_skill_id: Some(skill),
+                    share_preparation: None,
                 },
             },
             &token,
@@ -1157,6 +1615,7 @@ async fn strict_formal_preparation_recovers_a_lost_reply_without_a_second_write(
                 source: ShareSource::Prepared {
                     operation_id: id,
                     expected_skill_id: Some(skill),
+                    previous_share: None,
                 },
                 team_id: team,
                 expected_share_revision: 7,

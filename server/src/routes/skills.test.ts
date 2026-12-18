@@ -1519,7 +1519,7 @@ describe('skills routes', () => {
     )
     expect(mockDb.skillVersion.findFirst).toHaveBeenCalledWith({
       where: { skillId: 'skill-shared', id: 'version-001', OR: [{ packageData: { not: null } }, { cardSha256: { not: null } }] },
-      select: { id: true, version: true, packageData: true, packageSha256: true, cardSha256: true },
+      select: { id: true, version: true, packageData: true, packageSha256: true, cardSha256: true, skillName: true },
     })
     expect(mockDb.skill.update).toHaveBeenCalledWith({
       where: { id: 'skill-shared' }, data: { installCount: { increment: 1 } },
@@ -1569,7 +1569,7 @@ describe('skills routes', () => {
     })
     expect(mockDb.skillVersion.findFirst).toHaveBeenCalledWith({
       where: { skillId: 'skill-shared', version: '2.0.0', OR: [{ packageData: { not: null } }, { cardSha256: { not: null } }] },
-      select: { id: true, version: true, packageData: true, packageSha256: true, cardSha256: true },
+      select: { id: true, version: true, packageData: true, packageSha256: true, cardSha256: true, skillName: true },
     })
     expect(mockDb.skill.update).not.toHaveBeenCalled()
   })
@@ -1784,7 +1784,7 @@ describe('skills routes', () => {
         createdAt: true,
         version: { select: { id: true, version: true, envDependencies: true,
           teamDependencySnapshot: { select: { envDependencies: true } },
-          sourceContent: true, sourceUrl: true, changelog: true } },
+          sourceContent: true, sourceUrl: true, changelog: true, skillName: true } },
         skill: {
           select: expect.objectContaining({
             id: true,

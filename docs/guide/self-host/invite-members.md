@@ -27,4 +27,6 @@ sidebar: { order: 8 }
 
 旧版 Server 没有团队 Skill 网页链接能力时，APP 改为复制 `skillhub://team-skill/…` 深链。管理员升级 Server 后可使用可在聊天软件中打开的网页链接。
 
+从「我的 Skills」共享时，如果 APP 提示更新服务器，请联系实例管理员升级 Server，再重新打开共享。原来的个人库条目和已保存版本会继续保留。
+
 后续见 [团队共享](../guides/share-skills-with-team.md)。

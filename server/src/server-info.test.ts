@@ -138,7 +138,7 @@ describe('public server information', () => {
   it('uses the checked-in server package version in public status payloads', () => {
     const now = new Date('2026-08-03T00:00:00.000Z')
 
-    expect(SERVER_VERSION).toBe('0.36.5')
+    expect(SERVER_VERSION).toBe('0.36.6')
     expect(publicServiceInfo('ready', now, releaseMetadata)).toEqual({
       profile: 'yitan-official',
       auth: { password: true, yitanOidc: false, yitanDeviceFlow: false, registration: 'open' },
@@ -146,7 +146,7 @@ describe('public server information', () => {
       features: { marketplace: true, ai: false, avatars: false },
       minClientVersion: null,
       status: 'ready',
-      version: '0.36.5',
+      version: '0.36.6',
       buildId: releaseMetadata.buildId,
       migrationMarker: releaseMetadata.migrationMarker,
       capabilities: [
@@ -189,6 +189,7 @@ describe('public server information', () => {
         'operations.receipts.v1',
         'app-updates.manifest.v1',
         'library.prepare-receipt-version.v1',
+        'library.prepare-personal-share.v1',
       ],
       timestamp: now.toISOString(),
     })

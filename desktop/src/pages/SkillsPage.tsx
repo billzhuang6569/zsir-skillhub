@@ -358,12 +358,15 @@ function SkillsPage() {
     }
     try {
       // Start the lightweight inventory independently: do not wait for files or AI data.
+      const inventoryAtStart = useStore.getState().libraryEntries
       if (readInventory) void libraryListEntries(expectedSpace).then(list => {
         if (!current()) return
         const state = useStore.getState()
-        state.setLibraryEntries(list)
-        state.setSkills([...state.skills.filter(skill => skill.localPath),
-          ...cloudLibrarySkills(state.skills, list, expectedUserId, state.libraryTransfers).filter(skill => !skill.localPath)])
+        if (state.libraryEntries === inventoryAtStart) {
+          state.setLibraryEntries(list)
+          state.setSkills([...state.skills.filter(skill => skill.localPath),
+            ...cloudLibrarySkills(state.skills, list, expectedUserId, state.libraryTransfers).filter(skill => !skill.localPath)])
+        }
         inventoryDone = true
         report()
       }).catch(reason => {
@@ -397,7 +400,8 @@ function SkillsPage() {
               const previous = new Map(useStore.getState().skills.filter(skill => skill.localPath).map(skill => [skill.id, skill]))
               localSkills = mergeSkillSources(local, null, mergeContext).map(skill => {
                 const known = previous.get(skill.id)
-                return known && known.serverId === skill.serverId && (known.serverAccessValidatedForUserId === expectedUserId || known.accountSyncRequired || known.teamUnshared)
+                return known && known.avatarLocalId === skill.avatarLocalId && known.serverId === skill.serverId
+                  && (known.serverAccessValidatedForUserId === expectedUserId || known.accountSyncRequired || known.teamUnshared)
                   ? reconcileLocalSkillRefresh(known, skill)
                   : skill
               })

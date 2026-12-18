@@ -105,7 +105,9 @@ export function useNotificationEntries(): NotificationEntry[] {
         }
         if (intent.type === 'setAvatar' || intent.type === 'restoreAvatar' || intent.type === 'selectAvatarHistory') {
           const target = intent.target
-          const skill = skills.find(item => target.type === 'author' ? item.serverId === target.skillId : item.libraryEntryId === target.entryId)
+          const skill = skills.find(item => target.type === 'author' ? item.serverId === target.skillId
+            : target.type === 'local' ? item.id === target.skillId && item.avatarLocalId === target.avatarLocalId
+              : item.libraryEntryId === target.entryId)
           return { skill: skill?.name ?? t('Skill'), localSkillId: skill?.id }
         }
         return { skill: t('Skill') }
