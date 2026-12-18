@@ -35,7 +35,8 @@ function isVisible(element: HTMLElement): boolean {
 }
 
 function focusableElements(dialog: HTMLElement): HTMLElement[] {
-  return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isVisible)
+  return Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
+    .filter(element => (!element.hasAttribute('tabindex') || element.tabIndex >= 0) && isVisible(element))
 }
 
 /**

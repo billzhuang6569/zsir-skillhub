@@ -42,6 +42,7 @@ export function skillForAvatarAccount(skill: LocalSkill, userId?: string): Local
   const result = downgradeMarketplaceAuthorization(skill)
   return result.avatarAccountUserId === userId ? result : {
     ...result, avatarUrl: null, avatarStatus: 'none', avatarSource: undefined, avatarAccountUserId: undefined,
+    avatarSelectionRevision: undefined, avatarRestorePending: undefined,
   }
 }
 
@@ -107,6 +108,9 @@ export function hydrateDownloadedSkill(remote: LocalSkill, imported: LocalSkill)
     sourceUrl: remote.sourceUrl !== undefined ? remote.sourceUrl : imported.sourceUrl,
     avatarUrl: remote.avatarUrl,
     avatarStatus: remote.avatarStatus,
+    avatarSource: remote.avatarSource,
+    avatarSelectionRevision: remote.avatarSelectionRevision,
+    avatarRestorePending: remote.avatarRestorePending,
     avatarAccountUserId: remote.avatarAccountUserId,
     category: remote.category,
     teamClassification: remote.teamClassification,
@@ -181,6 +185,9 @@ export function mergeApiSkill(
     avatarLocalId: local?.avatarLocalId,
     avatarUrl: apiSkill.avatarUrl ?? null,
     avatarStatus: apiSkill.avatarStatus ?? 'none',
+    avatarSource: apiSkill.avatarSource,
+    avatarSelectionRevision: apiSkill.selectionRevision,
+    avatarRestorePending: apiSkill.restorePending,
     avatarAccountUserId: accountUserId,
     category: apiSkill.category,
     teamClassification: teamId ? apiSkill.teamClassification : undefined,

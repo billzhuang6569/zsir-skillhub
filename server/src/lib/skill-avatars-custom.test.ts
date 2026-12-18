@@ -50,7 +50,9 @@ function findRow(where: Record<string, unknown>): Row | null {
 }
 const fake = vi.hoisted(() => ({}) as Record<string, unknown>)
 Object.assign(fake, {
+  skillAvatarChoice: { findFirst: async (): Promise<null> => null },
   skillAvatar: {
+    findFirst: async (args: { where: Record<string, unknown> }): Promise<Row | null> => findRow(args.where),
     findUnique: async (args: { where: Record<string, unknown> }): Promise<Row | null> => { const row = findRow(args.where); return row ? { ...row } : null },
     findUniqueOrThrow: async (args: { where: Record<string, unknown> }): Promise<Row> => { const row = findRow(args.where); if (!row) throw new Error('missing'); return { ...row } },
     update: async (args: { where: { id: string }; data: Record<string, unknown> }): Promise<Row> => { const row = state.rows.get(args.where.id)!; apply(row, args.data); return { ...row } },

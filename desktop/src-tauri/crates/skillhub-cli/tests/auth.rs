@@ -40,6 +40,10 @@ impl Fixture {
             listener.local_addr().unwrap().port()
         ));
         std::fs::create_dir_all(&home).unwrap();
+        // Windows resolves Local AppData within the child process's isolated
+        // USERPROFILE only when the known folder exists.
+        #[cfg(windows)]
+        std::fs::create_dir_all(home.join("AppData").join("Local")).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let changed = Arc::new(AtomicBool::new(false));
         let redirect = Arc::new(AtomicBool::new(false));

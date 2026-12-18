@@ -4,6 +4,7 @@
 
 use super::content::ContentIdentity;
 use super::profile::SyncProfile;
+use crate::skill_lock::{acquire, lock_skill_dir_at, try_lock_skill_dir_at, SkillDirLock};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -190,6 +191,70 @@ impl SyncIndex {
             ..Self::default()
         }
     }
+
+    pub(super) fn has_conflict(&self, entry_id: &str, skill_id: &str) -> bool {
+        self.operations.contains_key(entry_id)
+            || self.operations.values().any(|op| {
+                op.copy_entry_id == entry_id
+                    || op.original_skill_id == skill_id
+                    || op.copy_skill_id == skill_id
+            })
+    }
+}
+
+/// Serializes every index writer, including older clients using the same lock.
+/// Load after acquisition. A writer that releases it for I/O must reload
+/// before modifying the index again.
+pub(super) struct IndexWriter {
+    root: PathBuf,
+    user_id: String,
+    _lock: SkillDirLock,
+}
+
+impl IndexWriter {
+    pub(super) fn lock(root: &Path, user_id: &str) -> Result<Self, String> {
+        Self::acquire(root, user_id, false)?.ok_or_else(|| "账号同步正在进行".into())
+    }
+
+    pub(super) fn try_lock(root: &Path, user_id: &str) -> Result<Option<Self>, String> {
+        Self::acquire(root, user_id, true)
+    }
+
+    pub(super) fn wait(root: &Path, user_id: &str) -> Result<Option<Self>, String> {
+        Self::acquire(root, user_id, false)
+    }
+
+    pub(super) fn foreground(root: &Path, user_id: &str) -> Result<SkillDirLock, String> {
+        lock_skill_dir_at(root, &format!("library-foreground-{user_id}"))
+    }
+
+    pub(super) fn foreground_waiting(root: &Path, user_id: &str) -> Result<bool, String> {
+        Ok(try_lock_skill_dir_at(root, &format!("library-foreground-{user_id}"))?.is_none())
+    }
+
+    fn acquire(root: &Path, user_id: &str, nonblocking: bool) -> Result<Option<Self>, String> {
+        if !uuid::Uuid::parse_str(user_id).is_ok_and(|id| id.to_string() == user_id) {
+            return Err("SkillHub 当前账号标识无效".into());
+        }
+        let key = format!("library-sync-{user_id}");
+        let lock = acquire(root, &key, nonblocking)?;
+        Ok(lock.map(|lock| Self {
+            root: root.to_owned(),
+            user_id: user_id.into(),
+            _lock: lock,
+        }))
+    }
+
+    pub(super) fn load(&self) -> Result<SyncIndex, String> {
+        load_index(&self.root, &self.user_id)
+    }
+
+    pub(super) fn save(&self, index: &SyncIndex) -> Result<(), String> {
+        if index.user_id != self.user_id {
+            return Err("同步索引不属于当前账号".into());
+        }
+        save_index(&self.root, index)
+    }
 }
 
 /// `~/.skillhub/library-sync/<userId>`; the user id must be a UUID.
@@ -289,7 +354,7 @@ pub fn load_index(skillhub_root: &Path, user_id: &str) -> Result<SyncIndex, Stri
 }
 
 /// Temporary file, fsync, atomic rename, then fsync of the directory.
-pub fn save_index(skillhub_root: &Path, index: &SyncIndex) -> Result<(), String> {
+pub(super) fn save_index(skillhub_root: &Path, index: &SyncIndex) -> Result<(), String> {
     let directory = account_dir(skillhub_root, &index.user_id)?;
     ensure_private_dir(&directory)?;
     let path = directory.join("index.json");

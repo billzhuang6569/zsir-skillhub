@@ -11,6 +11,7 @@ import {
 } from '../lib/credential-crypto.js'
 import { lockSkillTeamMutation, lockUserMutation } from '../lib/mutation-lock.js'
 import { authMiddleware } from '../middleware/auth.js'
+import { teamVersionDependencies, teamVersionDependencySelect, type TeamVersionDependencies } from '../lib/team-share-state.js'
 
 const UuidSchema = z.string().uuid()
 const EnvKeySchema = z.string().regex(/^[A-Z][A-Z0-9_]{0,99}$/)
@@ -50,19 +51,21 @@ function unavailable(reply: FastifyReply): FastifyReply {
 
 async function acquiredVersionDependencies(transaction: Prisma.TransactionClient, userId: string, skillId: string, versionId?: string): Promise<Prisma.JsonValue | undefined> {
   if (!versionId) return undefined
-  const version = await transaction.skillVersion.findFirst({ where: { id: versionId, skillId }, select: { cardSha256: true, envDependencies: true } })
+  const version = await transaction.skillVersion.findFirst({
+    where: { id: versionId, skillId }, select: { cardSha256: true, ...teamVersionDependencySelect },
+  })
   if (!version) return null
   const receipt = await transaction.teamSkillAcquisition.findFirst({ where: { userId, skillId, versionId }, select: { versionId: true } })
   const grant = !receipt && version.cardSha256 ? await transaction.cardGrant.findUnique({ where: { userId_cardSha256: { userId, cardSha256: version.cardSha256 } } }) : null
-  return receipt || grant ? version.envDependencies : null
+  return receipt || grant ? teamVersionDependencies(version) : null
 }
 
-function teamDependencies(skill: { authorId: string; envDependencies: Prisma.JsonValue; teamShares: { teamId: string; version: { envDependencies: Prisma.JsonValue } | null }[] }, userId: string, teamId?: string): EnvDependency[] {
-  if (skill.authorId === userId) return dependencies(skill.envDependencies)
+function teamDependencies(skill: { authorId: string; envDependencies: Prisma.JsonValue; teamShares: { teamId: string; version: TeamVersionDependencies | null }[] }, userId: string, teamId?: string): EnvDependency[] {
+  if (skill.authorId === userId && !teamId) return dependencies(skill.envDependencies)
   const shares = skill.teamShares ?? []
   const selected = teamId ? shares.find(share => share.teamId === teamId) : shares.length === 1 ? shares[0] : undefined
   // Legacy clients without a source team must not combine different team versions.
-  return selected ? dependencies(selected.version?.envDependencies ?? skill.envDependencies) : []
+  return selected ? dependencies(teamVersionDependencies(selected.version) ?? skill.envDependencies) : []
 }
 
 function dependencies(value: Prisma.JsonValue): EnvDependency[] {
@@ -146,7 +149,7 @@ export const runtimeRoutes: FastifyPluginAsync = async (fastify): Promise<void> 
         where: { id: query.data.skillId },
         select: { id: true, authorId: true, envDependencies: true, deletedAt: true,
           teamShares: { where: { team: { dissolvedAt: null, members: { some: { userId: request.user.id } } } },
-            select: { teamId: true, version: { select: { envDependencies: true } } } } },
+            select: { teamId: true, version: { select: teamVersionDependencySelect } } } },
       })
       if (!skill || skill.deletedAt) return reply.code(404).send({ error: 'Skill not found' })
       if (!await canAccessSkill(db, request.user.id, skill.id, skill.authorId)) {
@@ -294,7 +297,7 @@ export const runtimeRoutes: FastifyPluginAsync = async (fastify): Promise<void> 
           where: { id: body.data.skillId },
           select: { id: true, authorId: true, envDependencies: true, deletedAt: true,
             teamShares: { where: { teamId: { in: readTeamIds }, team: { dissolvedAt: null, members: { some: { userId: request.user.id } } } },
-              select: { teamId: true, version: { select: { envDependencies: true } } } } },
+              select: { teamId: true, version: { select: teamVersionDependencySelect } } } },
         })
         if (!skill || skill.deletedAt) {
           await writeAudit(transaction, request, {

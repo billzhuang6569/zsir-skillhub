@@ -3,10 +3,16 @@ import sensible from '@fastify/sensible'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
 const mock = vi.hoisted(() => ({
+  libraryEntry: { findMany: vi.fn().mockResolvedValue([]) },
+  skillAvatarChoice: { findFirst: vi.fn().mockResolvedValue(null), findMany: vi.fn().mockResolvedValue([]) },
   skillAvatar: { findMany: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() }, skillAvatarAlias: { findMany: vi.fn().mockResolvedValue([]), findUnique: vi.fn().mockResolvedValue(null) },
   skill: { updateMany: vi.fn() }, ensure: vi.fn(), upload: vi.fn(), restore: vi.fn(), retry: vi.fn(),
 }))
 vi.mock('../db.js', () => ({ db: mock }))
+vi.mock('../lib/skill-avatar-choice-write.js', async original => ({
+  ...await original<typeof import('../lib/skill-avatar-choice-write.js')>(), writeLegacyAvatarChoice: vi.fn().mockResolvedValue(null),
+  readLegacyAvatarChoice: vi.fn().mockResolvedValue(null),
+}))
 vi.mock('../lib/skill-avatars.js', async (original) => ({
   ...await original<typeof import('../lib/skill-avatars.js')>(), ensureSkillAvatar: mock.ensure,
   uploadCustomAvatar: mock.upload, restoreGeneratedAvatar: mock.restore, retryFailedAvatar: mock.retry,
@@ -49,9 +55,10 @@ it('protects all avatar operations and queries only the current account', async 
   expect(mock.skillAvatar.findMany.mock.calls[0][0].where.ownerId).toBe('owner')
   // Local tasks, plus the owner's tasks for their own live cloud Skills (cloud-only Skills read their source here).
   expect(mock.skillAvatar.findMany.mock.calls[0][0].where.OR).toEqual([
-    { localSkillId: { not: null } }, { skillId: { not: null }, skill: { is: { authorId: 'owner', deletedAt: null } } },
+    { skillId: null, localSkillId: { not: null } }, { skillId: { not: null }, skill: { is: { authorId: 'owner', deletedAt: null } } },
   ])
-  expect(response.json().items).toEqual([{ localSkillId: 'local-id', skillId: null, aliases: [], avatarStatus: 'pending', avatarUrl: null, avatarSource: 'generated' }])
+  expect(response.json().items).toEqual([{ localSkillId: 'local-id', skillId: null, aliases: [], avatarStatus: 'pending', avatarUrl: null,
+    avatarSource: 'generated', selectionRevision: 0, restorePending: false }])
 })
 
 it('accepts only the local identity and minimal introduction, never a Skill package', async () => {
@@ -283,6 +290,7 @@ it('exports selected custom, retained custom, display fallback and empty selecti
   }
   expect(mock.skillAvatar.findMany.mock.calls[0][0].where).toEqual({
     ownerId: 'owner', status: { not: 'superseded' }, localSkillId: { in: ['local-id'] },
+    OR: [{ skillId: null }, { skill: { is: { authorId: 'owner', deletedAt: null } } }],
   })
 })
 

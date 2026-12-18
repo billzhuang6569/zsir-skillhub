@@ -1,6 +1,7 @@
 import MotionPresence, { MotionSurface } from './MotionPresence.js'
 import MotionList from './MotionList.js'
 import { t, useI18n, currentLanguage } from '../lib/i18n.js'
+import { useSkillAvatarDisplay } from '../lib/skill-avatar-operations.js'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { orderedAgentEntries, agentDisplayName } from '../lib/agents.js'
@@ -62,14 +63,15 @@ function monogramFor(skill: LocalSkill): string {
   return (clean.slice(0, 2) || 'SK').toUpperCase()
 }
 
-function SkillRowAvatar({ skill, shared, downloading }: { skill: LocalSkill; shared: boolean; downloading: boolean }) {
+function SkillRowAvatar({ skill, shared, downloading, personal }: { skill: LocalSkill; shared: boolean; downloading: boolean; personal: boolean }) {
   useI18n()
-  const mediaUrl = useMediaUrl(skill.avatarUrl)
+  const { avatarUrl, previewUrl, instanceMedia } = useSkillAvatarDisplay(skill, personal)
+  const mediaUrl = useMediaUrl(avatarUrl, previewUrl, instanceMedia)
   const [failed, setFailed] = useState(false)
   useEffect(() => { setFailed(false) }, [mediaUrl])
   return (
     <span className={`skill-av${shared ? ' shared' : ''}`} title={shared ? t("Shared with team") : undefined}>
-      {downloading
+      {downloading && !previewUrl && !mediaUrl
         ? <Icon name="cloud" size={15} />
         : mediaUrl && !failed
           ? <img src={mediaUrl} alt="" onError={() => setFailed(true)} />
@@ -149,7 +151,7 @@ const SkillLibraryRow = memo(function SkillLibraryRow({
       onContextMenu={(event) => { event.preventDefault(); handlers.onContextMenu(skill, event.clientX, event.clientY) }}
       onKeyDown={(event) => handlers.onKeyDown(event, index)}
     >
-      <SkillRowAvatar skill={skill} shared={teamShared} downloading={Boolean(transfer)} />
+      <SkillRowAvatar skill={skill} shared={teamShared} downloading={Boolean(transfer)} personal={context === 'personal'} />
 
       <span className="skill-main">
         <span className="skill-top">

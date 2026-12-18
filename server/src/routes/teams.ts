@@ -9,6 +9,7 @@ import {
   writeCredentialLifecycleAudit,
 } from '../lib/credential-lifecycle.js'
 import { lockTeamMutation } from '../lib/mutation-lock.js'
+import { advanceTeamShareRevisions } from '../lib/team-share-state.js'
 import { closeChangeProposals } from '../lib/change-proposals.js'
 import { deliverKeyNotices, revokeUnifiedTeamAccess } from '../lib/unified-keys.js'
 import { authMiddleware } from '../middleware/auth.js'
@@ -102,6 +103,7 @@ async function revokeAuthoredTeamAssets(
   // the Skills they authored stop being shared, which removes those Skills
   // from every key's scope.
   await notifyRemovedTeamShares(transaction, teamId, actorId, authorId)
+  await advanceTeamShareRevisions(transaction, teamId, authorId)
   await transaction.skillTeamShare.deleteMany({ where: { teamId, skill: { authorId } } })
   await closeChangeProposals(transaction, { teamId, OR: [{ proposerId: authorId }, { skill: { authorId } }] })
 }
@@ -144,9 +146,10 @@ export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
         },
       })
       const counts = await unifiedTeamKeyCounts(tx, memberships.map(member => member.team.id))
-      return memberships.map((membership) =>
-        toTeamSummary(membership.team, membership.team.ownerId === userId ? 'owner' : 'member', counts.get(membership.team.id))
-      )
+      return memberships.map(membership => ({
+        ...toTeamSummary(membership.team, membership.team.ownerId === userId ? 'owner' : 'member', counts.get(membership.team.id)),
+        membershipId: membership.membershipId,
+      }))
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
   })
 
@@ -310,6 +313,7 @@ export const teamsRoutes: FastifyPluginAsync = async (fastify) => {
       const credentialCounts = await revokeTeamCredentialsForTeam(transaction, req.params.id, now)
       await revokeUnifiedTeamAccess(transaction, req.params.id, String(req.id))
       await notifyRemovedTeamShares(transaction, req.params.id, req.user.id)
+      await advanceTeamShareRevisions(transaction, req.params.id)
       await transaction.skillTeamShare.deleteMany({ where: { teamId: req.params.id } })
       await closeChangeProposals(transaction, { teamId: req.params.id })
       await transaction.team.update({

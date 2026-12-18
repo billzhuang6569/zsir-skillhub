@@ -12,6 +12,7 @@ import { notifyTeamCredentialHoldersOfNewScope } from '../lib/credential-lifecyc
 import {
   lockSkillMutation,
   lockSkillTeamMutation,
+  lockTeamMutation,
   lockUserMutation,
 } from '../lib/mutation-lock.js'
 import { authMiddleware } from '../middleware/auth.js'
@@ -24,6 +25,7 @@ import {
   parseSkillDocument,
 } from '../lib/skill-frontmatter.js'
 import { config } from '../config.js'
+import { AttemptLimiter } from '../lib/attempt-limiter.js'
 import OpenAI from 'openai'
 import { aiProviderInfo, aiStatus, resolveAiConfig, requestSafeAiCompletion, type EffectiveAi } from '../lib/ai-settings.js'
 import { aiBudget, type AiReservation } from '../lib/ai-budget.js'
@@ -32,12 +34,18 @@ import { readAiProviderHttpError } from '../utils/retry-after.js'
 import { LocalAvatarId } from '../lib/skill-avatar-input.js'
 import { continueCloudAvatar } from '../lib/skill-avatars.js'
 import { avatarGenerationEnabled } from '../lib/avatar-generation.js'
-import { grantCard, loadVersionPackage, prepareCard, registerCard, requireCardAuthorship, type PreparedCard } from '../lib/skill-cards.js'
+import { CatalogAuthorshipError, grantCard, loadVersionPackage, prepareCard, registerCard, requireCardAuthorship, type PreparedCard } from '../lib/skill-cards.js'
 import { allocateVersion, exactFormalRetry, formalVersionDto, requireVersion, sameCardContent, skillHighWater, versionOrdinal, VersionPolicyError } from '../lib/version-policy.js'
 import { recordTeamActivities, recordTeamActivity } from '../lib/team-activity.js'
 import { SkillSourceUrlSchema } from '../lib/skill-source.js'
 import { aiBatchRoutes } from './ai-batches.js'
 import { acquiredTeamRecipients, resolveTeamVersion } from '../lib/team-skill-version.js'
+import {
+  advanceTeamShareRevision, preserveTeamVersionDependencies, readTeamShareState,
+  teamVersionDependencies, teamVersionDependencySelect, type TeamShareState,
+} from '../lib/team-share-state.js'
+import { claimOperation, completeOperation, operationDigest, type OperationResultRef } from '../lib/operation-receipts.js'
+import { resolveTeamShareTarget } from '../lib/skill-operation-target.js'
 import { closeChangeProposals } from '../lib/change-proposals.js'
 import { changeProposalRoutes } from './change-proposals.js'
 import { CATEGORY_LIST, SKILL_LABEL_CATALOG } from '../lib/taxonomy-presets.js'
@@ -165,6 +173,369 @@ const CreateVersionBody = z.object({
 const ShareSkillBody = z.object({
   teamId: z.string().trim().min(1),
 })
+
+const shareUuid = z.string().uuid().transform(id => id.toLowerCase())
+const shareConfirmation = {
+  expectedShareRevision: z.number().int().nonnegative().safe(),
+  membershipId: shareUuid,
+}
+const pinnedShareBody = z.object({
+  teamId: shareUuid,
+  versionId: shareUuid,
+  clientOperationId: shareUuid,
+  ...shareConfirmation,
+}).strict()
+const shareParams = z.object({ id: shareUuid, teamId: shareUuid })
+
+const pushVersionFields = {
+  versionId: shareUuid,
+  expectedVersionId: shareUuid.nullable(),
+  mergedProposalIds: z.array(shareUuid).max(20).default([]),
+}
+const legacyPushBody = z.object({
+  ...pushVersionFields,
+  clientOperationId: shareUuid.nullish(),
+  // This field was sent by CLI before the server accepted operation IDs.
+  packageSha256: z.unknown().optional(),
+}).strict().refine(body => body.clientOperationId || new Set(body.mergedProposalIds).size === body.mergedProposalIds.length, {
+  message: 'Duplicate proposal IDs require an operation ID',
+})
+const pinnedPushBody = z.object({
+  ...pushVersionFields,
+  ...shareConfirmation,
+  clientOperationId: shareUuid,
+}).strict()
+
+function canonicalPush(intent: PushVersionIntent): PushVersionIntent {
+  return { ...intent, mergedProposalIds: [...new Set(intent.mergedProposalIds)].sort() }
+}
+
+const teamVersionPackageSelect = {
+  id: true, version: true, packageData: true, cardSha256: true, packageSha256: true, envDependencies: true,
+} satisfies Prisma.SkillVersionSelect
+type TeamVersionPackage = Prisma.SkillVersionGetPayload<{ select: typeof teamVersionPackageSelect }>
+type TeamVersionPointer = Omit<TeamVersionPackage, 'packageData'>
+
+class TeamVersionPackageError extends Error {}
+
+async function verifyTeamVersionPackage(version: TeamVersionPackage): Promise<EnvDependency[]> {
+  const bytes = await loadVersionPackage(version)
+  if (!bytes) throw new TeamVersionPackageError('Package unavailable')
+  const hash = createHash('sha256').update(bytes).digest('hex')
+  if ((version.packageSha256 != null && version.packageSha256 !== hash)
+    || (version.cardSha256 != null && version.cardSha256 !== hash)) {
+    throw new TeamVersionPackageError('Checksum mismatch')
+  }
+  try {
+    if (Array.isArray(version.envDependencies)) {
+      validateSkillPackage(bytes)
+      return EnvDependenciesSchema.parse(version.envDependencies)
+    }
+    const { env } = reviewSkillPackageEnv(bytes)
+    if (detectedUndeclaredKeys(env.detected, env.declared).length) {
+      throw new TeamVersionPackageError('Unconfirmed package dependencies')
+    }
+    return env.declared
+  } catch (error: unknown) {
+    throw new TeamVersionPackageError('Package or dependency snapshot failed validation', { cause: error })
+  }
+}
+
+function teamVersionPackageHash(version: TeamVersionPackage): string | null {
+  return version.cardSha256 ?? version.packageSha256
+    ?? (version.packageData ? createHash('sha256').update(version.packageData).digest('hex') : null)
+}
+
+function sameTeamVersionPackage(previous: TeamVersionPackage, current: TeamVersionPointer & { packageData?: Uint8Array | null }): boolean {
+  return previous.id === current.id && previous.version === current.version
+    && previous.packageSha256 === current.packageSha256 && previous.cardSha256 === current.cardSha256
+    && JSON.stringify(previous.envDependencies) === JSON.stringify(current.envDependencies)
+    && (Boolean(previous.packageSha256 || previous.cardSha256)
+      || previous.packageData === current.packageData
+      || Boolean(previous.packageData && current.packageData && Buffer.from(previous.packageData).equals(current.packageData)))
+}
+
+async function confirmTeamVersionPackage(
+  tx: Prisma.TransactionClient, skillId: string, prepared: TeamVersionPackage,
+): Promise<TeamVersionPointer | null> {
+  const version = await tx.skillVersion.findFirst({
+    where: { id: prepared.id, skillId },
+    select: { ...teamVersionPackageSelect, packageData: !prepared.packageSha256 && !prepared.cardSha256 },
+  })
+  return version && sameTeamVersionPackage(prepared, version) ? version : null
+}
+
+type ShareOwner = Pick<Skill, 'id' | 'authorId' | 'displayName'>
+type ShareContext =
+  | { status: 404 | 403 | 410; code: 'SKILL_NOT_FOUND' | 'SKILL_OWNER_REQUIRED' | 'TEAM_MEMBERSHIP_REQUIRED' | 'TEAM_DISSOLVED' }
+  | { status: 200; skill: ShareOwner & Pick<Skill, 'shareLifecycleRevision' | 'currentVersion'>;
+      membership: { membershipId: string; team: { name: string } } }
+
+async function readShareContext(
+  tx: Prisma.TransactionClient, skillId: string, teamId: string, userId: string,
+): Promise<ShareContext> {
+  const skill = await tx.skill.findUnique({
+    where: { id: skillId },
+    select: { id: true, authorId: true, displayName: true, currentVersion: true, deletedAt: true, shareLifecycleRevision: true },
+  })
+  if (!skill || skill.deletedAt) return { status: 404, code: 'SKILL_NOT_FOUND' }
+  if (skill.authorId !== userId) return { status: 403, code: 'SKILL_OWNER_REQUIRED' }
+  const membership = await tx.teamMember.findUnique({
+    where: { teamId_userId: { teamId, userId } },
+    include: { team: { select: { dissolvedAt: true, name: true } } },
+  })
+  if (!membership) return { status: 403, code: 'TEAM_MEMBERSHIP_REQUIRED' }
+  if (membership.team.dissolvedAt) return { status: 410, code: 'TEAM_DISSOLVED' }
+  return { status: 200, skill, membership }
+}
+
+async function readSharePreflight(skillId: string, teamId: string, userId: string): Promise<
+  Exclude<ShareContext, { status: 200 }> | { status: 200; state: TeamShareState }
+> {
+  return db.$transaction(async tx => {
+    const context = await readShareContext(tx, skillId, teamId, userId)
+    if (context.status !== 200) return context
+    const state = await readTeamShareState(tx, skillId, teamId, context.skill.shareLifecycleRevision, context.membership.membershipId)
+    return { status: 200, state }
+  }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+}
+
+async function recordFirstTeamShare(
+  tx: Prisma.TransactionClient, skill: ShareOwner, teamId: string, teamName: string, envDependencies: Prisma.JsonValue,
+): Promise<void> {
+  await advanceTeamShareRevision(tx, skill.id, teamId)
+  await recordTeamActivity(tx, {
+    teamId, actorId: skill.authorId, type: 'skill_shared',
+    payload: { skillId: skill.id, skillName: skill.displayName },
+  })
+  await notifyTeamCredentialHoldersOfNewScope(tx, {
+    teamId, teamName, skillId: skill.id, skillName: skill.displayName, envDependencies,
+  })
+}
+
+type PushVersionIntent = z.infer<z.ZodObject<typeof pushVersionFields>>
+type PreparedTeamVersion = { version: TeamVersionPackage; envDependencies: EnvDependency[] }
+type PreparedLegacyShare = PreparedTeamVersion & { baseline: TeamShareState }
+type ShareConfirmation = { expectedShareRevision: number; membershipId: string }
+type ShareOperation = { clientOperationId: string; versionId: string } & (
+  | { kind: 'share.pin'; confirmation: ShareConfirmation }
+  | { kind: 'share.push'; confirmation?: ShareConfirmation; push: PushVersionIntent }
+)
+type SharePreparation = { status: 200; prepared: PreparedTeamVersion }
+  | { status: 400 | 409; code: string }
+type ShareRejection = NonNullable<OperationResultRef['rejection']>
+type ShareMutation = { status: 200 | 201; outcome: 'applied' | 'unchanged'; recipientCount?: number }
+  | (ShareRejection & { outcome: 'conflict' })
+type TeamPushResult = { status: 200; versionId: string; version: string; recipientCount: number }
+  | { status: 409; code: string; currentVersion?: { versionId: string | null; version: string } }
+
+async function prepareExactShare(userId: string, skillId: string, teamId: string, versionId: string): Promise<SharePreparation> {
+  try {
+    const { version } = await resolveTeamShareTarget(db, userId, { kind: 'author', skillId }, teamId, versionId)
+    const envDependencies = await verifyTeamVersionPackage(version)
+    return { status: 200, prepared: { version, envDependencies } }
+  } catch (error: unknown) {
+    if (error instanceof TeamVersionPackageError) return { status: 409, code: 'TEAM_VERSION_PACKAGE_INVALID' }
+    if (error instanceof Error && 'statusCode' in error && 'code' in error && typeof error.code === 'string'
+      && (error.statusCode === 400 || error.statusCode === 409)) {
+      return { status: error.statusCode, code: error.code }
+    }
+    throw error
+  }
+}
+
+async function applyTeamPush(
+  tx: Prisma.TransactionClient, skill: ShareOwner, teamId: string, userId: string, intent: PushVersionIntent,
+  currentVersion: { versionId: string | null; version: string }, prepared: PreparedTeamVersion,
+): Promise<TeamPushResult> {
+  const skillId = skill.id
+  if (currentVersion.versionId !== intent.expectedVersionId) return { status: 409, code: 'TEAM_VERSION_CHANGED', currentVersion } as const
+  const version = await confirmTeamVersionPackage(tx, skillId, prepared.version)
+  if (!version) return { status: 409, code: 'TEAM_VERSION_PACKAGE_CHANGED' } as const
+  const hash = teamVersionPackageHash(prepared.version)
+  if (hash) await requireCardAuthorship(tx, userId, hash)
+  const ordinal = versionOrdinal(version.version)
+  const currentOrdinal = versionOrdinal(currentVersion.version)
+  // An unpinned legacy share already follows the current formal version.
+  if (ordinal === null || currentOrdinal === null || ordinal < currentOrdinal
+    || (currentVersion.versionId !== null && ordinal === currentOrdinal)) {
+    return { status: 409, code: 'TEAM_VERSION_NOT_NEWER', currentVersion } as const
+  }
+  const proposals = intent.mergedProposalIds.length ? await tx.skillChangeProposal.findMany({
+    where: { id: { in: intent.mergedProposalIds }, skillId, teamId, status: 'open' },
+  }) : []
+  if (proposals.length !== intent.mergedProposalIds.length) return { status: 409, code: 'PROPOSAL_NOT_OPEN' } as const
+  if (proposals.length) {
+    await tx.skillChangeProposal.updateMany({
+      where: { id: { in: proposals.map(proposal => proposal.id) }, status: 'open' },
+      data: { status: 'merged', mergedVersionId: version.id, resolvedAt: new Date() },
+    })
+    await tx.notification.createMany({ data: proposals.map(proposal => ({
+      userId: proposal.proposerId, type: 'skill_change_proposal_merged',
+      payload: { skillId, teamId, skillName: skill.displayName,
+        proposalId: proposal.id, mergedVersionId: version.id, message: '作者采用了你的修改' },
+    })) })
+  }
+  const recipients = await acquiredTeamRecipients(tx, skillId, teamId, userId)
+  await preserveTeamVersionDependencies(tx, version, prepared.envDependencies)
+  await tx.skillTeamShare.update({
+    where: { skillId_teamId: { skillId, teamId } },
+    data: { versionId: version.id },
+  })
+  await advanceTeamShareRevision(tx, skillId, teamId)
+  await ensureTeamClassification(tx, teamId, skillId)
+  const payload = { skillId, teamId, skillName: skill.displayName, version: version.version }
+  await recordTeamActivity(tx, { teamId, actorId: userId, type: 'skill_version_published', payload })
+  if (recipients.length) await tx.notification.createMany({ data: recipients.map(userId => ({ userId, type: 'skill_update', payload })) })
+  return { status: 200, versionId: version.id, version: version.version, recipientCount: recipients.length } as const
+}
+
+function checkShareConfirmation(confirmation: ShareConfirmation, state: TeamShareState): Extract<ShareMutation, { outcome: 'conflict' }> | undefined {
+  if (state.membershipId !== confirmation.membershipId) {
+    return { status: 409, code: 'TEAM_MEMBERSHIP_CHANGED', outcome: 'conflict' }
+  }
+  if (state.shareRevision !== confirmation.expectedShareRevision) {
+    return { status: 409, code: 'TEAM_SHARE_CHANGED', outcome: 'conflict' }
+  }
+  return undefined
+}
+
+function confirmShareState(state: Pick<TeamShareState, 'shareRevision' | 'membershipId'>): ShareConfirmation {
+  return { expectedShareRevision: state.shareRevision, membershipId: state.membershipId }
+}
+
+function checkShareIntent(operation: ShareOperation, state: TeamShareState, confirmation: ShareConfirmation): ShareMutation | undefined {
+  const conflict = checkShareConfirmation(confirmation, state)
+  if (conflict) return conflict
+  if (operation.kind === 'share.pin' && state.shared) {
+    return state.versionId === operation.versionId
+      ? { status: 200, outcome: 'unchanged' }
+      : { status: 409, code: 'TEAM_SHARE_ALREADY_PINNED', outcome: 'conflict' }
+  }
+  if (operation.kind === 'share.push' && !state.shared) {
+    return { status: 404, code: 'TEAM_SHARE_NOT_FOUND', outcome: 'conflict' }
+  }
+  return undefined
+}
+
+async function mutateExactShare(
+  tx: Prisma.TransactionClient, context: Extract<ShareContext, { status: 200 }>, state: TeamShareState,
+  teamId: string, userId: string, operation: ShareOperation, confirmation: ShareConfirmation | undefined,
+  preparation: SharePreparation | undefined,
+): Promise<ShareMutation> {
+  if (!confirmation) return { status: 409, code: 'TEAM_SHARE_CONFIRMATION_REQUIRED', outcome: 'conflict' }
+  const existing = checkShareIntent(operation, state, confirmation)
+  if (existing) return existing
+  if (!preparation) return { status: 409, code: 'TEAM_SHARE_CHANGED', outcome: 'conflict' }
+  if (preparation.status !== 200) return { ...preparation, outcome: 'conflict' }
+  const { prepared } = preparation
+  const { skill, membership } = context
+  if (operation.kind === 'share.push') {
+    const pushed = await applyTeamPush(tx, skill, teamId, userId, operation.push,
+      { versionId: state.versionId, version: state.version ?? skill.currentVersion }, prepared)
+    return pushed.status === 200
+      ? { status: 200, outcome: 'applied', recipientCount: pushed.recipientCount }
+      : { status: pushed.status, code: pushed.code, outcome: 'conflict' }
+  }
+  const version = await confirmTeamVersionPackage(tx, skill.id, prepared.version)
+  if (!version) {
+    return { status: 409, code: 'TEAM_VERSION_PACKAGE_CHANGED', outcome: 'conflict' }
+  }
+  const hash = teamVersionPackageHash(prepared.version)
+  if (hash) await requireCardAuthorship(tx, userId, hash)
+  await preserveTeamVersionDependencies(tx, version, prepared.envDependencies)
+  await tx.skillTeamShare.create({
+    data: { skillId: skill.id, teamId, sharedById: userId, versionId: version.id },
+  })
+  await ensureTeamClassification(tx, teamId, skill.id)
+  await recordFirstTeamShare(tx, skill, teamId, membership.team.name, prepared.envDependencies)
+  return { status: 201, outcome: 'applied' }
+}
+
+async function runShareOperation(
+  reply: FastifyReply, userId: string, skillId: string, teamId: string, operation: ShareOperation,
+): Promise<FastifyReply> {
+  reply.header('Cache-Control', 'no-store')
+  const baseline = await readSharePreflight(skillId, teamId, userId)
+  if (baseline.status !== 200) return reply.code(baseline.status).send({ error: 'Share target unavailable' })
+
+  const digest = operationDigest(operation.confirmation ? 'team-share.v1' : 'cli-team-push.v0', {
+    skillId, teamId, versionId: operation.versionId,
+    ...(operation.confirmation ?? {}),
+    ...(operation.kind === 'share.push' ? {
+      expectedVersionId: operation.push.expectedVersionId, mergedProposalIds: operation.push.mergedProposalIds,
+    } : {}),
+  })
+  const key = { ownerId: userId, kind: operation.kind, clientOperationId: operation.clientOperationId }
+  const claim = await claimOperation({ ...key, digest }, operation.confirmation ? undefined : async tx => {
+    await tx.skillTeamSharePushConfirmation.create({
+      data: { ...key, shareRevision: baseline.state.shareRevision, membershipId: baseline.state.membershipId },
+    })
+  })
+  if (claim.status === 'expired') return reply.code(409).send({ code: 'OPERATION_EXPIRED', receipt: claim.receipt })
+  if (claim.status === 'pending') {
+    return reply.header('Retry-After', '1').code(409).send({ code: 'OPERATION_PENDING', receipt: claim.receipt })
+  }
+  let confirmation = operation.confirmation
+  if (!confirmation && claim.status === 'claimed') {
+    const original = await db.skillTeamSharePushConfirmation.findUnique({
+      where: { ownerId_kind_clientOperationId: key },
+      select: { shareRevision: true, membershipId: true },
+    })
+    if (original) confirmation = confirmShareState(original)
+  }
+  const preparation = claim.status === 'claimed' && confirmation && !checkShareIntent(operation, baseline.state, confirmation)
+    ? await prepareExactShare(userId, skillId, teamId, operation.versionId)
+    : undefined
+
+  const result = await db.$transaction(async tx => {
+    await lockUserMutation(tx, userId)
+    await lockSkillTeamMutation(tx, skillId, teamId)
+    const context = await readShareContext(tx, skillId, teamId, userId)
+    if (context.status !== 200) return context
+    const { skill, membership } = context
+    const state = await readTeamShareState(tx, skillId, teamId, skill.shareLifecycleRevision, membership.membershipId)
+    if (claim.status === 'completed') {
+      const { resultRef } = claim.receipt
+      const version = resultRef.versionId ? await tx.skillVersion.findFirst({
+        where: { id: resultRef.versionId, skillId }, select: { version: true },
+      }) : null
+      const rejection = resultRef.outcome === 'conflict'
+        ? resultRef.rejection ?? { status: 409, code: 'TEAM_SHARE_CONFLICT' } as const
+        : undefined
+      return {
+        status: 200, ...rejection,
+        outcome: resultRef.outcome, receipt: claim.receipt, current: state,
+        versionId: resultRef.versionId ?? null, version: version?.version ?? null,
+      } as const
+    }
+
+    const finalized: { mutation?: ShareMutation; current: TeamShareState } = { current: state }
+    const receipt = await completeOperation(tx, claim.lease, async () => {
+      try {
+        finalized.mutation = await mutateExactShare(tx, context, state, teamId, userId, operation, confirmation, preparation)
+      } catch (error: unknown) {
+        if (!(error instanceof CatalogAuthorshipError)) throw error
+        finalized.mutation = { status: 409, code: error.code, outcome: 'conflict' }
+      }
+      if (finalized.mutation.outcome === 'applied') {
+        finalized.current = await readTeamShareState(tx, skillId, teamId, skill.shareLifecycleRevision, membership.membershipId)
+      }
+      return {
+        targetId: skillId, outcome: finalized.mutation.outcome,
+        versionId: finalized.current.versionId, revision: finalized.current.shareRevision,
+        ...(finalized.mutation.outcome === 'conflict' ? {
+          rejection: { status: finalized.mutation.status, code: finalized.mutation.code },
+        } : {}),
+      }
+    })
+    if (!finalized.mutation) throw new Error('Share operation completed without a result')
+    const { current, mutation } = finalized
+    return { ...mutation, receipt, current, versionId: current.versionId, version: current.version }
+  })
+  if (!('receipt' in result)) return reply.code(result.status).send({ error: 'Share target unavailable' })
+  return reply.code(result.status).send(result)
+}
 
 const aiRequestGuard = createAiRequestGuard({
   budget: () => config.SKILLHUB_PROFILE === 'selfhost' ? aiBudget : undefined,
@@ -574,7 +945,7 @@ async function configuredCompletion(settings: EffectiveAi, system: string, input
 
 export { redactSensitiveContent }
 
-type SkillDto = Pick<Skill, keyof typeof skillDtoSelect> & { avatarSource?: 'generated' | 'custom' }
+type SkillDto = Pick<Skill, keyof typeof skillDtoSelect> & { avatarSource?: 'generated' | 'custom'; selectionRevision?: number; restorePending?: boolean }
 async function toSkillDto(skill: Skill): Promise<SkillDto> {
   const display = await projectSkillAvatar(skill)
   return {
@@ -586,7 +957,9 @@ async function toSkillDto(skill: Skill): Promise<SkillDto> {
     storeCopy: skill.storeCopy ?? null,
     avatarUrl: display.avatarUrl ?? null,
     avatarStatus: display.avatarStatus ?? 'none',
-    ...(variantsMode() ? { avatarSource: display.avatarSource ?? 'generated' } : {}),
+    ...(display.avatarSource ? { avatarSource: display.avatarSource } : {}),
+    selectionRevision: display.selectionRevision,
+    restorePending: display.restorePending,
     category: skill.category,
     labels: skill.labels,
     analysisStatus: skill.analysisStatus,
@@ -1009,11 +1382,11 @@ ${sanitized.content.slice(0, 3000)}`
   }
 }
 
-export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
+export const skillsRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }> = async (fastify, options) => {
   fastify.addHook('onRequest', authMiddleware)
   await fastify.register(changeProposalRoutes)
   if (config.SKILLHUB_PROFILE === 'selfhost') await fastify.register(aiBatchRoutes, { prefix: '/analysis/batches' })
-  const versionWrites = new Map<string, { count: number; resetAt: number }>()
+  const versionWrites = options.versionWrites ?? new AttemptLimiter()
   const packageReads = new Map<string, { count: number; resetAt: number }>()
   const validatedPackages = new Map<string, true>()
   const assetWriteTails = new Map<string, Promise<void>>()
@@ -1034,17 +1407,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
   }
 
   function consumeVersionWrite(userId: string): number | null {
-    const now = Date.now()
-    const current = versionWrites.get(userId)
-    if (!current || current.resetAt <= now) {
-      versionWrites.set(userId, { count: 1, resetAt: now + 60 * 60 * 1000 })
-      return null
-    }
-    if (current.count >= config.SKILL_VERSION_WRITES_PER_HOUR) {
-      return Math.max(1, Math.ceil((current.resetAt - now) / 1000))
-    }
-    current.count += 1
-    return null
+    return versionWrites.consume(userId, config.SKILL_VERSION_WRITES_PER_HOUR, 60 * 60 * 1000)
   }
 
   function consumePackageRead(userId: string): number | null {
@@ -1101,7 +1464,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
         select: {
           sharedById: true,
           createdAt: true,
-          version: { select: { id: true, version: true, envDependencies: true, sourceContent: true, sourceUrl: true, changelog: true } },
+          version: { select: { id: true, version: true, ...teamVersionDependencySelect, sourceContent: true, sourceUrl: true, changelog: true } },
           skill: {
             select: {
               ...skillDtoSelect,
@@ -1130,7 +1493,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
           ...withoutPrivateSkillFields(displayed.get(share.skill.id)!),
           sourceUrl: sharedSources.get(share.skill.id) ?? null,
           ...(share.version ? { currentVersion: share.version.version, teamVersionId: share.version.id,
-            envDependencies: share.version.envDependencies, sourceContent: share.version.sourceContent,
+            envDependencies: teamVersionDependencies(share.version), sourceContent: share.version.sourceContent,
             sourceUrl: share.version.sourceUrl, changelog: share.version.changelog } : {}),
           sharedBy: sharer
             ? { id: sharer.id, displayName: sharer.displayName, avatarUrl: sharer.avatarUrl }
@@ -1462,7 +1825,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
         sourceUrl: sharedVersion?.sourceUrl ?? null,
         currentVersion: sharedVersion.version,
         teamVersionId: sharedVersion.id,
-        envDependencies: sharedVersion.envDependencies,
+        envDependencies: teamVersionDependencies(sharedVersion),
         sourceContent: sharedVersion.sourceContent,
         versions: [formalVersionDto(sharedVersion)],
         teamShares: skill.teamShares.filter((share) => allowedTeamIds.has(share.team.id) && share.teamId === selected.teamId),
@@ -1534,6 +1897,10 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
       if (skill.authorId !== req.user.id) return { outcome: 'forbidden' } as const
 
       const now = new Date()
+      const shares = await transaction.skillTeamShare.findMany({
+        where: { skillId: skill.id }, select: { teamId: true }, orderBy: { teamId: 'asc' },
+      })
+      for (const { teamId } of shares) await lockTeamMutation(transaction, teamId)
       await closeChangeProposals(transaction, { skillId: skill.id })
       // Removing every team share takes the Skill out of all team keys'
       // scope; the keys themselves belong to their teams and stay.
@@ -1561,6 +1928,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
         where: { id: skill.id },
         data: {
           deletedAt: now,
+          shareLifecycleRevision: { increment: 1 },
           visibility: 'private',
           marketplaceStatus: 'none',
         },
@@ -1884,6 +2252,10 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
                 || !await sameCardContent(transaction, reserved.cardSha256, versionCard.sha256)) {
                 throw new VersionPolicyError('VERSION_LABEL_CONFLICT', 'Reserved version does not match this publication')
               }
+              const currentOrdinal = versionOrdinal(lockedSkill.currentVersion)
+              if (currentOrdinal === null || requireVersion(body.data.version) <= currentOrdinal) {
+                throw new VersionPolicyError('VERSION_OUT_OF_ORDER', 'The saved version would move the author version backwards')
+              }
             } else allocateVersion(highWater, body.data.version, 'manual')
             const [currentVersionCount, currentStoredBytes] = await Promise.all([
               transaction.skillVersion.count({ where: { skillId: req.params.id } }),
@@ -1974,7 +2346,7 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
       const body = ShareSkillBody.safeParse(req.body)
       if (!body.success) return reply.badRequest(body.error.message)
       const { teamId } = body.data
-      const result = await db.$transaction(async (transaction) => {
+      const attemptShare = (prepared?: PreparedLegacyShare) => db.$transaction(async (transaction) => {
         await lockUserMutation(transaction, req.user.id)
         await lockSkillTeamMutation(transaction, req.params.id, teamId)
         const skill = await transaction.skill.findUnique({ where: { id: req.params.id } })
@@ -1992,40 +2364,49 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
             version: skill.currentVersion,
             OR: [{ packageData: { not: null } }, { cardSha256: { not: null } }],
           },
-          select: { id: true, version: true, cardSha256: true, packageSha256: true, packageData: true },
+          select: teamVersionPackageSelect,
         })
         if (!installableVersion) return { outcome: 'package_required' } as const
-        const packageHash = installableVersion.cardSha256 ?? installableVersion.packageSha256
-          ?? (installableVersion.packageData ? createHash('sha256').update(installableVersion.packageData).digest('hex') : null)
+        const packageHash = teamVersionPackageHash(installableVersion)
         if (packageHash) await requireCardAuthorship(transaction, req.user.id, packageHash)
         const existingShare = await transaction.skillTeamShare.findUnique({
           where: { skillId_teamId: { skillId: req.params.id, teamId } },
           select: { skillId: true },
         })
+        if (!existingShare) {
+          const baseline = await readTeamShareState(transaction, skill.id, teamId, skill.shareLifecycleRevision, membership.membershipId)
+          if (!prepared) return { outcome: 'prepare_package', version: installableVersion, baseline } as const
+          if (prepared.baseline.shareRevision !== baseline.shareRevision || prepared.baseline.membershipId !== baseline.membershipId) {
+            return { outcome: 'share_changed' } as const
+          }
+          if (!sameTeamVersionPackage(prepared.version, installableVersion)) return { outcome: 'package_changed' } as const
+          await preserveTeamVersionDependencies(transaction, installableVersion, prepared.envDependencies)
+        }
         const share = await transaction.skillTeamShare.upsert({
           where: { skillId_teamId: { skillId: req.params.id, teamId } },
           update: {},
-          create: { skillId: req.params.id, teamId, sharedById: req.user.id, versionId: installableVersion.id },
+          create: {
+            skillId: req.params.id, teamId, sharedById: req.user.id, versionId: installableVersion.id,
+          },
           select: { skillId: true, teamId: true, sharedById: true, createdAt: true },
         })
         await ensureTeamClassification(transaction, teamId, req.params.id)
-        if (!existingShare) {
-          await recordTeamActivity(transaction, {
-            teamId,
-            actorId: req.user.id,
-            type: 'skill_shared',
-            payload: { skillId: skill.id, skillName: skill.displayName },
-          })
-          await notifyTeamCredentialHoldersOfNewScope(transaction, {
-            teamId,
-            teamName: membership.team.name,
-            skillId: skill.id,
-            skillName: skill.displayName,
-            envDependencies: skill.envDependencies,
-          })
+        if (!existingShare && prepared) {
+          await recordFirstTeamShare(transaction, skill, teamId, membership.team.name, prepared.envDependencies)
         }
         return { outcome: 'shared', share } as const
       })
+      let result = await attemptShare()
+      if (result.outcome === 'prepare_package') {
+        const version = result.version
+        let envDependencies: EnvDependency[]
+        try { envDependencies = await verifyTeamVersionPackage(version) }
+        catch (error: unknown) {
+          if (!(error instanceof TeamVersionPackageError)) throw error
+          return reply.code(409).send({ code: 'TEAM_VERSION_PACKAGE_INVALID', error: 'Team version package failed validation' })
+        }
+        result = await attemptShare({ version, envDependencies, baseline: result.baseline })
+      }
       if (result.outcome === 'not_found') return reply.notFound()
       if (result.outcome === 'forbidden') return reply.forbidden()
       if (result.outcome === 'membership_required') {
@@ -2035,8 +2416,46 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
       if (result.outcome === 'package_required') {
         return reply.conflict('Skill must have an installable package version before sharing')
       }
+      if (result.outcome === 'share_changed') return reply.conflict('Team share changed during package preparation')
+      if (result.outcome !== 'shared') return reply.code(409).send({ code: 'TEAM_VERSION_PACKAGE_CHANGED', error: 'Team version package changed' })
       return reply.code(201).send(toSkillShareDto(result.share))
     }
+  )
+
+  fastify.get<{ Params: { id: string; teamId: string } }>(
+    '/:id/share-state/:teamId', async (req, reply: FastifyReply): Promise<FastifyReply> => {
+      reply.header('Cache-Control', 'no-store')
+      const params = shareParams.safeParse(req.params)
+      if (!params.success) return reply.badRequest(params.error.message)
+      const { id, teamId } = params.data
+      const result = await readSharePreflight(id, teamId, req.user.id)
+      if (result.status !== 200) return reply.code(result.status).send({ error: 'Share target unavailable' })
+      return reply.send(result.state)
+    },
+  )
+
+  fastify.post<{ Params: { id: string }; Body: unknown }>(
+    '/:id/shares/pinned', async (req, reply: FastifyReply): Promise<FastifyReply> => {
+      const id = shareUuid.safeParse(req.params.id)
+      const body = pinnedShareBody.safeParse(req.body)
+      if (!id.success || !body.success) return reply.badRequest('Invalid pinned share request')
+      const { teamId, versionId, clientOperationId, expectedShareRevision, membershipId } = body.data
+      return runShareOperation(reply, req.user.id, id.data, teamId, {
+        kind: 'share.pin', versionId, clientOperationId, confirmation: { expectedShareRevision, membershipId },
+      })
+    },
+  )
+
+  fastify.put<{ Params: { id: string; teamId: string }; Body: unknown }>(
+    '/:id/shares/pinned/:teamId', async (req, reply: FastifyReply): Promise<FastifyReply> => {
+      const params = shareParams.safeParse(req.params)
+      const body = pinnedPushBody.safeParse(req.body)
+      if (!params.success || !body.success) return reply.badRequest('Invalid pinned push request')
+      const { versionId, clientOperationId, expectedShareRevision, membershipId } = body.data
+      return runShareOperation(reply, req.user.id, params.data.id, params.data.teamId, {
+        kind: 'share.push', push: canonicalPush(body.data), versionId, clientOperationId, confirmation: { expectedShareRevision, membershipId },
+      })
+    },
   )
 
   fastify.get<{ Params: { id: string; teamId: string } }>('/:id/shares/:teamId', async (req, reply): Promise<FastifyReply> => {
@@ -2052,61 +2471,45 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
       packageSha256: selected.version.packageSha256, recipientCount: recipients.length })
   })
 
-  fastify.put<{ Params: { id: string; teamId: string }; Body: { versionId: string; expectedVersionId: string | null; mergedProposalIds?: string[] } }>(
+  fastify.put<{ Params: { id: string; teamId: string }; Body: unknown }>(
     '/:id/shares/:teamId', async (req, reply): Promise<FastifyReply> => {
-      const body = z.object({ versionId: z.string().uuid(), expectedVersionId: z.string().uuid().nullable(),
-        mergedProposalIds: z.array(z.string().uuid()).max(20).refine(ids => new Set(ids).size === ids.length).default([]) }).safeParse(req.body)
+      const body = legacyPushBody.safeParse(req.body)
       if (!body.success) return reply.badRequest(body.error.message)
       const { id: skillId, teamId } = req.params
-      const owner = await db.skill.findUnique({ where: { id: skillId }, select: { authorId: true, deletedAt: true } })
-      if (!owner || owner.deletedAt) return reply.notFound()
-      if (owner.authorId !== req.user.id) return reply.forbidden()
+      if (body.data.clientOperationId) {
+        const params = shareParams.safeParse(req.params)
+        if (!params.success) return reply.badRequest('Invalid Skill or team ID')
+        return runShareOperation(reply, req.user.id, params.data.id, params.data.teamId, {
+          kind: 'share.push', push: canonicalPush(body.data), versionId: body.data.versionId, clientOperationId: body.data.clientOperationId,
+        })
+      }
+      const baseline = await readSharePreflight(skillId, teamId, req.user.id)
+      if (baseline.status !== 200) {
+        return baseline.code === 'SKILL_OWNER_REQUIRED' ? reply.forbidden() : reply.notFound()
+      }
+      if (!baseline.state.shared) return reply.notFound()
       const prepared = await db.skillVersion.findFirst({ where: { id: body.data.versionId, skillId },
-        select: { id: true, version: true, packageData: true, cardSha256: true, packageSha256: true } })
+        select: teamVersionPackageSelect })
       if (!prepared) return reply.badRequest('Version does not belong to this Skill')
+      let envDependencies: EnvDependency[]
       try {
-        const bytes = await loadVersionPackage(prepared)
-        if (!bytes) throw new Error('Package unavailable')
-        validateSkillPackage(bytes)
-        if (prepared.packageSha256 && createHash('sha256').update(bytes).digest('hex') !== prepared.packageSha256) throw new Error('Checksum mismatch')
-      } catch { return reply.code(409).send({ code: 'TEAM_VERSION_PACKAGE_INVALID', error: 'Team version package failed validation' }) }
+        envDependencies = await verifyTeamVersionPackage(prepared)
+      } catch (error: unknown) {
+        if (!(error instanceof TeamVersionPackageError)) throw error
+        return reply.code(409).send({ code: 'TEAM_VERSION_PACKAGE_INVALID', error: 'Team version package failed validation' })
+      }
       const result = await db.$transaction(async transaction => {
         await lockUserMutation(transaction, req.user.id)
         await lockSkillTeamMutation(transaction, skillId, teamId)
-        const skill = await transaction.skill.findUnique({ where: { id: skillId } })
-        if (!skill || skill.deletedAt) return { status: 404 } as const
-        if (skill.authorId !== req.user.id) return { status: 403 } as const
-        const share = await transaction.skillTeamShare.findFirst({ where: { skillId, teamId,
-          team: { dissolvedAt: null, members: { some: { userId: req.user.id } } } },
-          select: { versionId: true, version: { select: { version: true } } } })
-        if (!share) return { status: 404 } as const
-        const currentVersion = { versionId: share.versionId ?? null, version: share.version?.version ?? skill.currentVersion }
-        if (currentVersion.versionId !== body.data.expectedVersionId) return { status: 409, code: 'TEAM_VERSION_CHANGED', currentVersion } as const
-        const version = await transaction.skillVersion.findFirst({ where: { id: prepared.id, skillId },
-          select: { id: true, version: true, packageSha256: true, cardSha256: true } })
-        if (!version || version.packageSha256 !== prepared.packageSha256 || version.cardSha256 !== prepared.cardSha256 || version.version !== prepared.version) return { status: 409, code: 'TEAM_VERSION_PACKAGE_CHANGED' } as const
-        const ordinal = versionOrdinal(version.version)
-        const currentOrdinal = versionOrdinal(currentVersion.version)
-        // A legacy null pin already follows currentVersion; fixing that exact version is not a rollback.
-        if (ordinal === null || currentOrdinal === null || ordinal < currentOrdinal || (share.versionId !== null && share.versionId !== undefined && ordinal === currentOrdinal)) return { status: 409, code: 'TEAM_VERSION_NOT_NEWER', currentVersion } as const
-        const proposals = body.data.mergedProposalIds.length ? await transaction.skillChangeProposal.findMany({
-          where: { id: { in: body.data.mergedProposalIds }, skillId, teamId, status: 'open' },
-        }) : []
-        if (proposals.length !== body.data.mergedProposalIds.length) return { status: 409, code: 'PROPOSAL_NOT_OPEN' } as const
-        if (proposals.length) {
-          await transaction.skillChangeProposal.updateMany({ where: { id: { in: proposals.map(proposal => proposal.id) }, status: 'open' },
-            data: { status: 'merged', mergedVersionId: version.id, resolvedAt: new Date() } })
-          await transaction.notification.createMany({ data: proposals.map(proposal => ({ userId: proposal.proposerId,
-            type: 'skill_change_proposal_merged', payload: { skillId, teamId, skillName: skill.displayName,
-              proposalId: proposal.id, mergedVersionId: version.id, message: '作者采用了你的修改' } })) })
-        }
-        const recipients = await acquiredTeamRecipients(transaction, skillId, teamId, req.user.id)
-        await transaction.skillTeamShare.update({ where: { skillId_teamId: { skillId, teamId } }, data: { versionId: version.id } })
-        await ensureTeamClassification(transaction, teamId, skillId)
-        const payload = { skillId, teamId, skillName: skill.displayName, version: version.version }
-        await recordTeamActivity(transaction, { teamId, actorId: req.user.id, type: 'skill_version_published', payload })
-        if (recipients.length) await transaction.notification.createMany({ data: recipients.map(userId => ({ userId, type: 'skill_update', payload })) })
-        return { status: 200, versionId: version.id, version: version.version, recipientCount: recipients.length } as const
+        const context = await readShareContext(transaction, skillId, teamId, req.user.id)
+        if (context.status !== 200) return { status: context.code === 'SKILL_OWNER_REQUIRED' ? 403 : 404 } as const
+        const { skill, membership } = context
+        const current = await readTeamShareState(transaction, skillId, teamId, skill.shareLifecycleRevision, membership.membershipId)
+        const conflict = checkShareConfirmation(confirmShareState(baseline.state), current)
+        if (conflict) return { ...conflict, current }
+        if (!current.shared) return { status: 404 } as const
+        const currentVersion = { versionId: current.versionId, version: current.version ?? skill.currentVersion }
+        return applyTeamPush(transaction, skill, teamId, req.user.id, body.data, currentVersion, { version: prepared, envDependencies })
       })
       return reply.code(result.status).send(result.status === 200 ? result : { ...result, error: 'Unable to publish this team version' })
     })
@@ -2121,16 +2524,20 @@ export const skillsRoutes: FastifyPluginAsync = async (fastify) => {
         await lockSkillTeamMutation(transaction, req.params.id, req.params.teamId)
         const skill = await transaction.skill.findUnique({ where: { id: req.params.id } })
         if (!skill || skill.deletedAt) return { outcome: 'not_found' } as const
-        if (skill.authorId !== req.user.id) {
-          const team = await transaction.team.findUnique({
-            where: { id: req.params.teamId },
-            select: { ownerId: true },
-          })
-          if (!team || team.ownerId !== req.user.id) return { outcome: 'forbidden' } as const
-        }
+        const team = await transaction.team.findUnique({
+          where: { id: req.params.teamId },
+          select: { ownerId: true, dissolvedAt: true, members: {
+            where: { userId: req.user.id }, select: { userId: true },
+          } },
+        })
+        if (skill.authorId !== req.user.id && team?.ownerId !== req.user.id) return { outcome: 'forbidden' } as const
         const removed = await transaction.skillTeamShare.deleteMany({
           where: { skillId: req.params.id, teamId: req.params.teamId },
         })
+        // An explicit revoke also invalidates a first share that is still in flight.
+        if (removed.count > 0 || (team && !team.dissolvedAt && (team.ownerId === req.user.id || team.members.length > 0))) {
+          await advanceTeamShareRevision(transaction, skill.id, req.params.teamId)
+        }
         await closeChangeProposals(transaction, { skillId: req.params.id, teamId: req.params.teamId })
         if (removed.count > 0) {
           const recipients = await acquiredTeamRecipients(transaction, skill.id, req.params.teamId, req.user.id)

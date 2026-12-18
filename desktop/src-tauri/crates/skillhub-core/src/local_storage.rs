@@ -204,7 +204,8 @@ pub(crate) fn git_audit(root: &Path) -> Result<(), String> {
     if !git.exists() {
         return Ok(());
     }
-    let repo = git2::Repository::open(root).map_err(|_| "Git repository is unreadable")?;
+    let repo = crate::skill_repository::SkillRepository::open(root)
+        .map_err(|_| "Git repository is unreadable")?;
     let mut options = git2::StatusOptions::new();
     options
         .include_untracked(true)

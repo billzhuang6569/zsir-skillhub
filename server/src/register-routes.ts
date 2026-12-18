@@ -33,8 +33,11 @@ import { adminAgentApiRoutes } from './routes/admin-agent-api.js'
 import { createAdminAgentAccess } from './middleware/admin-agent.js'
 import { catalogBoundary } from './middleware/catalog-auth.js'
 import { scopedTaxonomyRoutes } from './routes/scoped-taxonomy.js'
+import { operationReceiptRoutes } from './routes/operation-receipts.js'
+import { AttemptLimiter } from './lib/attempt-limiter.js'
 
 export async function registerRoutes(server: FastifyInstance, config: Pick<Config, 'SKILLHUB_PROFILE'>): Promise<void> {
+  const versionWrites = new AttemptLimiter()
   server.addHook('onRequest', catalogBoundary)
   await server.register(instanceRoutes, { prefix: '/api/instance' })
   await server.register(authRoutes, { prefix: '/api/auth' })
@@ -47,7 +50,7 @@ export async function registerRoutes(server: FastifyInstance, config: Pick<Confi
   }
   await server.register(teamsRoutes, { prefix: '/api/teams' })
   await server.register(teamCredentialsRoutes, { prefix: '/api/teams' })
-  await server.register(skillsRoutes, { prefix: '/api/skills' })
+  await server.register(skillsRoutes, { prefix: '/api/skills', versionWrites })
   await server.register(migrationRoutes, { prefix: '/api/migrations' })
   await server.register(commentsRoutes, { prefix: '/api/comments' })
   await server.register(notificationsRoutes, { prefix: '/api/notifications' })
@@ -70,9 +73,10 @@ export async function registerRoutes(server: FastifyInstance, config: Pick<Confi
   await server.register(mediaRoutes, { prefix: '/api/media' })
   await server.register(skillAvatarRoutes, { prefix: '/api/skill-avatars' })
   await server.register(avatarStylesRoutes, { prefix: '/api/avatar-styles' })
-  await server.register(libraryRoutes, { prefix: '/api' })
+  await server.register(libraryRoutes, { prefix: '/api', versionWrites })
   await server.register(libraryOrganizerRoutes, { prefix: '/api' })
   await server.register(scopedTaxonomyRoutes, { prefix: '/api' })
+  await server.register(operationReceiptRoutes)
   if (config.SKILLHUB_PROFILE === 'yitan-official') {
     await server.register(adminAgentKeyRoutes, { prefix: '/api/marketplace' })
     const adminAgentAccess = createAdminAgentAccess()

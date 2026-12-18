@@ -8,6 +8,8 @@ import { falPriceEstimate } from './fal-pricing.js'
 import { lockUserMutation } from './mutation-lock.js'
 import { writeServerSetting } from './server-settings.js'
 import { AvatarError, avatarQuotaToday } from './skill-avatars.js'
+import { readTaskAvatarChoice } from './avatar-selection.js'
+import { rememberReadyTaskAvatar } from './skill-avatar-choice-write.js'
 
 export const avatarStyleScope = (): 'instance' | 'account' => config.SKILLHUB_PROFILE === 'selfhost' ? 'instance' : 'account'
 
@@ -38,13 +40,14 @@ export async function previewAvatarStyle(actorId: string, styleId: string | null
   let total = 0, reusable = 0, needsGeneration = 0, customSkipped = 0, inFlight = 0
   for (const ownerId of await owners(actorId)) {
     const anchors = await db.skillAvatar.findMany({ where: ownedAnchors(ownerId), select: {
-      selection: { select: { source: true } },
+      ownerId: true, skillId: true, localSkillId: true, selection: { select: { source: true } },
       variants: { where: { styleId: target.styleId }, take: 1, select: { id: true } },
       jobs: { where: { styleId: target.styleId, status: { in: ACTIVE_AVATAR_JOBS } }, take: 1, select: { id: true } },
     } })
     for (const anchor of anchors) {
       total += 1
-      if (anchor.selection?.source === 'custom') customSkipped += 1
+      const choice = await readTaskAvatarChoice(db, anchor)
+      if (choice ? choice.customUrl || choice.historyOverride : anchor.selection?.source === 'custom') customSkipped += 1
       else if (anchor.variants.length) reusable += 1
       else if (anchor.jobs.length) inFlight += 1
       else needsGeneration += 1
@@ -66,7 +69,11 @@ async function applyOwner(tx: Prisma.TransactionClient, ownerId: string, style: 
   const anchors = await tx.skillAvatar.findMany({ where: ownedAnchors(ownerId), include: { selection: true }, orderBy: { id: 'asc' } })
   for (const anchor of anchors) {
     const selection = anchor.selection!
-    if (selection.source === 'custom' && !includeCustom) { result.skippedCustom += 1; continue }
+    const choice = await readTaskAvatarChoice(tx, anchor)
+    if (choice?.restoreJobId || choice?.historyOverride || (!includeCustom && (choice ? choice.customUrl : selection.source === 'custom'))) {
+      result.skippedCustom += 1
+      continue
+    }
     const key = { ownerId, logicalSkillId: anchor.id }
     result.cancelledUnsubmitted += await cancelUnsubmittedAvatarJobs(tx, { ...key, styleId: { not: style.styleId } })
     const variant = await tx.avatarVariant.findFirst({ where: { ...key, styleId: style.styleId },
@@ -94,6 +101,7 @@ async function applyOwner(tx: Prisma.TransactionClient, ownerId: string, style: 
       }
     }
     await mirrorAvatarJob(tx, anchor.id)
+    if (variant || fallback) await rememberReadyTaskAvatar(tx, anchor)
   }
   return result
 }

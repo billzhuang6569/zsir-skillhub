@@ -210,7 +210,7 @@ impl Default for VersionMetadata {
 }
 
 pub fn head(root: &Path) -> Option<String> {
-    git2::Repository::open(root)
+    crate::skill_repository::SkillRepository::open(root)
         .ok()?
         .head()
         .ok()?
@@ -231,16 +231,7 @@ pub(crate) const PINNED_REPOSITORY_CONFIG: &[(&str, &str)] = &[
     ("core.safecrlf", "false"),
 ];
 
-/// Writes the pinned settings into the repository's own config when they are
-/// missing or inherited with another value. Idempotent; existing histories are
-/// upgraded on their next snapshot or restore.
-pub fn pin_repository_config(repo: &git2::Repository) -> Result<(), git2::Error> {
-    if let Some(root) = repo.workdir() {
-        crate::profile_storage::prepare_git_write(root).map_err(|e| git2::Error::from_str(&e))?;
-    }
-    pin_config(repo)
-}
-
+/// Writes pinned settings into the repository's own config on snapshot or restore.
 fn pin_config(repo: &git2::Repository) -> Result<(), git2::Error> {
     let mut config = repo.config()?;
     for (key, value) in PINNED_REPOSITORY_CONFIG {
@@ -270,28 +261,35 @@ fn pin_config(repo: &git2::Repository) -> Result<(), git2::Error> {
         .map_err(|error| git2::Error::from_str(&error.to_string()))
 }
 
-/// Disables every content filter for all paths (see `pin_repository_config`).
+/// Disables every content filter for all paths (see `pin_config`).
 pub(crate) const PINNED_ATTRIBUTES: &str = "* -text -ident";
 
 /// `git2::Repository::init` plus the pinned configuration. Use it wherever a
 /// Skill history is created or written to.
-pub fn init_repository(root: &Path) -> Result<git2::Repository, git2::Error> {
+pub(crate) fn init_repository(
+    root: &Path,
+) -> Result<crate::skill_repository::SkillRepository, git2::Error> {
     if root.exists() {
         crate::profile_storage::prepare_git_write(root).map_err(|e| git2::Error::from_str(&e))?;
     }
-    let repo = git2::Repository::init(root)?;
+    let repo = crate::skill_repository::SkillRepository::init(root)?;
     pin_config(&repo)?;
     Ok(repo)
 }
 
 /// `git2::Repository::open` plus the pinned configuration. Use it before any
 /// operation that runs content filters (checkout, index add). Read-only
-/// lookups keep using `git2::Repository::open`: CLI read commands guarantee
+/// lookups use `SkillRepository::open`: CLI read commands guarantee
 /// they never modify the repository, so a never-pinned legacy history is
 /// upgraded by its next snapshot or restore instead.
-pub fn open_repository(root: &Path) -> Result<git2::Repository, git2::Error> {
-    let repo = git2::Repository::open(root)?;
-    pin_repository_config(&repo)?;
+pub(crate) fn open_repository(
+    root: &Path,
+) -> Result<crate::skill_repository::SkillRepository, git2::Error> {
+    let repo = crate::skill_repository::SkillRepository::open(root)?;
+    if repo.workdir().is_some() {
+        crate::profile_storage::prepare_git_write(root).map_err(|e| git2::Error::from_str(&e))?;
+    }
+    pin_config(&repo)?;
     Ok(repo)
 }
 
@@ -355,7 +353,7 @@ pub fn saved_current_in(root: &Path, view: &NormalizedView) -> Option<CommitVers
     // receipt or formal UUID. Only reuse the local label along this lineage.
     // The lineage starts at the view's HEAD, never at whatever the repository
     // points to now: one view describes exactly one HEAD.
-    let repo = git2::Repository::open(root).ok()?;
+    let repo = crate::skill_repository::SkillRepository::open(root).ok()?;
     let mut commit = repo.find_commit(git2::Oid::from_str(&hash).ok()?).ok()?;
     let content = commit_content(&repo, &commit).ok()?;
     while commit.parent_count() == 1 {
@@ -541,7 +539,7 @@ pub(crate) fn ambiguous_history(
 pub fn normalize_history(root: &Path, metadata: &mut VersionMetadata) -> Result<bool, String> {
     #[cfg(test)]
     NORMALIZE_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let Ok(repo) = git2::Repository::open(root) else {
+    let Ok(repo) = crate::skill_repository::SkillRepository::open(root) else {
         return Ok(false);
     };
     if repo.head().is_err() {

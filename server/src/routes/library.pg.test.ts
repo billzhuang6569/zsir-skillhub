@@ -1,4 +1,4 @@
-import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify'
+import Fastify, { type FastifyInstance, type FastifyRequest, type LightMyRequestResponse } from 'fastify'
 import sensible from '@fastify/sensible'
 import { PrismaClient } from '@prisma/client'
 import { createHash, randomUUID } from 'node:crypto'
@@ -217,6 +217,227 @@ describePostgres('PostgreSQL Skill card library', () => {
     const response = await app.inject({ method: 'PUT', url: `/api/library/${id}`, headers: as(user), payload })
     return { status: response.statusCode, body: response.json() }
   }
+
+  async function createReceiptAsset(): Promise<{ entryId: string; skillId: string; baseVersionId: string }> {
+    const card = await uploadCard(AUTHOR, skillZip('receipt-base'))
+    const entryId = randomUUID()
+    const initial = await createEntry(AUTHOR, { id: entryId, name: 'receipt-version', profile,
+      source: { kind: 'card', cardSha256: card.body.sha256 } })
+    expect(initial.statusCode).toBe(201)
+    const asset = await app.inject({ method: 'POST', url: `/api/library/${entryId}/author-asset`,
+      headers: as(AUTHOR), payload: { baseRevision: initial.body.revision } })
+    expect(asset.statusCode, asset.body).toBe(201)
+    return { entryId, skillId: asset.json().skill.id, baseVersionId: asset.json().skill.versions[0].id }
+  }
+
+  type ReceiptRequest = {
+    expectedRevision: number; expectedAuthorSkillId: string; versionReceiptId: string; label: string
+    cardSha256: string; contentHash: string; executablePaths: unknown
+  }
+  async function reserveVersion(entryId: string, label: string, data: Buffer): Promise<ReceiptRequest> {
+    const entry = await prisma.libraryEntry.findUniqueOrThrow({ where: { id: entryId } })
+    const uploaded = await uploadCard(AUTHOR, data)
+    expect(uploaded.statusCode, JSON.stringify(uploaded.body)).toBe(201)
+    const saved = await patchEntry(entryId, { baseRevision: entry.revision,
+      source: { kind: 'card', cardSha256: sha256(data) },
+      versionIntent: { kind: 'save', requestId: randomUUID(), allocation: 'manual', label, cardSha256: sha256(data) } })
+    expect(saved.status, JSON.stringify(saved.body)).toBe(200)
+    const receipt = saved.body.version as { receiptId: string; label: string }
+    expect(receipt.label).toBe(label)
+    const card = await prisma.skillCard.findUniqueOrThrow({ where: { sha256: sha256(data) } })
+    return { expectedRevision: Number(saved.body.revision), expectedAuthorSkillId: entry.authorSkillId!,
+      versionReceiptId: receipt.receiptId, label, cardSha256: card.sha256,
+      contentHash: card.contentHash, executablePaths: card.executablePaths }
+  }
+
+  function prepareReceipt(entryId: string, payload: ReceiptRequest, user = AUTHOR): Promise<LightMyRequestResponse> {
+    return app.inject({ method: 'POST', url: `/api/library/${entryId}/prepare-receipt-version`, headers: as(user), payload })
+  }
+
+  it.each(['yitan-official', 'selfhost'])('prepares one exact formal version on concurrent retries (%s)', async (deployment) => {
+    mockConfig.SKILLHUB_PROFILE = deployment
+    const { entryId, skillId, baseVersionId } = await createReceiptAsset()
+    await prisma.skillTeamShare.create({ data: { skillId, teamId: TEAM_ID, versionId: baseVersionId, sharedById: AUTHOR } })
+    const skillMd = '---\nname: receipt-version\ndescription: Test\nmetadata:\n  skillhub:\n    env:\n      - key: VERSION_A_KEY\n---\n# Version A\n'
+    const data = zip([{ path: 'SKILL.md', content: skillMd }, { path: 'run.sh', content: 'exit 0', executable: true }])
+    const request = await reserveVersion(entryId, '0.1.1', data)
+    const results = await Promise.all([prepareReceipt(entryId, request), prepareReceipt(entryId, request)])
+    expect(results.map((response) => response.statusCode).sort(), results.map((response) => response.body).join('\n')).toEqual([200, 201])
+    expect(results[0]!.json()).toEqual(results[1]!.json())
+    const versionId = results[0]!.json().versionId
+    expect(results[0]!.json()).toEqual({
+      entryId, skillId, versionId, entryRevision: request.expectedRevision + 1, versionReceiptId: request.versionReceiptId,
+      version: request.label, cardSha256: request.cardSha256,
+    })
+    expect(await prisma.skillVersion.findUniqueOrThrow({ where: { id: versionId } })).toMatchObject({
+      cardSha256: sha256(data), packageSha256: sha256(data), packageData: data, sourceContent: skillMd,
+      envDependencies: [{ key: 'VERSION_A_KEY', required: true }], displayName: profile.displayName, profileSnapshotVersion: 1,
+    })
+    expect(await prisma.libraryEntryVersion.findUniqueOrThrow({ where: { id: request.versionReceiptId } })).toMatchObject({
+      formalVersionId: versionId, label: request.label, cardSha256: request.cardSha256,
+    })
+    expect(await prisma.libraryEntry.findUniqueOrThrow({ where: { id: entryId } })).toMatchObject({
+      currentVersionReceiptId: request.versionReceiptId, versionHighWater: 11, cardSha256: request.cardSha256,
+    })
+    expect(await prisma.skillTeamShare.findUniqueOrThrow({ where: { skillId_teamId: { skillId, teamId: TEAM_ID } } })).toMatchObject({ versionId: baseVersionId })
+    expect(await prisma.skillVersion.count({ where: { skillId } })).toBe(2)
+    const changed = await patchEntry(entryId, { baseRevision: request.expectedRevision + 1, profile: { ...profile, description: 'Other edit' } })
+    expect(changed.status).toBe(200)
+    const replay = await prepareReceipt(entryId, request)
+    expect(replay.statusCode).toBe(200)
+    expect(replay.json()).toMatchObject({ versionId, entryRevision: changed.body.revision })
+  })
+
+  it('rejects a late receipt after a legacy publication advanced the author without changing the entry', async () => {
+    const { entryId, skillId } = await createReceiptAsset()
+    const data = skillZip('version-a')
+    const request = await reserveVersion(entryId, '0.1.1', data)
+    const legacy = await app.inject({ method: 'POST', url: `/api/skills/${skillId}/versions`, headers: as(AUTHOR),
+      payload: { version: '0.1.2', skillMd: '# version-b\n', packageBase64: skillZip('version-b').toString('base64'),
+        packageSha256: sha256(skillZip('version-b')), envDependencies: [{ key: 'VERSION_B_KEY', required: true }] } })
+    expect(legacy.statusCode, legacy.body).toBe(201)
+    const baseline = await prisma.skill.findUniqueOrThrow({ where: { id: skillId } })
+    expect(baseline).toMatchObject({ currentVersion: '0.1.2', versionHighWater: 12, envDependencies: [{ key: 'VERSION_B_KEY', required: true }] })
+    const result = await prepareReceipt(entryId, request)
+    expect(result.statusCode, result.body).toBe(409)
+    expect(result.json()).toMatchObject({ code: 'VERSION_OUT_OF_ORDER' })
+    const oldWriter = await app.inject({ method: 'POST', url: `/api/skills/${skillId}/versions`, headers: as(AUTHOR),
+      payload: { version: request.label, skillMd: '# version-a\n', packageBase64: data.toString('base64'),
+        packageSha256: sha256(data), libraryVersionReceiptId: request.versionReceiptId } })
+    expect(oldWriter.statusCode, oldWriter.body).toBe(409)
+    expect(oldWriter.json()).toMatchObject({ code: 'VERSION_OUT_OF_ORDER' })
+    expect(await prisma.skill.findUniqueOrThrow({ where: { id: skillId } })).toEqual(baseline)
+    expect(await prisma.skillVersion.count({ where: { skillId } })).toBe(2)
+    expect(await prisma.libraryEntryVersion.findUniqueOrThrow({ where: { id: request.versionReceiptId } })).toMatchObject({ formalVersionId: null })
+  })
+
+  it('preserves a legacy receipt binding when the same canonical content was repacked', async () => {
+    const { entryId, skillId } = await createReceiptAsset()
+    const skillMd = '# legacy-repacked\n'
+    const request = await reserveVersion(entryId, '0.1.1', skillZip('legacy-repacked'))
+    const repacked = zip([{ path: 'SKILL.md', content: skillMd, modified: 8 }])
+    const legacy = await app.inject({ method: 'POST', url: `/api/skills/${skillId}/versions`, headers: as(AUTHOR),
+      payload: { version: request.label, skillMd, packageBase64: repacked.toString('base64'), packageSha256: sha256(repacked),
+        libraryVersionReceiptId: request.versionReceiptId } })
+    expect(legacy.statusCode, legacy.body).toBe(201)
+    const result = await prepareReceipt(entryId, request)
+    expect(result.statusCode).toBe(409)
+    expect(result.json().code).toBe('VERSION_PACKAGE_MISMATCH')
+    const history = await app.inject({ method: 'GET', url: `/api/library/${entryId}/receipts`, headers: as(AUTHOR) })
+    expect(history.statusCode).toBe(200)
+    expect(history.json().receipts).toEqual(expect.arrayContaining([expect.objectContaining({
+      receiptId: request.versionReceiptId, formalVersionId: legacy.json().id, formalLabel: request.label,
+      cardSha256: sha256(repacked),
+    })]))
+    const formal = await prisma.skillVersion.findUniqueOrThrow({ where: { id: legacy.json().id }, include: { card: true } })
+    expect(formal.card).toMatchObject({ contentHash: request.contentHash, executablePaths: request.executablePaths })
+    expect(await prisma.skillVersion.count({ where: { skillId } })).toBe(2)
+  })
+
+  it('enforces formal count and package storage limits before binding a receipt', async () => {
+    const { entryId, skillId } = await createReceiptAsset()
+    const request = await reserveVersion(entryId, '0.1.1', skillZip('receipt-limits'))
+    mockConfig.SKILL_MAX_VERSIONS_PER_SKILL = 1
+    const atLimit = await prepareReceipt(entryId, request)
+    expect(atLimit.statusCode).toBe(409)
+    expect(atLimit.json().code).toBe('SKILL_VERSION_LIMIT_REACHED')
+    mockConfig.SKILL_MAX_VERSIONS_PER_SKILL = 30
+    mockConfig.SKILL_MAX_STORAGE_BYTES_PER_USER = 1
+    const atQuota = await prepareReceipt(entryId, request)
+    expect(atQuota.statusCode).toBe(413)
+    expect(atQuota.json().code).toBe('SKILL_STORAGE_LIMIT_REACHED')
+    expect(await prisma.skillVersion.count({ where: { skillId } })).toBe(1)
+    expect(await prisma.libraryEntryVersion.findUniqueOrThrow({ where: { id: request.versionReceiptId } })).toMatchObject({ formalVersionId: null })
+  })
+
+  it('checks account, revision, binding and bytes before publishing, including deleted entries on replay', async () => {
+    const { entryId, skillId } = await createReceiptAsset()
+    const data = skillZip('receipt-guard')
+    const request = await reserveVersion(entryId, '0.1.1', data)
+    expect((await prepareReceipt(entryId, request, MEMBER)).statusCode).toBe(404)
+    for (const [changes, code] of [
+      [{ expectedRevision: request.expectedRevision - 1 }, 'ENTRY_CHANGED'],
+      [{ expectedAuthorSkillId: randomUUID() }, 'ENTRY_CHANGED'],
+      [{ versionReceiptId: randomUUID() }, 'VERSION_RECEIPT_MISMATCH'],
+      [{ cardSha256: 'a'.repeat(64) }, 'VERSION_PACKAGE_MISMATCH'],
+      [{ contentHash: 'b'.repeat(64) }, 'VERSION_PACKAGE_MISMATCH'],
+      [{ executablePaths: ['unconfirmed.sh'] }, 'VERSION_PACKAGE_MISMATCH'],
+    ] as const) {
+      const rejected = await prepareReceipt(entryId, { ...request, ...changes })
+      expect(rejected.statusCode, rejected.body).toBe(409)
+      expect(rejected.json().code).toBe(code)
+    }
+    const card = await prisma.skillCard.findUniqueOrThrow({ where: { sha256: request.cardSha256 } })
+    const cardPath = join(mockConfig.SKILL_CARD_STORAGE_DIR, card.storageKey)
+    writeFileSync(cardPath, skillZip('unconfirmed replacement'))
+    const corrupt = await prepareReceipt(entryId, request)
+    expect(corrupt.statusCode).toBe(409)
+    expect(corrupt.json().code).toBe('VERSION_PACKAGE_MISMATCH')
+    expect(await prisma.skillVersion.count({ where: { skillId } })).toBe(1)
+    writeFileSync(cardPath, data)
+    const applied = await prepareReceipt(entryId, request)
+    expect(applied.statusCode, applied.body).toBe(201)
+    const removed = await app.inject({ method: 'DELETE',
+      url: `/api/library/${entryId}?baseRevision=${applied.json().entryRevision}`, headers: as(AUTHOR) })
+    expect(removed.statusCode, removed.body).toBe(200)
+    const replay = await prepareReceipt(entryId, request)
+    expect(replay.statusCode).toBe(409)
+    expect(replay.json().code).toBe('ENTRY_DELETED')
+  })
+
+  it('checks session revocation after reading a selfhost object-store package', async () => {
+    mockConfig.SKILLHUB_PROFILE = 'selfhost'
+    const { entryId, skillId } = await createReceiptAsset()
+    const data = skillZip('receipt-s3')
+    const request = await reserveVersion(entryId, '0.1.1', data)
+    const { s3StorageNamespace } = await import('../providers/storage-registry.js')
+    const endpoint = 'https://object-storage.example.test'
+    const bucket = 'test-bucket'
+    const settings = { S3_ENDPOINT: endpoint, S3_BUCKET: bucket, S3_REGION: 'test-region', S3_PREFIX: '',
+      S3_ACCESS_KEY_ID: 'fixture-access-key', S3_SECRET_ACCESS_KEY: 'fixture-secret-key', S3_FORCE_PATH_STYLE: true,
+      AI_API_BASE_URL: 'https://ai.example.test', AI_API_KEY: 'fixture-ai-key', FAL_KEY: 'fixture-fal-key' }
+    const configBefore = Object.fromEntries(Object.keys(settings).map((key) => [key, Reflect.get(mockConfig, key)]))
+    Object.assign(mockConfig, settings)
+    try {
+      const card = await prisma.skillCard.update({ where: { sha256: request.cardSha256 }, data: {
+        storageProvider: 's3', storageNamespace: s3StorageNamespace(endpoint, bucket, ''),
+      } })
+      const objectRead = Promise.withResolvers<void>()
+      const release = Promise.withResolvers<void>()
+      const fetcher = vi.fn(async (url: URL, init: RequestInit): Promise<Response> => {
+        expect(String(url)).toBe(`${endpoint}/${bucket}/${card.storageKey}`)
+        expect(init.method).toBe('GET')
+        objectRead.resolve()
+        await release.promise
+        return new Response(new Uint8Array(data))
+      })
+      vi.stubGlobal('fetch', fetcher)
+      const pending = prepareReceipt(entryId, request)
+      try {
+        await Promise.race([objectRead.promise, pending.then((response) => {
+          throw new Error(`Expected object read before response: ${response.statusCode} ${response.body}`)
+        })])
+        const { lockUserMutation } = await import('../lib/mutation-lock.js')
+        await prisma.$transaction(async (tx) => {
+          await lockUserMutation(tx, AUTHOR)
+          await tx.user.update({ where: { id: AUTHOR }, data: { tokenVersion: { increment: 1 } } })
+        })
+      } finally {
+        release.resolve()
+      }
+      const revoked = await pending
+      expect(revoked.statusCode, revoked.body).toBe(401)
+      expect(revoked.json().code).toBe('SESSION_REVOKED')
+      expect(await prisma.skillVersion.count({ where: { skillId } })).toBe(1)
+      expect(fetcher).toHaveBeenCalledTimes(1)
+      const recovered = await app.inject({ method: 'POST', url: `/api/library/${entryId}/prepare-receipt-version`,
+        headers: { ...as(AUTHOR), 'x-test-token-version': '1' }, payload: request })
+      expect(recovered.statusCode, recovered.body).toBe(201)
+      expect(fetcher).toHaveBeenCalledTimes(2)
+    } finally {
+      Object.assign(mockConfig, configBefore)
+    }
+  })
 
   it.each(['selfhost', 'yitan-official'])('records unnumbered revisions with immutable idempotency and legacy compatibility (%s)', async (deployment) => {
     mockConfig.SKILLHUB_PROFILE = deployment
@@ -740,7 +961,7 @@ describePostgres('PostgreSQL Skill card library', () => {
       authMiddleware: async (request: FastifyRequest): Promise<void> => {
         const id = String(request.headers['x-test-user'] ?? AUTHOR)
         request.user = { id, email: `${id}@example.com`, displayName: id }
-        request.verifiedAuthToken = { sub: id, ver: 0 } as typeof request.verifiedAuthToken
+        request.verifiedAuthToken = { sub: id, ver: Number(request.headers['x-test-token-version'] ?? 0) }
       },
     }))
     const [{ libraryRoutes }, { skillsRoutes }] = await Promise.all([
@@ -761,6 +982,7 @@ describePostgres('PostgreSQL Skill card library', () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('Unexpected HTTP in library PG tests')))
     mockConfig.SKILL_CARD_STORAGE_DIR = mkdtempSync(join(tmpdir(), 'skillhub-library-pg-'))
     mockConfig.SKILL_MAX_PER_USER = 50
+    mockConfig.SKILL_MAX_VERSIONS_PER_SKILL = 30
     mockConfig.SKILL_MAX_STORAGE_BYTES_PER_USER = 250 * 1024 * 1024
     await cleanup()
     await prisma.user.createMany({
@@ -1133,10 +1355,21 @@ describePostgres('PostgreSQL Skill card library', () => {
     const card = await uploadCard(AUTHOR, data)
     const id = randomUUID()
     await createEntry(AUTHOR, { id, name: 'publish-me', profile, source: { kind: 'card', cardSha256: card.body.sha256 } })
+    const customUrl = 'https://images.example.test/entry-choice.png'
+    await prisma.skillAvatarChoice.create({ data: { ownerId: AUTHOR, entryId: id, revision: 3, customUrl } })
+    const direct = await prisma.skillAvatar.create({ data: { ownerId: AUTHOR, localSkillId: id, status: 'cancelled',
+      input: {}, inputFingerprint: 'entry', promptVersion: 'fixture' } })
+    const other = await prisma.skillAvatar.create({ data: { ownerId: AUTHOR, localSkillId: randomUUID(), status: 'cancelled',
+      input: {}, inputFingerprint: 'alias', promptVersion: 'fixture' } })
+    await prisma.skillAvatarAlias.create({ data: { ownerId: AUTHOR, aliasLocalId: id, avatarId: other.id } })
     const first = await app.inject({ method: 'POST', url: `/api/library/${id}/author-asset`, headers: as(AUTHOR), payload: {} })
     expect(first.statusCode).toBe(201)
     const skillId = first.json().skill.id as string
-    expect(first.json().entry).toMatchObject({ authorSkillId: skillId, revision: 2 })
+    expect(first.json().entry).toMatchObject({ authorSkillId: skillId, revision: 2, avatar: { avatarUrl: customUrl, selectionRevision: 3 } })
+    expect(await prisma.skillAvatarChoice.findFirst({ where: { skillId } })).toMatchObject({ customUrl, revision: 3 })
+    expect(await prisma.skillAvatar.count({ where: { skillId } })).toBe(0)
+    expect(await prisma.skillAvatar.findUnique({ where: { id: direct.id } })).toEqual(direct)
+    expect(await prisma.skillAvatar.findUnique({ where: { id: other.id } })).toEqual(other)
     const again = await app.inject({ method: 'POST', url: `/api/library/${id}/author-asset`, headers: as(AUTHOR), payload: {} })
     expect(again.statusCode).toBe(200)
     expect(again.json()).toMatchObject({ created: false, skill: { id: skillId } })
@@ -1145,6 +1378,36 @@ describePostgres('PostgreSQL Skill card library', () => {
     const download = await app.inject({ method: 'GET', url: `/api/skills/${skillId}/package`, headers: as(AUTHOR) })
     expect(download.statusCode).toBe(200)
     expect(download.rawPayload.equals(data)).toBe(true)
+  })
+
+  it.each(['team', 'marketplace'] as const)('resolves a personal author asset while retaining %s provenance', async (sourceKind) => {
+    const { resolveSkillOperationTarget, resolveTeamShareTarget } = await import('../lib/skill-operation-target.js')
+    const upstream = await legacySkill(AUTHOR, 'upstream-skill', skillZip('Upstream'))
+    const card = await uploadCard(MEMBER, skillZip('Personal edits'))
+    const id = randomUUID()
+    const saved = await createEntry(MEMBER, { id, name: 'personal-copy', profile, source: {
+      kind: 'card', cardSha256: card.body.sha256,
+      provenance: { sourceKind, sourceSkillId: upstream.skillId, sourceVersionId: upstream.versionId },
+    } })
+    expect(saved.statusCode).toBe(201)
+    const unbound = { kind: 'entry' as const, entryId: id, expectedRevision: 1, expectedAuthorSkillId: null }
+    await expect(resolveSkillOperationTarget(prisma, MEMBER, unbound))
+      .rejects.toMatchObject({ statusCode: 403, code: 'ENTRY_SOURCE_READ_ONLY' })
+
+    const response = await app.inject({ method: 'POST', url: `/api/library/${id}/author-asset`, headers: as(MEMBER), payload: {} })
+    expect(response.statusCode, response.body).toBe(201)
+    const asset = await prisma.skill.findFirstOrThrow({ where: { authorId: MEMBER, name: 'personal-copy' } })
+    const entry = await prisma.libraryEntry.findUniqueOrThrow({ where: { id } })
+    expect(entry).toMatchObject({ sourceKind, sourceSkillId: upstream.skillId, sourceVersionId: upstream.versionId,
+      authorSkillId: asset.id, revision: 2 })
+    await expect(resolveSkillOperationTarget(prisma, MEMBER, unbound))
+      .rejects.toMatchObject({ statusCode: 409, code: 'ENTRY_CHANGED' })
+    const bound = { ...unbound, expectedRevision: entry.revision, expectedAuthorSkillId: asset.id }
+    await expect(resolveSkillOperationTarget(prisma, MEMBER, bound)).resolves.toMatchObject({ entryId: id, skillId: asset.id })
+    const version = await prisma.skillVersion.findUniqueOrThrow({ where: { skillId_version: { skillId: asset.id, version: asset.currentVersion } } })
+    await expect(resolveTeamShareTarget(prisma, MEMBER, bound, TEAM_ID, version.id)).resolves.toMatchObject({ version: { id: version.id } })
+    await expect(resolveTeamShareTarget(prisma, MEMBER, bound, TEAM_ID, upstream.versionId))
+      .rejects.toMatchObject({ code: 'VERSION_NOT_OWNED_BY_SKILL' })
   })
 
   it.each(['yitan-official', 'selfhost'] as const)('reuses the same personal asset to share an unbound entry on %s', async (instanceProfile) => {

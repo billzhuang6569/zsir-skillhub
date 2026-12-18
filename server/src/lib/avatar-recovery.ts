@@ -2,7 +2,7 @@ import { Prisma, type SkillAvatar, type AvatarGenerationJob } from '@prisma/clie
 import { db } from '../db.js'
 import { config } from '../config.js'
 import { avatarGenerationEnabled } from './avatar-generation.js'
-import { variantsMode } from './avatar-selection.js'
+import { readTaskAvatarChoice, variantsMode } from './avatar-selection.js'
 import { createAvatarJob, mirrorAvatarJob } from './avatar-jobs.js'
 import { mirrorSkillAvatar } from './avatar-model.js'
 import { AvatarError, avatarQuotaToday, ensureEnrichmentAvatar, retryTarget, reserveAvatarGeneration } from './skill-avatars.js'
@@ -91,6 +91,8 @@ async function recoverTask(snapshot: RecoveryTask, epoch: string, now: Date): Pr
     if (!target) return false
     if (target === 'queued') {
       if (!avatarGenerationEnabled() || task.submittedAt || task.requestId || anchor.recoveryCount >= AVATAR_MAX_PAID_RECOVERIES) return false
+      const choice = await readTaskAvatarChoice(tx, anchor)
+      if (choice?.customUrl || choice?.historyOverride) return false
       if (await tx.avatarGenerationJob.count({ where: { ownerId: anchor.ownerId, logicalSkillId: anchor.id,
         id: { not: anchor.currentJobId ?? '' }, status: { in: [...ACTIVE, 'needs_review'] } } })) return false
       await tx.skillAvatar.update({ where: { id: anchor.id }, data: { recoveryCount: { increment: 1 } } })

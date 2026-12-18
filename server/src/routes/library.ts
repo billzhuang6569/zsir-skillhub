@@ -16,6 +16,7 @@ import {
 } from '../lib/mutation-lock.js'
 import { redactSensitiveContent } from '../lib/sensitive-content.js'
 import { bindCloudAvatarToEntry } from '../lib/skill-avatars.js'
+import { inheritAvatarChoice, projectEntryAvatarChoices } from '../lib/avatar-selection.js'
 import { inheritAuthorAsset } from '../lib/author-asset-inheritance.js'
 import {
   cardMetadata,
@@ -30,6 +31,7 @@ import {
 } from '../lib/skill-cards.js'
 import { describeSkillPackage, SkillPackageValidationError } from '../lib/skill-package.js'
 import { authMiddleware } from '../middleware/auth.js'
+import { registerReceiptVersionPreparation } from './library-receipt-version.js'
 import { pruneQuickAccessAfterEntryDelete } from './library-organizer.js'
 import {
   acceptVersionIntent, allocateVersion, entryHighWater, entryVersionMetadata, entryVersionMetadataBatch, type EntryVersionMetadata, lockEntryVersionSkills, sameCardContent,
@@ -141,7 +143,8 @@ class LibraryRequestError extends Error {
   }
 }
 
-async function entryDto(entry: EntryWithCard, transaction?: Prisma.TransactionClient, metadata?: EntryVersionMetadata): Promise<Record<string, unknown>> {
+async function entryDto(entry: EntryWithCard, transaction?: Prisma.TransactionClient, metadata?: EntryVersionMetadata,
+  avatarChoices?: Awaited<ReturnType<typeof projectEntryAvatarChoices>>): Promise<Record<string, unknown>> {
   if (!transaction) return db.$transaction(async (tx) => entryDto(
     await tx.libraryEntry.findUniqueOrThrow({ where: { id: entry.id }, include: { card: true } }), tx
   ), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
@@ -155,6 +158,7 @@ async function entryDto(entry: EntryWithCard, transaction?: Prisma.TransactionCl
       deletedAt: entry.deletedAt,
     }
   }
+  const avatar = (avatarChoices ?? await projectEntryAvatarChoices(transaction, [entry])).get(entry.id)
   return {
     ...(metadata ?? await entryVersionMetadata(transaction, entry)),
     id: entry.id,
@@ -165,6 +169,7 @@ async function entryDto(entry: EntryWithCard, transaction?: Prisma.TransactionCl
     sourceSkillId: entry.sourceSkillId,
     sourceVersionId: entry.sourceVersionId,
     authorSkillId: entry.authorSkillId,
+    ...(avatar ? { avatar } : {}),
     migrationKey: entry.migrationKey,
     revision: entry.revision,
     updatedByDevice: entry.updatedByDevice,
@@ -529,11 +534,12 @@ async function activeEntryLimitReached(
   return active >= config.SKILL_MAX_PER_USER
 }
 
-export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
+export const libraryRoutes: FastifyPluginAsync<{ versionWrites?: AttemptLimiter }> = async (fastify, options) => {
   fastify.addHook('onRequest', authMiddleware)
   const verifyCatalog = createCatalogVerifier(config.CATALOG_ORIGIN)
   const cardUploads = new AttemptLimiter()
   const cardDownloads = new AttemptLimiter()
+  registerReceiptVersionPreparation(fastify, options.versionWrites ?? new AttemptLimiter(), cardDownloads)
 
   function rejectRateLimited(
     reply: FastifyReply,
@@ -585,8 +591,10 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
       orderBy: { createdAt: 'asc' },
       take: config.SKILL_MAX_PER_USER * 20,
       })
-      const metadata = await entryVersionMetadataBatch(tx, rows.filter((row) => !row.deletedAt))
-      return Promise.all(rows.map((row) => entryDto(row, tx, metadata.get(row.id))))
+      const [metadata, avatarChoices] = await Promise.all([
+        entryVersionMetadataBatch(tx, rows.filter((row) => !row.deletedAt)), projectEntryAvatarChoices(tx, rows),
+      ])
+      return Promise.all(rows.map((row) => entryDto(row, tx, metadata.get(row.id), avatarChoices)))
     }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead, timeout: 30_000 })
     return reply.send({ entries })
   })
@@ -935,6 +943,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
           include: { card: true },
         })
         await ensurePersonalClassification(transaction, entry)
+        if (sourceFields.authorSkillId) await inheritAvatarChoice(transaction, current, entry)
         return { entry, receipt: body.data.versionIntent ? receipt : null }
       })
       return reply.send(await entryResponse(result.entry, result.receipt))
@@ -1119,6 +1128,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
               },
               include: { card: true },
             })
+            await inheritAvatarChoice(transaction, current, updated)
             return { skill: existing, entry: updated, created: false }
           }
           if (currentReceipt?.formalVersionId) throw new LibraryRequestError(409, 'An upstream version cannot be rebound as your own asset', current)
@@ -1194,6 +1204,7 @@ export const libraryRoutes: FastifyPluginAsync = async (fastify) => {
             },
             include: { card: true },
           })
+          await inheritAvatarChoice(transaction, current, updated)
           return { skill, entry: updated, created: true }
         })
         // Bind the avatar the device registered under this entry id; never

@@ -9,6 +9,7 @@ import { allTags, moveQuickAccess, removeQuickAccess, skillOrganizerKey, tagKey,
 import { nextRovingIndex } from '../lib/ui-helpers.js'
 import { Icon } from './Icon.js'
 import { SkillAvatarIcon } from './SkillAvatarIcon.js'
+import { useSkillAvatarDisplay } from '../lib/skill-avatar-operations.js'
 import { toast } from './Toast.js'
 
 /** Pointer travel (px) before a press on an item turns into a drag. */
@@ -19,6 +20,11 @@ type Entry =
   | { kind: 'skill'; index: number; item: QuickAccessItem; label: string; skill: LocalSkill }
 
 type Drag = { from: number; pointerId: number; startY: number; active: boolean; over: number }
+
+function QuickAccessSkillAvatar({ skill }: { skill: LocalSkill }) {
+  const { avatarUrl, previewUrl, instanceMedia } = useSkillAvatarDisplay(skill, true)
+  return <SkillAvatarIcon className="sidebar-quick-avatar" avatarUrl={avatarUrl} previewUrl={previewUrl} instanceMedia={instanceMedia} size={18} />
+}
 
 /** Resolve stored items to what can be shown now; unresolved items stay stored until the data-level prune. */
 function quickAccessEntries(items: readonly QuickAccessItem[], skills: readonly LocalSkill[], tagNames: ReadonlyMap<string, string>, userId: string | null): Entry[] {
@@ -258,7 +264,7 @@ export default function SidebarQuickAccess() {
               >
                 {entry.kind === 'tag'
                   ? <span className="sidebar-quick-icon" aria-hidden="true"><Icon name="hash" size={12} /></span>
-                  : <SkillAvatarIcon className="sidebar-quick-avatar" avatarUrl={entry.skill.avatarUrl} status={entry.skill.avatarStatus} size={18} />}
+                  : <QuickAccessSkillAvatar skill={entry.skill} />}
                 <span className="sidebar-quick-label"><span className="sr-only">{entry.kind === 'tag' ? t("Collection ") : t("Skill ")}</span>{entry.label}</span>
               </button>
               {entry.kind === 'skill' && <button

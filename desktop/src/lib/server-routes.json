@@ -115,6 +115,8 @@
   "skill-avatars.local.restore": {"method": "DELETE", "path": "/api/skill-avatars/local/:localSkillId/custom", "auth": true, "query": []},
   "skill-avatars.skills.restore": {"method": "DELETE", "path": "/api/skill-avatars/skills/:skillId/custom", "auth": true, "query": []},
   "skill-avatars.local.list": {"method": "GET", "path": "/api/skill-avatars/local", "auth": true, "query": []},
+  "skill-avatars.selection.get": {"method": "GET", "path": "/api/skill-avatars/selection/:kind/:id", "auth": true, "profiles": ["official", "selfhost"], "query": []},
+  "skill-avatars.history.get": {"method": "GET", "path": "/api/skill-avatars/history/:kind/:id", "auth": true, "profiles": ["official", "selfhost"], "query": []},
   "skill-avatars.local.register": {"method": "POST", "path": "/api/skill-avatars/local", "auth": true, "query": []},
   "skill-avatars.local.retry": {"method": "POST", "path": "/api/skill-avatars/local/:localSkillId/retry", "auth": true, "query": []},
   "skill-avatars.skills.ensure": {"method": "POST", "path": "/api/skill-avatars/skills/:skillId", "auth": true, "query": []},

@@ -89,7 +89,7 @@ test('the avatar pass sends the stable identity with aliases, parks on 409, veri
   assert.match(recheck, /apiGetSkillAvatars/)
   assert.doesNotMatch(recheck, /apiEnsureSkillAvatar|apiEnsureCloudSkillAvatar|apiRetrySkillAvatar/)
   // Downloads / team assets: the generate gate is the existing mayGenerateSkillAvatar; ensure is inside `if (generate && identity …)`.
-  assert.match(pass, /if \(generate && identity && \(!avatar/)
+  assert.match(pass, /if \(generate && !explicitSelection && identity && \(!avatar/)
   const sheet = source('src/components/SkillDetailSheet.tsx')
   // #228: task recovery remains internal; APP users see no generation diagnostics.
   assert.doesNotMatch(sheet, /apiRetrySkillAvatar|recheckSkillAvatarIdentity|重试生成|生成额度|avatarParkingProblem/)

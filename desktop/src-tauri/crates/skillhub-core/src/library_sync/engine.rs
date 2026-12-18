@@ -4,14 +4,14 @@
 //! entry, and only then may the original directory be replaced.
 
 use super::api::{
-    device_label, ApiError, CreateEntry, EntrySource, LibraryApi, RemoteEntry, UpdateEntry,
-    LIBRARY_SYNC_CAPABILITY,
+    device_label, upload_saved_card, ApiError, CreateEntry, EntrySource, LibraryApi, RemoteEntry,
+    UpdateEntry, LIBRARY_SYNC_CAPABILITY,
 };
 use super::content::{local_identity, package_executables, ContentIdentity};
 use super::index::{
-    account_dir, backups_dir, ensure_private_dir, index_path, load_index, local_only_dir,
-    save_index, staging_dir, sync_dir, write_durably, Baseline, ConflictKind, ConflictOperation,
-    ConflictPhase, IndexEntry, ReplaceTarget, SnapshotState, SyncIndex, WrittenCopy, INDEX_VERSION,
+    account_dir, backups_dir, ensure_private_dir, index_path, local_only_dir, staging_dir,
+    sync_dir, write_durably, Baseline, ConflictKind, ConflictOperation, ConflictPhase, IndexEntry,
+    IndexWriter, ReplaceTarget, SnapshotState, SyncIndex, WrittenCopy, INDEX_VERSION,
 };
 use super::profile::{merge3, SyncProfile, SOURCE_URL_CAPABILITY};
 use crate::commands::{
@@ -232,6 +232,7 @@ pub struct Engine<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> {
     data_root: PathBuf,
     device: String,
     index: SyncIndex,
+    writer: Option<IndexWriter>,
     remote: BTreeMap<String, RemoteEntry>,
     remote_complete: bool,
     report: SyncReport,
@@ -310,6 +311,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             },
             device: device_label(),
             index: SyncIndex::default(),
+            writer: None,
             remote: BTreeMap::new(),
             remote_complete: true,
             report: SyncReport::default(),
@@ -322,9 +324,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
     // ── Pass ────────────────────────────────────────────────────────────────
 
     pub async fn run(mut self) -> Result<SyncReport, SyncError> {
-        let _run_lock =
-            try_lock_skill_dir_at(&self.data_root, &format!("library-sync-{}", self.user_id))?
-                .ok_or(SyncError::Busy)?;
+        let _pass = self.begin_pass()?;
         let capabilities = self.api.capabilities().await.map_err(api_fatal)?;
         self.catalog_install = self.api.catalog_install().await.map_err(api_fatal)?;
         self.version_policy_supported = capabilities
@@ -337,13 +337,13 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         {
             return Err(SyncError::Unsupported);
         }
-        self.index = load_index(&self.data_root, &self.user_id)?;
         self.upgrade_legacy_state()?;
         self.refresh_remote().await?;
 
         let pending = self.index.operations.keys().cloned().collect::<Vec<_>>();
         for entry_id in pending {
             self.advance_operation(&entry_id).await?;
+            self.yield_index().await?;
         }
 
         let locals = self.scan()?;
@@ -354,6 +354,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
                 continue;
             }
             self.sync_entry(&entry_id, 0).await?;
+            self.yield_index().await?;
         }
         // Bind local copies first, so an entry another device created for the
         // same asset (same migration key) is not downloaded a second time.
@@ -380,9 +381,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
     /// Acquire missing account assets without uploading local edits or advancing
     /// conflict journals. Existing working copies are left for an explicit sync.
     pub async fn acquire(mut self, selected: Option<&[String]>) -> Result<SyncReport, SyncError> {
-        let _run_lock =
-            try_lock_skill_dir_at(&self.data_root, &format!("library-sync-{}", self.user_id))?
-                .ok_or(SyncError::Busy)?;
+        let _pass = self.begin_pass()?;
         let capabilities = self.api.capabilities().await.map_err(api_fatal)?;
         if !capabilities.iter().any(|c| c == LIBRARY_SYNC_CAPABILITY) {
             return Err(SyncError::Unsupported);
@@ -391,7 +390,6 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             .iter()
             .any(|c| c == crate::version_policy::CAPABILITY);
         self.source_url_synced = capabilities.iter().any(|c| c == SOURCE_URL_CAPABILITY);
-        self.index = load_index(&self.data_root, &self.user_id)?;
         self.upgrade_legacy_state()?;
         self.refresh_remote().await?;
         if let Some(ids) = selected {
@@ -483,6 +481,38 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             .into_iter()
             .map(|entry| (entry.id.clone(), entry))
             .collect();
+        Ok(())
+    }
+
+    fn begin_pass(&mut self) -> Result<SkillDirLock, SyncError> {
+        // Keep a single full pass even when it offers the index to foreground
+        // operations. Older clients still contend on the index writer lock.
+        let pass =
+            try_lock_skill_dir_at(&self.data_root, &format!("library-pass-{}", self.user_id))?
+                .ok_or(SyncError::Busy)?;
+        let writer =
+            IndexWriter::try_lock(&self.data_root, &self.user_id)?.ok_or(SyncError::Busy)?;
+        self.index = writer.load()?;
+        self.writer = Some(writer);
+        Ok(pass)
+    }
+
+    async fn yield_index(&mut self) -> Result<(), SyncError> {
+        if !IndexWriter::foreground_waiting(&self.data_root, &self.user_id)? {
+            return Ok(());
+        }
+        self.save()?;
+        drop(self.writer.take());
+        // A foreground writer waiting for a checkpoint owns this gate.
+        let foreground = IndexWriter::foreground(&self.data_root, &self.user_id)?;
+        let writer = IndexWriter::lock(&self.data_root, &self.user_id)?;
+        drop(foreground);
+        let current = writer.load()?;
+        self.writer = Some(writer);
+        if current != self.index {
+            self.index = current;
+            self.refresh_remote().await?;
+        }
         Ok(())
     }
 
@@ -599,7 +629,10 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
 
     fn save(&self) -> Result<(), SyncError> {
         let _held = self.guard.hold()?;
-        save_index(&self.data_root, &self.index)?;
+        self.writer
+            .as_ref()
+            .expect("active sync writer")
+            .save(&self.index)?;
         Ok(())
     }
 
@@ -728,6 +761,34 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             }
         })?;
         let card = self.api.upload_card(&package).await?;
+        self.report.uploaded += 1;
+        Ok(card.sha256)
+    }
+
+    async fn upload_pending_save(
+        &mut self,
+        root: &Path,
+        local: &LocalState,
+        pending: Option<&crate::version_policy::VersionIntent>,
+    ) -> Result<String, ApiError> {
+        if !matches!(
+            pending,
+            Some(crate::version_policy::VersionIntent::Save { .. })
+        ) {
+            return self.upload(root, local).await;
+        }
+        let executables = package_executables(&local.files, &local.state.content);
+        let package = library_package_bytes(root, executables.as_ref()).map_err(|message| {
+            ApiError::Rejected {
+                status: 400,
+                message,
+                code: None,
+            }
+        })?;
+        let card = upload_saved_card(self.api, self.guard, &self.data_root, &package).await?;
+        if card.identity() != local.state.content {
+            return Err(ApiError::Transient("已保存的文件在打包期间发生变化".into()));
+        }
         self.report.uploaded += 1;
         Ok(card.sha256)
     }
@@ -1153,7 +1214,8 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
                 let card = if let Some(card) = existing_card {
                     Ok(card)
                 } else {
-                    self.upload(&self.paths.skill(&skill_id), &local).await
+                    self.upload_pending_save(&self.paths.skill(&skill_id), &local, pending.as_ref())
+                        .await
                 };
                 match card {
                     Ok(sha256) => Some(EntrySource::Card {
@@ -1614,6 +1676,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         error: ApiError,
     ) -> Result<(), SyncError> {
         match error {
+            ApiError::AccountChanged => Err(SyncError::AccountChanged),
             ApiError::Unauthorized => Err(SyncError::Unauthorized),
             ApiError::Conflict { ref code, .. }
                 if code.as_deref().is_some_and(|code| {
@@ -1756,6 +1819,17 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             .collect::<Vec<_>>();
         let mut used = BTreeSet::new();
         for entry in candidates {
+            if self.remote.get(&entry.id) != Some(&entry)
+                || self.index.entries.contains_key(&entry.id)
+                || self.index.operations.contains_key(&entry.id)
+                || self
+                    .index
+                    .operations
+                    .values()
+                    .any(|op| op.copy_entry_id == entry.id)
+            {
+                continue;
+            }
             // An unbound folder of the same store/team asset that is exactly
             // the account version becomes this entry: nothing is uploaded and
             // no second copy is placed. Anything else stays as it is and the
@@ -1770,11 +1844,13 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
             if let Some(local) = same_asset {
                 used.insert(local.skill_id.clone());
                 if self.bind_identical(local, &entry)? {
+                    self.yield_index().await?;
                     continue;
                 }
             }
             let skill_id = self.free_skill_id(&entry.name, &entry.id);
             self.download_into(&entry, &skill_id).await?;
+            self.yield_index().await?;
         }
         Ok(())
     }
@@ -1835,6 +1911,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
     /// not (index lost, or restored from the recycle bin).
     async fn adopt_bound_locals(&mut self, locals: &[LocalSkill]) -> Result<(), SyncError> {
         for local in locals {
+            self.yield_index().await?;
             let Some(entry_id) = self.bound_to(&local.sidecar) else {
                 continue;
             };
@@ -1922,6 +1999,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
         let mut seen_local_ids = BTreeSet::new();
 
         for local in locals {
+            self.yield_index().await?;
             if local.sidecar.library_account_id.is_some()
                 || self
                     .index
@@ -1993,6 +2071,7 @@ impl<'a, A: LibraryApi, G: AccountGuard, L: LocalOps> Engine<'a, A, G, L> {
 
         if !self.index.migration.completed {
             for skill in own_skills {
+                self.yield_index().await?;
                 let present_locally = locals.iter().any(|local| {
                     local.sidecar.server_id.as_deref() == Some(skill.id.as_str())
                         && local.sidecar.catalog_origin.is_none()
@@ -3071,6 +3150,7 @@ impl Expected {
 
 pub(crate) fn api_fatal(error: ApiError) -> SyncError {
     match error {
+        ApiError::AccountChanged => SyncError::AccountChanged,
         ApiError::Unauthorized => SyncError::Unauthorized,
         ApiError::Transient(message) => SyncError::Offline(message),
         other => SyncError::Fatal(other.message()),

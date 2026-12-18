@@ -36,7 +36,7 @@ test('APP and web retain safe images and a neutral broken-image fallback; APP ta
   for (const path of ['src/components/SkillAvatarIcon.tsx', '../landing-page/src/shared/SkillAvatarIcon.tsx']) {
     const component = readFileSync(resolve(desktopRoot, path), 'utf8')
     assert.match(component, /onError=/)
-    assert.match(component, path.startsWith('src/') ? /useMediaUrl\(avatarUrl\)/ : /picem-media\.whatonearth\.work/)
+    assert.match(component, path.startsWith('src/') ? /useMediaUrl\(avatarUrl, previewUrl, instanceMedia\)/ : /picem-media\.whatonearth\.work/)
     assert.match(component, /objectFit: 'cover'/)
     assert.doesNotMatch(component, /ICON_PATHS|LABEL_OPTIONS|CATEGORY_OPTIONS|dangerouslySetInnerHTML/)
   }

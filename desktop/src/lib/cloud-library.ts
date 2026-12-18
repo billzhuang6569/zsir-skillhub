@@ -2,6 +2,7 @@ import type { LocalSkill } from '../store/index.js'
 import type { LibraryEntryList, LibraryTransfer } from './library-sync.js'
 import { validateSourceUrl } from './source-url.ts'
 import { reconcileSkillList } from './stable-list.ts'
+import { isPersonalAvatarSource } from './avatar-selection.ts'
 
 /** Refresh cloud enrichment while the page is visible; React owns the account-scoped lifetime. */
 export function startCloudSkillRefresh(enabled: boolean, refresh: () => void, isVisible: () => boolean,
@@ -68,6 +69,8 @@ export function cloudLibrarySkills(
     if (local) return local
     const remote = entry.serverSkillId ? validatedByServerId.get(entry.serverSkillId) : undefined
     const previous = remote ?? byId.get(`library:${entry.entryId}`)
+    const avatarUrl = previous?.avatarUrl
+    const instanceAvatar = previous?.avatarAccountUserId === userId && isPersonalAvatarSource(previous) && entry.sourceKind === 'local'
     const sameRevision = previous?.cloudDownload?.revision === entry.revision
     const transfer = transfers[entry.entryId]
     return {
@@ -76,7 +79,10 @@ export function cloudLibrarySkills(
       sourceUrl: entry.profile?.sourceUrl === undefined ? previous?.sourceUrl : entrySourceUrl(entry.profile.sourceUrl),
       labels: remote ? remote.labels : entry.profile?.labels ?? previous?.labels ?? [], compatibleAgents: entry.profile?.compatibleAgents ?? previous?.compatibleAgents ?? [],
       trigger: remote?.trigger ?? previous?.trigger, fitScenarios: remote?.fitScenarios ?? previous?.fitScenarios,
-      avatarUrl: previous?.avatarUrl, avatarStatus: previous?.avatarStatus,
+      avatarUrl: avatarUrl?.startsWith('/media/') && !instanceAvatar ? null : avatarUrl, avatarStatus: previous?.avatarStatus,
+      avatarSource: previous?.avatarSource,
+      avatarSelectionRevision: previous?.avatarSelectionRevision,
+      avatarRestorePending: previous?.avatarRestorePending,
       serverAnalysisStatus: previous?.serverAnalysisStatus,
       enrichmentPending: previous?.enrichmentPending,
       avatarAccountUserId: previous?.avatarAccountUserId,

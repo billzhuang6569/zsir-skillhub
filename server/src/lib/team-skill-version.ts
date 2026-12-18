@@ -1,8 +1,15 @@
 import { Prisma } from '@prisma/client'
 import { db } from '../db.js'
+import { teamVersionDependencySelect } from './team-share-state.js'
+
+const teamVersionInclude = {
+  aliases: true,
+  teamDependencySnapshot: teamVersionDependencySelect.teamDependencySnapshot,
+} satisfies Prisma.SkillVersionInclude
+type TeamVersion = Prisma.SkillVersionGetPayload<{ include: typeof teamVersionInclude }>
 
 // Explicit team wins; legacy callers use the first accessible team by ID.
-export async function resolveTeamVersion(userId: string, skillId: string, teamId?: string, client: Prisma.TransactionClient = db): Promise<{ teamId: string; pinnedVersionId: string | null; version: Prisma.SkillVersionGetPayload<{ include: { aliases: true } }> } | null> {
+export async function resolveTeamVersion(userId: string, skillId: string, teamId?: string, client: Prisma.TransactionClient = db): Promise<{ teamId: string; pinnedVersionId: string | null; version: TeamVersion } | null> {
   const share = await client.skillTeamShare.findFirst({
     where: { skillId, ...(teamId ? { teamId } : {}), skill: { deletedAt: null },
       team: { dissolvedAt: null, members: { some: { userId } } } },
@@ -12,7 +19,7 @@ export async function resolveTeamVersion(userId: string, skillId: string, teamId
   if (!share) return null
   const version = await client.skillVersion.findFirst({
     where: { skillId, ...(share.versionId ? { id: share.versionId } : { version: share.skill.currentVersion }) },
-    include: { aliases: true },
+    include: teamVersionInclude,
   })
   return version ? { teamId: share.teamId, pinnedVersionId: share.versionId ?? null, version } : null
 }

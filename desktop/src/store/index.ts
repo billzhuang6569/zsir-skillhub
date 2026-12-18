@@ -60,6 +60,7 @@ export type PendingCommentNavigation = {
   serverSkillId: string
   commentId?: string
   teamVersionId?: string
+  requireTeamVersion?: boolean
   accountUserId?: string
   space?: SpaceHandle
 }
@@ -77,6 +78,7 @@ export type AgentDetectionStatus = 'idle' | 'checking' | 'success' | 'error'
 
 export type Team = {
   id: string
+  membershipId?: string
   name: string
   description?: string | null
   color: string
@@ -137,6 +139,8 @@ export type LocalSkill = {
   avatarStatus?: string
   /** `custom` while the owner's uploaded image is shown (#214); known after an upload or an avatar pass, never persisted. */
   avatarSource?: 'generated' | 'custom'
+  avatarSelectionRevision?: number
+  avatarRestorePending?: boolean
   avatarAccountUserId?: string
   labels: string[]
   version: string
@@ -568,7 +572,7 @@ export type SkillHubStore = {
   clearLocalSkillImportRequest: () => void
   setPendingMarketplaceIntent: (intent: MarketplaceDeepLink | null) => void
   setPendingCommentNavigation: (navigation: PendingCommentNavigation | null) => void
-  openTeamSkill: (teamId: string, serverSkillId: string) => void
+  openTeamSkill: (teamId: string, serverSkillId: string, confirmedVersionId?: string) => void
   setSearchQuery: (q: string) => void
   setCategoryFilter: (c: string) => void
   setStatusFilter: (s: string) => void
@@ -993,9 +997,10 @@ export const useStore = create<SkillHubStore>((set, get) => ({
     ...navigation, accountUserId: navigation.accountUserId ?? state.currentUser?.id, space: navigation.space ?? state.activeSpace ?? undefined,
     teamVersionId: navigation.teamVersionId ?? state.teamSkills[navigation.teamId]?.find(skill => skill.serverId === navigation.serverSkillId)?.teamVersionId,
   } : null })),
-  openTeamSkill: (teamId, serverSkillId) => set(state => ({ view: 'team-skills', activeTeamId: teamId, sheet: null,
+  openTeamSkill: (teamId, serverSkillId, confirmedVersionId) => set(state => ({ view: 'team-skills', activeTeamId: teamId, sheet: null,
     pendingCommentNavigation: { teamId, serverSkillId, accountUserId: state.currentUser?.id, space: state.activeSpace ?? undefined,
-      teamVersionId: state.teamSkills[teamId]?.find(skill => skill.serverId === serverSkillId)?.teamVersionId } })),
+      teamVersionId: confirmedVersionId ?? state.teamSkills[teamId]?.find(skill => skill.serverId === serverSkillId)?.teamVersionId,
+      ...(confirmedVersionId ? { requireTeamVersion: true } : {}) } })),
   requestLocalSkillImport: (localImportRequestId) => set({ localImportRequestId }),
   clearLocalSkillImportRequest: () => set({ localImportRequestId: null }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),

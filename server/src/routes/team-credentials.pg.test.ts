@@ -1,6 +1,7 @@
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify'
 import sensible from '@fastify/sensible'
 import { PrismaClient } from '@prisma/client'
+import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 
 // End-to-end team key vault behaviour on a real PostgreSQL database that has
@@ -116,9 +117,15 @@ describePostgres('team key vault on PostgreSQL', () => {
         { id: SKILL_ALIAS, name: 'alias', displayName: '别名', authorId: OWNER, envDependencies: [{ key: ALIAS, required: true }] },
       ],
     })
-    await prisma.skillVersion.create({
-      data: { skillId: SKILL_NEW, version: 'v1.0', packageData: Buffer.from('pkg'), packageSha256: '0'.repeat(64), packageSize: 3 },
-    })
+    // Stored ZIP with a single SKILL.md containing "# Later shared Skill".
+    const packageData = Buffer.from(
+      'UEsDBBQAAAAAAGmDkl0nJISoFQAAABUAAAAIAAAAU0tJTEwubWQjIExhdGVyIHNoYXJlZCBTa2lsbApQSwECFAMUAAAAAABpg5JdJySEqBUAAAAVAAAACAAAAAAAAAAAAAAAgAEAAAAAU0tJTEwubWRQSwUGAAAAAAEAAQA2AAAAOwAAAAAA',
+      'base64',
+    )
+    await prisma.skillVersion.create({ data: {
+      skillId: SKILL_NEW, version: 'v1.0', packageData, envDependencies: declared,
+      packageSha256: createHash('sha256').update(packageData).digest('hex'), packageSize: packageData.length,
+    } })
     await prisma.skillTeamShare.createMany({
       data: [
         { skillId: SKILL_SHARED, teamId: TEAM, sharedById: OWNER },

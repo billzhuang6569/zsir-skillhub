@@ -21,6 +21,7 @@ import { selectSkillCardState } from '../lib/store-selectors.js'
 import type { AgentInfo } from '../lib/tauri.js'
 import { Icon } from './Icon.js'
 import { SkillAvatarIcon } from './SkillAvatarIcon.js'
+import { useSkillAvatarDisplay } from '../lib/skill-avatar-operations.js'
 import { toast } from './Toast.js'
 import { canManageSkillAsset, reconcileLocalSkillRefresh, visibleAgentKeys } from '../lib/ui-helpers.js'
 import AgentBrandIcon from './AgentBrandIcon.js'
@@ -39,10 +40,12 @@ function messageOf(error: unknown): string {
 }
 
 /** SkillAvatar with the design-system hairline ring; corners follow size (store `.tsh-avatar`). */
-function CategoryIcon({ avatarUrl, status, size = 48 }: { avatarUrl?: string | null; status?: string | null; size?: number }) {
+function CategoryIcon({ skill, personal, size = 48 }: { skill: LocalSkill; personal: boolean; size?: number }) {
   useI18n()
+  const { avatarUrl, previewUrl, instanceMedia } = useSkillAvatarDisplay(skill, personal)
   const radius = size >= 72 ? 'lg' : size > 36 ? 'md' : 'sm'
-  return <SkillAvatarIcon className={`skill-cat-icon tsh-avatar tsh-avatar-${radius}`} avatarUrl={avatarUrl} status={status} size={size} />
+  return <SkillAvatarIcon className={`skill-cat-icon tsh-avatar tsh-avatar-${radius}`} avatarUrl={personal ? avatarUrl : skill.avatarUrl}
+    previewUrl={previewUrl} instanceMedia={instanceMedia} size={size} />
 }
 
 /** Store badges (精选 / 原创 / 热门 / 新上架) with icon and word, in the server's normalised order. */
@@ -193,7 +196,7 @@ export default function SkillCard({
       />
       <div className={`card-top${hasIssues ? ' has-issue' : ''}`}>
         <div className="card-identity">
-          <CategoryIcon avatarUrl={skill.avatarUrl} status={skill.avatarStatus} />
+          <CategoryIcon skill={skill} personal={!isMarketplace} />
           <div className="card-head">
             <div className="card-eyebrow">{skill.category ?? t("Other")}</div>
             <div className="card-title-row"><h3 className={`card-title${skillTitlePreference === 'skill-name' ? ' skill-primary-name' : ''}`}>{title.primary}</h3>{skill.isSystem && <span className="card-system">{t("System")}</span>}{isMarketplace && <MarketplaceBadges badges={skill.marketplaceBadges} />}<span className="card-version mono">{versionDisplay.label}</span>{skill.versionStatus === 'pending' && <span className="card-version">{t("Pending review")}</span>}{skill.hasWorkingCopy && <span className="card-version">{t("Modified")}</span>}</div>

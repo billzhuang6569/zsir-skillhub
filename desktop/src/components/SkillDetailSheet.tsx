@@ -1,5 +1,5 @@
 import MotionPresence, { MotionSurface, useMotionPresence } from './MotionPresence.js'
-import { captureSessionScope, sessionScopeMatches, sessionSpaceMatches, requireSessionSpace, type SessionScope } from '../lib/session-scope.js'
+import { captureSessionScope, sessionScopeMatches, sessionSpaceMatches, requireSessionSpace, useSessionEpoch, type SessionScope } from '../lib/session-scope.js'
 import { t, useI18n, currentLanguage } from '../lib/i18n.js'
 import { useCatalogOffline } from '../lib/use-catalog-offline.js'
 import { projectionErrorCode } from '../lib/projection-errors.js'
@@ -17,6 +17,8 @@ import { notificationTimeLabel } from '../lib/notification-center.js'
 import { versionCreateTasks, versionIdentity, useVersionCreateTask } from '../lib/version-create-runtime.js'
 import { versionTaskBlocks, versionTaskKey } from '../lib/version-create-task.js'
 import UnshareSkillDialog from './UnshareSkillDialog.js'
+import TeamShareAction from './TeamShareAction.js'
+import { canShareSkill } from '../lib/team-share-operation.js'
 import { catalogPublishMode } from '../lib/catalog-login.js'
 import { catalogOfflineAt, catalogOfflineMessage, CATALOG_INSTALL_OFFLINE } from '../lib/catalog-cache.js'
 import { useSpaceCapabilities } from '../lib/use-space-capabilities.js'
@@ -68,8 +70,8 @@ import {
   apiCreateMarketplaceInstallIntent, apiFinishMarketplaceInstallIntent,
   apiDeleteMarketplaceComment, apiGetMarketplaceComments, apiPostMarketplaceComment,
   apiAnalyzeSkill, apiDownloadMarketplacePackage, apiDownloadSkillPackage, apiGetComments,
-  apiGetMarketplaceSkill, apiGetMarketplaceState, apiGetSkill, apiGetSkillSource, apiGetTeams, apiPostComment, apiGetSkillVersions, apiImportSkill,
-  apiShareSkillToTeam, apiUnshareSkill, apiUpdateComment, apiUpdateSkill, sameSpace,
+  apiGetMarketplaceSkill, apiGetMarketplaceState, apiGetSkill, apiGetSkillSource, apiPostComment, apiGetSkillVersions, apiImportSkill,
+  apiUpdateComment, apiUpdateSkill, sameSpace,
   apiSubmitMarketplaceSkill, apiUnpublishMarketplaceSkill, apiWithdrawMarketplaceSubmission,
 } from '../lib/api.js'
 import type {
@@ -96,8 +98,12 @@ import {
   uploadCustomSkillAvatar,
 } from '../lib/skill-avatars.js'
 import AvatarCropDialog from './AvatarCropDialog.js'
+import AvatarHistoryRail from './AvatarHistoryRail.js'
 import { pickAvatarSource, type AvatarSource } from '../lib/tauri.js'
-import type { CustomAvatarImage } from '../lib/api.js'
+import type { AvatarHistoryItem, CustomAvatarImage } from '../lib/api.js'
+import { avatarSelectionTarget } from '../lib/avatar-selection.js'
+import { avatarPreviewUrl, readAvatarHistory, readAvatarReview, saveAvatarSelection, usePendingAvatarJob, useSkillAvatarDisplay, type AvatarHistory, type AvatarReview } from '../lib/skill-avatar-operations.js'
+import { useOperationJobsReady } from '../lib/use-operation-jobs.js'
 import { useShallow } from 'zustand/react/shallow'
 import { selectSkillDetailSheetState } from '../lib/store-selectors.js'
 import UnmanageSkillDialog from './UnmanageSkillDialog.js'
@@ -119,9 +125,7 @@ import {
 } from '../lib/ui-helpers.js'
 import {
   currentOwnedServerSkillId, ensureCurrentAccountServerSkill, moveLocalSkillToRecycle,
-  shareSkillWithServerSync,
 } from '../lib/team-share-flow.js'
-import { prepareAccountTeamShare } from '../lib/prepare-account-share.js'
 import { findLocalSkillByManagedId, hydrateDownloadedSkill, remoteManagedSkillId } from '../lib/skills.js'
 import {
   skillVersionInputError, skillSnapshotSuggestedVersion, skillSnapshotAllocation, skillSnapshotInputError, skillVersionDisplay, mergeSkillVersionHistory,
@@ -163,7 +167,6 @@ const PROFILE_CATEGORY_LABELS: Record<string, string> = {
   get '\u6570\u636e\u4e0e\u5206\u6790'() { return t("Data & Analytics") },
   get '\u5176\u4ed6'() { return t("Other") },
 }
-let teamShareJobSequence = 0
 const activeSyncJobs = new Set<string>()
 function messageOf(error: unknown): string { return userMessage(error) }
 
@@ -1471,7 +1474,7 @@ function ProfileTab({ skill, installedAgents, agentsLoading, keyAttention, onOpe
       />
 
       {!skill.isSystem && !isMarketplaceCatalogSource(skill) && (
-        <SharingSection skill={skill} replaceSkill={replaceSkill} canManage={canManage} onSync={onSync} />
+        <SharingSection skill={skill} canManage={canManage} onSync={onSync} />
       )}
       {capabilities.account && !skill.isSystem && showDiscussion && (
         <DiscussTab skill={skill} targetCommentId={discussionTargetId} />
@@ -2640,13 +2643,16 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
   </>
 }
 
-function SharingSection({ skill, replaceSkill, canManage, onSync }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; canManage: boolean; onSync: (announce?: boolean) => Promise<LocalSkill | null> }) {
+function SharingSection({ skill, canManage, onSync }: { skill: LocalSkill; canManage: boolean; onSync: (announce?: boolean) => Promise<LocalSkill | null> }) {
   useI18n()
-  const { teams, currentUser } = useStore(useShallow(state => ({ teams: state.teams, currentUser: state.currentUser })))
+  const { teams, currentUser, libraryEntries } = useStore(useShallow(state => ({
+    teams: state.teams, currentUser: state.currentUser, libraryEntries: state.libraryEntries,
+  })))
   const sourceTeam = teams.find((team) => team.id === skill.teamSharedFrom)
   const capabilities = useSpaceCapabilities()
   const publishMode = catalogPublishMode(capabilities.profile)
-  const showTeamChannel = capabilities.teams && (canManage || Boolean(skill.teamSharedFrom))
+  const canShare = currentUser ? canShareSkill(skill, currentUser.id, libraryEntries) : canManage
+  const showTeamChannel = capabilities.teams && (canShare || Boolean(skill.teamSharedFrom))
   if (!capabilities.account) return null
   const hasPublicListing = Boolean(skill.marketplacePublishedAt)
   const showOfficialMarketplace = publishMode === 'official' && capabilities.marketplace && (canManage || hasPublicListing)
@@ -2664,9 +2670,9 @@ function SharingSection({ skill, replaceSkill, canManage, onSync }: { skill: Loc
           : showConnectHint
             ? <p className="compact-empty">{t("Connect to Yitan Cloud or Self-Hosted to publish.")}</p>
             : null}
-      {showTeamChannel && (canManage
+      {showTeamChannel && (canShare
         ? currentUser
-          ? <TeamShareTab skill={skill} replaceSkill={replaceSkill} onSync={onSync} />
+          ? <TeamShareTab skill={skill} />
           : <div className="compact-empty">{t("Sign in to share with teams.")}</div>
         : <div className="marketplace-share-card">
             <span className="tava2" style={{ background: sourceTeam?.color ?? 'var(--color-iris)' }}>{(sourceTeam?.name ?? 'T')[0]}</span>
@@ -2677,96 +2683,27 @@ function SharingSection({ skill, replaceSkill, canManage, onSync }: { skill: Loc
   </div>
 }
 
-function TeamShareTab({ skill, replaceSkill, onSync }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; onSync: (announce?: boolean) => Promise<LocalSkill | null> }) {
+function TeamShareTab({ skill }: { skill: LocalSkill }) {
   useI18n()
   const [unshareTeam, setUnshareTeam] = useState<string | null>(null)
-  const teams = useStore((state) => state.teams)
-  const setTeams = useStore((state) => state.setTeams)
-  const currentUser = useStore((state) => state.currentUser)
-  const shareJob = useStore((state) => state.teamShareJobs[skill.id])
-  const setTeamShareJob = useStore((state) => state.setTeamShareJob)
-  const clearTeamShareJob = useStore((state) => state.clearTeamShareJob)
-  const setView = useStore((state) => state.setView)
-  const setKeysPageIntent = useStore((state) => state.setKeysPageIntent)
-  // 「共享钥匙给团队」 opens the same dialog as the 钥匙 tab (#294).
+  const teams = useStore(state => state.teams)
+  const setView = useStore(state => state.setView)
+  const setKeysPageIntent = useStore(state => state.setKeysPageIntent)
   const capabilities = useSpaceCapabilities()
-  const offlineAt = useCatalogOffline()
-
-  // Sharing shares the Skill only. Keys go through 「共享钥匙给团队」 below;
-  // the old 「勾选提供配置」 window is gone.
-  const toggle = async (teamId: string, shared: boolean): Promise<void> => {
-    if (!currentUser || useStore.getState().teamShareJobs[skill.id]) return
-    const accountUserId = currentUser.id
-    const accountSpace = readAuthSpace()
-    if (!accountSpace) {
-      toast(t("Session expired. Sign in again."), 'error')
-      return
-    }
-    const sessionStillMatches = (): boolean => (
-      useStore.getState().currentUser?.id === accountUserId
-      && readAuthSpace() === accountSpace
-    )
-    const job = {
-      id: `${accountUserId}:${++teamShareJobSequence}`,
-      teamId,
-      action: shared ? 'unshare' as const : 'share' as const,
-    }
-    setTeamShareJob(skill.id, job)
-    try {
-      let shareable = skill
-      if (shared) {
-        const serverId = currentOwnedServerSkillId(skill, accountUserId)
-        // A legacy/foreign binding cannot represent a share owned by the
-        // current account. Clear the stale local marker without issuing an
-        // author-only request that is guaranteed to return Forbidden.
-        if (serverId) {
-          if (!sessionStillMatches()) return
-          await apiUnshareSkill(serverId, teamId)
-        }
-      } else {
-        const prepared = useStore.getState().librarySyncEnabled && skill.libraryAccountId === accountUserId && skill.libraryEntryId
-          ? await prepareAccountTeamShare(skill, accountUserId, sessionStillMatches, accountSpace)
-          : skill
-        shareable = await shareSkillWithServerSync({
-          skill: prepared,
-          currentUserId: accountUserId,
-          teamId,
-          sync: () => onSync(false),
-          share: async (serverId, targetTeamId) => {
-            if (!sessionStillMatches()) throw new Error(t("Account switched. Re-open this skill."))
-            await apiShareSkillToTeam(serverId, targetTeamId)
-          },
-        })
-      }
-      if (!sessionStillMatches()) return
-      const sharedTo = { ...(shareable.sharedTo ?? {}) }
-      if (shared) delete sharedTo[teamId]; else sharedTo[teamId] = { version: shareable.version, envShared: false }
-      replaceSkill({ ...shareable, sharedTo })
-      try {
-        const nextTeams = await apiGetTeams()
-        if (!sessionStillMatches()) return
-        setTeams(nextTeams)
-        toast(shared ? t("Stopped sharing") : t("Skill shared"))
-      } catch {
-        if (sessionStillMatches()) {
-          toast(shared ? t("Stopped sharing; team counts will refresh shortly") : t("Skill shared; team counts will refresh shortly"), 'warn')
-        }
-      }
-    } catch (error: unknown) {
-      if (messageOf(error) !== 'This Skill has not finished syncing to your account') toast(messageOf(error), 'error')
-    } finally {
-      clearTeamShareJob(skill.id, job.id)
-    }
-  }
+  const sharedTeams = teams.filter(team => Boolean(skill.sharedTo?.[team.id]))
 
   return <>
-    {teams.length === 0 ? <EmptyState variant="inline" copy={EMPTY_COPY.sheetShareNoTeams} /> : <div className="share-list">{teams.map((team) => {
-      const shared = Boolean((skill.sharedTo ?? {})[team.id])
-      const busy = shareJob?.teamId === team.id
-      const needsSync = !currentUser || !currentOwnedServerSkillId(skill, currentUser.id)
-      return <div key={team.id} className="marketplace-share-card team-share-row"><span className="tava2" style={{ background: team.color }}>{team.name[0]}</span><div className="marketplace-share-copy"><b>{team.name}</b><span>{shared ? t("Shared v{version}", { version: skill.sharedTo[team.id].version }) : t("Not shared")}</span></div><div className="marketplace-share-actions">{shared && <TeamSkillPushButton skill={skill} team={team} />}
-        <button className={`btn btn-sm ${shared ? 'btn-soft' : 'btn-white'}`} disabled={Boolean(shareJob)} onClick={() => shared ? setUnshareTeam(team.id) : void toggle(team.id, false)}>{busy ? needsSync ? t("Preparing…") : t("Sharing…") : shared ? t("Unshare") : t("Share")}</button></div></div>
-    })}</div>}
+    {teams.length ? <TeamShareAction key={skill.id} skill={skill} /> : <EmptyState variant="inline" copy={EMPTY_COPY.sheetShareNoTeams} />}
+    {sharedTeams.length > 0 && <div className="share-list">{sharedTeams.map(team =>
+      <div key={team.id} className="marketplace-share-card team-share-row">
+        <span className="tava2" style={{ background: team.color }}>{team.name[0]}</span>
+        <div className="marketplace-share-copy"><b>{team.name}</b><span>{t("Shared v{version}", { version: skill.sharedTo[team.id].version })}</span></div>
+        <div className="marketplace-share-actions">
+          <TeamSkillPushButton skill={skill} team={team} />
+          <button type="button" className="btn btn-soft btn-sm" onClick={() => setUnshareTeam(team.id)}>{t("Unshare")}</button>
+        </div>
+      </div>
+    )}</div>}
     <MotionPresence>{unshareTeam && teams.find(team => team.id === unshareTeam) && <UnshareSkillDialog skill={skill} team={teams.find(team => team.id === unshareTeam)!} onClose={() => setUnshareTeam(null)} />}</MotionPresence>
     {capabilities.teamKeys && teams.length > 0 && skill.envDeps.length > 0 && <button type="button" className="btn btn-white btn-sm team-share-keys" onClick={() => { setKeysPageIntent({ tab: 'personal' }); setView('keys') }}><Icon name="key-round" size={12} />{t("Share Keys to Team")}</button>}
   </>
@@ -3014,10 +2951,22 @@ function SkillAvatarControl({ skill, hasUpdate = false, statusOnly = false }: {
   const capabilities = useSpaceCapabilities()
   const currentUser = useStore((state) => state.currentUser)
   const space = useStore((state) => state.authSpace)
+  const library = useStore(state => state.libraryEntries)
   const motionPresent = useMotionPresence()
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [restoreOpen, setRestoreOpen] = useState(false)
   const [source, setSource] = useState<AvatarSource | null>(null)
+  const [draft, setDraft] = useState<CustomAvatarImage | null | undefined>(undefined)
+  const [history, setHistory] = useState<AvatarHistory | null>(null)
+  const [historyDraft, setHistoryDraft] = useState<AvatarHistoryItem | null>(null)
+  const [historyReady, setHistoryReady] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(false)
+  const [historyAttempt, setHistoryAttempt] = useState(0)
+  const operationJobsReady = useOperationJobsReady()
+  const sessionEpoch = useSessionEpoch()
+  const [review, setReview] = useState<AvatarReview | null>(null)
+  const [reviewFailed, setReviewFailed] = useState(false)
+  const [reviewAttempt, setReviewAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
   const open = useRef<object | null>(null)
   const inspectorActive = useInspectorDismiss(() => { open.current = null })
@@ -3027,13 +2976,61 @@ function SkillAvatarControl({ skill, hasUpdate = false, statusOnly = false }: {
     setSettingsOpen(false)
     setRestoreOpen(false)
     setSource(null)
+    setDraft(undefined)
+    setHistory(null)
+    setHistoryDraft(null)
+    setReview(null)
+    setReviewFailed(false)
     setBusy(false)
     return () => { open.current = null }
-  }, [present, space])
-  const icon = <SkillAvatarIcon className="skill-av sm" avatarUrl={skill.avatarUrl} size={32} hasUpdate={hasUpdate} />
+  }, [present, space, sessionEpoch, skill.id])
+  const personal = !isTeamDetailSkill(skill)
+  const display = useSkillAvatarDisplay(skill, personal)
+  const reviewId = display.review?.id
+  const reviewReset = display.review?.reset
+  const historyReview = display.review?.history === true
+  const target = currentUser && avatarSelectionTarget(skill, currentUser.id, library)
+  const pendingJob = usePendingAvatarJob(target)
+  const pendingAvatar = display.pendingId ?? pendingJob
+  const targetSignature = JSON.stringify(target)
+  const historyEnabled = personal && capabilities.avatarHistory && Boolean(target)
+  useLayoutEffect(() => {
+    setHistory(null)
+    setHistoryDraft(null)
+  }, [historyEnabled, settingsOpen, targetSignature])
+  useLayoutEffect(() => {
+    setHistoryReady(false)
+    setHistoryLoading(false)
+    if (!present || !settingsOpen || !historyEnabled) return
+    setHistoryLoading(true)
+    const request = new AbortController()
+    void readAvatarHistory(skill, request.signal).then(result => {
+      if (!request.signal.aborted && result && result.selectionRevision >= (display.selectionRevision ?? 0)) {
+        setHistory(result)
+        setHistoryReady(true)
+      }
+    }).catch(() => { /* Upload and restore remain available if history cannot be read. */ }).finally(() => {
+      if (!request.signal.aborted) setHistoryLoading(false)
+    })
+    return () => request.abort()
+  }, [pendingAvatar, display.selectionRevision, historyAttempt, historyEnabled, present, reviewId, sessionEpoch, settingsOpen, skill.id, space, targetSignature])
+  useEffect(() => {
+    setReview(null)
+    setReviewFailed(false)
+    if (!present || !settingsOpen || !reviewId || historyReview || draft !== undefined) return
+    const request = new AbortController()
+    void readAvatarReview(skill, { id: reviewId, reset: Boolean(reviewReset) }, request.signal).then(result => {
+      if (!request.signal.aborted) setReview(result)
+    }, () => { if (!request.signal.aborted) setReviewFailed(true) })
+    return () => request.abort()
+  }, [draft, historyReview, present, reviewAttempt, reviewId, reviewReset, settingsOpen, skill.id, skill.serverId, space])
+  const icon = <SkillAvatarIcon className="skill-av sm" avatarUrl={display.avatarUrl} previewUrl={display.previewUrl}
+    instanceMedia={display.instanceMedia} size={32} hasUpdate={hasUpdate} />
   const customAvatar = skill.avatarSource === 'custom' && skill.avatarStatus === 'ready'
-  if (!capabilities.avatarUpload || !currentUser || !canChangeSkillAvatar(skill, currentUser.id)) return statusOnly ? null : icon
-  if (statusOnly && !customAvatar && !restoreOpen) return null
+  const queued = capabilities.avatarSelection && Boolean(target)
+  const legacy = capabilities.avatarUpload && !capabilities.avatarSelection && canChangeSkillAvatar(skill, currentUser?.id)
+  if (!currentUser || (!queued && !legacy)) return statusOnly ? null : icon
+  if (statusOnly && !customAvatar && !reviewId && !restoreOpen && !settingsOpen) return null
   const userId = currentUser.id
   const isCurrent = (request: object | null): boolean => request !== null && open.current === request
     && readAuthSpace() === space && useStore.getState().currentUser?.id === userId
@@ -3048,12 +3045,30 @@ function SkillAvatarControl({ skill, hasUpdate = false, statusOnly = false }: {
       if (isCurrent(request)) toast(messageOf(error), 'error')
     } finally { if (isCurrent(request)) setBusy(false) }
   }
-  const save = async (image?: CustomAvatarImage): Promise<void> => {
+  const activeHistory = historyEnabled && history && sessionScopeMatches(history.session) && JSON.stringify(history.target) === targetSignature
+    ? history : null
+  const selectedHistory = activeHistory && historyDraft
+  const historyItem = activeHistory?.items.find(item => item.id === selectedHistory?.id)
+  const historyCanConfirm = Boolean(operationJobsReady && historyReady && !pendingAvatar && historyItem)
+  const save = async (image?: CustomAvatarImage, reviewed?: AvatarReview, useHistory = false): Promise<void> => {
     const request = open.current
     const requestIsCurrent = (): boolean => isCurrent(request)
     if (!space || !requestIsCurrent() || busy) return
     setBusy(true)
     try {
+      if (queued) {
+        if (useHistory) {
+          if (!activeHistory || !historyItem || !historyCanConfirm) return
+          await saveAvatarSelection(skill, undefined, undefined, { history: activeHistory, historyId: historyItem.id })
+        } else await saveAvatarSelection(skill, image, reviewed)
+        if (requestIsCurrent()) {
+          setSettingsOpen(false)
+          setDraft(undefined)
+          setHistoryDraft(null)
+          setSource(null)
+        }
+        return
+      }
       const outcome = image
         ? await uploadCustomSkillAvatar(skill, image, userId, space, requestIsCurrent)
         : await restoreGeneratedSkillAvatar(skill, userId, space, requestIsCurrent)
@@ -3066,15 +3081,36 @@ function SkillAvatarControl({ skill, hasUpdate = false, statusOnly = false }: {
     } catch (error: unknown) {
       if (requestIsCurrent()) {
         setRestoreOpen(false)
-        toast(customAvatarErrorMessage(error, image ? 'upload' : 'restore'), 'error')
+        toast(queued ? t('Could not save the avatar. Try again.') : customAvatarErrorMessage(error, image ? 'upload' : 'restore'), 'error')
       }
     } finally { if (requestIsCurrent()) setBusy(false) }
   }
+  const stageRestore = (): void => {
+    if (!queued) { setRestoreOpen(true); return }
+    setHistoryDraft(null)
+    setDraft(null)
+    setSettingsOpen(true)
+  }
+  const closeSettings = (): void => { setDraft(undefined); setHistoryDraft(null); setSettingsOpen(false) }
+  const reviewing = queued && reviewId && !historyReview && draft === undefined && !selectedHistory
+  const currentReview = reviewing && review?.draftId === reviewId ? review : null
+  const currentHistoryItem = activeHistory?.items[0]
+  const displayedHistoryItem = draft === undefined && !display.previewUrl && !currentReview
+    ? display.hasPreview ? activeHistory?.items.find(item => item.url === display.avatarUrl) : currentHistoryItem
+    : undefined
+  const previewUrl = selectedHistory || currentReview || draft === null ? undefined
+    : draft ? avatarPreviewUrl(draft) : display.previewUrl
+  const previewAvatar = selectedHistory ? selectedHistory.url
+    : currentReview ? currentReview.selection.avatarUrl
+      : draft === null ? null
+        : currentHistoryItem && !display.hasPreview ? currentHistoryItem.url : display.avatarUrl
   return <>
     {statusOnly
-      ? customAvatar && <div className="sh-avatar-status" data-avatar-status="custom">
+      ? reviewId
+        ? <button type="button" className="link-button" onClick={() => setSettingsOpen(true)}>{t("Review avatar selection")}</button>
+        : customAvatar && <div className="sh-avatar-status" data-avatar-status="custom">
         <span>{t("Custom avatar")}</span>
-        <button type="button" className="link-button" disabled={busy} onClick={() => setRestoreOpen(true)}>{t("Restore default")}</button>
+        <button type="button" className="link-button" disabled={busy} onClick={stageRestore}>{t("Restore default")}</button>
       </div>
       : <button type="button" className="sh-avatar-button" aria-label={t("Change avatar")} title={t("Change avatar")} aria-haspopup="dialog" onClick={() => setSettingsOpen(true)}>
         {icon}
@@ -3083,21 +3119,46 @@ function SkillAvatarControl({ skill, hasUpdate = false, statusOnly = false }: {
     <MotionPresence>{present && (restoreOpen
       ? <ConfirmModal eyebrow={t("Skill Avatar")} title={t("Restore default avatar?")} description={t("Your uploaded image will no longer be used.")} confirmLabel={t("Restore Default")} busy={busy} onCancel={() => setRestoreOpen(false)} onConfirm={() => void save()} />
       : source
-        ? <AvatarCropDialog source={source} busy={busy} onCancel={() => setSource(null)} onConfirm={(image) => void save(image)} />
-        : settingsOpen && <FocusTrapDialog className="modal-layer above-sheet" label={t("Skill Avatar")} onEscape={() => setSettingsOpen(false)} escapeDisabled={busy}>
+        ? <AvatarCropDialog source={source} busy={busy} onCancel={() => setSource(null)} onConfirm={image => {
+          if (queued) { setHistoryDraft(null); setDraft(image); setSource(null) }
+          else void save(image)
+        }} />
+        : settingsOpen && <FocusTrapDialog className="modal-layer above-sheet" label={t("Skill Avatar")} onEscape={closeSettings} escapeDisabled={busy}>
           <div className="modal-card compact">
             <div className="modal-head">
               <div><span className="eyebrow">{t("Skill Avatar")}</span><h2 className="mono">{skill.name}</h2></div>
-              <button type="button" className="ico-btn" disabled={busy} aria-label={t("Close avatar dialog")} onClick={() => setSettingsOpen(false)}><Icon name="x" size={13} /></button>
+              <button type="button" className="ico-btn" disabled={busy} aria-label={t("Close avatar dialog")} onClick={closeSettings}><Icon name="x" size={13} /></button>
             </div>
             <div className="sh-avatar-preview">
-              <SkillAvatarIcon avatarUrl={skill.avatarUrl} size={84} className="skill-av sh-avatar-preview-image" />
-              <p>{t("The avatar will be cropped to a square and saved at 512×512.")}</p>
+              <SkillAvatarIcon avatarUrl={previewAvatar} previewUrl={previewUrl}
+                instanceMedia={currentReview ? space : selectedHistory || (currentHistoryItem && !display.hasPreview)
+                  ? activeHistory?.session.space : display.instanceMedia}
+                size={84} className="skill-av sh-avatar-preview-image" />
+              <p>{currentReview
+                ? t("This is the current avatar. Save to apply your previous selection.")
+                : reviewing ? t("Check the current avatar before saving. Your selection is kept.")
+                  : queued ? t("Square crop preview") : t("The avatar will be cropped to a square and saved at 512×512.")}</p>
+              {reviewing && reviewFailed && <button type="button" className="link-button" onClick={() => setReviewAttempt(attempt => attempt + 1)}>{t("Retry")}</button>}
+              {historyReview && activeHistory && !selectedHistory && draft === undefined && <p role="status">{t('The current avatar changed. Choose an avatar again.')}</p>}
+              {activeHistory && <AvatarHistoryRail items={activeHistory.items} space={activeHistory.session.space}
+                selectedId={historyItem?.id ?? displayedHistoryItem?.id ?? null}
+                disabled={busy} onSelect={item => { setDraft(undefined); setHistoryDraft(item) }} />}
+              {selectedHistory && (!operationJobsReady || pendingAvatar || historyLoading) && <p role="status">{t('Checking the current avatar…')}</p>}
+              {selectedHistory && !pendingAvatar && !historyLoading && !historyReady && <button type="button" className="link-button"
+                onClick={() => setHistoryAttempt(attempt => attempt + 1)}>{t('Retry')}</button>}
+              {selectedHistory && historyReady && !historyItem && <p role="status">{t('This avatar is no longer available. Choose another avatar.')}</p>}
               <div className="sh-avatar-preview-actions">
-                <button type="button" className="btn btn-obsidian btn-sm" disabled={busy} onClick={() => void pick()}><Icon name="upload" size={12} />{t("Upload Image")}</button>
-                {customAvatar && <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={() => setRestoreOpen(true)}><Icon name="rotate-ccw" size={12} />{t("Restore Default")}</button>}
+                <button type="button" className={queued ? "btn btn-white btn-sm" : "btn btn-obsidian btn-sm"} disabled={busy} onClick={() => void pick()}><Icon name="upload" size={12} />{t("Upload Image")}</button>
+                {(customAvatar || (queued && (draft || display.previewUrl))) && <button type="button" className="btn btn-ghost btn-sm" disabled={busy} onClick={stageRestore}><Icon name="rotate-ccw" size={12} />{t("Restore Default")}</button>}
               </div>
             </div>
+            {queued && <div className="modal-actions">
+              <button type="button" className="btn btn-ghost" disabled={busy} onClick={closeSettings}>{t("Cancel")}</button>
+              <button type="button" className="btn btn-obsidian" disabled={busy || (selectedHistory ? !historyCanConfirm : draft === undefined && !currentReview)}
+                onClick={() => void save(draft ?? undefined, currentReview ?? undefined, Boolean(selectedHistory))}>
+                {selectedHistory ? t('Use this avatar') : t('Save')}
+              </button>
+            </div>}
           </div>
         </FocusTrapDialog>)}</MotionPresence>
   </>

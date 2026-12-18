@@ -130,6 +130,46 @@ model AvatarSelection {
   @@map("avatar_selections")
 }
 
+/// Manual choice belongs to the business target, independently of generation identity.
+/// The migration enforces exactly one target and one row per owner/target.
+model SkillAvatarChoice {
+  id String @id @default(uuid())
+  ownerId String
+  skillId String?
+  entryId String?
+  revision Int
+  customAssetId String?
+  customUrl String?
+  customUpdatedAt DateTime?
+  restoreJobId String?
+  historyOverride Boolean @default(false)
+  skill Skill? @relation(fields: [skillId, ownerId], references: [id, authorId], onDelete: Cascade)
+  entry LibraryEntry? @relation(fields: [entryId, ownerId], references: [id, userId], onDelete: Cascade)
+
+  @@index([restoreJobId])
+  @@map("skill_avatar_choices")
+}
+
+model SkillAvatarHistory {
+  id          String   @id @default(dbgenerated("gen_random_uuid()::text"))
+  ownerId     String
+  skillId     String?
+  entryId     String?
+  url         String?
+  urlDigest   Bytes    @default(dbgenerated("sha256(''::bytea)"))
+  source      String
+  assetId     String?
+  imageSha256 String?  @db.Char(64)
+  usedAt      DateTime @default(now())
+  owner       User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  skill       Skill?   @relation(fields: [skillId, ownerId], references: [id, authorId], onDelete: Cascade, onUpdate: NoAction)
+  entry       LibraryEntry? @relation(fields: [entryId, ownerId], references: [id, userId], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([url], type: Hash)
+  @@index([assetId])
+  @@map("skill_avatar_history")
+}
+
 model InstanceIdentity {
   id         Int      @id @default(1)
   instanceId String   @unique @default(uuid())
@@ -179,6 +219,7 @@ model ServerSetting {
 }
 
 model User {
+  avatarHistory SkillAvatarHistory[]
   taxonomyScope TaxonomyScope?
   changeProposals SkillChangeProposal[]
   keys Key[]
@@ -199,6 +240,7 @@ model User {
   catalogTokenVersion Int  @default(0)
   catalogSources CatalogSkillSource[]
   catalogOperations CatalogSubmissionOperation[]
+  operationReceipts OperationReceipt[]
   marketplaceRole String   @default("user") // user | admin
   oauthProvider   String? // google | wechat
   oauthId         String?
@@ -240,6 +282,23 @@ model User {
   teamActivities             TeamActivity[]               @relation("TeamActivityActor")
 
   @@map("users")
+}
+
+model OperationReceipt {
+  ownerId           String
+  kind              String
+  clientOperationId String
+  digest            String
+  leaseGeneration   Int
+  leaseUntil        DateTime?
+  resultRef         Json?
+  createdAt         DateTime
+  expiresAt         DateTime
+  owner             User      @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  legacySharePushConfirmation SkillTeamSharePushConfirmation?
+
+  @@id([ownerId, kind, clientOperationId])
+  @@map("operation_receipts")
 }
 
 model AdminAgentKey {
@@ -376,6 +435,7 @@ model Team {
 }
 
 model TeamMember {
+  membershipId String @unique @default(dbgenerated("gen_random_uuid()::text"))
   teamId   String
   userId   String
   role     String   @default("member") // owner | member
@@ -405,6 +465,7 @@ model TeamJoinRequest {
 }
 
 model Skill {
+  shareLifecycleRevision Int @default(0)
   changeProposals SkillChangeProposal[]
   enrichment SkillEnrichment?
   profileManuallyEdited Boolean @default(false)
@@ -448,10 +509,13 @@ model Skill {
   marketplaceSubmissions MarketplaceSubmission[]
   marketplaceListing     MarketplaceListing?
   avatar                 SkillAvatar?
+  avatarChoices          SkillAvatarChoice[]
+  avatarHistory          SkillAvatarHistory[]
   libraryEntries         LibraryEntry[]
   localAiLeases          LocalAiLease[]
 
   @@index([authorId, name])
+  @@unique([id, authorId])
   @@index([authorId, deletedAt])
   @@map("skills")
 }
@@ -647,6 +711,7 @@ model SkillAvatarAlias {
 }
 
 model SkillVersion {
+  teamDependencySnapshot SkillTeamVersionDependencySnapshot?
   baseProposals SkillChangeProposal[] @relation("ProposalBase")
   mergedProposals SkillChangeProposal[] @relation("ProposalMerged")
   id                     String   @id @default(uuid())
@@ -736,6 +801,8 @@ model CardGrant {
 // a lost response can be retried without creating a duplicate entry.
 model LibraryEntry {
   classification SkillClassification?
+  avatarChoices SkillAvatarChoice[]
+  avatarHistory SkillAvatarHistory[]
   id              String    @id
   userId          String
   cardSha256      String
@@ -1139,6 +1206,40 @@ model SkillTeamShare {
   @@id([skillId, teamId])
   @@index([versionId])
   @@map("skill_team_shares")
+}
+
+// Retained when the active share is removed so queued writes cannot recreate it.
+model SkillTeamShareRevision {
+  skillId  String
+  teamId   String
+  revision Int
+
+  @@id([skillId, teamId])
+  @@map("skill_team_share_revisions")
+}
+
+// Legacy CLI requests lack client-supplied confirmation. Freeze the first
+// server-observed values for the full lifetime of its operation receipt.
+model SkillTeamSharePushConfirmation {
+  ownerId           String
+  kind              String @default("share.push")
+  clientOperationId String
+  shareRevision     Int
+  membershipId      String
+  receipt           OperationReceipt @relation(fields: [ownerId, kind, clientOperationId], references: [ownerId, kind, clientOperationId], onDelete: Cascade, map: "skill_team_share_push_confirmations_receipt_fkey")
+
+  @@id([ownerId, kind, clientOperationId])
+  @@map("skill_team_share_push_confirmations")
+}
+
+// Historical versions lacking their own dependency metadata can have one
+// verified team snapshot. Unsharing and pushing another version preserve it.
+model SkillTeamVersionDependencySnapshot {
+  versionId       String @id
+  envDependencies Json
+  version         SkillVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+
+  @@map("skill_team_version_dependency_snapshots")
 }
 
 model TaxonomyScope {
@@ -1615,6 +1716,7 @@ model MediaAsset {
   storageKey   String?
   storageProvider String?
   storageNamespace String?
+  avatarCleanupAfter DateTime?
   createdAt    DateTime @default(now())
 
   @@index([ownerRef])

@@ -7,6 +7,7 @@ pub mod content;
 pub mod engine;
 pub mod index;
 pub mod profile;
+pub mod targeted;
 
 pub fn legacy_owner_evidence(
     home: &std::path::Path,
@@ -79,7 +80,7 @@ use crate::SkillHubProfile;
 use api::{device_label, ApiError, HttpLibraryApi, LibraryApi, RemoteEntry};
 use engine::{scan_managed, AccountGuard, Engine, Held, LocalOps, SyncOptions, SyncPaths};
 pub use engine::{SyncError, SyncReport};
-use index::{account_dir, ensure_private_dir, load_index, save_index, SyncIndex};
+use index::{account_dir, ensure_private_dir, load_index, IndexWriter, SyncIndex};
 use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
@@ -482,6 +483,8 @@ pub struct LibraryEntrySummary {
     profile: serde_json::Value,
     source_kind: String,
     server_skill_id: Option<String>,
+    /// Actual author binding. serverSkillId also serves display/source readers.
+    author_skill_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -519,6 +522,7 @@ pub fn summarize_entries(
                     .author_skill_id
                     .clone()
                     .or(entry.source_skill_id.clone()),
+                author_skill_id: entry.author_skill_id,
                 display_name: if entry.profile.display_name.trim().is_empty() {
                     entry.name.clone()
                 } else {
@@ -591,15 +595,14 @@ pub async fn library_join_local(local_ids: Vec<String>) -> Result<SyncReport, St
         }
         let root = session.storage_root(&crate::skillhub_dir());
         {
-            let _run_lock =
-                lock_skill_dir_at(&root, &format!("library-sync-{}", session.user_id()))?;
-            let mut index = load_index(&root, session.user_id())?;
+            let writer = IndexWriter::lock(&root, session.user_id())?;
+            let mut index = writer.load()?;
             for local_id in local_ids {
                 index.migration.refused.remove(&local_id);
                 index.migration.confirmed_local_ids.insert(local_id);
             }
             let _lease = acquire_current_session_lease(&session)?.ok_or("操作期间账号已切换")?;
-            save_index(&root, &index)?;
+            writer.save(&index)?;
         }
         match block_on(run_sync(true))? {
             // Another pass picked the request up.
@@ -787,18 +790,32 @@ pub async fn delete_account_entry(
 /// still-indexed entry lets a retry or the next sync pass finish it
 /// (unchanged copies are recycled, edited ones kept as a copy) instead of
 /// leaving a folder bound to an entry the index no longer knows.
-pub fn finish_account_delete_locally(
+#[cfg(test)]
+fn finish_account_delete_locally(
     skillhub_root: &std::path::Path,
     user_id: &str,
     entry_id: &str,
     skill_id: &str,
     trash: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
+    let writer = IndexWriter::lock(skillhub_root, user_id)?;
+    trash_indexed_entry(&writer, entry_id, skill_id, trash)
+}
+
+fn trash_indexed_entry(
+    writer: &IndexWriter,
+    entry_id: &str,
+    skill_id: &str,
+    trash: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<(), String> {
     trash(skill_id).map_err(|error| format!("没能移入本机回收站：{error}"))?;
-    let mut index = load_index(skillhub_root, user_id)
+    let mut index = writer
+        .load()
         .map_err(|error| format!("本机同步记录未更新：{error}"))?;
     index.entries.remove(entry_id);
-    save_index(skillhub_root, &index).map_err(|error| format!("本机同步记录未更新：{error}"))
+    writer
+        .save(&index)
+        .map_err(|error| format!("本机同步记录未更新：{error}"))
 }
 
 /// "从我的账号删除": deletes the entry for every device, then moves this
@@ -813,7 +830,7 @@ pub async fn library_delete_from_account(
     in_background(move || {
         let session = signed_in_session().map_err(|error| error.message())?;
         let root = session.storage_root(&crate::skillhub_dir());
-        let _run_lock = lock_skill_dir_at(&root, &format!("library-sync-{}", session.user_id()))?;
+        let writer = IndexWriter::lock(&root, session.user_id())?;
         let entry_id = match (account_id, entry_id) {
             (Some(account), Some(entry)) if account == session.user_id() => {
                 uuid::Uuid::parse_str(&entry).map_err(|_| "账号条目标识无效")?;
@@ -874,19 +891,19 @@ pub async fn library_delete_from_account(
             let _lease = acquire_current_session_lease(&session)?
                 .ok_or("删除期间账号已切换；远端删除已完成，本机结果未应用")?;
             let Some(skill_id) = local_id else {
-                let mut index = load_index(&root, session.user_id())?;
+                let mut index = writer.load()?;
                 index.entries.remove(&entry_id);
-                return save_index(&root, &index);
+                return writer.save(&index);
             };
             if !crate::skills_dir().join(&skill_id).exists() {
-                let mut index = load_index(&root, session.user_id())?;
+                let mut index = writer.load()?;
                 index.entries.remove(&entry_id);
-                return save_index(&root, &index);
+                return writer.save(&index);
             }
             if bound_entry(&session, &skill_id)? != entry_id {
                 return Err("本机副本的账号关联已变化，请等待同步核对".into());
             }
-            finish_account_delete_locally(&root, session.user_id(), &entry_id, &skill_id, |id| {
+            trash_indexed_entry(&writer, &entry_id, &skill_id, |id| {
                 library_trash_skill(id).map(|_| ())
             })
         })();
@@ -923,7 +940,6 @@ pub async fn library_share_preflight(
             return Err("账号已切换".into());
         }
         let root = session.storage_root(&crate::skillhub_dir());
-        let _run_lock = lock_skill_dir_at(&root, &format!("library-sync-{}", session.user_id()))?;
         let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
         let _lease = acquire_current_session_lease(&session)?.ok_or("账号已切换")?;
         let entry_id = bound_entry(&session, &skill_id)?;
@@ -948,6 +964,9 @@ pub async fn library_share_preflight(
         })?;
         let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
         let _lease = acquire_current_session_lease(&session)?.ok_or("账号已切换")?;
+        if bound_entry(&session, &skill_id)? != entry_id {
+            return Err("本机副本的账号关联已变化，请重新选择 Skill".into());
+        }
         let Some((remote, current, versions, identity, formal)) = remote else {
             return Ok("将准备作者资产并共享已保存内容".into());
         };
@@ -1006,11 +1025,11 @@ pub async fn library_author_asset(skill_id: String) -> Result<LibraryAuthorAsset
             return Err("发布期间账号已切换".into());
         }
         let root = session.storage_root(&crate::skillhub_dir());
-        let _run_lock = lock_skill_dir_at(&root, &format!("library-sync-{}", session.user_id()))?;
+        let writer = IndexWriter::lock(&root, session.user_id())?;
         let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
         let _lease = acquire_current_session_lease(&session)?.ok_or("发布期间账号已切换")?;
         let entry_id = bound_entry(&session, &skill_id)?;
-        let index = load_index(&root, session.user_id())?;
+        let index = writer.load()?;
         let entry = index
             .entries
             .get(&entry_id)
@@ -1078,6 +1097,9 @@ pub async fn library_author_asset(skill_id: String) -> Result<LibraryAuthorAsset
         let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
         let _lease = acquire_current_session_lease(&session)?
             .ok_or("发布期间账号已切换；远端结果已保留，本机结果未应用")?;
+        if bound_entry(&session, &skill_id)? != entry_id || entry_id != starting_entry {
+            return Err("本机副本的账号关联已变化，请重新选择 Skill".into());
+        }
         if content::local_identity(&skill_root, Some(&entry.baseline.content.executable_paths))?.0
             != identity
         {
@@ -1122,11 +1144,11 @@ pub async fn library_author_asset(skill_id: String) -> Result<LibraryAuthorAsset
             }
         }
         crate::commands::write_version_profile_at(&skill_root, &sidecar)?;
-        let mut index = load_index(&root, session.user_id())?;
+        let mut index = writer.load()?;
         if let Some(entry) = index.entries.get_mut(&entry_id) {
             entry.revision = asset.entry.revision;
             entry.baseline.version_state = asset.entry.version_state.clone();
-            save_index(&root, &index)?;
+            writer.save(&index)?;
         }
         Ok(LibraryAuthorAsset {
             formal_version_id: (published_identity == identity).then_some(formal.id.clone()),
@@ -1193,7 +1215,7 @@ pub async fn record_skill_formal_version(
         }
         let session = initial;
         let root = session.storage_root(&crate::skillhub_dir());
-        let _run = lock_skill_dir_at(&root, &format!("library-sync-{}", session.user_id()))?;
+        let writer = IndexWriter::lock(&root, session.user_id())?;
         let _lock = lock_skill_dir_at(&crate::skillhub_dir(), &skill_id)?;
         let _lease = acquire_current_session_lease(&session)?.ok_or(crate::spaces::STALE)?;
         let path = crate::skills_dir().join(&skill_id);
@@ -1255,13 +1277,15 @@ pub async fn record_skill_formal_version(
             }
             let carries = crate::version_policy::head(&path)
                 .and_then(|h| {
-                    git2::Repository::open(&path).ok().and_then(|r| {
-                        git2::Oid::from_str(&h).ok().and_then(|id| {
-                            r.find_commit(id)
-                                .ok()
-                                .and_then(|c| crate::version_policy::commit_content(&r, &c).ok())
+                    crate::skill_repository::SkillRepository::open(&path)
+                        .ok()
+                        .and_then(|r| {
+                            git2::Oid::from_str(&h).ok().and_then(|id| {
+                                r.find_commit(id).ok().and_then(|c| {
+                                    crate::version_policy::commit_content(&r, &c).ok()
+                                })
+                            })
                         })
-                    })
                 })
                 .is_some_and(|i| i == current);
             if !carries {
@@ -1275,7 +1299,8 @@ pub async fn record_skill_formal_version(
         if hash.len() != 40 {
             return Err("需要完整 Git hash".into());
         }
-        let repo = git2::Repository::open(&path).map_err(|e| e.to_string())?;
+        let repo =
+            crate::skill_repository::SkillRepository::open(&path).map_err(|e| e.to_string())?;
         let commit = repo
             .find_commit(git2::Oid::from_str(&hash).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -1343,7 +1368,7 @@ pub async fn record_skill_formal_version(
                 receipt.as_ref(),
                 Some(&identity),
             )?;
-            let mut index = load_index(&root, session.user_id())?;
+            let mut index = writer.load()?;
             if let Some(indexed) = index.entries.get_mut(&entry_id) {
                 indexed.revision = updated.revision;
                 if let Some(card) = updated.card.as_ref() {
@@ -1351,7 +1376,7 @@ pub async fn record_skill_formal_version(
                 }
                 indexed.baseline.version_state = updated.version_state;
             }
-            save_index(&root, &index)?;
+            writer.save(&index)?;
         }
         let label = receipt
             .as_ref()

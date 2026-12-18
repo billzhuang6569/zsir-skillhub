@@ -240,6 +240,7 @@ export type LibraryEntrySummary = {
   /** `sourceUrl` (#330) is absent when the entry has none or the Server predates it. */
   profile?: { displayName: string; description?: string; sourceUrl?: string | null; category?: string; labels: string[]; compatibleAgents: string[] }
   sourceKind?: 'local' | 'marketplace' | 'team'
+  authorSkillId?: string | null
   serverSkillId?: string | null
 }
 

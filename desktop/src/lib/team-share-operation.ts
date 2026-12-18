@@ -1,0 +1,162 @@
+import type { LocalSkill } from '../store/index.js'
+import type { LibraryEntryList } from './library-sync.js'
+import type { OperationIntent, OperationJob, OperationPayload, OperationShareState, OperationVersionTarget } from './operation-runner.js'
+
+export const PINNED_SHARE_CAPABILITY = 'teams.skill-share-pinned.v1'
+export function supportsPinnedShare(capabilities?: readonly string[]): boolean {
+  return capabilities?.includes(PINNED_SHARE_CAPABILITY) === true && capabilities.includes('operations.receipts.v1')
+}
+
+type SavedPayload = Extract<OperationPayload, { type: 'savedVersion' }>
+export type ShareVersionChoice = { label: string; localSkillId: string; skillId?: string } & (
+  | { versionId: string }
+  | { versionId?: undefined; payload: SavedPayload; target: OperationVersionTarget }
+)
+
+export type ShareSubmission = {
+  id: string
+  intent: Extract<OperationIntent, { type: 'shareVersion' }>
+  prepare?: { id: string; intent: Extract<OperationIntent, { type: 'prepareVersion' }>; payload: SavedPayload }
+}
+
+export function createShareSubmission(version: ShareVersionChoice, teamId: string, membershipId: string,
+  baseline: OperationShareState | undefined, newId: () => string = () => crypto.randomUUID()): ShareSubmission | null {
+  if (version.skillId && (!baseline || baseline.shared || baseline.membershipId !== membershipId)) return null
+  if (version.versionId !== undefined && !version.skillId) return null
+  const prepare = version.versionId === undefined ? {
+    id: newId(), payload: version.payload, intent: {
+      type: 'prepareVersion' as const, localSkillId: version.localSkillId, target: version.target, versionLabel: version.label,
+    },
+  } : undefined
+  const source = prepare
+    ? { type: 'prepared' as const, operationId: prepare.id, expectedSkillId: version.skillId }
+    : version.versionId !== undefined && version.skillId ? { type: 'formal' as const, skillId: version.skillId, versionId: version.versionId } : null
+  if (!source) return null
+  return {
+    id: newId(), prepare,
+    intent: { type: 'shareVersion', source, teamId, expectedShareRevision: baseline?.shareRevision ?? 0, membershipId },
+  }
+}
+
+export async function submitShare(submission: ShareSubmission, sessionMatches: () => boolean,
+  enqueue: (id: string, intent: OperationIntent, payload?: OperationPayload) => Promise<void>,
+  readJobs: () => Promise<readonly OperationJob[]>): Promise<void> {
+  const accept = async (id: string, intent: OperationIntent, payload?: OperationPayload): Promise<void> => {
+    if (!sessionMatches()) throw new Error('Account changed')
+    try { await enqueue(id, intent, payload) }
+    catch (error: unknown) {
+      if (!sessionMatches()) throw error
+      // A lost IPC reply can follow durable enqueue. IDs belong only to these confirmed inputs.
+      const jobs = await readJobs().catch(() => [])
+      if (!jobs.some(job => job.clientOperationId === id)) throw error
+    }
+  }
+  if (submission.prepare) {
+    const { id, intent, payload } = submission.prepare
+    await accept(id, intent, payload)
+  }
+  await accept(submission.id, submission.intent)
+}
+
+function ownEntry(skill: LocalSkill, userId: string, inventory: LibraryEntryList | null) {
+  if (inventory?.userId !== userId || skill.libraryAccountId !== userId) return undefined
+  return inventory.entries.find(entry => entry.entryId === skill.libraryEntryId && !entry.deleted)
+}
+
+export function shareAuthorSkillId(skill: LocalSkill, userId: string, inventory: LibraryEntryList | null): string | undefined {
+  const binding = ownEntry(skill, userId, inventory)?.authorSkillId
+  if (binding && (!skill.serverId || skill.serverId === binding)
+    && (!skill.serverOwnerId || skill.serverOwnerId === userId)) return binding
+  if (skill.serverOwnerId === userId && !skill.accountSyncRequired && !skill.teamSharedFrom && !skill.catalogOrigin) return skill.serverId
+  return undefined
+}
+
+export function canShareSkill(skill: LocalSkill, userId: string, inventory: LibraryEntryList | null): boolean {
+  if (skill.isSystem || skill.catalogOrigin || (skill.libraryAccountId && skill.libraryAccountId !== userId)
+    || (skill.serverOwnerId && skill.serverOwnerId !== userId)) return false
+  const entry = ownEntry(skill, userId, inventory)
+  const derived = skill.acquisitionSource === 'team' || skill.acquisitionSource === 'marketplace'
+    || Boolean(skill.teamSharedFrom) || entry?.sourceKind === 'team' || entry?.sourceKind === 'marketplace'
+  if (derived) return Boolean(entry?.authorSkillId && shareAuthorSkillId(skill, userId, inventory) === entry.authorSkillId)
+  return skill.isOwn && !skill.accountSyncRequired
+}
+
+export function shareVersionChoice(skill: LocalSkill, userId: string, inventory: LibraryEntryList | null): ShareVersionChoice | null {
+  if (!canShareSkill(skill, userId, inventory) || skill.hasWorkingCopy || !skill.localPath || skill.cloudDownload) return null
+  const localSkillId = skill.marketplaceLocalId ?? skill.id
+  const skillId = shareAuthorSkillId(skill, userId, inventory)
+  const entry = ownEntry(skill, userId, inventory)
+  if (entry?.authorSkillId !== undefined && (entry.authorSkillId ?? undefined) !== skillId) return null
+  const matching = skill.versions.filter(version => version.isCurrent && version.version === skill.version)
+  const current = matching.length === 1 ? matching[0] : undefined
+  const currentReceipt = current?.receiptId && current.receiptId === skill.versionReceiptId
+  if (skillId && currentReceipt && skill.versionStatus === 'confirmed' && current?.formalVersionId
+    && current.formalVersionId === skill.formalVersionId && current.formalLabel && current.formalLabel === skill.formalLabel) {
+    return { label: current.formalLabel, localSkillId, skillId, versionId: current.formalVersionId }
+  }
+  const expectedReceiptId = current?.receiptId
+  const expectedGitHash = current?.gitHash
+  if (!skill.version || (!expectedReceiptId && !expectedGitHash)) return null
+  if (skill.libraryEntryId && (!entry || (entry.authorSkillId ?? undefined) !== skillId)) return null
+  return {
+    label: skill.version, localSkillId, skillId,
+    target: entry ? { type: 'libraryEntry', entryId: entry.entryId, expectedRevision: entry.revision, expectedAuthorSkillId: entry.authorSkillId ?? null } : { type: 'createLibraryEntry' },
+    payload: { type: 'savedVersion', expectedReceiptId, expectedGitHash },
+  }
+}
+
+export function preparationFor(job: OperationJob, jobs: readonly OperationJob[]): OperationJob | undefined {
+  const intent = job.intent
+  if (intent.type !== 'shareVersion' || intent.source.type !== 'prepared') return undefined
+  const operationId = intent.source.operationId
+  return jobs.find(item => item.clientOperationId === operationId && item.intent.type === 'prepareVersion')
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' ? value as Record<string, unknown> : undefined
+}
+
+export function shareJobSkillId(job: OperationJob, preparation?: OperationJob): string | undefined {
+  const intent = job.intent
+  if (intent.type !== 'shareVersion') return undefined
+  if (intent.source.type === 'formal') return intent.source.skillId
+  const preparedId = record(preparation?.receipt?.result)?.skillId
+  return intent.source.expectedSkillId ?? (typeof preparedId === 'string' ? preparedId : undefined)
+}
+
+export function isShareJobForSkill(job: OperationJob, skill: LocalSkill, preparation?: OperationJob): boolean {
+  if (job.intent.type !== 'shareVersion') return false
+  if (skill.serverId && shareJobSkillId(job, preparation) === skill.serverId) return true
+  return preparation?.intent.type === 'prepareVersion' && preparation.intent.localSkillId === (skill.marketplaceLocalId ?? skill.id)
+}
+
+export function confirmedShare(job: OperationJob): OperationShareState | null {
+  if (job.intent.type !== 'shareVersion' || job.phase !== 'complete' || job.receipt?.clientOperationId !== job.clientOperationId) return null
+  const result = record(job.receipt.result)
+  const current = record(result?.current)
+  const historical = record(result?.resultRef)
+  if (current?.shared !== true || typeof current.versionId !== 'string' || typeof current.version !== 'string'
+    || !Number.isSafeInteger(current.shareRevision) || current.membershipId !== job.intent.membershipId
+    || current.versionId !== historical?.versionId || current.shareRevision !== historical.revision
+    || (job.intent.source.type === 'formal' && current.versionId !== job.intent.source.versionId)) return null
+  return {
+    shared: true, versionId: current.versionId, version: current.version,
+    shareRevision: Number(current.shareRevision), membershipId: job.intent.membershipId,
+  }
+}
+
+export function retryableOperation(job: OperationJob, preparation?: OperationJob): OperationJob | undefined {
+  if (job.phase === 'needsAttention' && job.retryable) return job
+  if (job.phase === 'pending' && preparation?.phase === 'needsAttention' && preparation.retryable) return preparation
+  return undefined
+}
+
+export function operationDisplayState(job: OperationJob, preparation: OperationJob | undefined, online: boolean):
+  'working' | 'waiting' | 'offline' | 'verify' | 'failed' | 'complete' | 'changed' {
+  if (job.phase === 'complete') return job.intent.type !== 'shareVersion' || confirmedShare(job) ? 'complete' : 'changed'
+  if (job.phase === 'needsAttention' || retryableOperation(job, preparation)) return 'failed'
+  if (!online) return 'offline'
+  if (job.phase === 'verify') return 'verify'
+  if (job.phase === 'pending' && preparation && !preparation.receipt) return 'waiting'
+  return 'working'
+}

@@ -2,6 +2,8 @@ import { t } from './i18n.ts'
 import type { KeyConsentRequest, LastRunRecord, VaultKey } from './tauri.js'
 import { consentKeysText } from './keys.ts'
 import { agentDisplayName } from './agents.ts'
+import type { OperationJob } from './operation-runner.js'
+import { confirmedShare, operationDisplayState, preparationFor, retryableOperation } from './team-share-operation.ts'
 
 /**
  * Notification center (#295 board 3): server notifications plus local, actionable items
@@ -74,11 +76,12 @@ export type NotificationCategory = 'team' | 'store' | 'system'
 export type NotificationFilter = 'all' | 'action' | 'team' | 'store'
 export type NotificationTone = 'danger' | 'warning' | 'brand' | 'success' | 'muted'
 export type NotificationIcon = 'warn' | 'key-round' | 'user-plus' | 'users-round' | 'msg' | 'refresh' | 'market' | 'bell'
+  | 'cloud' | 'upload' | 'clock' | 'check-circle' | 'alert-circle'
 
 export type NotificationEntry = {
   /** `server:<id>`, `run:<skillId>` or `consent:<skillId>:<requestedAt>`. */
   id: string
-  origin: 'server' | 'run-failure' | 'consent'
+  origin: 'server' | 'run-failure' | 'consent' | 'operation'
   type: string
   category: NotificationCategory
   /** Shown under 「需要处理」 and carries inline buttons. */
@@ -93,6 +96,47 @@ export type NotificationEntry = {
   notification?: ServerNotification
   runFailure?: LastRunRecord
   consent?: KeyConsentRequest
+  operation?: { job: OperationJob; preparation?: OperationJob; retryId?: string; reviewSkillId?: string }
+}
+
+export function operationNotificationEntries(jobs: readonly OperationJob[], online: boolean,
+  name: (job: OperationJob, preparation?: OperationJob) => { skill: string; team?: string; version?: string; localSkillId?: string }): NotificationEntry[] {
+  return jobs.flatMap(job => {
+    if (job.intent.type === 'prepareVersion' || job.phase === 'cancelled') return []
+    const preparation = preparationFor(job, jobs)
+    const status = operationDisplayState(job, preparation, online)
+    const retry = retryableOperation(job, preparation)
+    const { skill, team, version, localSkillId } = name(job, preparation)
+    const share = job.intent.type === 'shareVersion'
+    const target = [skill, version, team ? `→ ${team}` : undefined].filter(Boolean).join(' ')
+    const title = share
+      ? status === 'complete' ? t('Shared · {name}', { name: target }) : target
+      : t(status === 'complete' ? 'Avatar saved · {name}' : 'Avatar · {name}', { name: skill })
+    const descriptions = {
+      working: 'Working in the background…',
+      waiting: 'Waiting for this version to finish uploading.',
+      offline: 'Offline. Resumes when connected.',
+      verify: 'Checking the result before continuing…',
+      failed: retry?.attentionReason === 'formalVersionRequired' ? 'This server needs an update to publish the selected version.' : retry
+        ? share ? 'Couldn’t share. Retry the same version and team.'
+          : job.intent.type === 'selectAvatarHistory' ? 'Couldn’t switch avatars. Retry the same selection.'
+            : 'Couldn’t save the avatar. Your image is ready to retry.'
+        : share ? 'Share needs attention. Review the version and team.' : 'Avatar needs attention. Open the Skill to review.',
+      complete: 'Completed',
+      changed: 'The team sharing status has changed.',
+    } as const
+    const icons: Record<typeof status, NotificationIcon> = {
+      working: 'clock', waiting: 'upload', offline: 'cloud', verify: 'clock', failed: 'alert-circle', complete: 'check-circle', changed: 'alert-circle',
+    }
+    return [{
+      id: `operation:${job.clientOperationId}`, origin: 'operation', type: job.intent.type,
+      category: share ? 'team' : 'system', actionable: status === 'failed' || status === 'changed', unread: false,
+      at: job.createdAtMs ?? job.firstDispatchAtMs ?? 0, icon: icons[status],
+      tone: status === 'failed' || status === 'changed' ? 'warning' : status === 'complete' ? 'success' : 'muted',
+      title: [title], description: [t(descriptions[status])],
+      operation: { job, preparation, retryId: retry?.clientOperationId, reviewSkillId: status === 'failed' && !retry ? localSkillId : undefined },
+    } satisfies NotificationEntry]
+  })
 }
 
 function timestamp(value: string): number {
@@ -281,11 +325,16 @@ export type NotificationSources = {
   vaultKeys?: readonly VaultKey[]
   /** Read local items; `null` while the account is not resolved, when local items count as read (no flash of unread). */
   localRead?: ReadonlySet<string> | null
+  operations?: readonly NotificationEntry[]
 }
 
 /** Local notification identity includes the occurrence, not just the Skill. */
 export function localNotificationKey(entry: NotificationEntry): string {
   if (entry.type === 'key_access_changed') return JSON.stringify(['key-access', entry.notification?.id])
+  if (entry.operation) {
+    const { job, preparation } = entry.operation
+    return JSON.stringify([entry.id, job.phase, confirmedShare(job)?.shareRevision, entry.operation.retryId, job.attempts, preparation?.attempts])
+  }
   return JSON.stringify([entry.origin, entry.origin === 'run-failure' ? entry.runFailure?.skillId : entry.consent?.skillId, entry.at])
 }
 export function tracksLocalRead(entry: NotificationEntry): boolean { return entry.origin !== 'server' || entry.type === 'key_access_changed' }
@@ -314,6 +363,7 @@ export function markLocalNotificationsRead(spaceId: string, userId: string, entr
 export function buildNotificationEntries(sources: NotificationSources): NotificationEntry[] {
   const now = sources.now ?? Date.now()
   const local = [
+    ...(sources.operations ?? []),
     ...sources.runFailures.filter((record) => record.outcome === 'failed').map((record) => runFailureEntry(record, sources.skillName(record.skillId), now, sources.vaultKeys ?? [])),
     ...sources.consentRequests.map((request) => consentEntry(request, sources.vaultKeys ?? [])),
   ].map((entry) => {

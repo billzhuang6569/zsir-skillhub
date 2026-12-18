@@ -173,9 +173,14 @@ suite('variants avatar displays and listing snapshots (PostgreSQL)', () => {
     expect(claimed.skillId).toBeNull()
     const { skillId, submissionId } = await skillFixture()
     await approve(submissionId)
+    const card = await prisma.skillCard.create({ data: { sha256: localSkillId, contentHash: localSkillId, size: 1, storageKey: 'test/entry' } })
+    await prisma.libraryEntry.create({ data: { id: localSkillId, userId: author, cardSha256: card.sha256,
+      authorSkillId: skillId, requestDigest: localSkillId, name: 'Bound later' } })
     expect(await avatars.bindCloudAvatarToEntry(author, skillId, localSkillId)).toBe(true)
     await jobs.persistAvatarJob(claimed, { status: 'ready' })
     expect((await prisma.marketplaceListing.findUniqueOrThrow({ where: { skillId } })).avatarUrl).toBe(url('late-binding'))
+    await prisma.libraryEntry.delete({ where: { id: localSkillId } })
+    await prisma.skillCard.delete({ where: { sha256: card.sha256 } })
   })
 
   it('account style endpoint validates cached styles and selfhost rejects account writes', async () => {

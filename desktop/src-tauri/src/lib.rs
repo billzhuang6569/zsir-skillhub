@@ -16,6 +16,7 @@ pub mod local_storage;
 pub mod media;
 pub mod migration;
 pub mod onboarding;
+pub mod operation_runner;
 pub mod portal_auth;
 pub mod public_release_history;
 pub mod runtime_env;
@@ -41,6 +42,7 @@ pub fn run() {
             },
         )
         .manage(app_links::PendingDeepLinks::default())
+        .manage(operation_runner::Driver::default())
         .manage(std::sync::Arc::new(migration::Jobs::default()))
         .manage(std::sync::Arc::new(
             server_request::SpaceRegistry::from_runtime()
@@ -66,6 +68,7 @@ pub fn run() {
             deployments::observe(app.handle().clone());
             app_links::setup(app)?;
             ensure_skillhub_dirs()?;
+            operation_runner::start(app.handle().clone());
             if commands::source_edits::cleanup_team_previews().is_err() {
                 eprintln!("SkillHub: temporary team preview cleanup deferred until next startup");
             }
@@ -106,6 +109,13 @@ pub fn run() {
             local_storage::local_storage_quarantine,
             guest_import::reopen_guest_import,
             onboarding::onboarding_evidence,
+            operation_runner::operation_enqueue,
+            operation_runner::operation_jobs,
+            operation_runner::operation_cancel,
+            operation_runner::operation_retry,
+            operation_runner::operation_share_state,
+            operation_runner::operation_avatar_preview,
+            operation_runner::operation_wake,
             local_inference::local_inference_probe,
             local_inference::worker::local_inference_worker_configure,
             local_inference::worker::local_inference_worker_status,

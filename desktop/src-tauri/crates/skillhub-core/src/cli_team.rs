@@ -6,7 +6,7 @@ use crate::cli_auth::{
     account_verification_failure, auth_guard_failure, verify_account_with_server, CliAuthGuard,
 };
 use crate::{AcquisitionSource, SkillHubJson, SkillHubProfile, SkillProfileUpdateInput};
-use git2::{Repository, StatusOptions};
+use git2::StatusOptions;
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -674,7 +674,7 @@ pub(crate) fn generated_git_path(path: &Path) -> bool {
 }
 
 pub(crate) fn git_state(root: &Path) -> (Option<String>, bool) {
-    let Ok(repository) = Repository::open(root) else {
+    let Ok(repository) = crate::skill_repository::SkillRepository::open(root) else {
         return (None, true);
     };
     let head = repository

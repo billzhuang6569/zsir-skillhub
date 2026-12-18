@@ -8,6 +8,7 @@ const postgresUrl = process.env.SKILLHUB_PG_TEST_URL
 const describePostgres = postgresUrl ? describe : describe.skip
 describePostgres('Skill avatar PostgreSQL identity and restart recovery', () => {
   const ownerId = randomUUID(), otherId = randomUUID()
+  const bindingCardId = randomUUID()
   let prisma: PrismaClient
   let avatars: typeof import('./skill-avatars.js')
   const submit = vi.fn(), draft = vi.fn(), upload = vi.fn()
@@ -32,6 +33,7 @@ describePostgres('Skill avatar PostgreSQL identity and restart recovery', () => 
     await prisma.avatarGenerationJob.deleteMany({ where: { ownerId: { in: [ownerId, otherId] } } })
     await prisma.skill.deleteMany({ where: { authorId: { in: [ownerId, otherId] } } })
     await prisma.user.deleteMany({ where: { id: { in: [ownerId, otherId] } } })
+    await prisma.skillCard.deleteMany({ where: { sha256: bindingCardId } })
     await prisma.$disconnect()
   })
   it('deduplicates concurrent local requests, isolates accounts and inherits on cloud binding', async () => {
@@ -44,6 +46,11 @@ describePostgres('Skill avatar PostgreSQL identity and restart recovery', () => 
     const url = 'https://picem-media.whatonearth.work/qa-avatar.jpg'
     await prisma.skillAvatar.update({ where: { id: first.id }, data: { status: 'ready', assetId: 'ast_qa', url } })
     const skill = await prisma.skill.create({ data: { authorId: ownerId, name: 'uploaded', displayName: 'Uploaded' } })
+    await expect(avatars.ensureSkillAvatar({ ownerId, localSkillId: options.localSkillId, skillId: skill.id }))
+      .rejects.toMatchObject({ code: avatars.AVATAR_IDENTITY_CONFLICT })
+    await prisma.skillCard.create({ data: { sha256: bindingCardId, contentHash: bindingCardId, size: 1, storageKey: 'fixture' } })
+    await prisma.libraryEntry.create({ data: { id: options.localSkillId, userId: ownerId, name: 'Verified binding',
+      cardSha256: bindingCardId, requestDigest: 'verified-binding', authorSkillId: skill.id } })
     const beforePackages = await prisma.skillVersion.count({ where: { skillId: skill.id } })
     const bound = await avatars.ensureSkillAvatar({ ownerId, localSkillId: 'stable-local-id', skillId: skill.id })
     expect(bound.id).toBe(first.id)
@@ -257,6 +264,7 @@ describePostgres('Skill avatar PostgreSQL identity and restart recovery', () => 
       // Any session or device of the owner reads the authoritative source from the list; no ensure is needed.
       expect((await list(ownerId)).find(item => item.skillId === skill.id)).toEqual({
         localSkillId: null, skillId: skill.id, aliases: [], avatarUrl: customUrl, avatarStatus: 'ready', avatarSource: 'custom',
+        selectionRevision: 0, restorePending: false,
       })
       expect((await list(otherId)).find(item => item.skillId === skill.id)).toBeUndefined()
       // A deleted cloud Skill's task is no longer listed.

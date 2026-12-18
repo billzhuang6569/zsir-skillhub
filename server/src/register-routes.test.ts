@@ -51,7 +51,8 @@ describe('profile route registration', () => {
         const response = await app.inject({ method, url })
         expect(response.statusCode, `${method} ${url}: ${response.body}`).toBe(profile === 'selfhost' ? 404 : status)
       }
-      for (const url of ['/api/skills', '/api/teams', '/api/library', '/api/library/tags', '/api/keys', '/api/keys/sync']) {
+      for (const url of ['/api/skills', '/api/teams', '/api/library', '/api/library/tags', '/api/keys', '/api/keys/sync',
+        '/api/operations/share.pin/12345678-1234-4234-8234-123456789abc']) {
         expect((await app.inject({ url })).statusCode, url).toBe(401)
       }
       expect((await app.inject({ url: '/api/setup/status' })).statusCode).toBe(profile === 'selfhost' ? 200 : 404)

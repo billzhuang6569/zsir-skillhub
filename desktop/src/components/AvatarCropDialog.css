@@ -21,6 +21,65 @@
 }
 .sh-avatar-preview { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 6px 0 2px; }
 .skill-av.sh-avatar-preview-image { border-radius: 24px; }
+.avatar-history {
+  --avatar-thumb-size: 58px;
+  --avatar-thumb-gap: 8px;
+  --avatar-track-inset: 3px;
+  width: min(100%, calc(4 * var(--avatar-thumb-size) + 3 * var(--avatar-thumb-gap) + 2 * var(--avatar-track-inset)));
+  min-width: 0;
+  margin: 2px 0;
+}
+.avatar-history h3 {
+  margin: 0 0 3px 3px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--color-ink-secondary);
+}
+.avatar-history-track {
+  display: flex;
+  gap: var(--avatar-thumb-gap);
+  padding: 4px var(--avatar-track-inset) 6px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-line-strong) transparent;
+  scroll-padding-inline: var(--avatar-track-inset);
+}
+.avatar-history-choice {
+  position: relative;
+  flex: 0 0 var(--avatar-thumb-size);
+  height: var(--avatar-thumb-size);
+  display: grid;
+  place-items: center;
+  padding: 3px;
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  background: var(--color-shell);
+  color: var(--color-ink-secondary);
+  cursor: pointer;
+}
+@media (hover: hover) and (pointer: fine) {
+  .avatar-history-choice:hover { border-color: var(--color-line-strong); }
+}
+.avatar-history-choice:focus-visible { outline-offset: -2px; }
+.avatar-history-choice[aria-checked="true"] {
+  border-color: var(--color-iris);
+  box-shadow: inset 0 0 0 1px var(--color-iris);
+}
+.skill-av.avatar-history-thumbnail { border-radius: 10px; }
+.avatar-history-current {
+  position: absolute;
+  bottom: 3px;
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: 999px;
+  padding: 1px 5px;
+  white-space: nowrap;
+  font-size: 9px;
+  font-weight: 650;
+  color: var(--color-ink);
+  background: var(--color-surface);
+}
 .sh-avatar-preview p, .sh-avatar-status { color: var(--color-ink-secondary); font-size: 11.5px; }
 .sh-avatar-preview p { text-align: center; margin: 0; }
 .sh-avatar-preview-actions, .sh-avatar-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }

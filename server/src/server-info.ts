@@ -20,6 +20,7 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'teams.management.v1',
   'teams.owner-invites.v1',
   'teams.skill-links.v1',
+  'teams.skill-share-pinned.v1',
   'skills.packages.v1',
   'skills.source-url.v1',
   'skills.version-mutation-digest.v1',
@@ -39,6 +40,8 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'feedback.intake.v1',
   'media.picem.v1',
   'skills.avatars.v1',
+  'skills.avatar-selection.v1',
+  'skills.avatar-history.v1',
   'skills.library-sync.v1',
   'library.author-asset-inherit.v1',
   'skills.library-organizer.v1',
@@ -47,7 +50,9 @@ export const SERVER_CAPABILITIES = Object.freeze([
   'skills.auto-revision.v1',
   'skills.formal-version-limits.v1',
   'library.receipt-pages.v1',
+  'operations.receipts.v1',
   'app-updates.manifest.v1',
+  'library.prepare-receipt-version.v1',
 ] as const)
 
 export function serverCapabilities(profile: Config['SKILLHUB_PROFILE']): readonly string[] {

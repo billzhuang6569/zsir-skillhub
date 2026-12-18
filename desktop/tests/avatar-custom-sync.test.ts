@@ -105,6 +105,45 @@ test('style cache writes carry the captured space even when the native current s
   assert.deepEqual(calls[0].args.space, captured)
 })
 
+test('selfhost cache writes resolve only proven instance keys against the bound native base', async () => {
+  const captured = { spaceId: 'selfhost-fixture', generation: 1 }
+  const base = 'https://fixture.invalid/skillhub/'
+  const path = `/media/ab/ab${'0'.repeat(62)}.png`
+  let nativeSpace = captured
+  const writes: Array<Record<string, unknown>> = []
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    __TAURI_INTERNALS__: { invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => {
+      if (command === 'current_media_space') return { space: nativeSpace, serverBase: base }
+      assert.equal(command, 'cache_skill_avatar')
+      writes.push(args)
+    } },
+  } })
+  try {
+    await cacheSkillAvatar('skill', 'owner', path, 'ready', captured, true)
+    assert.deepEqual(writes, [{ skillId: 'skill', accountUserId: 'owner', avatarUrl: base.slice(0, -1) + path,
+      avatarStatus: 'ready', space: captured }])
+    await assert.rejects(cacheSkillAvatar('skill', 'owner', path, 'ready', captured))
+    await assert.rejects(cacheSkillAvatar('skill', 'owner', path, 'ready', { ...captured, spaceId: 'official' }, true))
+    await assert.rejects(cacheSkillAvatar('skill', 'owner', path + '?x', 'ready', captured, true))
+    nativeSpace = { ...captured, generation: 2 }
+    await assert.rejects(cacheSkillAvatar('skill', 'owner', path, 'ready', captured, true))
+    assert.equal(writes.length, 1)
+  } finally {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
+
+test('a confirmed save still writes the local cache if the same selection was already read into the list', async () => {
+  const selection = { avatarUrl: CUSTOM, avatarStatus: 'ready', avatarSource: 'custom' as const, selectionRevision: 8, restorePending: false }
+  await withBridge([{ ...local, ...selection }], { list: async () => [] }, async (counters, space) => {
+    avatars.cacheConfirmedAvatarSelection('entry:entry-id', selection, 'owner', space)
+    await flush()
+    assert.deepEqual(counters.cached, [{ avatarUrl: CUSTOM, avatarStatus: 'ready' }])
+  })
+})
+
 test('style refresh replaces settled local and cloud selections without ensuring missing avatars', async () => {
   const next = `${GENERATED}?style=new`
   let items = [listItem({ avatarUrl: GENERATED, avatarStatus: 'ready', avatarSource: 'generated' }),

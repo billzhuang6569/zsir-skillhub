@@ -1720,7 +1720,7 @@ pub(crate) fn git_versions_from_view(
     repo_path: &Path,
     view: &SkillVersionView,
 ) -> Vec<SkillVersion> {
-    let repo = match git2::Repository::open(repo_path) {
+    let repo = match crate::skill_repository::SkillRepository::open(repo_path) {
         Ok(r) => r,
         Err(_) => return vec![],
     };
@@ -1820,7 +1820,7 @@ pub(crate) fn git_versions_from_view(
 }
 
 pub(crate) fn working_copy_state_for_path(repo_path: &Path) -> (bool, u32, Option<String>) {
-    let Ok(repo) = git2::Repository::open(repo_path) else {
+    let Ok(repo) = crate::skill_repository::SkillRepository::open(repo_path) else {
         return (false, 0, None);
     };
     let mut options = git2::StatusOptions::new();
@@ -10180,7 +10180,7 @@ pub(crate) fn create_numbered_snapshot_with_source_at(
         )?;
     }
     let hash = crate::version_policy::head(root).ok_or("无法读回版本快照")?;
-    let repo = git2::Repository::open(root).map_err(|e| e.to_string())?;
+    let repo = crate::skill_repository::SkillRepository::open(root).map_err(|e| e.to_string())?;
     let commit = repo
         .find_commit(git2::Oid::from_str(&hash).map_err(|e| e.to_string())?)
         .map_err(|e| e.to_string())?;
@@ -10244,7 +10244,8 @@ pub fn ensure_current_local_version_at(
     // even when the saved HEAD itself is safe.
     let (actual, _) = crate::library_sync::content::local_identity(root, None)?;
     if let Some(hash) = crate::version_policy::head(root) {
-        let repo = git2::Repository::open(root).map_err(|e| e.to_string())?;
+        let repo =
+            crate::skill_repository::SkillRepository::open(root).map_err(|e| e.to_string())?;
         let commit = repo
             .find_commit(git2::Oid::from_str(&hash).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -10438,7 +10439,7 @@ pub fn restore_skill_version_identity_at_path(
     let oid = git2::Oid::from_str(hash).map_err(|error| error.to_string())?;
     let commit = repo.find_commit(oid).map_err(|error| error.to_string())?;
     let tree = commit.tree().map_err(|error| error.to_string())?;
-    crate::cli_lifecycle::validate_restore_target_tree_for_checkout(&repo, &tree)?;
+    crate::cli_lifecycle::validate_restore_target_tree_for_checkout(path, &repo, &tree)?;
     restore_worktree::validate_conflicts(path, &repo, &tree)?;
     let mut index = repo.index().map_err(|error| error.to_string())?;
     let original_tree_id = index.write_tree().map_err(|error| error.to_string())?;
@@ -10750,7 +10751,7 @@ pub fn get_skill_diff_blocking(
     validate_skill_id(&skill_id)?;
     let _ownership = crate::ownership::require_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
     let path = skill_path(&skill_id);
-    let repo = git2::Repository::open(&path).map_err(|e| e.to_string())?;
+    let repo = crate::skill_repository::SkillRepository::open(&path).map_err(|e| e.to_string())?;
     let from_oid = git2::Oid::from_str(&from_hash).map_err(|e| e.to_string())?;
     let to_oid = git2::Oid::from_str(&to_hash).map_err(|e| e.to_string())?;
     let from_tree = repo
@@ -10788,8 +10789,8 @@ pub(crate) fn get_skill_working_diff_at(
 ) -> Result<Vec<DiffLine>, String> {
     validate_skill_id(skill_id)?;
     reconcile_skill_projection_at(skillhub_root, managed_root, skill_id)?;
-    let repo =
-        git2::Repository::open(managed_root.join(skill_id)).map_err(|error| error.to_string())?;
+    let repo = crate::skill_repository::SkillRepository::open(managed_root.join(skill_id))
+        .map_err(|error| error.to_string())?;
     let head_tree = repo
         .head()
         .map_err(|error| error.to_string())?
@@ -12555,7 +12556,8 @@ pub(crate) fn create_skill_package_from_root(root: &Path) -> Result<SkillPackage
     #[cfg(windows)]
     let executables = {
         let baseline = if root.join(".git").exists() {
-            let repo = git2::Repository::open(root).map_err(|e| e.to_string())?;
+            let repo =
+                crate::skill_repository::SkillRepository::open(root).map_err(|e| e.to_string())?;
             let identity = match repo.head() {
                 Ok(head) => {
                     let commit = head.peel_to_commit().map_err(|e| e.to_string())?;
@@ -12830,7 +12832,7 @@ pub(crate) fn capture_replacement_guard_at(
 ) -> Result<MarketplaceReplacementGuard, String> {
     let canonical = managed_root.join(skill_id);
     validate_real_directory(&canonical, "待更新的商店 Skill")?;
-    let repository = git2::Repository::open(&canonical)
+    let repository = crate::skill_repository::SkillRepository::open(&canonical)
         .map_err(|error| format!("待更新的商店 Skill 缺少可验证版本记录: {error}"))?;
     if working_copy_state_for_path(&canonical).0 {
         return Err("当前 Skill 有未保存的修改，拒绝替换".into());
@@ -13673,7 +13675,7 @@ pub(crate) fn capture_interrupted_marketplace_guard_at(
 ) -> Result<MarketplaceReplacementGuard, String> {
     let canonical = managed_root.join(skill_id);
     validate_real_directory(&canonical, "中断恢复中的商店 Skill")?;
-    let repository = git2::Repository::open(&canonical)
+    let repository = crate::skill_repository::SkillRepository::open(&canonical)
         .map_err(|error| format!("中断恢复中的商店 Skill 缺少版本记录: {error}"))?;
     if working_copy_state_for_path(&canonical).0 {
         return Err("当前商店 Skill 有尚未版本化的本机修改，拒绝自动恢复".into());
@@ -14307,7 +14309,8 @@ pub fn import_skill_package(
         return Err(error);
     }
     let initialize_result: Result<(), String> = (|| {
-        git2::Repository::init(&stage).map_err(|error| error.to_string())?;
+        crate::skill_repository::SkillRepository::init(&stage)
+            .map_err(|error| error.to_string())?;
         ensure_git_excludes(&stage).map_err(|error| error.to_string())?;
         let mut profile = SkillHubProfile {
             source_version_id,
@@ -14551,7 +14554,7 @@ pub fn library_snapshot_inner(path: &Path, message: &str, allow_empty: bool) -> 
 /// True when one of the recent versions of `root` carries `token` in its
 /// message; sync uses it to recognise a replacement that already landed.
 pub fn library_history_contains(root: &Path, token: &str) -> bool {
-    let Ok(repo) = git2::Repository::open(root) else {
+    let Ok(repo) = crate::skill_repository::SkillRepository::open(root) else {
         return false;
     };
     let Ok(mut walk) = repo.revwalk() else {

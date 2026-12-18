@@ -5,6 +5,7 @@ import type { FastifyBaseLogger } from 'fastify'
 import { SKILL_AVATAR_SYSTEM, SKILL_ART_FIXED_STYLE, SKILL_AVATAR_CANVAS } from './skill-avatar-prompt.js'
 
 const mock = vi.hoisted(() => ({
+  skillAvatarChoice: { findFirst: vi.fn().mockResolvedValue(null) },
   skillAvatar: { findFirst: vi.fn(), findMany: vi.fn(), groupBy: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn(), create: vi.fn(), update: vi.fn(), count: vi.fn() },
   skill: { findFirst: vi.fn(), updateMany: vi.fn(), update: vi.fn() },
   skillAvatarAlias: { findUnique: vi.fn(), findMany: vi.fn(), create: vi.fn() },
@@ -76,7 +77,8 @@ describe('persistent Skill avatar generation', () => {
   })
   it('enrichment finds proven entry/device aliases but ignores unrelated local tasks', async () => {
     mock.libraryEntry.findMany.mockResolvedValue([{ id: 'entry' }])
-    mock.skillAvatarAlias.findUnique.mockResolvedValue({ avatar: task({ status: 'needs_review' }) })
+    mock.libraryEntry.findFirst.mockResolvedValue({ userId: 'owner', authorSkillId: 'cloud', deletedAt: null })
+    mock.skillAvatarAlias.findUnique.mockResolvedValueOnce({ avatar: task({ status: 'needs_review' }) })
     expect(await hasEnrichmentAvatar(mock as unknown as import('@prisma/client').Prisma.TransactionClient, 'owner', 'cloud')).toBe(true)
     mock.skillAvatarAlias.findUnique.mockResolvedValue(null)
     mock.skillAvatar.findFirst.mockResolvedValue(task({ status: 'ready' }))
@@ -593,6 +595,8 @@ describe('avatar identity: alias-first resolution, verifiable continuation, park
     await expect(ensureSkillAvatar({ ownerId: 'owner', skillId: SKILL })).rejects.toMatchObject({ statusCode: 409, code: AVATAR_IDENTITY_CONFLICT })
   })
   it('author-asset publishing only binds an entry-keyed task; it never creates one or steals a bound task', async () => {
+    ownedSkill()
+    mock.libraryEntry.findFirst.mockResolvedValue({ userId: 'owner', authorSkillId: SKILL, deletedAt: null })
     tasksByKey({})
     expect(await bindCloudAvatarToEntry('owner', SKILL, ENTRY)).toBe(false)
     expect(mock.skillAvatar.create).not.toHaveBeenCalled()

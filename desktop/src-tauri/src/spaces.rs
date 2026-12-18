@@ -15,6 +15,7 @@ pub fn observe_session(app: tauri::AppHandle) {
             let _ = registry.cancel_departed(&crate::server_request::SpaceRegistry::handle(
                 previous.as_ref(),
             ));
+            app.state::<crate::operation_runner::Driver>().wake();
             let _ = app.emit(
                 "space-changed",
                 serde_json::json!({

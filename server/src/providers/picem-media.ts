@@ -1,12 +1,15 @@
-import { createHash } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
+import type { MediaAsset } from '@prisma/client'
 import { config } from '../config.js'
 import { db } from '../db.js'
-import { MediaError } from '../lib/media.js'
+import { MediaError, mediaUploadKey, type MediaUploadOptions } from '../lib/media.js'
 
 const Asset = z.object({ id: z.string().regex(/^ast_[a-zA-Z0-9_-]+$/), status: z.string() })
 const Access = z.object({ url: z.string().url().optional(), status: z.string().optional() })
+
+const uncertainPicemResult = Symbol()
+const unavailable = (): MediaError => Object.assign(new MediaError(503, '媒体服务暂时不可用，请重试'), { [uncertainPicemResult]: true })
 
 async function picemRequest(path: string, method = 'GET', body?: FormData | Record<string, unknown>, key?: string): Promise<unknown> {
   if (!config.PICEM_API_KEY) throw new MediaError(503, '媒体服务尚未配置')
@@ -20,12 +23,27 @@ async function picemRequest(path: string, method = 'GET', body?: FormData | Reco
       },
       body: body instanceof FormData ? body : body ? JSON.stringify(body) : undefined,
     })
-    if (!response.ok) throw new MediaError(response.status >= 500 ? 503 : 502, '媒体服务暂时不可用')
+    if (response.status >= 500) throw unavailable()
+    if (!response.ok) throw new MediaError(502, '媒体服务暂时不可用')
     return await response.json() as unknown
   } catch (error: unknown) {
     if (error instanceof MediaError) throw error
     // Keep API keys, signed links and upstream response bodies out of errors/logs.
-    throw new MediaError(503, '媒体服务暂时不可用，请重试')
+    throw unavailable()
+  }
+}
+
+async function submitAvatarUpload(body: FormData, key: string, stageAvatarChoice?: true): Promise<z.infer<typeof Asset>> {
+  try { return Asset.parse(await picemRequest('/v1/assets', 'POST', body, key)) }
+  catch (error: unknown) {
+    if (!stageAvatarChoice || !(error instanceof MediaError && uncertainPicemResult in error)) throw error
+    // Replay only with the identical payload and the already reserved provider
+    // key. Picem's normal asset lookup requires an asset ID.
+    try { return Asset.parse(await picemRequest('/v1/assets', 'POST', body, key)) }
+    catch (retryError: unknown) {
+      await db.mediaAsset.updateMany({ where: { id: key, assetId: null, status: 'uploading' }, data: { status: 'upload_unknown' } })
+      throw retryError
+    }
   }
 }
 
@@ -56,25 +74,31 @@ export async function authorizeMediaUrl(value: string | null | undefined, userId
   if (url.hostname.replace(/\.$/, '') !== 'picem-media.whatonearth.work') return
   publicImageUrl(value)
   const asset = await db.mediaAsset.findUnique({ where: { url: value } })
-  if (!asset || asset.uploadedById !== userId || asset.visibility !== 'public') throw new MediaError(403, '无权使用这张图片')
+  if (!asset || asset.uploadedById !== userId || asset.visibility !== 'public'
+    || ['staged', 'upload_unknown', 'deleting', 'deleted'].includes(asset.status)) {
+    throw new MediaError(403, '无权使用这张图片')
+  }
 }
 
-export async function uploadMedia(bytes: Buffer, mimeType: string, name: string, options: {
-  purpose: 'avatar' | 'image'; visibility: 'public' | 'private'; ownerRef: string; userId?: string
-}): Promise<{ assetId: string; url: string | null }> {
+export async function uploadMedia(bytes: Buffer, mimeType: string, name: string, options: MediaUploadOptions): Promise<{ assetId: string; url: string | null }> {
   // The same owner/content always resumes the same upstream request after a timeout.
-  const key = createHash('sha256').update(JSON.stringify(options)).update(bytes).digest('hex')
+  const key = mediaUploadKey(bytes, options)
   const body = new FormData()
   body.append('file', new Blob([new Uint8Array(bytes)], { type: mimeType }), name)
   body.append('purpose', options.purpose)
   body.append('visibility', options.visibility)
   body.append('owner_ref', options.ownerRef)
-  await db.mediaAsset.upsert({ where: { id: key }, create: {
+  const staged = await db.mediaAsset.upsert({ where: { id: key }, create: {
     id: key, uploadedById: options.userId ?? null, ownerRef: options.ownerRef,
     purpose: options.purpose, visibility: options.visibility,
   }, update: {} })
-  let asset = Asset.parse(await picemRequest('/v1/assets', 'POST', body, key))
-  await db.mediaAsset.update({ where: { id: key }, data: { assetId: asset.id, status: asset.status } })
+  if (options.stageAvatarChoice && staged.status === 'ready' && staged.assetId) return { assetId: staged.assetId, url: staged.url }
+  let asset = options.stageAvatarChoice && staged.assetId
+    ? Asset.parse(await picemRequest(`/v1/assets/${encodeURIComponent(staged.assetId)}`))
+    : await submitAvatarUpload(body, key, options.stageAvatarChoice)
+  if (options.stageAvatarChoice) {
+    await db.mediaAsset.updateMany({ where: { id: key, status: { in: ['uploading', 'upload_unknown', 'staged'] } }, data: { assetId: asset.id, status: 'staged' } })
+  } else await db.mediaAsset.update({ where: { id: key }, data: { assetId: asset.id, status: asset.status } })
   const deadline = Date.now() + 60_000
   while (asset.status !== 'ready') {
     if (['failed', 'deleted', 'deleting'].includes(asset.status) || Date.now() >= deadline) throw new MediaError(503, '图片尚未就绪，请重试')
@@ -84,7 +108,10 @@ export async function uploadMedia(bytes: Buffer, mimeType: string, name: string,
   const access = Access.parse(await picemRequest(`/v1/assets/${encodeURIComponent(asset.id)}/access`, 'POST', { variant: options.purpose === 'avatar' ? 'avatar-256' : 'original' }))
   if (!access.url) throw new MediaError(503, '图片尚未就绪，请重试')
   const url = options.visibility === 'public' ? publicImageUrl(access.url) : null
-  await db.mediaAsset.update({ where: { id: key }, data: { status: 'ready', url } })
+  if (options.stageAvatarChoice) {
+    await db.mediaAsset.updateMany({ where: { id: key, status: { in: ['uploading', 'upload_unknown', 'staged', 'deleting', 'deleted'] } },
+      data: { assetId: asset.id, status: 'staged', url, avatarCleanupAfter: null } })
+  } else await db.mediaAsset.update({ where: { id: key }, data: { status: 'ready', url } })
   return { assetId: asset.id, url }
 }
 
@@ -94,13 +121,19 @@ export async function removeMedia(ownerRef: string): Promise<void> {
   for (const asset of assets) {
     if (!asset.assetId) continue // Unknown upload result retains its stable key for reconciliation.
     await db.mediaAsset.update({ where: { id: asset.id }, data: { status: 'deleting' } })
-    await picemRequest(`/v1/assets/${encodeURIComponent(asset.assetId)}`, 'DELETE')
-    const deadline = Date.now() + 60_000
-    while (Asset.parse(await picemRequest(`/v1/assets/${encodeURIComponent(asset.assetId)}`)).status !== 'deleted') {
-      if (Date.now() >= deadline) throw new MediaError(503, '图片清理尚未完成')
-      await delay(1_000)
-    }
+    await deleteStagedAvatarObject(asset)
     await db.mediaAsset.update({ where: { id: asset.id }, data: { status: 'deleted', url: null } })
+  }
+}
+
+export async function deleteStagedAvatarObject(asset: MediaAsset): Promise<void> {
+  if (!asset.assetId) return
+  const path = `/v1/assets/${encodeURIComponent(asset.assetId)}`
+  await picemRequest(path, 'DELETE')
+  const deadline = Date.now() + 60_000
+  while (Asset.parse(await picemRequest(path)).status !== 'deleted') {
+    if (Date.now() >= deadline) throw new MediaError(503, '图片清理尚未完成')
+    await delay(1_000)
   }
 }
 

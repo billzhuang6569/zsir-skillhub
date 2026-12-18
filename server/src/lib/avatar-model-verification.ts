@@ -3,23 +3,26 @@ import { open } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { Prisma, type SkillAvatar, type AvatarGenerationJob, type AvatarVariant, type AvatarSelection,
-  type SkillAvatarAlias, type SkillAvatarGenerationAttempt, type MarketplaceListing, type Skill, type AvatarStyleVersion } from '@prisma/client'
+  type SkillAvatarAlias, type SkillAvatarGenerationAttempt, type MarketplaceListing, type Skill, type AvatarStyleVersion,
+  type SkillAvatarChoice, type SkillAvatarHistory } from '@prisma/client'
 import { db } from '../db.js'
 import { config } from '../config.js'
 import { classicAvatarStyle, canonicalJson } from './avatar-style-catalog.js'
 import { avatarJobMirrorFields, avatarPromptHash, legacyAvatarDisplay } from './avatar-model.js'
 import { publicImageUrl } from './media.js'
 import { cachedStyle } from './avatar-styles.js'
-import { variantsMode, selectionAvatar } from './avatar-selection.js'
+import { avatarChoiceDisplay, variantsMode, selectionAvatar } from './avatar-selection.js'
 
 export type AvatarModelSnapshot = {
   anchors: SkillAvatar[]; jobs: AvatarGenerationJob[]; variants: AvatarVariant[]; selections: AvatarSelection[]
   aliases: SkillAvatarAlias[]; attempts: SkillAvatarGenerationAttempt[]; listings: MarketplaceListing[]
+  choices?: SkillAvatarChoice[]
+  history?: Array<Pick<SkillAvatarHistory, 'url' | 'imageSha256'>>
   skills: Array<Pick<Skill, 'id' | 'authorId' | 'deletedAt'> & Partial<Pick<Skill, 'avatarUrl' | 'avatarStatus'>>>; styles: AvatarStyleVersion[]
 }
 
-async function loadSnapshot(tx: Prisma.TransactionClient): Promise<AvatarModelSnapshot> {
-  const [anchors, jobs, variants, selections, aliases, attempts, listings, skills, styles] = await Promise.all([
+async function loadSnapshot(tx: Prisma.TransactionClient, includeHistory: boolean): Promise<AvatarModelSnapshot> {
+  const [anchors, jobs, variants, selections, aliases, attempts, listings, skills, styles, choices, history] = await Promise.all([
     tx.skillAvatar.findMany({ orderBy: { id: 'asc' } }), tx.avatarGenerationJob.findMany({ orderBy: { id: 'asc' } }),
     tx.avatarVariant.findMany({ orderBy: { id: 'asc' } }), tx.avatarSelection.findMany({ orderBy: [{ ownerId: 'asc' }, { logicalSkillId: 'asc' }] }),
     tx.skillAvatarAlias.findMany({ orderBy: [{ ownerId: 'asc' }, { aliasLocalId: 'asc' }] }),
@@ -27,8 +30,10 @@ async function loadSnapshot(tx: Prisma.TransactionClient): Promise<AvatarModelSn
     tx.marketplaceListing.findMany({ orderBy: { skillId: 'asc' } }),
     tx.skill.findMany({ select: { id: true, authorId: true, deletedAt: true, ...(!variantsMode() ? { avatarUrl: true, avatarStatus: true } : {}) }, orderBy: { id: 'asc' } }),
     tx.avatarStyleVersion.findMany(),
+    tx.skillAvatarChoice.findMany({ orderBy: { id: 'asc' } }),
+    includeHistory ? tx.skillAvatarHistory.findMany({ where: { url: { not: null } }, select: { url: true, imageSha256: true } }) : [],
   ])
-  return { anchors, jobs, variants, selections, aliases, attempts, listings, skills, styles }
+  return { anchors, jobs, variants, selections, aliases, attempts, listings, skills, styles, choices, history }
 }
 type Difference = { category: string; anchorId?: string; ownerId?: string; field?: string }
 type Verification = { counts: Record<string, number>; digests: Record<string, string> }
@@ -51,6 +56,7 @@ export function inspectAvatarModel(data: AvatarModelSnapshot, mode: 'legacy' | '
   const variants = new Map(data.variants.map(row => [row.id, row]))
   const selections = new Map(data.selections.map(row => [row.logicalSkillId, row]))
   const skills = new Map(data.skills.map(row => [row.id, row]))
+  const choices = new Map((data.choices ?? []).filter(row => row.skillId).map(row => [row.skillId, row]))
   const classic = data.styles.find(row => row.styleId === 'classic' && row.styleVersion === 1)
   if (!classic || classic.content !== canonicalJson(classicAvatarStyle) || classic.contentSha256 !== createHash('sha256').update(classic.content).digest('hex')) bad('style')
   const oldDtos: unknown[] = [], newDtos: unknown[] = []
@@ -89,7 +95,9 @@ export function inspectAvatarModel(data: AvatarModelSnapshot, mode: 'legacy' | '
     if (mode === 'legacy' && !isDeepStrictEqual(oldDto, newDto)) bad('display', avatar.id, avatar.ownerId)
     if (mode === 'legacy' && avatar.skillId) {
       const skill = skills.get(avatar.skillId)
-      if (skill && !skill.deletedAt && (skill.avatarUrl !== oldDto.avatarUrl || skill.avatarStatus !== oldDto.avatarStatus)) bad('skillDisplay', avatar.id, avatar.ownerId)
+      const choice = choices.get(avatar.skillId)
+      const display = avatarChoiceDisplay(avatar, choice, false)
+      if (skill && !skill.deletedAt && (skill.avatarUrl !== display.avatarUrl || skill.avatarStatus !== display.avatarStatus)) bad('skillDisplay', avatar.id, avatar.ownerId)
     }
   }
   const requests = new Set<string>(), active = new Set<string>()
@@ -139,7 +147,11 @@ export function inspectAvatarModel(data: AvatarModelSnapshot, mode: 'legacy' | '
     if (job.status === 'queued' && !job.leaseToken && !job.submittedAt && !job.requestId && !data.attempts.some(t => t.jobId === job.id && !t.releasedAt)) bad('ledgerRefund', job.logicalSkillId, job.ownerId)
   }
   for (const listing of data.listings) if (!listing.avatarSnapshotAt || !listing.avatarStatus || !listing.avatarSource) bad('listingSnapshot', listing.skillId)
-  if (mode === 'legacy') for (const skill of data.skills) if (skill.avatarUrl && !data.anchors.some(a => a.skillId === skill.id) && !data.listings.some(l => l.skillId === skill.id && l.avatarUrl === skill.avatarUrl)) bad('unmappedSkill', skill.id, skill.authorId)
+  if (mode === 'legacy') for (const skill of data.skills) {
+    const choice = choices.get(skill.id)
+    if (skill.avatarUrl && !data.anchors.some(a => a.skillId === skill.id) && choice?.customUrl !== skill.avatarUrl
+      && !data.listings.some(l => l.skillId === skill.id && l.avatarUrl === skill.avatarUrl)) bad('unmappedSkill', skill.id, skill.authorId)
+  }
   return { summary: { counts, digests: {
     identities: digest(data.anchors.map(a => [a.ownerId,a.id,a.skillId,a.localSkillId])), aliases: digest(data.aliases),
     ledger: digest(data.attempts.map(({ jobId: _jobId, ...legacy }) => legacy)), ledgerLinks: digest(data.attempts.map(t => [t.id,t.jobId])),
@@ -170,7 +182,7 @@ export async function readAvatarImageHash(value: string): Promise<string> {
 }
 
 export async function verifyAvatarModel(options: { images?: boolean; reportPath?: string } = {}): Promise<Verification> {
-  const data = await db.$transaction(loadSnapshot, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
+  const data = await db.$transaction(tx => loadSnapshot(tx, Boolean(options.images)), { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead })
   const { summary, differences } = inspectAvatarModel(data, variantsMode() ? 'variants' : 'legacy')
   const images: Array<{ url: string; hash: string | null }> = []
   if (options.images) {
@@ -180,7 +192,8 @@ export async function verifyAvatarModel(options: { images?: boolean; reportPath?
       const known = refs.get(url) ?? new Set<string>(); if (hash) known.add(hash); refs.set(url, known)
     }
     for (const row of [...data.anchors, ...data.jobs, ...data.variants]) add(row.url, row.imageSha256)
-    for (const row of [...data.anchors, ...data.selections]) add(row.customUrl)
+    for (const row of [...data.anchors, ...data.selections, ...(data.choices ?? [])]) add(row.customUrl)
+    for (const row of data.history ?? []) add(row.url, row.imageSha256)
     for (const row of data.listings) add(row.avatarUrl)
     for (const [url, expected] of [...refs].sort(([a],[b]) => a.localeCompare(b))) {
       let hash: string | null = null

@@ -7,13 +7,15 @@ import {
   apiGetTaxonomy, apiPatchTaxonomy, apiGetClassifications, apiGetClassification,
   apiPatchClassification, apiRetryClassification, apiManageTeam,
   apiGetSkillVersionLimits, apiGetMarketplaceCategoryCounts, apiSyncMarketplacePresence,
-  apiCreateMarketplaceInstallIntent, apiFinishMarketplaceInstallIntent,
+  apiCreateMarketplaceInstallIntent, apiFinishMarketplaceInstallIntent, prepareCatalogMedia,
 } from '../src/lib/api.ts'
+import { mediaUrl, setMediaContext } from '../src/lib/media.ts'
 import { readFileSync } from 'node:fs'
 import type { ServerRequest, ServerResponse } from '../src/lib/tauri.ts'
 
 let originalWindow: PropertyDescriptor | undefined
 let generation = 1
+let spaceId = 'official'
 let signedIn = true
 let clears = 0
 const space = { spaceId: 'official', generation: 1 }
@@ -74,15 +76,18 @@ test('install handoff preserves the web key and binds completion to its listing'
 beforeEach(() => {
   originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
   generation = 1
+  spaceId = 'official'
   calls = []
   cancelled = []
   respond = async () => json(200, { ok: true })
   signedIn = true
   clears = 0
   Object.defineProperty(globalThis, 'window', { configurable: true, value: {
-    __TAURI_INTERNALS__: { invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => {
-      if (command === 'current_space') return { spaceId: 'official', generation }
-      if (command === 'current_media_space') return { space: { spaceId: 'official', generation }, serverBase: 'https://fixture.invalid', mediaKey: `official_fixture_${generation}` }
+    __TAURI_INTERNALS__: { convertFileSrc: (path: string, protocol: string) => `${protocol}://localhost/${path}`,
+      invoke: async (command: string, args: Record<string, unknown>): Promise<unknown> => {
+      if (command === 'current_space') return { spaceId, generation }
+      if (command === 'current_media_space') return { space: { spaceId, generation }, serverBase: 'https://fixture.invalid',
+        mediaKey: `${args.catalog ? 'catalog_' : ''}${spaceId}_fixture_${generation}` }
       if (command === 'clear_auth_session') {
         if ((args.space as { generation: number }).generation !== generation) return null
         clears++; signedIn = false; generation++
@@ -97,8 +102,24 @@ beforeEach(() => {
   } })
 })
 afterEach(() => {
+  setMediaContext(null)
   if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
   else Reflect.deleteProperty(globalThis, 'window')
+})
+
+test('legacy health uses the native selfhost scope for relative media and the official catalog disables it', async () => {
+  const path = `/media/ab/ab${'0'.repeat(62)}.png`
+  respond = async () => json(200, { profile: 'selfhost', version: '0.31.0' })
+  await apiHealth()
+  assert.equal(mediaUrl(path, undefined, { spaceId, generation }), null)
+
+  spaceId = 'selfhost-fixture'
+  generation++
+  await apiHealth()
+  assert.equal(mediaUrl(path, undefined, { spaceId, generation }), `skillhub-media://localhost/${spaceId}_fixture_${generation}/m/${path.slice('/media/'.length)}`)
+
+  await prepareCatalogMedia()
+  assert.equal(mediaUrl(path, undefined, { spaceId, generation }), null)
 })
 
 test('JSON, 204, health and explicit space use the fixed IPC contract', async () => {

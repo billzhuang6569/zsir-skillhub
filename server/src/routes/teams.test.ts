@@ -681,6 +681,7 @@ describe('teams routes', () => {
         update: vi.fn().mockResolvedValue({}),
       },
       skillTeamShare: { findMany: vi.fn().mockResolvedValue([{ skillId: 'skill-001', skill: { displayName: 'Demo' } }]), deleteMany: vi.fn().mockResolvedValue({ count: 3 }) },
+      $executeRaw: vi.fn(),
       teamSkillAcquisition: { findMany: vi.fn().mockResolvedValue([{ userId: 'member-003' }, { userId: 'former-member' }]) },
       notification: { createMany: vi.fn().mockResolvedValue({ count: 1 }) },
     }
@@ -765,6 +766,7 @@ describe('teams routes', () => {
         id: 'team-001', name: '产品组', ownerId: 'owner-001', dissolvedAt: null,
       }) },
       skillTeamShare: { findMany: vi.fn().mockResolvedValue([{ skillId: 'skill-001', skill: { displayName: 'Demo' } }]), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      $executeRaw: vi.fn(),
       teamMember: { findMany: vi.fn().mockResolvedValue([{ userId: 'member-003' }]), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
       user: { findUnique: vi.fn().mockResolvedValue({ displayName: '被移出的成员' }) },
       teamActivity: { create: vi.fn().mockResolvedValue({}) },
@@ -827,6 +829,7 @@ describe('teams routes', () => {
         id: 'team-001', name: '产品组', ownerId: 'user-001', dissolvedAt: null,
       }) },
       skillTeamShare: { findMany: vi.fn().mockResolvedValue([{ skillId: 'skill-001', skill: { displayName: 'Demo' } }]), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
+      $executeRaw: vi.fn(),
       teamMember: { findMany: vi.fn().mockResolvedValue([{ userId: 'member-003' }]), deleteMany: vi.fn().mockResolvedValue({ count: 1 }) },
       user: { findUnique: vi.fn().mockResolvedValue({ displayName: '被移出的成员' }) },
       teamActivity: { create: vi.fn().mockResolvedValue({}) },

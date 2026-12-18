@@ -1035,7 +1035,7 @@ pub(crate) fn skill_content_fingerprint(root: &Path) -> Result<String, ()> {
 }
 
 pub(crate) fn git_state(root: &Path) -> (Option<String>, bool) {
-    let Ok(repository) = git2::Repository::open(root) else {
+    let Ok(repository) = crate::skill_repository::SkillRepository::open(root) else {
         return (None, true);
     };
     let head = repository

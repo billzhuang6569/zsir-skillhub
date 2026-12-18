@@ -167,6 +167,6 @@ export function needsAvatarWork(skill: LocalSkill, userId: string, settled: Read
   }
   const generate = mayGenerateSkillAvatar(skill, userId)
   if (!generate && (!skill.localPath || !skill.avatarUrl)) return false
-  if (generate && skill.avatarStatus === 'pending') return true
+  if (generate && (skill.avatarStatus === 'pending' || skill.avatarRestorePending)) return true
   return settled.get(skill.id) !== avatarSignature(skill)
 }

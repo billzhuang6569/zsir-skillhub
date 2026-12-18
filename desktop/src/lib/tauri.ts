@@ -1,5 +1,7 @@
 import { invoke } from '@tauri-apps/api/core'
 import { t } from './i18n.ts'
+import { relativeInstanceMediaKey } from './media.ts'
+import { spaceProfile } from './space-capabilities.ts'
 export type StorageSizes = { sources: number; projections: number; trash: number; backups: number; other: number }
 export type StorageAccount = { id: string; label: string; status: 'in_use' | 'cleanable' | 'protected' | 'guest'; bytes: number; sizes: StorageSizes; reasons: string[]; digest: string | null; verifiedAt: number | null }
 export type StorageQuarantine = { id: string; userId: string; spaceId: string; createdAt: number; retainUntil: number; bytes: number; status: string }
@@ -656,8 +658,19 @@ export const writeAvatarParking = async (accountUserId: string, json: string): P
   invoke('write_avatar_parking', { space: await currentSpace(), accountUserId, json })
 export const ensureSkillAvatarIdentity = (skillId: string): Promise<string> =>
   invoke<string>('ensure_skill_avatar_identity', { skillId })
-export const cacheSkillAvatar = async (skillId: string, accountUserId: string, avatarUrl: string | null, avatarStatus: string, space?: SpaceHandle): Promise<void> =>
-  invoke('cache_skill_avatar', { space: space ?? await currentSpace(), skillId, accountUserId, avatarUrl, avatarStatus })
+export async function cacheSkillAvatar(skillId: string, accountUserId: string, avatarUrl: string | null, avatarStatus: string, space?: SpaceHandle, instanceMedia = false): Promise<void> {
+  const expected = space ?? await currentSpace()
+  let cachedUrl = avatarUrl
+  if (avatarUrl?.startsWith('/')) {
+    const key = instanceMedia && relativeInstanceMediaKey(avatarUrl)
+    if (!key || spaceProfile(expected) !== 'selfhost') throw new Error('图片不可用')
+    const { space: mediaSpace, serverBase } = await currentMediaSpace()
+    if (mediaSpace.spaceId !== expected.spaceId || mediaSpace.generation !== expected.generation) throw new Error('登录账号已经切换')
+    // Native cache validation expects an absolute URL and rechecks the bound account and space.
+    cachedUrl = `${serverBase.replace(/\/+$/, '')}/media/${key}`
+  }
+  return invoke('cache_skill_avatar', { space: expected, skillId, accountUserId, avatarUrl: cachedUrl, avatarStatus })
+}
 
 /**
  * Where 「填写个人值」 stores a value: `vault` (default) is the account key

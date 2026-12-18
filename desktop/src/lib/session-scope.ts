@@ -17,6 +17,10 @@ export function captureSessionScope(): SessionScope {
   return { space: state.activeSpace, accountId: state.currentUser?.id ?? null, epoch }
 }
 
+export function useSessionEpoch(): number {
+  return useStore(() => epoch)
+}
+
 export function sessionScopeMatches(scope: SessionScope): boolean {
   const state = useStore.getState()
   return scope.epoch === epoch && !state.spacePending && scope.space?.spaceId === state.activeSpace?.spaceId

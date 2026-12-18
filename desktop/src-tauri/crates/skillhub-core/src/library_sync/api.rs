@@ -9,6 +9,8 @@ use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::future::Future as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const LIBRARY_SYNC_CAPABILITY: &str = "skills.library-sync.v1";
@@ -347,6 +349,7 @@ pub struct ReceiptHistory {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
+    AccountChanged,
     /// The session token is no longer valid; stop and let the APP re-login.
     Unauthorized,
     /// 409; carries the current server entry when the server returned one.
@@ -368,6 +371,7 @@ pub enum ApiError {
 impl ApiError {
     pub fn message(&self) -> String {
         match self {
+            Self::AccountChanged => super::SyncError::AccountChanged.message(),
             Self::Unauthorized => "登录已失效，请重新登录".into(),
             Self::Conflict { message, code, .. } => code
                 .as_ref()
@@ -397,6 +401,7 @@ pub(crate) fn describe_rejection(status: u16, message: &str) -> String {
 
 #[allow(async_fn_in_trait)]
 pub trait LibraryApi {
+    async fn verify_author(&self, skill_id: &str, user_id: &str) -> Result<(), ApiError>;
     async fn catalog_install(&self) -> Result<bool, ApiError> {
         Ok(false)
     }
@@ -412,6 +417,19 @@ pub trait LibraryApi {
     }
     async fn capabilities(&self) -> Result<Vec<String>, ApiError>;
     async fn list(&self) -> Result<Vec<RemoteEntry>, ApiError>;
+    async fn lookup_entry(&self, id: &str) -> Result<Option<RemoteEntry>, ApiError> {
+        // Library v1 offers the account list but no single-entry GET.
+        let mut matches = self
+            .list()
+            .await?
+            .into_iter()
+            .filter(|entry| entry.id == id);
+        let entry = matches.next();
+        if matches.next().is_some() {
+            return Err(ApiError::Transient("账号条目标识有歧义".into()));
+        }
+        Ok(entry)
+    }
     async fn list_snapshot(&self) -> Result<LibrarySnapshot, ApiError> {
         Ok(LibrarySnapshot {
             entries: self.list().await?,
@@ -451,7 +469,42 @@ pub trait LibraryApi {
         id: &str,
         inherit_from: Option<&str>,
     ) -> Result<AuthorAsset, ApiError>;
+    async fn author_asset_at_revision(
+        &self,
+        id: &str,
+        revision: u64,
+        inherit_from: Option<&str>,
+    ) -> Result<AuthorAsset, ApiError>;
     async fn own_skills(&self) -> Result<Vec<OwnSkill>, ApiError>;
+}
+
+/// Share one upload of the same immutable ZIP across the sync engine and
+/// foreground operations, including CLI processes. The server grant doubles
+/// as readback after an upload reply was lost.
+pub(super) async fn upload_saved_card(
+    api: &impl LibraryApi,
+    guard: &impl super::engine::AccountGuard,
+    data_root: &std::path::Path,
+    package: &[u8],
+) -> Result<RemoteCard, ApiError> {
+    let sha = format!("{:x}", Sha256::digest(package));
+    let key = format!("{:x}", Sha256::digest(format!("{}:{sha}", guard.user_id())));
+    let _upload = crate::skill_lock::lock_skill_dir_at(data_root, &format!("upload-{key}"))
+        .map_err(ApiError::Transient)?;
+    let card = match api.card_meta(&sha).await? {
+        Some(card) => card,
+        None => {
+            drop(guard.hold().map_err(|error| match error {
+                super::SyncError::AccountChanged => ApiError::AccountChanged,
+                other => ApiError::Transient(other.message()),
+            })?);
+            api.upload_card(package).await?
+        }
+    };
+    if card.sha256 != sha || card.size != package.len() as u64 {
+        return Err(ApiError::Transient("已保存的内容包校验失败".into()));
+    }
+    Ok(card)
 }
 
 pub fn device_label() -> String {
@@ -486,6 +539,7 @@ pub struct HttpLibraryApi {
     origin: Url,
     token: String,
     session: Option<crate::runtime_env::RuntimeSession>,
+    dispatch_root: Option<PathBuf>,
 }
 
 impl Drop for HttpLibraryApi {
@@ -573,7 +627,27 @@ impl HttpLibraryApi {
             origin,
             token: token.to_string(),
             session: Some(session.clone()),
+            dispatch_root: None,
         })
+    }
+
+    pub(crate) fn for_targeted(
+        session: &crate::runtime_env::RuntimeSession,
+        root: &Path,
+    ) -> Result<Self, String> {
+        let mut api = Self::new(session)?;
+        api.dispatch_root = Some(root.to_owned());
+        Ok(api)
+    }
+
+    fn dispatch_lease(&self) -> Result<Option<crate::runtime_env::CurrentSessionLease>, ApiError> {
+        let Some((root, session)) = self.dispatch_root.as_ref().zip(self.session.as_ref()) else {
+            return Ok(None);
+        };
+        crate::runtime_env::acquire_current_session_lease_at(root, session)
+            .map_err(ApiError::Transient)?
+            .map(Some)
+            .ok_or(ApiError::AccountChanged)
     }
 
     fn url(&self, path: &str) -> Url {
@@ -737,6 +811,44 @@ impl HttpLibraryApi {
         ))
     }
 
+    async fn prepare_author_asset(
+        &self,
+        id: &str,
+        revision: Option<u64>,
+        inherit_from: Option<&str>,
+    ) -> Result<AuthorAsset, ApiError> {
+        #[derive(Deserialize)]
+        struct Raw {
+            skill: AuthorAssetSkill,
+            entry: RawEntry,
+        }
+        let mut body = serde_json::json!({ "device": device_label() });
+        if let Some(revision) = revision {
+            body["baseRevision"] = revision.into();
+        }
+        if let Some(source) = inherit_from {
+            if self
+                .capabilities()
+                .await?
+                .iter()
+                .any(|c| c == "library.author-asset-inherit.v1")
+            {
+                body["inheritFrom"] = serde_json::json!({ "serverSkillId": source });
+            }
+        }
+        let raw: Raw = self
+            .json(
+                Method::POST,
+                &format!("{}/author-asset", entry_path(id)?),
+                Some(&body),
+            )
+            .await?;
+        Ok(AuthorAsset {
+            skill: raw.skill,
+            entry: raw.entry.into(),
+        })
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -773,9 +885,27 @@ impl HttpLibraryApi {
         if let Some(body) = body {
             request = request.json(body);
         }
-        let mut response = request
-            .send()
-            .await
+        // Selfhost health can wait on I/O. Recheck the captured identity
+        // after that wait, before starting any authenticated request.
+        let authenticated = path != "health";
+        let mut dispatch = if authenticated {
+            self.dispatch_lease()?
+        } else {
+            None
+        };
+        let mut pending = std::pin::pin!(request.send());
+        let result = std::future::poll_fn(|cx| {
+            let result = pending.as_mut().poll(cx);
+            // Dispatch is serialized with session changes. The already
+            // dispatched request never holds the lease while waiting for I/O.
+            drop(dispatch.take());
+            result
+        })
+        .await;
+        if authenticated {
+            drop(self.dispatch_lease()?);
+        }
+        let mut response = result
             .map_err(|error| ApiError::Transient(format!("无法连接 SkillHub Server: {error}")))?;
         if response.url() != &url {
             return Err(ApiError::Transient("SkillHub Server 响应地址异常".into()));
@@ -796,6 +926,9 @@ impl HttpLibraryApi {
                     progress(body.len() as u64, total);
                 }
             }
+        }
+        if authenticated {
+            drop(self.dispatch_lease()?);
         }
         Ok(Response {
             status,
@@ -898,6 +1031,10 @@ pub(crate) fn to_value<T: Serialize>(value: &T) -> Result<Value, ApiError> {
 }
 
 impl LibraryApi for HttpLibraryApi {
+    async fn verify_author(&self, skill_id: &str, user_id: &str) -> Result<(), ApiError> {
+        self.author_share_state(skill_id, user_id).await.map(|_| ())
+    }
+
     async fn catalog_install(&self) -> Result<bool, ApiError> {
         if self
             .session
@@ -1101,33 +1238,17 @@ impl LibraryApi for HttpLibraryApi {
         id: &str,
         inherit_from: Option<&str>,
     ) -> Result<AuthorAsset, ApiError> {
-        #[derive(Deserialize)]
-        struct Raw {
-            skill: AuthorAssetSkill,
-            entry: RawEntry,
-        }
-        let mut body = serde_json::json!({ "device": device_label() });
-        if let Some(source) = inherit_from {
-            if self
-                .capabilities()
-                .await?
-                .iter()
-                .any(|c| c == "library.author-asset-inherit.v1")
-            {
-                body["inheritFrom"] = serde_json::json!({ "serverSkillId": source });
-            }
-        }
-        let raw: Raw = self
-            .json(
-                Method::POST,
-                &format!("{}/author-asset", entry_path(id)?),
-                Some(&body),
-            )
-            .await?;
-        Ok(AuthorAsset {
-            skill: raw.skill,
-            entry: raw.entry.into(),
-        })
+        self.prepare_author_asset(id, None, inherit_from).await
+    }
+
+    async fn author_asset_at_revision(
+        &self,
+        id: &str,
+        revision: u64,
+        inherit_from: Option<&str>,
+    ) -> Result<AuthorAsset, ApiError> {
+        self.prepare_author_asset(id, Some(revision), inherit_from)
+            .await
     }
 
     async fn own_skills(&self) -> Result<Vec<OwnSkill>, ApiError> {
@@ -1138,6 +1259,96 @@ impl LibraryApi for HttpLibraryApi {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn targeted_selfhost_checks_generation_after_health_and_after_dispatch() {
+        use crate::runtime_env::test_sessions;
+        use crate::spaces::rebind_tests::{deployment, Home, TEST_ID, TEST_KEY};
+        use crate::spaces::SwitchTransaction;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Instant;
+
+        fn receive(listener: &TcpListener, method: &str, path: &str) -> TcpStream {
+            let started = Instant::now();
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let mut line = String::new();
+                        BufReader::new(&mut stream).read_line(&mut line).unwrap();
+                        assert!(line.starts_with(&format!("{method} {path} HTTP/1.1")));
+                        return stream;
+                    }
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && started.elapsed() < Duration::from_secs(5) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("request did not reach loopback: {error}"),
+                }
+            }
+        }
+
+        fn reply(mut stream: TcpStream, body: &str) {
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+
+        for after_dispatch in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let home = Home::new();
+            let deployment = deployment(&format!("http://{}", listener.local_addr().unwrap()));
+            let session = home.signed_in(deployment.clone());
+            let mut api = HttpLibraryApi::for_targeted(&session, &home.0).unwrap();
+            api.client = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap();
+            let task = std::thread::spawn(move || {
+                super::super::block_on(api.send(
+                    Method::POST,
+                    "api/cards",
+                    Some(&serde_json::json!({})),
+                    MAX_JSON_BYTES,
+                ))
+                .unwrap()
+            });
+            let health = receive(&listener, "GET", "/health");
+            let instance = serde_json::json!({
+                "profile": "selfhost",
+                "instance": { "id": TEST_ID, "publicKey": TEST_KEY },
+            })
+            .to_string();
+            let held_response = if after_dispatch {
+                reply(health, &instance);
+                receive(&listener, "POST", "/api/cards")
+            } else {
+                health
+            };
+            assert!(test_sessions::switch_possible(&home.0));
+            SwitchTransaction::begin(&home.0, false)
+                .unwrap()
+                .commit(
+                    deployment,
+                    Some(("fixture-next-token", &uuid::Uuid::new_v4().to_string())),
+                )
+                .unwrap();
+            reply(held_response, if after_dispatch { "{}" } else { &instance });
+            assert!(matches!(
+                task.join().unwrap(),
+                Err(ApiError::AccountChanged)
+            ));
+            assert!(
+                matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            );
+        }
+    }
 
     /// Mirrors library.ts entryDto (including fields the client ignores).
     pub(crate) fn server_entry(entry: &RemoteEntry) -> Value {
@@ -1256,6 +1467,7 @@ pub(crate) mod tests {
         (
             HttpLibraryApi {
                 session: None,
+                dispatch_root: None,
                 client: Client::builder()
                     .no_proxy()
                     .timeout(Duration::from_secs(5))
@@ -1559,6 +1771,7 @@ pub(crate) mod tests {
         });
         let api = HttpLibraryApi {
             session: None,
+            dispatch_root: None,
             client: crate::net::client_builder(&Url::parse(&format!("http://{address}")).unwrap())
                 .unwrap()
                 .build()
@@ -1605,6 +1818,7 @@ pub(crate) mod tests {
         });
         let api = HttpLibraryApi {
             session: None,
+            dispatch_root: None,
             client: crate::net::client_builder(&Url::parse(&format!("http://{address}")).unwrap())
                 .unwrap()
                 .build()

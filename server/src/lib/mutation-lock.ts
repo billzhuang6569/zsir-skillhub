@@ -45,6 +45,17 @@ export async function lockUserMutation(
   await acquireMutationLock(transaction, `skillhub:user:${userId}`)
 }
 
+// Acquire after the business mutation locks, and take no additional mutation
+// locks until the transaction ends.
+export async function lockOperationReceipt(
+  transaction: AdvisoryLockClient,
+  ownerId: string,
+  kind: string,
+  clientOperationId: string
+): Promise<void> {
+  await acquireMutationLock(transaction, `skillhub:operation:${ownerId}:${kind}:${clientOperationId}`)
+}
+
 export async function lockExternalIdentityMutation(
   transaction: AdvisoryLockClient,
   issuer: string,

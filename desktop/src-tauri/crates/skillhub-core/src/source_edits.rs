@@ -11,7 +11,7 @@ pub fn replacement_blocked(root: &Path, profile: &SkillHubProfile) -> bool {
 }
 
 pub fn saved_since_acquisition(root: &Path) -> bool {
-    let Ok(repo) = git2::Repository::open(root) else {
+    let Ok(repo) = crate::skill_repository::SkillRepository::open(root) else {
         return true;
     };
     let Ok(head) = repo.head().and_then(|head| head.peel_to_commit()) else {
@@ -31,7 +31,7 @@ pub fn package_cached(root: &Path, profile: &SkillHubProfile) -> bool {
     if acquisition_ref(profile).is_err() {
         return false;
     }
-    let Ok(repo) = git2::Repository::open(root) else {
+    let Ok(repo) = crate::skill_repository::SkillRepository::open(root) else {
         return false;
     };
     let path = repo.path().join(format!(
@@ -749,12 +749,16 @@ pub(crate) fn baseline<'a>(
 }
 
 pub(crate) fn source_diff<'a>(
+    root: &Path,
     repo: &'a git2::Repository,
     profile: &SkillHubProfile,
 ) -> Result<git2::Diff<'a>, String> {
     let tree = baseline(repo, profile)?;
+    if repo.workdir().is_none() {
+        return Err("Skill 目录无效".into());
+    }
     let current = repo
-        .find_tree(content_tree(repo.workdir().ok_or("Skill 目录无效")?, repo)?)
+        .find_tree(content_tree(root, repo)?)
         .map_err(|e| e.to_string())?;
     repo.diff_tree_to_tree(Some(&tree), Some(&current), None)
         .map_err(|e| e.to_string())
@@ -835,7 +839,7 @@ pub fn changed_files(root: &Path, profile: &SkillHubProfile) -> Result<u32, Stri
     if !acquired(profile) {
         return Ok(0);
     }
-    let repo = git2::Repository::open(root).map_err(|e| e.to_string())?;
+    let repo = crate::skill_repository::SkillRepository::open(root).map_err(|e| e.to_string())?;
     let tree = baseline(&repo, profile)?;
     #[cfg(windows)]
     let executable_paths = source_executable_paths(&repo)?;
@@ -1160,7 +1164,7 @@ pub async fn get_skill_source_diff(skill_id: String) -> Result<Vec<DiffLine>, St
         let _lease = version_session_lease(&profile)?;
         reconcile_skill_projection_at(&skillhub_dir(), &skills_dir(), &skill_id)?;
         let repo = crate::version_policy::open_repository(&path).map_err(|e| e.to_string())?;
-        let diff = source_diff(&repo, &profile)?;
+        let diff = source_diff(&path, &repo, &profile)?;
         collect_diff_lines(&diff)
     })
     .await

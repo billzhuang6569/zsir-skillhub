@@ -70,6 +70,7 @@ import {
 import { deleteLegacyAuth } from './lib/auth.js'
 import { restoreNativeAuth, retryNativeAuthRestore, isRetryableRestoreError } from './lib/auth-restore.js'
 import { readAuthSpace } from './store/index.js'
+import { useOperationJobPolling } from './lib/use-operation-jobs.js'
 import { settledError, settledValue } from './lib/ui-helpers.js'
 import {
   currentSpace,
@@ -90,6 +91,7 @@ import {
 import { refreshAgentCapabilities } from './lib/agent-detection.js'
 import { syncMarketplaceManagedPresence } from './lib/marketplace-presence.js'
 import { resetSkillAvatarCache, syncSkillAvatars, refreshSkillAvatarSelections, AVATAR_SELECTIONS_CHANGED_EVENT } from './lib/skill-avatars.js'
+import { useSkillAvatarOperations } from './lib/skill-avatar-operations.js'
 import {
   LIBRARY_SYNC_CAPABILITY,
   LIBRARY_ENTRIES_CHANGED_EVENT,
@@ -120,6 +122,7 @@ export default function App() {
 
 function AppContent() {
   useI18n()
+  useOperationJobPolling()
   const navigationIndex = useStore(state => ['skills', 'agents', 'team-skills', 'teams', 'marketplace', 'keys', 'notifications', 'settings'].indexOf(state.view))
   const navigationEntry = useTabEntry(navigationIndex)
   useUnifiedKeySubscription()
@@ -154,6 +157,7 @@ function AppContent() {
     setPendingMarketplaceIntent: state.setPendingMarketplaceIntent, skills: state.skills,
   })))
   const capabilities = useSpaceCapabilities()
+  useSkillAvatarOperations(authStatus === 'authenticated')
   const activeSpace = useStore(state => state.activeSpace)
   const serverInfo = useStore(state => state.serverInfo)
   const spacePending = useStore(state => state.spacePending)

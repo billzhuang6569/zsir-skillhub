@@ -943,13 +943,14 @@ pub(crate) fn validate_restore_tree_entries(
     Ok(())
 }
 
-pub(crate) fn validate_restore_target_tree(
+fn validate_restore_target_tree(
+    root: &Path,
     repository: &Repository,
     tree: &Tree<'_>,
 ) -> Result<(), LifecycleFailure> {
-    let root = repository
-        .workdir()
-        .ok_or_else(|| LifecycleFailure::validation("版本库没有工作区"))?;
+    if repository.workdir().is_none() {
+        return Err(LifecycleFailure::validation("版本库没有工作区"));
+    }
     let mut validation = RestoreTreeValidation {
         aliases: crate::profile_storage::private_alias_set(root)
             .map_err(|_| LifecycleFailure::validation("无法检查私有文件别名"))?,
@@ -967,10 +968,11 @@ pub(crate) fn validate_restore_target_tree(
 }
 
 pub(crate) fn validate_restore_target_tree_for_checkout(
+    root: &Path,
     repository: &Repository,
     tree: &Tree<'_>,
 ) -> Result<(), String> {
-    validate_restore_target_tree(repository, tree).map_err(|error| error.message.to_string())
+    validate_restore_target_tree(root, repository, tree).map_err(|error| error.message.to_string())
 }
 
 pub(crate) async fn build_enable_plan(
@@ -1149,17 +1151,8 @@ pub(crate) fn build_version_restore_identity_plan_at(
             "同一内容有多个版本身份，请用 --receipt-id 精确选择",
         ));
     }
-    let repository = Repository::open(
-        crate::workspace::WorkspacePaths::current_skills(&home.join(
-            if crate::official_channel::CHANNEL == "dev" {
-                ".skillhub-dev"
-            } else {
-                ".skillhub"
-            },
-        ))
-        .join(skill_id),
-    )
-    .map_err(|_| LifecycleFailure::validation("目标 Skill 没有可恢复的版本历史"))?;
+    let repository = crate::skill_repository::SkillRepository::open(&root)
+        .map_err(|_| LifecycleFailure::validation("目标 Skill 没有可恢复的版本历史"))?;
     let current = repository
         .head()
         .and_then(|head| head.peel_to_commit())
@@ -1181,7 +1174,7 @@ pub(crate) fn build_version_restore_identity_plan_at(
     let target_tree_object = target
         .tree()
         .map_err(|_| LifecycleFailure::validation("目标版本文件树无法安全读取"))?;
-    validate_restore_target_tree(&repository, &target_tree_object)?;
+    validate_restore_target_tree(&root, &repository, &target_tree_object)?;
     crate::commands::restore_worktree::validate_conflicts(&root, &repository, &target_tree_object)
         .map_err(|_| {
             LifecycleFailure::validation("恢复路径存在被忽略或未受管的本地内容，请先移走冲突文件")
@@ -2471,7 +2464,7 @@ pub(crate) fn read_profile_summary(
 pub(crate) fn working_copy_summary(
     skill_root: &Path,
 ) -> Result<WorkingCopySummary, LifecycleFailure> {
-    let Ok(repo) = Repository::open(skill_root) else {
+    let Ok(repo) = crate::skill_repository::SkillRepository::open(skill_root) else {
         let mut digest = Sha256::new();
         digest_field(&mut digest, b"skillhub-working-copy-none-v1");
         return Ok(WorkingCopySummary {
@@ -4708,7 +4701,7 @@ mod tests {
         tree_id: git2::Oid,
     ) -> Result<(), super::LifecycleFailure> {
         let tree = repository.find_tree(tree_id).expect("find test tree");
-        validate_restore_target_tree(repository, &tree)
+        validate_restore_target_tree(repository.workdir().unwrap(), repository, &tree)
     }
 
     #[test]

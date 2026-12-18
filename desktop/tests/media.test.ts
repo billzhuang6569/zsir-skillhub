@@ -12,6 +12,7 @@ import { renderTopicMarkdown } from '../src/lib/markdown.ts'
 
 const key = `aa/${'a'.repeat(64)}.png`
 const scope: MediaContext = { spaceId: 'space-a', serverBase: 'http://127.0.0.1:3001/skillhub', allowedImageHosts: ['picem-media.whatonearth.work'] }
+const instanceSpace = { spaceId: 'selfhost-fixture', generation: 7 }
 const remote = 'https://picem-media.whatonearth.work/public/app/image.png'
 
 test('previous complete bases resolve only built-in media keys to the current native space', () => {
@@ -57,6 +58,43 @@ test('instance keys and allowlisted HTTPS images use Tauri conversion on both pl
   for (const base of ['https://official.example/skillhub', 'http://[::1]:3001', 'http://[::ffff:127.0.0.1]:3001']) {
     assert.ok(mediaUrl(`${base}/media/${key}`, { ...scope, serverBase: base }))
   }
+})
+
+test('only the selfhost media context resolves exact relative media keys to its native instance', () => {
+  const selfhost = { ...scope, instanceSpace }
+  for (const [os, prefix] of [['macos', 'skillhub-media://localhost/'], ['windows', 'http://skillhub-media.localhost/']] as const) {
+    mockConvertFileSrc(os)
+    for (const extension of ['png', 'jpg', 'webp']) {
+      const imageKey = key.replace('png', extension)
+      assert.equal(mediaUrl(`/media/${imageKey}`, selfhost, instanceSpace), prefix + encodeURIComponent(`space-a/m/${imageKey}`))
+      assert.equal(mediaUrl(`/media/${imageKey}`, selfhost, instanceSpace), mediaUrl(`${scope.serverBase}/media/${imageKey}`, selfhost))
+    }
+  }
+  for (const invalid of [`media/${key}`, `//media/${key}`, `//picem-media.whatonearth.work/media/${key}`,
+    `/other/media/${key}`, `/media//${key}`, `/media/../${key}`, `/media/%61${key.slice(1)}`,
+    `/media/bb/${'a'.repeat(64)}.png`, `/media/${key}.svg`, `/media/${key}?x`, `/media/${key}#x`, `/media/${key}\n`]) {
+    assert.equal(mediaUrl(invalid, selfhost, instanceSpace), null, invalid)
+  }
+  assert.equal(mediaUrl(`/media/${key}`, scope, instanceSpace), null)
+  assert.equal(mediaUrl(`/media/${key}`, null, instanceSpace), null)
+  assert.equal(mediaUrl(`/media/${key}`, selfhost), null)
+  assert.doesNotMatch(renderTopicMarkdown(`![image](/media/${key})`, selfhost), /<img /)
+  for (const departed of [{ ...instanceSpace, generation: 6 }, { ...instanceSpace, spaceId: 'selfhost-other' }]) {
+    assert.equal(mediaUrl(`/media/${key}`, selfhost, departed), null)
+    assert.equal(mediaUrl(`${scope.serverBase}/media/${key}`, selfhost, departed), null)
+  }
+})
+
+test('restarting with the same native selfhost space restores relative media before health responds', () => {
+  setMediaContext({ ...scope, instanceSpace })
+  const original = mediaUrl(`/media/${key}`, undefined, instanceSpace)
+  assert.ok(original)
+  setMediaContext(null)
+  // The current native space determines whether relative paths are allowed, even with a cached policy.
+  restoreMediaContext(scope.spaceId, scope.serverBase)
+  assert.equal(mediaUrl(`/media/${key}`, undefined, instanceSpace), null)
+  restoreMediaContext(scope.spaceId, scope.serverBase, [], instanceSpace)
+  assert.equal(mediaUrl(`/media/${key}`, undefined, instanceSpace), original)
 })
 
 test('URLs reject non-allowlisted hosts, credentials, query/fragment, traversal and ambiguous paths', () => {
@@ -108,10 +146,14 @@ test('SkillAvatarIcon renders only native addresses and keeps its neutral placeh
   mkdirSync(directory, { recursive: true })
   const path = join(directory, 'SkillAvatarIcon.mjs')
   writeFileSync(path, outputText)
-  const { SkillAvatarIcon } = await import(pathToFileURL(path).href) as { SkillAvatarIcon: ComponentType<{ avatarUrl: string }> }
+  const { SkillAvatarIcon } = await import(pathToFileURL(path).href) as { SkillAvatarIcon: ComponentType<{ avatarUrl: string; instanceMedia?: typeof instanceSpace }> }
   setMediaContext(scope)
-  const render = (url: string): string => renderToStaticMarkup(createElement(SkillAvatarIcon, { avatarUrl: url }))
+  const render = (url: string, instanceMedia?: typeof instanceSpace): string => renderToStaticMarkup(createElement(SkillAvatarIcon, { avatarUrl: url, instanceMedia }))
   assert.match(render(remote), /<img src="skillhub-media:\/\/localhost\/space-a%2Fh%2F/)
+  assert.match(render(`/media/${key}`, instanceSpace), /data-skill-avatar="placeholder"/)
+  setMediaContext({ ...scope, instanceSpace })
+  assert.match(render(`/media/${key}`), /data-skill-avatar="placeholder"/)
+  assert.match(render(`/media/${key}`, instanceSpace), /<img src="skillhub-media:\/\/localhost\/space-a%2Fm%2F/)
   assert.match(render('https://evil.example/a.png'), /data-skill-avatar="placeholder"/)
   assert.doesNotMatch(render('https://evil.example/a.png'), /<img /)
 })

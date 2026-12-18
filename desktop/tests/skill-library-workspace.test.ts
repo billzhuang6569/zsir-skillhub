@@ -54,7 +54,7 @@ test('Skill directory rows expose compact identity, Agent state, issues, inset s
 
 test('Skill directory avatar owns one stable geometry and uses rotating conic-gradient aura when team-shared', () => {
   assert.match(list, /function SkillRowAvatar\(/)
-  assert.match(list, /useMediaUrl\(skill\.avatarUrl\)/)
+  assert.match(list, /useMediaUrl\(avatarUrl, previewUrl, instanceMedia\)/)
   assert.match(listStyles, /\.skill-av\s*\{[^}]*width:\s*36px;[^}]*height:\s*36px;[^}]*display:\s*grid;[^}]*place-items:\s*center;/s)
   assert.match(listStyles, /\.skill-av\.shared::after\s*\{[^}]*conic-gradient\(from var\(--aura-angle\)/s)
   assert.match(listStyles, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.skill-av\.shared::after \{ animation: none; \}/)

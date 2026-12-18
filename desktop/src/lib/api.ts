@@ -7,6 +7,7 @@ import { currentSpace, serverRequest, cancelServerRequest, clearNativeAuthSessio
 import { resolveServerRoute } from './server-routes.ts'
 import { currentMediaSpace } from './tauri.ts'
 import { restoreMediaContext, setMediaContext } from './media.ts'
+import { spaceProfile } from './space-capabilities.ts'
 import { cachedCatalog, catalogOfflineAt, CATALOG_INSTALL_OFFLINE } from './catalog-cache.ts'
 import type { TaxonomyDefinitionDto, TaxonomyPatchRequest, SkillClassificationDto, ClassificationPatchRequest } from './taxonomy.ts'
 export type { TaxonomyDefinitionDto, TaxonomyPatchRequest, TaxonomyPatchOperation, SkillClassificationDto, ClassificationPatchRequest } from './taxonomy.ts'
@@ -201,6 +202,7 @@ export async function apiManageTeam(id: string, body: TeamManagementRequest, spa
 
 export type ApiTeam = {
   id: string
+  membershipId?: string
   name: string
   description?: string | null
   color: string
@@ -273,6 +275,9 @@ export type ApiSkill = {
   displayName: string
   avatarUrl?: string | null
   avatarStatus?: string
+  avatarSource?: 'generated' | 'custom'
+  selectionRevision?: number
+  restorePending?: boolean
   description?: string
   /** 「来源」 (#329). Absent from older Servers; null when unset. In PATCH, omitted keeps and null clears. */
   sourceUrl?: string | null
@@ -664,13 +669,14 @@ export const apiSetupAdmin = (body: { code: string; email: string; displayName: 
 export async function apiHealth(): Promise<ApiHealth> {
   const { space, serverBase, mediaKey, previousOrigins } = await currentMediaSpace()
   if (!sameSpace(space, await currentSpace())) throw new ApiError('aborted', 'Space changed')
-  restoreMediaContext(mediaKey, serverBase, previousOrigins)
+  const instanceSpace = spaceProfile(space) === 'selfhost' ? space : undefined
+  restoreMediaContext(mediaKey, serverBase, previousOrigins, instanceSpace)
   const response = await apiResponse('/health', { preserveSessionOn401: true, space })
   if (!response.ok) throw await responseError(response)
   const health = await response.json() as ApiHealth
   if (sameSpace(space, await currentSpace())) {
     const hosts = health.media?.allowedImageHosts
-    setMediaContext({ spaceId: mediaKey, serverBase, previousOrigins,
+    setMediaContext({ spaceId: mediaKey, serverBase, previousOrigins, instanceSpace,
       allowedImageHosts: Array.isArray(hosts) ? hosts.filter((host): host is string => typeof host === 'string') : [] })
   }
   return health
@@ -1046,7 +1052,14 @@ export const apiInstanceInvite = (space: SpaceHandle): Promise<InstanceRegistrat
   apiFetch('/instance/settings/registration/regenerate', { method: 'POST', space })
 
 /** `localSkillId` is null for the owner's cloud-only tasks, listed so their display source survives a new session. */
-export type ApiSkillAvatar = { localSkillId?: string | null; skillId?: string | null; aliases?: string[]; avatarUrl: string | null; avatarStatus: string; avatarSource?: 'generated' | 'custom' }
+export type ApiSkillAvatar = { localSkillId?: string | null; skillId?: string | null; aliases?: string[]; avatarUrl: string | null; avatarStatus: string; avatarSource?: 'generated' | 'custom'; selectionRevision?: number; restorePending?: boolean }
+export type ApiAvatarSelection = Required<Pick<ApiSkillAvatar, 'avatarUrl' | 'avatarStatus' | 'avatarSource' | 'selectionRevision' | 'restorePending'>>
+export const apiGetAvatarSelection = (kind: 'author' | 'entry', id: string, space: SpaceHandle, signal?: AbortSignal): Promise<ApiAvatarSelection> =>
+  apiFetch(`/skill-avatars/selection/${kind}/${encodeURIComponent(id)}`, { space, signal })
+export type AvatarHistoryItem = { id: string; url: string | null; current: boolean }
+export type ApiAvatarHistory = { selectionRevision: number; items: AvatarHistoryItem[] }
+export const apiGetAvatarHistory = (kind: 'author' | 'entry', id: string, space: SpaceHandle, signal: AbortSignal): Promise<unknown> =>
+  apiFetch(`/skill-avatars/history/${kind}/${encodeURIComponent(id)}`, { space, signal })
 /** The same identity and sanitized introduction as `apiEnsureSkillAvatar`. */
 export type SkillAvatarRegistration = {
   localSkillId: string; aliasLocalIds?: string[]; skillId?: string | null; name: string; description: string; scenarios: string[]

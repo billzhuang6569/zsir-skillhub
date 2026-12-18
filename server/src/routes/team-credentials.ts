@@ -9,6 +9,7 @@ import { declaredEnvDependencies } from '../lib/credential-lifecycle.js'
 import { lockSkillTeamMutation, lockTeamMutation } from '../lib/mutation-lock.js'
 import { authMiddleware } from '../middleware/auth.js'
 import { recordTeamActivity } from '../lib/team-activity.js'
+import { teamVersionDependencies, teamVersionDependencySelect } from '../lib/team-share-state.js'
 
 // Team key vault (#254). One encrypted value per (team, KEY). Every response
 // here is metadata: no handler selects ciphertext, and plaintext only leaves
@@ -198,14 +199,14 @@ export const teamCredentialsRoutes: FastifyPluginAsync = async (fastify): Promis
         }),
         db.skillTeamShare.findMany({
           where: { teamId: team.id, skill: { deletedAt: null } },
-          select: { version: { select: { envDependencies: true } }, skill: { select: { id: true, displayName: true, envDependencies: true } } },
+          select: { version: { select: teamVersionDependencySelect }, skill: { select: { id: true, displayName: true, envDependencies: true } } },
         }),
       ])
       const lastUsed = await lastUsedByCredential(credentials.map((credential) => credential.id))
       const declaring = shares.map((share) => ({
         id: share.skill.id,
         name: share.skill.displayName,
-        keys: new Set(declaredEnvDependencies(share.version?.envDependencies ?? share.skill.envDependencies).map((dependency) => dependency.key)),
+        keys: new Set(declaredEnvDependencies(teamVersionDependencies(share.version) ?? share.skill.envDependencies).map((dependency) => dependency.key)),
       }))
       return reply.send({
         teamId: team.id,

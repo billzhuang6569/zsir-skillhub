@@ -15,6 +15,30 @@ pub struct FrozenVersion {
 pub(crate) static FROZEN: LazyLock<Mutex<HashMap<String, FrozenVersion>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+#[cfg(test)]
+pub(crate) fn freeze_for_outbox_test(
+    root: &Path,
+    session: &crate::runtime_env::RuntimeSession,
+    skill_id: &str,
+    version: &str,
+) -> String {
+    let profile = SkillHubProfile::default();
+    library_write_profile(root, &profile).unwrap();
+    let (hash, before) = capture_at(root, "confirm", version, &profile.version_metadata).unwrap();
+    let token = uuid::Uuid::new_v4().to_string();
+    FROZEN.lock().unwrap().insert(
+        token.clone(),
+        FrozenVersion {
+            skill_id: skill_id.into(),
+            space: Some(crate::server_request::SpaceRegistry::handle(Some(session))),
+            session: Some(session.clone()),
+            hash,
+            before,
+        },
+    );
+    token
+}
+
 pub(crate) fn capture_at(
     root: &Path,
     message: &str,
@@ -82,13 +106,17 @@ pub(crate) fn capture_at(
     Ok((hash.to_string(), before))
 }
 
-pub fn checked(token: &str, skill_id: &str) -> Result<FrozenVersion, String> {
-    let frozen = FROZEN
+fn lookup(token: &str) -> Result<FrozenVersion, String> {
+    FROZEN
         .lock()
         .map_err(|e| e.to_string())?
         .get(token)
         .cloned()
-        .ok_or("提交快照已失效，请重新打开版本窗口")?;
+        .ok_or_else(|| "提交快照已失效，请重新打开版本窗口".into())
+}
+
+pub fn checked(token: &str, skill_id: &str) -> Result<FrozenVersion, String> {
+    let frozen = lookup(token)?;
     if frozen.skill_id != skill_id {
         return Err("提交快照不属于当前 Skill".into());
     }
@@ -256,12 +284,60 @@ pub async fn freeze_skill_version(
     .map_err(|e| e.to_string())?
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FrozenPackage {
-    pub(crate) package: SkillPackage,
-    pub(crate) skill_md: String,
-    env_dependencies: Vec<crate::skill_document::EnvDeclaration>,
+    pub package: SkillPackage,
+    pub skill_md: String,
+    pub env_dependencies: Vec<crate::skill_document::EnvDeclaration>,
+}
+
+/// The outbox caller holds the current-session lease. Compare against that
+/// session without recursively acquiring the session lock.
+pub(crate) fn package_for_outbox(
+    home: &Path,
+    session: &crate::runtime_env::RuntimeSession,
+    skill_id: &str,
+    token: &str,
+    version_label: &str,
+) -> Result<FrozenPackage, String> {
+    validate_skill_id(skill_id)?;
+    let frozen = lookup(token)?;
+    if frozen.skill_id != skill_id || frozen.session.as_ref() != Some(session) {
+        return Err(crate::spaces::STALE.into());
+    }
+    if let Some(handle) = &frozen.space {
+        crate::spaces::require_handle(session, handle)?;
+    }
+    let _lock = crate::skill_lock::lock_skill_dir_at(home, skill_id)?;
+    let paths = crate::workspace::WorkspacePaths::new(home, session)?;
+    let root = paths.skills().join(skill_id);
+    crate::workspace::WorkspacePaths::validate_components(home, &root)?;
+    let profile = library_read_profile_readonly(&root)?;
+    if is_system_skill_id(skill_id) || profile.is_system {
+        return Err("系统 Skill 不能共享".into());
+    }
+    let repo = crate::version_policy::open_repository(&root).map_err(|e| e.to_string())?;
+    let commit = repo
+        .find_commit(git2::Oid::from_str(&frozen.hash).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let label = profile
+        .version_metadata
+        .commits
+        .get(&frozen.hash)
+        .map(|version| version.label.as_str())
+        .or_else(|| {
+            commit
+                .message()
+                .ok()?
+                .lines()
+                .last()?
+                .strip_prefix("SkillHub-Version: ")
+        });
+    if label != Some(version_label) {
+        return Err("冻结快照与确认的版本号不一致".into());
+    }
+    package_at(&root, &frozen.hash)
 }
 
 pub(crate) fn package_at(root: &Path, hash: &str) -> Result<FrozenPackage, String> {
@@ -338,6 +414,193 @@ pub(crate) fn package_at(root: &Path, hash: &str) -> Result<FrozenPackage, Strin
         skill_md,
         env_dependencies,
     })
+}
+
+/// Resolve the user's confirmed saved identity while holding the Skill lock.
+/// The caller already holds the current-session lease.
+pub(crate) fn saved_for_outbox(
+    home: &Path,
+    session: &crate::runtime_env::RuntimeSession,
+    intent: &crate::operation_outbox::Intent,
+    expected_receipt: Option<uuid::Uuid>,
+    expected_hash: Option<&str>,
+) -> Result<(FrozenPackage, crate::operation_outbox::PreparationInput), String> {
+    use crate::operation_outbox::{Intent, PreparationInput, SavedSelection, VersionTarget};
+    use crate::version_policy::{CommitVersion, VersionIntent};
+    let stale = || "已保存版本或账号绑定已变化，请重新确认".to_string();
+    let Intent::PrepareVersion {
+        local_skill_id,
+        target,
+        version_label,
+    } = intent
+    else {
+        return Err(stale());
+    };
+    validate_skill_id(local_skill_id)?;
+    crate::version_policy::ordinal(version_label).ok_or_else(stale)?;
+    if is_system_skill_id(local_skill_id) || (expected_receipt.is_none() && expected_hash.is_none())
+    {
+        return Err(stale());
+    }
+    let _lock = crate::skill_lock::lock_skill_dir_at(home, local_skill_id)?;
+    let root = crate::workspace::WorkspacePaths::new(home, session)?
+        .skills()
+        .join(local_skill_id);
+    crate::workspace::WorkspacePaths::validate_components(home, &root)?;
+    let profile = library_read_profile_readonly(&root)?;
+    crate::spaces::require_profile(&profile, session)?;
+    if profile.is_system {
+        return Err(stale());
+    }
+    let local_id = profile
+        .id
+        .as_deref()
+        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+        .ok_or_else(stale)?;
+    let author_skill_id = match target {
+        VersionTarget::LibraryEntry {
+            entry_id,
+            expected_revision,
+            expected_author_skill_id,
+        } if *expected_revision > 0
+            && profile.library_account_id.as_deref() == Some(session.user_id())
+            && profile.library_entry_id.as_deref() == Some(entry_id.to_string().as_str()) =>
+        {
+            let local = profile
+                .server_id
+                .as_deref()
+                .and_then(|id| uuid::Uuid::parse_str(id).ok());
+            if profile.server_owner_id.as_deref() == Some(session.user_id())
+                && local != *expected_author_skill_id
+            {
+                return Err(stale());
+            }
+            if expected_author_skill_id.is_none()
+                && (profile.catalog_origin.is_some()
+                    || library_acquisition_source(&profile) != crate::AcquisitionSource::Local)
+            {
+                return Err(stale());
+            }
+            *expected_author_skill_id
+        }
+        VersionTarget::CreateLibraryEntry
+            if profile.library_entry_id.is_none()
+                && profile.library_account_id.is_none()
+                && profile.server_id.is_none()
+                && profile.catalog_origin.is_none()
+                && library_acquisition_source(&profile) == crate::AcquisitionSource::Local =>
+        {
+            None
+        }
+        _ => return Err(stale()),
+    };
+    let selection = |mapped: &CommitVersion| -> Option<SavedSelection> {
+        if mapped.label != *version_label {
+            return None;
+        }
+        let parse = |id: &str| {
+            let id = uuid::Uuid::parse_str(id).ok()?;
+            expected_receipt
+                .is_none_or(|expected| expected == id)
+                .then_some(id)
+        };
+        if let Some(receipt) = &mapped.receipt {
+            return Some(SavedSelection::Receipt {
+                id: parse(&receipt.receipt_id)?,
+            });
+        }
+        match &mapped.pending {
+            Some(VersionIntent::Save {
+                request_id,
+                allocation,
+                label,
+                ..
+            }) if label == version_label && matches!(allocation.as_str(), "auto" | "manual") => {
+                Some(SavedSelection::PendingSave {
+                    id: parse(request_id)?,
+                    allocation: allocation.clone(),
+                })
+            }
+            _ => None,
+        }
+    };
+    let mut candidates = profile
+        .version_metadata
+        .commits
+        .iter()
+        .chain(
+            profile
+                .version_metadata
+                .receipt_history
+                .values()
+                .map(|row| (&row.git_hash, &row.mapping)),
+        )
+        .filter(|(hash, _)| expected_hash.is_none_or(|expected| expected == hash.as_str()))
+        .filter_map(|(hash, mapped)| Some((hash, mapped, selection(mapped)?)));
+    let (hash, mapped, selection) = candidates.next().ok_or_else(stale)?;
+    if candidates.any(|(other, mapping, _)| other != hash || mapping.content != mapped.content) {
+        return Err(stale());
+    }
+    if matches!(target, VersionTarget::CreateLibraryEntry)
+        && !matches!(selection, SavedSelection::PendingSave { .. })
+    {
+        return Err(stale());
+    }
+    let repo = crate::version_policy::open_repository(&root).map_err(|_| stale())?;
+    let commit = repo
+        .find_commit(git2::Oid::from_str(hash).map_err(|_| stale())?)
+        .map_err(|_| stale())?;
+    let current = source_edits::content_tree(&root, &repo)?;
+    if current != commit.tree_id() {
+        return Err("工作区有未保存的修改，请保存或放弃修改后再共享".into());
+    }
+    let package = package_at(&root, hash)?;
+    if package.package.content_hash != mapped.content.content_hash
+        || package.package.executable_paths != mapped.content.executable_paths
+    {
+        return Err(stale());
+    }
+    let join_profile = if matches!(target, VersionTarget::CreateLibraryEntry) {
+        Some(crate::library_sync::profile::SyncProfile::from_sidecar(
+            &profile,
+            local_skill_id,
+            &crate::env_declaration::parse(&package.skill_md),
+        )?)
+    } else {
+        None
+    };
+    Ok((
+        package,
+        PreparationInput {
+            local_id,
+            author_skill_id,
+            selection,
+            join_profile,
+        },
+    ))
+}
+
+pub(crate) fn outbox_snapshot_hash(
+    session: &crate::runtime_env::RuntimeSession,
+    intent: &crate::operation_outbox::Intent,
+    token: &str,
+) -> Result<String, String> {
+    let crate::operation_outbox::Intent::PrepareVersion { local_skill_id, .. } = intent else {
+        return Err("此操作不能使用版本快照".into());
+    };
+    let snapshot = FROZEN
+        .lock()
+        .map_err(|_| "无法读取版本快照")?
+        .get(token)
+        .cloned()
+        .ok_or("提交快照已失效")?;
+    if snapshot.skill_id != *local_skill_id || snapshot.session.as_ref() != Some(session) {
+        return Err(crate::spaces::STALE.into());
+    }
+    if let Some(space) = &snapshot.space {
+        crate::spaces::require_handle(session, space)?;
+    }
+    Ok(snapshot.hash)
 }
 
 pub async fn package_frozen_skill_version(

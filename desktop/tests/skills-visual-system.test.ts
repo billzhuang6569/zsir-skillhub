@@ -106,7 +106,7 @@ test('row issue matrix: one icon, most urgent first, env as warning + key-round 
 })
 
 test('SkillRow v2: 36px avatar with rotating team aura, inset obsidian selection, overlapping 21px agents, ochre key pill, and hover quick-actions', () => {
-  assert.match(list, /<SkillRowAvatar skill=\{skill\} shared=\{teamShared\} downloading=\{Boolean\(transfer\)\} \/>/)
+  assert.match(list, /<SkillRowAvatar skill=\{skill\} shared=\{teamShared\} downloading=\{Boolean\(transfer\)\} personal=\{context === 'personal'\} \/>/)
   const order = ['skill-main', 'skill-top', 'skill-sub', 'row-quick-acts', 'skill-row-right'].map((name) => list.indexOf(name))
   assert.ok(order.every((index, position) => index > 0 && (position === 0 || index > (order[position - 1] ?? 0))), `row order ${order}`)
   assert.match(list, /data-row-action="copy-slug"/)
@@ -143,7 +143,7 @@ test('row badges: mono version chip, Pending/Edited chips, system iris tag, and 
 })
 
 test('SkillCard: 48px ringed avatar, radius-lg, shadow-sm at rest, 2px hover lift with shadow-card', () => {
-  assert.match(card, /function CategoryIcon\(\{ avatarUrl, status, size = 48 \}/)
+  assert.match(card, /function CategoryIcon\(\{ skill, personal, size = 48 \}/)
   assert.match(card, /className=\{`skill-cat-icon tsh-avatar tsh-avatar-\$\{radius\}`\}/)
   const body = rule(cardCss, '.skill-card')
   assert.match(body, /border: 1px solid var\(--color-line\);[^]*border-radius: var\(--radius-lg\);[^]*box-shadow: var\(--shadow-sm\);/)

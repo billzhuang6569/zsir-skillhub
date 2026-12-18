@@ -32,7 +32,7 @@ export async function reconcileAvatar(taskId: string, apply: boolean): Promise<s
       attempts: 0, nextAttemptAt: new Date(), lastProgressAt: new Date(), recoveryReason: null, recoveryAfter: null } })
     if (!changed.count) return 'state_changed'
     await mirrorSkillAvatar(tx, taskId)
-    if (task.skillId) await tx.skill.updateMany({ where: { id: task.skillId, deletedAt: null }, data: { avatarStatus: 'pending' } })
+    if (task.skillId) await tx.skill.updateMany({ where: { id: task.skillId, authorId: task.ownerId, deletedAt: null }, data: { avatarStatus: 'pending' } })
     return 'reconciled'
   })
 }

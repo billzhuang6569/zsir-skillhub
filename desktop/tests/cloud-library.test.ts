@@ -120,6 +120,18 @@ test('each verified local binding replaces one placeholder without duplicating e
   assert.equal(rows[1].id, 'library:e2')
 })
 
+test('cloud rows retain relative avatars only for current-account personal sources', () => {
+  const avatarUrl = `/media/ab/ab${'0'.repeat(62)}.png`
+  const cached = skill({ id: 'library:e1', localPath: '', libraryAccountId: 'A', avatarAccountUserId: 'A', avatarUrl })
+  const personal = { ...list, entries: [{ ...list.entries[0], sourceKind: 'local' as const }] }
+  assert.equal(cloudLibrarySkills([cached], personal, 'A')[0].avatarUrl, avatarUrl)
+  for (const previous of [{ ...cached, avatarAccountUserId: 'B' }, { ...cached, acquisitionSource: 'marketplace' as const },
+    { ...cached, catalogOrigin: 'https://catalog.example.test' }]) {
+    assert.equal(cloudLibrarySkills([previous], personal, 'A')[0].avatarUrl, null)
+  }
+  assert.equal(cloudLibrarySkills([cached], list, 'A')[0].avatarUrl, null)
+})
+
 test('cloud-only entries preserve confirmed receipt identity and distinguish explicit unversioned from old Server', () => {
   const rows = cloudLibrarySkills([], { userId: 'A', entries: [
     { ...list.entries[0], versionPolicy: 1, version: { receiptId: 'r', label: '0.2.0', cardSha256: 'card', formalVersionId: 'formal', formalLabel: '0.1.0' } },

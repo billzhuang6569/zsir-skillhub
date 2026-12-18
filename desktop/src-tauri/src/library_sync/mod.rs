@@ -2,7 +2,7 @@
 #![allow(unused_imports)]
 use api::{device_label, ApiError, HttpLibraryApi, LibraryApi, RemoteEntry};
 use engine::{scan_managed, AccountGuard, Engine, Held, LocalOps, SyncOptions, SyncPaths};
-use index::{account_dir, ensure_private_dir, load_index, save_index, SyncIndex};
+use index::{account_dir, ensure_private_dir, load_index, SyncIndex};
 use serde::Serialize;
 use skillhub_core::cli::{
     CliAccount, CliAccountState, CliCommandOutput, CliErrorCode, EXIT_AUTH, EXIT_NETWORK,

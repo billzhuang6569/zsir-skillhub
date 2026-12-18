@@ -89,6 +89,7 @@ function deferred<T>(): Deferred<T> {
 }
 
 const mockDb = vi.hoisted(() => ({
+  skillAvatarChoice: { findMany: vi.fn().mockResolvedValue([]) },
   $transaction: vi.fn(),
   $executeRaw: vi.fn(),
   cardGrant: { findUnique: vi.fn() },
@@ -128,6 +129,8 @@ const mockDb = vi.hoisted(() => ({
     findUnique: vi.fn(),
   },
   teamSkillAcquisition: { findMany: vi.fn(), upsert: vi.fn() },
+  skillTeamShareRevision: { upsert: vi.fn(), findUnique: vi.fn() },
+  skillTeamVersionDependencySnapshot: { upsert: vi.fn() },
   skillTeamShare: {
     findFirst: vi.fn(), update: vi.fn(),
     findMany: vi.fn(),
@@ -195,6 +198,7 @@ const mockConfig = vi.hoisted((): {
 const mockMutationLocks = vi.hoisted(() => ({
   lockSkillMutation: vi.fn().mockResolvedValue(undefined),
   lockSkillTeamMutation: vi.fn().mockResolvedValue(undefined),
+  lockTeamMutation: vi.fn().mockResolvedValue(undefined),
   lockUserMutation: vi.fn().mockResolvedValue(undefined),
 }))
 
@@ -1371,8 +1375,9 @@ describe('skills routes', () => {
     mockConfig.SKILLHUB_PROFILE = profile
     const versionId = '11111111-1111-4111-8111-111111111111'
     const packageData = createStoredSkillZip('# Team release\n')
-    mockDb.skill.findUnique.mockResolvedValue({ id: 'skill-001', authorId: 'user-001', displayName: 'Team Skill' })
-    mockDb.skillTeamShare.findFirst.mockResolvedValue({ versionId: '22222222-2222-4222-8222-222222222222', version: { version: '0.1.1' }, teamId: 'team-001' })
+    mockDb.skill.findUnique.mockResolvedValue({ id: 'skill-001', authorId: 'user-001', displayName: 'Team Skill', shareLifecycleRevision: 0 })
+    mockDb.teamMember.findUnique.mockResolvedValue({ membershipId: 'membership-001', team: { dissolvedAt: null } })
+    mockDb.skillTeamShare.findUnique.mockResolvedValue({ versionId: '22222222-2222-4222-8222-222222222222', version: { version: '0.1.1' } })
     mockDb.skillVersion.findFirst.mockResolvedValue({ id: versionId, version: '0.1.2', packageData, packageSha256: createHash('sha256').update(packageData).digest('hex') })
     mockDb.teamSkillAcquisition.findMany.mockResolvedValue([{ userId: 'member-a' }, { userId: 'former-member' }])
     mockDb.teamMember.findMany.mockResolvedValue([{ userId: 'member-a' }])
@@ -1391,6 +1396,8 @@ describe('skills routes', () => {
     { authorId: 'user-001', version: { id: 'invalid', packageData: Buffer.from('invalid zip') }, expected: 409 },
   ])('rejects unauthorized or unsafe team pushes ($expected)', async ({ authorId, version, expected }) => {
     mockDb.skill.findUnique.mockResolvedValue({ id: 'skill-001', authorId })
+    mockDb.teamMember.findUnique.mockResolvedValue({ membershipId: 'membership-001', team: { dissolvedAt: null } })
+    mockDb.skillTeamShare.findUnique.mockResolvedValue({ versionId: null, version: null })
     mockDb.skillVersion.findFirst.mockResolvedValue(version)
     app = await buildApp()
     const response = await app.inject({ method: 'PUT', url: '/api/skills/skill-001/shares/team-001', payload: { versionId: '11111111-1111-4111-8111-111111111111', expectedVersionId: null } })
@@ -1411,8 +1418,9 @@ describe('skills routes', () => {
     const sha = createHash('sha256').update(bytes).digest('hex')
     let inTransaction = false
     // A successful POST /versions has already moved currentVersion before the first legacy pin.
-    mockDb.skill.findUnique.mockResolvedValue({ id: 'skill-001', authorId: 'user-001', displayName: 'Demo', currentVersion: expected === null ? target : '0.1.2' })
-    mockDb.skillTeamShare.findFirst.mockResolvedValue({ versionId: expected === null ? null : '22222222-2222-4222-8222-222222222222', version: expected === null ? null : { version: '0.1.2' } })
+    mockDb.skill.findUnique.mockResolvedValue({ id: 'skill-001', authorId: 'user-001', displayName: 'Demo', currentVersion: expected === null ? target : '0.1.2', shareLifecycleRevision: 0 })
+    mockDb.teamMember.findUnique.mockResolvedValue({ membershipId: 'membership-001', team: { dissolvedAt: null } })
+    mockDb.skillTeamShare.findUnique.mockResolvedValue({ versionId: expected === null ? null : '22222222-2222-4222-8222-222222222222', version: expected === null ? null : { version: '0.1.2' } })
     mockDb.skillVersion.findFirst.mockImplementation(async (query: { select: { packageData?: boolean } }) => {
       expect(Boolean(query.select.packageData)).toBe(!inTransaction)
       return { id: versionId, version: target, cardSha256: null, packageSha256: inTransaction && mutate ? 'changed' : sha,
@@ -1464,7 +1472,8 @@ describe('skills routes', () => {
     expect(response.statusCode).toBe(200)
     expect(response.json().map((version: { version: string }) => version.version)).toEqual(['0.1.2'])
     expect(mockDb.skillTeamShare.findFirst).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ teamId: 'team-002', skillId: 'skill-001' }) }))
-    expect(mockDb.skillVersion.findFirst).toHaveBeenCalledWith({ where: { skillId: 'skill-001', id: 'pinned-002' }, include: { aliases: true } })
+    expect(mockDb.skillVersion.findFirst).toHaveBeenCalledWith({ where: { skillId: 'skill-001', id: 'pinned-002' },
+      include: { aliases: true, teamDependencySnapshot: { select: { envDependencies: true } } } })
     expect(mockDb.skillVersion.findMany).not.toHaveBeenCalled()
   })
 
@@ -1754,12 +1763,13 @@ describe('skills routes', () => {
       {
         id: 'skill-shared',
         teamClassification: null,
+        selectionRevision: 0,
         sourceUrl: null,
         name: 'shared-skill',
         sharedBy: { id: 'sharer-001', displayName: '小王', avatarUrl: 'https://cdn.example.com/w.png' },
         sharedAt: '2026-10-14T08:00:00.000Z',
       },
-      { id: 'skill-orphan', teamClassification: null, name: 'orphan-skill', sourceUrl: null, sharedBy: null, sharedAt: '2026-10-13T08:00:00.000Z' },
+      { id: 'skill-orphan', teamClassification: null, name: 'orphan-skill', sourceUrl: null, sharedBy: null, sharedAt: '2026-10-13T08:00:00.000Z', selectionRevision: 0 },
     ])
     expect(response.body).not.toContain('private source')
     expect(response.body).not.toContain('private/object.zip')
@@ -1772,7 +1782,9 @@ describe('skills routes', () => {
       select: {
         sharedById: true,
         createdAt: true,
-        version: { select: { id: true, version: true, envDependencies: true, sourceContent: true, sourceUrl: true, changelog: true } },
+        version: { select: { id: true, version: true, envDependencies: true,
+          teamDependencySnapshot: { select: { envDependencies: true } },
+          sourceContent: true, sourceUrl: true, changelog: true } },
         skill: {
           select: expect.objectContaining({
             id: true,
@@ -1834,7 +1846,7 @@ describe('skills routes', () => {
     const response = await app.inject({ method: 'GET', url: '/api/skills' })
 
     expect(response.statusCode).toBe(200)
-    expect(response.json()).toEqual([{ id: 'skill-owned', name: 'owned-skill', teamShares: [] }])
+    expect(response.json()).toEqual([{ id: 'skill-owned', name: 'owned-skill', teamShares: [], selectionRevision: 0 }])
     expect(mockDb.skill.findMany).toHaveBeenCalledWith({
       where: { authorId: 'user-001', deletedAt: null },
       select: expect.objectContaining({
@@ -1854,7 +1866,7 @@ describe('skills routes', () => {
     app = await buildApp()
     const response = await app.inject({ method: 'GET', url: '/api/skills' })
     expect(response.statusCode).toBe(200)
-    expect(response.json()).toEqual([{ id: 'skill-owned', analysisStatus: 'completed', avatarUrl: null, avatarStatus: 'pending', enrichmentPending: true }])
+    expect(response.json()).toEqual([{ id: 'skill-owned', analysisStatus: 'completed', avatarUrl: null, avatarStatus: 'pending', enrichmentPending: true, selectionRevision: 0 }])
     expect(mockDb.skill.findMany.mock.lastCall?.[0].select.enrichment).toEqual({ select: { phase: true } })
     mockDb.skill.findMany.mockResolvedValue([{ id: 'skill-owned', analysisStatus: 'completed', avatarStatus: 'none', enrichment: { phase: 'parked' } }])
     expect((await app.inject({ method: 'GET', url: '/api/skills' })).json()[0].avatarStatus).toBe('none')
@@ -1890,6 +1902,7 @@ describe('skills routes', () => {
       name: 'deleted-skill',
       displayName: '已删除 Skill',
       deletedAt: deletedAt.toISOString(),
+      selectionRevision: 0,
     }])
     expect(mockDb.skill.findMany).toHaveBeenCalledWith({
       where: { authorId: 'user-001', deletedAt: { not: null } },
@@ -1936,6 +1949,7 @@ describe('skills routes', () => {
       where: { id: 'skill-001' },
       data: {
         deletedAt: expect.any(Date),
+        shareLifecycleRevision: { increment: 1 },
         visibility: 'private',
         marketplaceStatus: 'none',
       },
@@ -2147,7 +2161,7 @@ describe('skills routes', () => {
     expect(mockDb.skillTeamShare.upsert).not.toHaveBeenCalled()
     expect(mockDb.skillVersion.findFirst).toHaveBeenCalledWith({
       where: { skillId: 'skill-001', version: '2.0.0', OR: [{ packageData: { not: null } }, { cardSha256: { not: null } }] },
-      select: { id: true, version: true, cardSha256: true, packageSha256: true, packageData: true },
+      select: { id: true, version: true, cardSha256: true, packageSha256: true, packageData: true, envDependencies: true },
     })
   })
 
@@ -2197,7 +2211,7 @@ describe('skills routes', () => {
     })
     expect(mockDb.skillVersion.findFirst).toHaveBeenCalledWith({
       where: { skillId: 'skill-001', version: 'v1.0', OR: [{ packageData: { not: null } }, { cardSha256: { not: null } }] },
-      select: { id: true, version: true, cardSha256: true, packageSha256: true, packageData: true },
+      select: { id: true, version: true, cardSha256: true, packageSha256: true, packageData: true, envDependencies: true },
     })
     expect(mockDb.skillTeamShare.upsert).toHaveBeenCalledWith({
       where: { skillId_teamId: { skillId: 'skill-001', teamId: 'team-001' } },
@@ -2218,15 +2232,20 @@ describe('skills routes', () => {
   })
 
   it('notifies team key holders when a newly shared Skill enters their key scope', async () => {
+    mockDb.cardGrant.findUnique.mockResolvedValue(null)
     mockDb.skill.findUnique.mockResolvedValue({
       id: 'skill-001',
       authorId: 'user-001',
       displayName: '生图',
       currentVersion: 'v1.0',
-      envDependencies: [{ key: 'FAL_KEY', required: true }],
+      shareLifecycleRevision: 0,
+      envDependencies: [{ key: 'AUTHOR_LATEST_KEY', required: true }],
     })
     mockDb.teamMember.findUnique.mockResolvedValue({ teamId: 'team-001', userId: 'user-001', team: { dissolvedAt: null, name: '产品组' } })
-    mockDb.skillVersion.findFirst.mockResolvedValue({ id: 'version-001', version: 'v1.0' })
+    mockDb.skillVersion.findFirst.mockResolvedValue({
+      id: 'version-001', version: 'v1.0', packageData: createStoredSkillZip(),
+      packageSha256: null, cardSha256: null, envDependencies: [{ key: 'FAL_KEY', required: true }],
+    })
     mockDb.skillTeamShare.findUnique.mockResolvedValue(null)
     mockDb.skillTeamShare.upsert.mockResolvedValue({ skillId: 'skill-001', teamId: 'team-001', sharedById: 'user-001', createdAt: new Date() })
     mockDb.teamCredential.findMany.mockResolvedValue([{ envKey: 'FAL_KEY', createdById: 'holder-001' }])
@@ -2235,7 +2254,7 @@ describe('skills routes', () => {
 
     const response = await app.inject({ method: 'POST', url: '/api/skills/skill-001/shares', payload: { teamId: 'team-001' } })
 
-    expect(response.statusCode).toBe(201)
+    expect(response.statusCode, response.body).toBe(201)
     expect(mockDb.notification.createMany).toHaveBeenCalledWith({
       data: [expect.objectContaining({
         userId: 'holder-001',
@@ -2337,7 +2356,7 @@ describe('skills routes', () => {
     expect(response.statusCode).toBe(204)
     expect(mockDb.team.findUnique).toHaveBeenCalledWith({
       where: { id: 'team-001' },
-      select: { ownerId: true },
+      select: { ownerId: true, dissolvedAt: true, members: { where: { userId: 'user-001' }, select: { userId: true } } },
     })
     expect(mockDb.teamActivity.create).toHaveBeenCalledWith({
       data: {

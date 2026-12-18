@@ -18,9 +18,10 @@ import { ZodError } from 'zod'
 import { AiRequestGuardError } from '../utils/ai-request-guard.js'
 import { AiProviderHttpError, parseRetryAfterMs } from '../utils/retry-after.js'
 import { mirrorSkillAvatar } from './avatar-model.js'
-import { variantsMode, selectionAvatar, type SelectionDisplay, fillEmptyListingAvatar } from './avatar-selection.js'
-import { createAvatarJob, readAvatarTask, selectCustomAvatar, restoreAvatarSelection, retryAvatarJob, persistAvatarJob, claimAvatarJob, availableJobs, mirrorAvatarJob, type AvatarTask } from './avatar-jobs.js'
+import { variantsMode, selectionAvatar, type SelectionDisplay, fillEmptyListingAvatar, finishAvatarChoiceRestore, readAvatarChoice, type ChoiceTarget } from './avatar-selection.js'
+import { createAvatarJob, readAvatarTask, selectCustomAvatar, restoreAvatarSelection, retryAvatarJob, persistAvatarJob, claimAvatarJob, availableJobs, mirrorAvatarJob, cancelUnsubmittedAvatarJobs, type AvatarTask } from './avatar-jobs.js'
 import { getAvatarStyle } from './avatar-styles.js'
+import { rememberReadyTaskAvatar } from './skill-avatar-choice-write.js'
 import { resolveAiConfig } from './ai-settings.js'
 import { avatarDraftClientOnline, avatarDraftInput, avatarDraftWithCanvas, boundedAvatarInput, validAvatarDraft, AVATAR_DRAFT_DEADLINE_MS } from './local-ai-tasks.js'
 
@@ -84,8 +85,28 @@ type Tx = Prisma.TransactionClient
  */
 export async function resolveAvatarKey(transaction: Tx, ownerId: string, key: string): Promise<SkillAvatar | null> {
   const alias = await transaction.skillAvatarAlias.findUnique({ where: { ownerId_aliasLocalId: { ownerId, aliasLocalId: key } }, include: { avatar: true } })
-  const found = alias?.avatar ?? await transaction.skillAvatar.findUnique({ where: { ownerId_localSkillId: { ownerId, localSkillId: key } } })
+  const direct = await transaction.skillAvatar.findUnique({ where: { ownerId_localSkillId: { ownerId, localSkillId: key } } })
+  if (alias?.avatar && direct && direct.status !== SUPERSEDED && alias.avatar.status !== SUPERSEDED && alias.avatar.id !== direct.id) {
+    throw new AvatarError(409, '头像身份关联冲突', AVATAR_IDENTITY_CONFLICT)
+  }
+  const found = alias?.avatar ?? direct
   return found && found.status !== SUPERSEDED && found.ownerId === ownerId ? variantsMode() ? readAvatarTask(transaction, found.id) : found : null
+}
+
+/** Check the stored canonical key even when the request arrived via an alias. */
+export async function assertAvatarCanonicalIdentity(tx: Tx, task: SkillAvatar, skillId?: string, requireEntry = false): Promise<void> {
+  if (!task.localSkillId) {
+    if (requireEntry || (skillId && !task.skillId)) throw new AvatarError(409, '头像身份关联冲突', AVATAR_IDENTITY_CONFLICT)
+    return
+  }
+  const [entry, alias] = await Promise.all([
+    tx.libraryEntry.findFirst({ where: { id: task.localSkillId }, select: { userId: true, deletedAt: true, authorSkillId: true } }),
+    tx.skillAvatarAlias.findUnique({ where: { ownerId_aliasLocalId: { ownerId: task.ownerId, aliasLocalId: task.localSkillId } },
+      select: { avatarId: true } }),
+  ])
+  if ((alias && alias.avatarId !== task.id)
+    || (entry && (entry.userId !== task.ownerId || entry.deletedAt || (skillId && entry.authorSkillId !== skillId)))
+    || (!entry && (requireEntry || (skillId && !task.skillId)))) throw new AvatarError(409, '头像身份关联冲突', AVATAR_IDENTITY_CONFLICT)
 }
 
 /**
@@ -258,6 +279,7 @@ async function resolveAvatarIdentity(transaction: Tx, options: AvatarIdentity): 
       }
     }
     if (existing) {
+      if (existing.localSkillId || !existing.skillId) await assertAvatarCanonicalIdentity(transaction, existing, skillId ?? existing.skillId ?? undefined)
       if (existing.skillId && skillId && existing.skillId !== skillId) throw new AvatarError(409, '头像身份关联冲突', AVATAR_IDENTITY_CONFLICT)
       const data: Prisma.SkillAvatarUpdateInput = skillId && !existing.skillId ? { skill: { connect: { id: skillId } } } : {}
       const toRegister = new Set(aliasLocalIds)
@@ -299,7 +321,7 @@ export type CustomAvatarImage = { mimeType: ImageMimeType; dataBase64: string }
 export const CUSTOM_AVATAR_MAX_BYTES = 2 * 1024 * 1024
 export const CUSTOM_AVATAR_MIN_SIZE = 256
 export const CUSTOM_AVATAR_MAX_SIZE = 1024
-const CUSTOM_AVATAR_EXTENSIONS: Record<ImageMimeType, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }
+export const CUSTOM_AVATAR_EXTENSIONS: Record<ImageMimeType, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }
 
 /** A cropped upload: ≤ 2 MB, magic bytes of its declared type, square 256–1024 px read from the header. */
 export function prepareCustomAvatar(image: CustomAvatarImage): { bytes: Buffer; sha256: string } {
@@ -314,6 +336,81 @@ export function prepareCustomAvatar(image: CustomAvatarImage): { bytes: Buffer; 
     throw new AvatarError(400, '头像须为 256–1024 像素的正方形图片', 'AVATAR_IMAGE_DIMENSIONS')
   }
   return { bytes, sha256: createHash('sha256').update(bytes).digest('hex') }
+}
+
+/** An exact target can reuse an unambiguous generation task. No alias is
+ * used to locate a task or register a new binding. */
+export async function choiceAvatarTask(tx: Tx, ownerId: string, target: ChoiceTarget): Promise<SkillAvatar | null> {
+  const task = await tx.skillAvatar.findFirst({ where: {
+    ownerId, status: { not: 'superseded' },
+    ...(target.skillId ? { skillId: target.skillId } : { localSkillId: target.entryId, skillId: null }),
+  } })
+  if (task) {
+    try { await assertAvatarCanonicalIdentity(tx, task, target.skillId) }
+    catch (error: unknown) {
+      if (error instanceof AvatarError && error.code === AVATAR_IDENTITY_CONFLICT) return null
+      throw error
+    }
+  }
+  return task
+}
+
+export async function cancelQueuedChoiceAvatar(tx: Tx, task: SkillAvatar): Promise<void> {
+  if (variantsMode()) {
+    if (task.currentJobId && await cancelUnsubmittedAvatarJobs(tx, { id: task.currentJobId })) await mirrorAvatarJob(tx, task.id)
+    return
+  }
+  const cancelled = await tx.skillAvatar.updateMany({ where: { id: task.id, status: 'queued', leaseToken: null,
+    submittedAt: null, requestId: null }, data: { status: 'cancelled' } })
+  if (cancelled.count) {
+    await releaseLatestAttempt(tx, task.id)
+    await mirrorSkillAvatar(tx, task.id)
+  }
+}
+
+/** Schedule or reuse a default job under the owner lock using the existing quota ledger. */
+export async function prepareChoiceAvatarDefault(tx: Tx, ownerId: string, target: ChoiceTarget, task: SkillAvatar | null): Promise<string> {
+  if (!task) {
+    const occupied = target.skillId
+      ? await tx.skillAvatar.findUnique({ where: { skillId: target.skillId }, select: { id: true } })
+      : await tx.skillAvatar.findUnique({ where: { ownerId_localSkillId: { ownerId, localSkillId: target.entryId! } }, select: { id: true } })
+        ?? await tx.skillAvatarAlias.findUnique({ where: { ownerId_aliasLocalId: { ownerId, aliasLocalId: target.entryId! } }, select: { avatarId: true } })
+    if (occupied) throw new AvatarError(409, '默认头像身份待核对', AVATAR_IDENTITY_CONFLICT)
+    const info = target.skillId
+      ? await tx.skill.findUniqueOrThrow({ where: { id: target.skillId }, select: { name: true, description: true } })
+      : await tx.libraryEntry.findUniqueOrThrow({ where: { id: target.entryId }, select: { name: true } })
+    const name = info.name.trim().slice(0, 128)
+    const description = ('description' in info && typeof info.description === 'string' && info.description.trim() || name).slice(0, 500)
+    task = await createAvatarTask(tx, {
+      ownerId, skillId: target.skillId, localSkillId: target.entryId, aliasLocalIds: [],
+      input: { name, description, scenarios: [] }, existing: null,
+    }, { status: 'queued', queuedAt: new Date() })
+    if (variantsMode()) await createAvatarJob(tx, task, 'restore')
+    else await reserveAvatarGeneration(tx, task.id, 'restore')
+  } else {
+    const active = variantsMode() ? await readAvatarTask(tx, task.id) : task
+    const retry = retryTarget(active)
+    if (active.status === 'cancelled' || retry === 'queued') {
+      if (variantsMode()) await createAvatarJob(tx, task, 'restore')
+      else {
+        await tx.skillAvatar.update({ where: { id: task.id }, data: { status: 'queued', attempts: 0, errorCode: null, nextAttemptAt: new Date() } })
+        await reserveAvatarGeneration(tx, task.id, 'restore')
+      }
+    } else if (retry) {
+      const data = { status: retry, attempts: 0, errorCode: null, nextAttemptAt: new Date() }
+      if (variantsMode()) {
+        await tx.avatarGenerationJob.update({ where: { id: active.currentJobId! }, data })
+        await mirrorAvatarJob(tx, task.id)
+      } else {
+        await tx.skillAvatar.update({ where: { id: task.id }, data })
+        await mirrorSkillAvatar(tx, task.id)
+      }
+    } else if (!ACTIVE.includes(active.status) && active.status !== 'needs_review') {
+      throw new AvatarError(409, '默认头像暂不可用', 'AVATAR_DEFAULT_UNAVAILABLE')
+    }
+  }
+  const saved = await tx.skillAvatar.findUniqueOrThrow({ where: { id: task.id }, select: { currentJobId: true } })
+  return saved.currentJobId ?? await mirrorSkillAvatar(tx, task.id)
 }
 
 /**
@@ -392,6 +489,7 @@ export async function restoreGeneratedAvatar(ownerId: string, key: { localSkillI
     await lockUserMutation(transaction, ownerId)
     const avatar = await findOwnedAvatar(transaction, ownerId, key)
     if (!avatar) throw new AvatarError(404, '头像不存在')
+    await assertAvatarCanonicalIdentity(transaction, avatar, avatar.skillId ?? undefined)
     if (variantsMode()) return restoreAvatarSelection(transaction, avatar)
     if (avatar.source !== 'custom') return avatar
     const generated = { source: 'generated', customAssetId: null, customUrl: null, customUpdatedAt: null }
@@ -481,7 +579,11 @@ export async function continueCloudAvatar(ownerId: string, skillId: string, loca
 
 /** Caller holds the owner lock. Never infer historical device identity from names/content. */
 export async function hasEnrichmentAvatar(transaction: Tx, ownerId: string, skillId: string): Promise<boolean> {
-  const tasks = new Map<string, { id: string; skillId: string | null }>()
+  return Boolean(await findEnrichmentAvatar(transaction, ownerId, skillId))
+}
+
+async function findEnrichmentAvatar(transaction: Tx, ownerId: string, skillId: string): Promise<SkillAvatar | null> {
+  const tasks = new Map<string, SkillAvatar>()
   const cloud = await transaction.skillAvatar.findUnique({ where: { skillId } })
   if (cloud) tasks.set(cloud.id, cloud)
   const entries = await transaction.libraryEntry.findMany({ where: { userId: ownerId, authorSkillId: skillId, deletedAt: null }, select: { id: true } })
@@ -494,10 +596,12 @@ export async function hasEnrichmentAvatar(transaction: Tx, ownerId: string, skil
     if (task) tasks.set(task.id, task)
   }
   // Entry keys also resolve proven device aliases; unrelated local tasks are not identity evidence.
-  if (tasks.size > 1 || [...tasks.values()].some(task => task.skillId && task.skillId !== skillId)) {
+  const task = tasks.values().next().value
+  if (tasks.size > 1 || (task && (task.ownerId !== ownerId || (task.skillId && task.skillId !== skillId)))) {
     throw new AvatarError(409, '头像身份待核对', AVATAR_IDENTITY_CONFLICT, 3600)
   }
-  return tasks.size > 0
+  if (task && task.status !== SUPERSEDED) await assertAvatarCanonicalIdentity(transaction, task, skillId)
+  return task ?? null
 }
 
 /** Check and create under the same owner lock as device registration/custom upload. */
@@ -506,16 +610,10 @@ export async function ensureEnrichmentAvatar(ownerId: string, skillId: string): 
     await lockUserMutation(transaction, ownerId)
     const skill = await transaction.skill.findFirst({ where: { id: skillId, authorId: ownerId, deletedAt: null } })
     if (!skill || skill.avatarUrl) return
-    if (await hasEnrichmentAvatar(transaction, ownerId, skillId)) {
-      let existing = await transaction.skillAvatar.findUnique({ where: { skillId } })
-      if (!existing) {
-        const entries = await transaction.libraryEntry.findMany({ where: { userId: ownerId, authorSkillId: skillId, deletedAt: null }, select: { id: true } })
-        for (const entry of entries) {
-          existing = await resolveAvatarKey(transaction, ownerId, entry.id)
-          if (existing) break
-        }
-      }
-      if (!existing || existing.status === 'superseded') return
+    if ((await readAvatarChoice(transaction, ownerId, { skillId }))?.historyOverride) return
+    let existing = await findEnrichmentAvatar(transaction, ownerId, skillId)
+    if (existing) {
+      if (existing.status === SUPERSEDED) return
       if (!existing.skillId) existing = await transaction.skillAvatar.update({ where: { id: existing.id }, data: { skillId } })
       if (variantsMode()) {
         // A valid selection is the display authority; never rebuild it from the mirror.
@@ -551,10 +649,15 @@ export async function ensureEnrichmentAvatar(ownerId: string, skillId: string): 
 export async function bindCloudAvatarToEntry(ownerId: string, skillId: string, entryId: string): Promise<boolean> {
   return db.$transaction(async (transaction): Promise<boolean> => {
     await lockUserMutation(transaction, ownerId)
-    if (variantsMode() && !await transaction.skill.findFirst({ where: { id: skillId, authorId: ownerId, deletedAt: null }, select: { id: true } })) return false
+    if (!await transaction.skill.findFirst({ where: { id: skillId, authorId: ownerId, deletedAt: null }, select: { id: true } })) return false
     const task = await transaction.skillAvatar.findUnique({ where: { ownerId_localSkillId: { ownerId, localSkillId: entryId } } })
     if (!task || task.status === SUPERSEDED) return false
     if (task.skillId && task.skillId !== skillId) return false
+    try { await assertAvatarCanonicalIdentity(transaction, task, skillId, true) }
+    catch (error: unknown) {
+      if (error instanceof AvatarError && error.code === AVATAR_IDENTITY_CONFLICT) return false
+      throw error
+    }
     if (!task.skillId) {
       const other = await transaction.skillAvatar.findUnique({ where: { skillId } })
       if (other && other.id !== task.id) return false
@@ -707,17 +810,23 @@ async function persist(avatar: AvatarTask, data: Prisma.SkillAvatarUpdateManyMut
   if (data.errorCode === null) data = { ...data, recoveryReason: null, recoveryAfter: null }
   if (variantsMode()) return persistAvatarJob(avatar, data)
   return db.$transaction(async (transaction): Promise<boolean> => {
+    await lockUserMutation(transaction, avatar.ownerId)
     const updated = await transaction.skillAvatar.updateMany({ where: { id: avatar.id, leaseToken: avatar.leaseToken,
       ...(data.status === 'submitting' ? { status: { in: ['queued', 'prompting'] }, submittedAt: null, requestId: null } : {}),
     }, data })
     if (updated.count !== 1) return false
-    await mirrorSkillAvatar(transaction, avatar.id)
+    const jobId = await mirrorSkillAvatar(transaction, avatar.id)
     // The Skill copy follows what the task row now displays (re-read in this transaction):
     // a generation result lands in the task's own fields but never replaces a custom image.
     const current = await transaction.skillAvatar.findUnique({ where: { id: avatar.id },
-      select: { skillId: true, status: true, url: true, source: true, customUrl: true } })
+      select: { id: true, ownerId: true, localSkillId: true, skillId: true, status: true, url: true, source: true, customUrl: true } })
     if (current?.skillId && typeof data.status === 'string') {
-      await transaction.skill.updateMany({ where: { id: current.skillId, deletedAt: null }, data: skillAvatarColumns(current) })
+      await transaction.skill.updateMany({ where: { id: current.skillId, authorId: current.ownerId, deletedAt: null },
+        data: skillAvatarColumns(current) })
+    }
+    if (current && (data.status === 'failed' || (data.status === 'ready' && current.url))) {
+      await finishAvatarChoiceRestore(transaction, jobId, current, data.status === 'ready' ? current.url : null)
+      if (data.status === 'ready') await rememberReadyTaskAvatar(transaction, current)
     }
     return true
   })
@@ -1083,7 +1192,10 @@ export function avatarWorkerLogger(logger: FastifyBaseLogger): FastifyBaseLogger
 export function startAvatarWorker(logger: FastifyBaseLogger): () => Promise<void> {
   const pool = createAvatarWorkerPool(avatarWorkerLogger(logger), { total: config.SKILL_AVATAR_WORKER_CONCURRENCY, generate: config.SKILL_AVATAR_GENERATE_CONCURRENCY })
   let recovery: Promise<void> | null = null
+  let mediaCleanup: Promise<void> | null = null
   let nextRecovery = 0
+  let nextMediaCleanup = 0
+  let lastUnresolvedUploads = 0
   const tick = (): void => {
     void pool.tick()
     if (!recovery && Date.now() >= nextRecovery) {
@@ -1091,7 +1203,19 @@ export function startAvatarWorker(logger: FastifyBaseLogger): () => Promise<void
       recovery = import('./avatar-recovery.js').then(module => module.avatarRecoveryCycle())
         .catch(() => { logger.warn('Skill avatar recovery scan unavailable') }).finally(() => { recovery = null })
     }
+    if (!mediaCleanup && Date.now() >= nextMediaCleanup) {
+      nextMediaCleanup = Date.now() + 60_000
+      mediaCleanup = import('./avatar-choice-media.js').then(async module => {
+        const unresolvedUploads = await module.countUnresolvedPicemAvatarUploads()
+        if (unresolvedUploads !== lastUnresolvedUploads) {
+          logger.warn({ unresolvedUploads }, 'Skill avatar uploads awaiting Picem reconciliation')
+          lastUnresolvedUploads = unresolvedUploads
+        }
+        await module.cleanStagedAvatarUpload()
+      })
+        .catch(() => { logger.warn('Staged Skill avatar cleanup unavailable') }).finally(() => { mediaCleanup = null })
+    }
   }
   const timer = setInterval(tick, 5_000); timer.unref(); tick()
-  return async (): Promise<void> => { clearInterval(timer); await Promise.all([pool.stop(), recovery]) }
+  return async (): Promise<void> => { clearInterval(timer); await Promise.all([pool.stop(), recovery, mediaCleanup]) }
 }

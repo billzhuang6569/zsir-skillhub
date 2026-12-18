@@ -16,6 +16,7 @@ use super::index::{
     SyncIndex, INDEX_VERSION, LEGACY_INDEX_VERSION,
 };
 use super::profile::SyncProfile;
+use super::targeted::{SavedVersion, TargetEntry, TargetedPreparation};
 use super::{
     delete_account_entry, finish_account_delete_locally, kept_local_items, summarize_entries,
     AccountDeleteResult,
@@ -77,6 +78,533 @@ fn large_numbered_history_survives_sync_copy_and_another_device() {
     assert!(report.problems.is_empty(), "{report:?}");
     assert!(mac.sidecar("demo").version_metadata.commits.len() >= 1000);
     assert!(fs::metadata(root.join(".skillhub.json")).unwrap().len() < 16 * 1024);
+}
+
+fn targeted_request(device: &Device, server: &FakeServer, skill: &str) -> TargetedPreparation {
+    let root = device.skill(skill);
+    let profile = device.sidecar(skill);
+    let (hash, _) = crate::commands::frozen_version::capture_at(
+        &root,
+        "saved",
+        "0.1.1",
+        &profile.version_metadata,
+    )
+    .unwrap();
+    let frozen = crate::commands::frozen_version::package_at(&root, &hash)
+        .unwrap()
+        .package;
+    let package =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, frozen.base64).unwrap();
+    let (target, join_profile) = match &profile.library_entry_id {
+        Some(id) => {
+            let remote = server.entry(id);
+            (
+                TargetEntry::Bound {
+                    id: id.clone(),
+                    revision: remote.revision,
+                    author_skill_id: remote.author_skill_id,
+                },
+                None,
+            )
+        }
+        None => (
+            TargetEntry::Join,
+            Some(super::engine::synced_profile(&root, &profile, skill, true).unwrap()),
+        ),
+    };
+    TargetedPreparation {
+        skill_id: skill.into(),
+        local_id: profile.id.unwrap(),
+        target,
+        version: SavedVersion::PendingSave {
+            request_id: user(),
+            allocation: "auto".into(),
+            label: "0.1.1".into(),
+        },
+        content: super::content::ContentIdentity {
+            content_hash: frozen.content_hash,
+            executable_paths: frozen.executable_paths,
+        },
+        package,
+        package_sha256: frozen.sha256,
+        join_profile,
+    }
+}
+
+fn prepare_target(
+    device: &Device,
+    server: &FakeServer,
+    request: &TargetedPreparation,
+) -> Result<super::targeted::PreparedAuthorAsset, SyncError> {
+    super::block_on(super::targeted::prepare(
+        server,
+        &device.guard,
+        &device.paths,
+        &device.paths.skillhub_root,
+        request,
+    ))
+    .unwrap()
+}
+
+#[test]
+fn targeted_save_keeps_frozen_files_and_merges_only_the_current_index_row() {
+    let account = user();
+    let device = ready_device(&account);
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    device.create_skill("demo", "# original\n", SkillHubProfile::default());
+    device.create_skill("unrelated", "# other\n", SkillHubProfile::default());
+    device.sync(&server);
+    let demo = device.entry_id("demo");
+    let unrelated = device.entry_id("unrelated");
+    let root = device.skill("demo");
+    fs::write(
+        root.join("SKILL.md"),
+        "---\nmetadata:\n  skillhub:\n    env:\n      - key: SAVED_FIXTURE_KEY\n        required: false\n---\n# saved\n",
+    )
+    .unwrap();
+    let request = targeted_request(&device, &server, "demo");
+    assert_eq!(
+        request.package,
+        crate::commands::library_package_bytes(&root, None).unwrap()
+    );
+    fs::write(root.join("SKILL.md"), "# later edit\n").unwrap();
+    let local_only = user();
+    let index_root = device.paths.skillhub_root.clone();
+    let marker = local_only.clone();
+    *server.before_upload.borrow_mut() = Some(Box::new(move || {
+        let writer = super::index::IndexWriter::try_lock(&index_root, &account)
+            .unwrap()
+            .expect("HTTP must not hold the index writer");
+        let mut index = writer.load().unwrap();
+        // Model a CLI delete and a migration choice while this upload waits.
+        index.entries.remove(&unrelated);
+        index.migration.kept_local.insert(marker, "retained".into());
+        writer.save(&index).unwrap();
+    }));
+    let before = server.uploads.get();
+    let prepared = prepare_target(&device, &server, &request).unwrap();
+    assert!(prepared.local_projection.is_ok());
+    assert!(prepared.receipt.formal_version_id.is_some());
+    assert_eq!(prepared.entry_id, demo);
+    assert_eq!(server.uploads.get(), before + 1);
+    assert_eq!(
+        server.card_bytes(&prepared.receipt.card_sha256),
+        request.package
+    );
+    assert_eq!(device.read("demo", "SKILL.md"), "# later edit\n");
+    let profile = server.entry(&demo).profile;
+    assert_eq!(profile.env_dependencies.len(), 1);
+    assert_eq!(profile.env_dependencies[0].key, "SAVED_FIXTURE_KEY");
+    assert!(!profile.env_dependencies[0].required);
+    let disk = device.index();
+    assert_eq!(disk.entries.len(), 1);
+    assert_eq!(disk.entries[&demo].baseline.content, request.content);
+    assert_eq!(
+        disk.migration
+            .kept_local
+            .get(&local_only)
+            .map(String::as_str),
+        Some("retained")
+    );
+    let retry = prepare_target(&device, &server, &request).unwrap();
+    assert_eq!(retry.receipt, prepared.receipt);
+    assert_eq!(retry.entry_revision, prepared.entry_revision);
+    assert_eq!(server.uploads.get(), before + 1);
+}
+
+#[test]
+fn targeted_prepare_reuses_card_after_lost_reply_and_checks_account_before_save() {
+    let device = std::rc::Rc::new(ready_device(&user()));
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    device.create_skill("demo", "# original\n", SkillHubProfile::default());
+    device.sync(&server);
+    fs::write(device.skill("demo").join("SKILL.md"), "# frozen\n").unwrap();
+    let request = targeted_request(&device, &server, "demo");
+    let before = device.index();
+    let switching = device.clone();
+    *server.before_upload.borrow_mut() = Some(Box::new(move || {
+        switching
+            .guard
+            .switch_after
+            .set(Some(switching.guard.holds.get()));
+    }));
+    let uploads = server.uploads.get();
+    assert!(matches!(
+        prepare_target(&device, &server, &request),
+        Err(SyncError::AccountChanged)
+    ));
+    assert_eq!(device.index(), before);
+    assert_eq!(server.entry(&device.entry_id("demo")).author_skill_id, None);
+    assert_eq!(server.uploads.get(), uploads + 1);
+    device.guard.switch_after.set(None);
+    // Recovery uses the already uploaded immutable grant and the same save ID.
+    let prepared = prepare_target(&device, &server, &request).unwrap();
+    assert!(prepared.local_projection.is_ok());
+    assert_eq!(server.uploads.get(), uploads + 1);
+}
+
+#[test]
+fn targeted_prepare_stops_on_remote_deletion_rebind_and_legacy_index() {
+    for scenario in ["deleted", "rebound", "legacy", "unsupported"] {
+        let account = user();
+        let device = ready_device(&account);
+        let server = FakeServer::new();
+        server.version_policy_enabled.set(true);
+        device.create_skill("demo", "# original\n", SkillHubProfile::default());
+        device.sync(&server);
+        fs::write(device.skill("demo").join("SKILL.md"), "# saved\n").unwrap();
+        let request = targeted_request(&device, &server, "demo");
+        let id = device.entry_id("demo");
+        match scenario {
+            "legacy" => {
+                let mut index = device.index();
+                index.version = LEGACY_INDEX_VERSION;
+                save_index(&device.paths.skillhub_root, &index).unwrap();
+            }
+            "unsupported" => server.version_policy_enabled.set(false),
+            scenario => {
+                let mut entries = server.entries.borrow_mut();
+                let entry = &mut entries.get_mut(&id).unwrap().entry;
+                entry.revision += 1;
+                if scenario == "deleted" {
+                    entry.deleted = true;
+                } else {
+                    entry.author_skill_id = Some(user());
+                }
+            }
+        }
+        let before = device.index();
+        let uploads = server.uploads.get();
+        let result = prepare_target(&device, &server, &request);
+        match scenario {
+            "legacy" => assert!(matches!(result, Err(SyncError::Busy))),
+            "deleted" => assert!(matches!(result, Err(SyncError::EntryUnavailable))),
+            "unsupported" => assert!(matches!(result, Err(SyncError::Unsupported))),
+            _ => assert!(matches!(result, Err(SyncError::Fatal(_)))),
+        }
+        assert_eq!(device.index(), before);
+        assert_eq!(server.uploads.get(), uploads);
+        assert_eq!(device.read("demo", "SKILL.md"), "# saved\n");
+    }
+}
+
+#[test]
+fn targeted_save_reads_back_exact_receipt_after_response_loss() {
+    let device = ready_device(&user());
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    device.create_skill("demo", "# original\n", SkillHubProfile::default());
+    device.sync(&server);
+    fs::write(device.skill("demo").join("SKILL.md"), "# confirmed\n").unwrap();
+    let request = targeted_request(&device, &server, "demo");
+    let index = device.index();
+    server.lose_save_reply.set(true);
+    assert!(matches!(
+        prepare_target(&device, &server, &request),
+        Err(SyncError::Offline(_))
+    ));
+    assert_eq!(device.index(), index);
+    let saved = server.entry(&device.entry_id("demo"));
+    let saved_id = saved.version_state.version.unwrap().receipt_id;
+    let uploads = server.uploads.get();
+    let prepared = prepare_target(&device, &server, &request).unwrap();
+    assert!(prepared.local_projection.is_ok());
+    assert_eq!(prepared.receipt.receipt_id, saved_id);
+    assert_eq!(prepared.entry_revision, saved.revision + 1);
+    assert_eq!(server.uploads.get(), uploads);
+}
+
+#[test]
+fn targeted_historical_receipt_ignores_the_author_assets_latest_version() {
+    let device = ready_device(&user());
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    device.create_skill("demo", "# original\n", SkillHubProfile::default());
+    device.sync(&server);
+    fs::write(device.skill("demo").join("SKILL.md"), "# confirmed\n").unwrap();
+    let mut request = targeted_request(&device, &server, "demo");
+    let prepared = prepare_target(&device, &server, &request).unwrap();
+    let original_version = prepared.receipt.formal_version_id.clone().unwrap();
+    let next_formal = user();
+    let latest = crate::version_policy::VersionReceipt {
+        receipt_id: user(),
+        label: "0.1.2".into(),
+        card_sha256: prepared.receipt.card_sha256.clone(),
+        formal_version_id: Some(next_formal.clone()),
+        formal_label: Some("0.1.2".into()),
+    };
+    server
+        .formal_cards
+        .borrow_mut()
+        .insert(next_formal, latest.card_sha256.clone());
+    server.receipts.borrow_mut().insert(
+        prepared.entry_id.clone(),
+        vec![prepared.receipt.numbered().unwrap(), latest.clone()],
+    );
+    let revision = {
+        let mut entries = server.entries.borrow_mut();
+        let entry = &mut entries.get_mut(&prepared.entry_id).unwrap().entry;
+        entry.revision += 1;
+        entry.version_state.version = Some(latest.into());
+        entry.revision
+    };
+    request.target = TargetEntry::Bound {
+        id: prepared.entry_id,
+        revision,
+        author_skill_id: Some(prepared.author_skill_id),
+    };
+    request.version = SavedVersion::Receipt(prepared.receipt.receipt_id);
+    let index = device.index();
+    let uploads = server.uploads.get();
+    let historical = prepare_target(&device, &server, &request).unwrap();
+    assert_eq!(historical.receipt.formal_version_id, Some(original_version));
+    assert_eq!(device.index(), index);
+    assert_eq!(server.uploads.get(), uploads);
+}
+
+#[test]
+fn targeted_existing_author_requires_exact_formal_publication_after_recovery() {
+    use super::targeted::FormalReadiness;
+    let account = user();
+    let device = ready_device(&account);
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    device.create_skill("demo", "# original\n", SkillHubProfile::default());
+    device.sync(&server);
+    fs::write(device.skill("demo").join("SKILL.md"), "# first\n").unwrap();
+    let first_request = targeted_request(&device, &server, "demo");
+    let first = prepare_target(&device, &server, &first_request).unwrap();
+    assert!(matches!(first.formal, FormalReadiness::Ready { .. }));
+
+    fs::write(device.skill("demo").join("SKILL.md"), "# second\n").unwrap();
+    let mut request = targeted_request(&device, &server, "demo");
+    let second = prepare_target(&device, &server, &request).unwrap();
+    assert_eq!(second.author_skill_id, first.author_skill_id);
+    assert_eq!(second.formal, FormalReadiness::NeedsFormalPublish);
+    assert!(second.receipt.formal_version_id.is_none());
+
+    // Reopen the same workspace with the retained input after a later edit.
+    let reopened = device.signed_in_as(&account);
+    fs::write(reopened.skill("demo").join("SKILL.md"), "# later draft\n").unwrap();
+    let uploads = server.uploads.get();
+    let retried = prepare_target(&reopened, &server, &request).unwrap();
+    assert_eq!(retried.formal, FormalReadiness::NeedsFormalPublish);
+    assert_eq!(retried.receipt, second.receipt);
+    assert_eq!(server.uploads.get(), uploads);
+
+    // Model #828 binding the exact receipt after explicit frozen publication.
+    let version_id = user();
+    server
+        .formal_cards
+        .borrow_mut()
+        .insert(version_id.clone(), second.receipt.card_sha256.clone());
+    let revision = {
+        let mut entries = server.entries.borrow_mut();
+        let entry = &mut entries.get_mut(&second.entry_id).unwrap().entry;
+        entry
+            .version_state
+            .version
+            .as_mut()
+            .unwrap()
+            .formal_version_id = Some(version_id.clone());
+        entry.revision += 1;
+        entry.revision
+    };
+    request.target = TargetEntry::Bound {
+        id: second.entry_id,
+        revision,
+        author_skill_id: Some(second.author_skill_id),
+    };
+    request.version = SavedVersion::Receipt(second.receipt.receipt_id);
+    let published = prepare_target(&reopened, &server, &request).unwrap();
+    assert_eq!(published.formal, FormalReadiness::Ready { version_id });
+    assert_eq!(reopened.read("demo", "SKILL.md"), "# later draft\n");
+    assert_eq!(server.uploads.get(), uploads);
+}
+
+#[test]
+fn targeted_derived_entries_require_explicit_author_and_repair_a_missing_index() {
+    for (kind, acquisition) in [
+        ("team", AcquisitionSource::Team),
+        ("marketplace", AcquisitionSource::Marketplace),
+    ] {
+        let device = ready_device(&user());
+        let server = FakeServer::new();
+        server.version_policy_enabled.set(true);
+        device.create_skill("demo", "# original\n", SkillHubProfile::default());
+        device.sync(&server);
+        fs::write(device.skill("demo").join("SKILL.md"), "# first\n").unwrap();
+        let first = prepare_target(
+            &device,
+            &server,
+            &targeted_request(&device, &server, "demo"),
+        )
+        .unwrap();
+        let source = user();
+        {
+            let mut entries = server.entries.borrow_mut();
+            let entry = &mut entries.get_mut(&first.entry_id).unwrap().entry;
+            entry.source_kind = kind.into();
+            entry.source_skill_id = Some(source.clone());
+            entry.revision += 1;
+        }
+        device.edit_sidecar("demo", |p| p.acquisition_source = Some(acquisition));
+        fs::write(device.skill("demo").join("SKILL.md"), "# second\n").unwrap();
+        let mut request = targeted_request(&device, &server, "demo");
+        let revision = server.entry(&first.entry_id).revision;
+        request.target = TargetEntry::Bound {
+            id: first.entry_id.clone(),
+            revision,
+            author_skill_id: None,
+        };
+        let uploads = server.uploads.get();
+        assert!(matches!(
+            prepare_target(&device, &server, &request),
+            Err(SyncError::Fatal(_))
+        ));
+        assert_eq!(server.uploads.get(), uploads);
+        request.target = TargetEntry::Bound {
+            id: first.entry_id.clone(),
+            revision,
+            author_skill_id: Some(first.author_skill_id.clone()),
+        };
+        let saved = prepare_target(&device, &server, &request).unwrap();
+        assert!(saved.local_projection.is_ok());
+        assert_eq!(saved.author_skill_id, first.author_skill_id);
+        assert_eq!(server.entry(&saved.entry_id).source_skill_id, Some(source));
+        assert_eq!(server.entry(&saved.entry_id).source_kind, kind);
+
+        let mut index = device.index();
+        let row = index.entries.remove(&saved.entry_id).unwrap();
+        save_index(&device.paths.skillhub_root, &index).unwrap();
+        request.target = TargetEntry::Bound {
+            id: saved.entry_id.clone(),
+            revision: saved.entry_revision,
+            author_skill_id: Some(saved.author_skill_id),
+        };
+        request.version = SavedVersion::Receipt(saved.receipt.receipt_id);
+        let repaired = prepare_target(&device, &server, &request).unwrap();
+        assert!(repaired.local_projection.is_ok());
+        assert_eq!(device.index().entries[&saved.entry_id], row);
+        assert_eq!(server.uploads.get(), uploads + 1);
+    }
+}
+
+#[test]
+fn targeted_explicit_join_uses_the_local_uuid_and_preserves_other_migration_intent() {
+    let device = ready_device(&user());
+    let server = FakeServer::new();
+    server.version_policy_enabled.set(true);
+    device.create_skill("demo", "# confirmed\n", SkillHubProfile::default());
+    device.create_skill("other", "# untouched\n", SkillHubProfile::default());
+    let request = targeted_request(&device, &server, "demo");
+    let other = device.sidecar("other").id.unwrap();
+    let mut index = device.index();
+    index.migration.confirmed_local_ids.insert(other.clone());
+    save_index(&device.paths.skillhub_root, &index).unwrap();
+    let result = prepare_target(&device, &server, &request).unwrap();
+    assert!(result.local_projection.is_ok());
+    assert_eq!(result.entry_id, request.local_id);
+    assert_eq!(device.entry_id("demo"), request.local_id);
+    assert!(device.sidecar("other").library_entry_id.is_none());
+    assert_eq!(server.active().len(), 1);
+    assert!(device
+        .index()
+        .migration
+        .confirmed_local_ids
+        .contains(&other));
+    let retried = prepare_target(&device, &server, &request).unwrap();
+    assert_eq!(retried.receipt, result.receipt);
+    assert_eq!(server.active().len(), 1);
+    assert_eq!(server.uploads.get(), 1);
+}
+
+#[test]
+fn full_pass_yields_to_foreground_writer_in_another_process() {
+    use super::index::IndexWriter;
+    use std::time::{Duration, Instant};
+    const CHILD_ROOT: &str = "SKILLHUB_827_TEST_CHILD_ROOT";
+    const CHILD_USER: &str = "SKILLHUB_827_TEST_CHILD_USER";
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let root = PathBuf::from(root);
+        let account = std::env::var(CHILD_USER).unwrap();
+        let _foreground = IndexWriter::foreground(&root, &account).unwrap();
+        fs::write(root.join("foreground-waiting"), []).unwrap();
+        let writer = IndexWriter::lock(&root, &account).unwrap();
+        let mut index = writer.load().unwrap();
+        index
+            .migration
+            .kept_local
+            .insert(account, "foreground".into());
+        writer.save(&index).unwrap();
+        return;
+    }
+    let account = user();
+    let device = ready_device(&account);
+    let server = FakeServer::new();
+    for skill in ["first", "second"] {
+        device.create_skill(skill, "# original\n", SkillHubProfile::default());
+    }
+    device.sync(&server);
+    for skill in ["first", "second"] {
+        fs::write(device.skill(skill).join("SKILL.md"), "# edited\n").unwrap();
+    }
+    let child = std::rc::Rc::new(RefCell::new(None));
+    let waiting_child = child.clone();
+    let root = device.paths.skillhub_root.clone();
+    let child_account = account.clone();
+    *server.before_upload.borrow_mut() = Some(Box::new(move || {
+        let process = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "library_sync::tests::full_pass_yields_to_foreground_writer_in_another_process",
+            ])
+            .env(CHILD_ROOT, &root)
+            .env(CHILD_USER, child_account)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        while !root.join("foreground-waiting").exists() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        *waiting_child.borrow_mut() = Some(process);
+    }));
+    let observed = std::rc::Rc::new(Cell::new(0));
+    let write_count = observed.clone();
+    let root = device.paths.skillhub_root.clone();
+    let index_account = account.clone();
+    *server.after_write.borrow_mut() = Some(Box::new(move |_| {
+        let writes = write_count.get() + 1;
+        write_count.set(writes);
+        if writes == 2 {
+            let index = load_index(&root, &index_account).unwrap();
+            assert_eq!(
+                index
+                    .migration
+                    .kept_local
+                    .get(&index_account)
+                    .map(String::as_str),
+                Some("foreground")
+            );
+        }
+    }));
+    let report = device.sync(&server);
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert!(child.borrow_mut().take().unwrap().wait().unwrap().success());
+    assert_eq!(observed.get(), 2);
+    assert_eq!(
+        device
+            .index()
+            .migration
+            .kept_local
+            .get(&account)
+            .map(String::as_str),
+        Some("foreground")
+    );
 }
 
 #[test]
@@ -448,6 +976,13 @@ impl FakeServer {
 }
 
 impl LibraryApi for FakeServer {
+    async fn verify_author(&self, skill_id: &str, _user_id: &str) -> Result<(), ApiError> {
+        assert!(self.entries.borrow().values().any(|stored| {
+            stored.entry.author_skill_id.as_deref() == Some(skill_id) && !stored.entry.deleted
+        }));
+        Ok(())
+    }
+
     async fn catalog_install(&self) -> Result<bool, ApiError> {
         Ok(self.catalog_enabled.get())
     }
@@ -648,7 +1183,7 @@ impl LibraryApi for FakeServer {
             self.resolve(&request.source)?;
         self.grants.borrow_mut().insert(card_sha256.clone());
         let card = self.cards.borrow()[&card_sha256].card.clone();
-        let entry = RemoteEntry {
+        let mut entry = RemoteEntry {
             source_origin: matches!(request.source, EntrySource::Catalog { .. })
                 .then(|| crate::catalog::origin().unwrap()),
             source_version_id: if let EntrySource::Catalog { version, .. } = &request.source {
@@ -685,6 +1220,28 @@ impl LibraryApi for FakeServer {
             migration_key: request.migration_key.clone(),
             card: Some(card),
         };
+        if let Some(crate::version_policy::VersionIntent::Save {
+            request_id,
+            label,
+            card_sha256,
+            ..
+        }) = &request.version_intent
+        {
+            let receipt = crate::version_policy::VersionReceipt {
+                receipt_id: request_id.clone(),
+                label: label.clone(),
+                card_sha256: card_sha256.clone(),
+                formal_version_id: None,
+                formal_label: None,
+            };
+            self.receipts
+                .borrow_mut()
+                .entry(entry.id.clone())
+                .or_default()
+                .push(receipt.clone());
+            entry.version_state.version_high_water = crate::version_policy::ordinal(label);
+            entry.version_state.version = Some(receipt.into());
+        }
         self.entries.borrow_mut().insert(
             request.id.clone(),
             StoredEntry {
@@ -973,6 +1530,42 @@ impl LibraryApi for FakeServer {
             code: None,
             status: 400,
             message: "unused".into(),
+        })
+    }
+
+    async fn author_asset_at_revision(
+        &self,
+        id: &str,
+        revision: u64,
+        _inherit_from: Option<&str>,
+    ) -> Result<AuthorAsset, ApiError> {
+        let mut entries = self.entries.borrow_mut();
+        let entry = &mut entries.get_mut(id).expect("target exists").entry;
+        if entry.deleted || entry.revision != revision {
+            return Err(ApiError::Conflict {
+                code: None,
+                message: "target changed".into(),
+                entry: Some(Box::new(entry.clone())),
+            });
+        }
+        let receipt = entry.version_state.version.as_mut().expect("saved receipt");
+        let version_id = uuid::Uuid::new_v4().to_string();
+        let skill_id = uuid::Uuid::new_v4().to_string();
+        self.formal_cards
+            .borrow_mut()
+            .insert(version_id.clone(), receipt.card_sha256.clone());
+        receipt.formal_version_id = Some(version_id);
+        receipt.formal_label = receipt.label.clone();
+        let skill = super::api::AuthorAssetSkill {
+            id: skill_id.clone(),
+            current_version: receipt.label.clone().expect("numbered"),
+            name: entry.name.clone(),
+        };
+        entry.author_skill_id = Some(skill_id);
+        entry.revision += 1;
+        Ok(AuthorAsset {
+            skill,
+            entry: entry.clone(),
         })
     }
 
@@ -1908,6 +2501,65 @@ pub(crate) fn remote_content_change_is_downloaded_when_local_is_unchanged() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_deep_selfhost_sync_lands_and_reopens_history() {
+    use crate::{commands, version_policy};
+
+    let server = FakeServer::new();
+    let account = user();
+    let source = ready_device(&account);
+    source.create_skill("demo", "# First version\n", SkillHubProfile::default());
+    assert_eq!(source.sync(&server).uploaded, 1);
+
+    let mut device = Device::new(&account);
+    let space = format!("selfhost-{}", "a".repeat(64));
+    let space_root = device.paths.skillhub_root.join("spaces").join(&space);
+    device.paths.managed_root = space_root.join("accounts").join(&account).join("skills");
+    device.guard.space_id = space;
+    fs::create_dir_all(&device.paths.managed_root).unwrap();
+    let mut index = device.index();
+    index.migration.completed = true;
+    save_index(&space_root, &index).unwrap();
+
+    let report = device.sync(&server);
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert_eq!(report.downloaded, 1);
+    let root = device.skill("demo");
+    assert!(fs::symlink_metadata(root.join(".git")).unwrap().is_dir());
+    assert!(git2::Repository::open(&root)
+        .err()
+        .expect("the direct libgit2 path still exceeds the Windows limit")
+        .message()
+        .contains("path too long"));
+    let first = version_policy::head(&root).unwrap();
+    assert_eq!(device.read("demo", "SKILL.md"), "# First version\n");
+
+    source.write("demo", "SKILL.md", "# Second version\n");
+    assert_eq!(source.sync(&server).uploaded, 1);
+    let report = device.sync(&server);
+    assert!(report.problems.is_empty(), "{report:?}");
+    assert_eq!(report.downloaded, 1);
+    let second = version_policy::head(&root).unwrap();
+    assert_ne!(first, second);
+    assert!(commands::git_versions_at_path(&root).len() >= 2);
+    let reopened = crate::skill_repository::SkillRepository::open(&root).unwrap();
+    let first_id = git2::Oid::from_str(&first).unwrap();
+    assert!(reopened.find_commit(first_id).is_ok());
+    let config = fs::read(root.join(".git/config")).unwrap();
+    assert!(!String::from_utf8_lossy(&config).contains("shg-"));
+
+    device.write("demo", "notes.txt", "unsynced local bytes");
+    assert!(commands::working_copy_state_for_path(&root).0);
+    assert_eq!(
+        version_policy::head(&root).as_deref(),
+        Some(second.as_str())
+    );
+    assert_eq!(device.read("demo", "notes.txt"), "unsynced local bytes");
+    assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+    assert_eq!(device.skill_ids(), ["demo"]);
+}
+
 #[test]
 pub(crate) fn different_profile_fields_are_merged_and_same_field_creates_a_copy() {
     let server = FakeServer::new();
@@ -2356,12 +3008,22 @@ pub(crate) fn entry_list_shows_local_downloadable_and_recycled_entries_without_n
     mac.create_skill("delta", "# Mac\n", SkillHubProfile::default());
 
     let index = load_index(&mac.paths.skillhub_root, &account).unwrap();
-    let remote = server
+    let mut remote = server
         .entries
         .borrow()
         .values()
         .map(|stored| stored.entry.clone())
         .collect::<Vec<_>>();
+    let source_id = user();
+    let author_id = user();
+    for entry in &mut remote {
+        if entry.id == alpha {
+            entry.author_skill_id = Some(author_id.clone());
+        }
+        if entry.id == alpha || entry.id == beta {
+            entry.source_skill_id = Some(source_id.clone());
+        }
+    }
     let list = summarize_entries(remote, &index, |skill_id| mac.skill(skill_id).is_dir());
     let by_id = |id: &str| {
         list.iter()
@@ -2371,11 +3033,17 @@ pub(crate) fn entry_list_shows_local_downloadable_and_recycled_entries_without_n
     };
 
     let local = by_id(&alpha);
+    let json = serde_json::to_value(&local).unwrap();
+    assert_eq!(json["authorSkillId"], author_id);
+    assert_eq!(json["serverSkillId"], author_id);
     assert_eq!(
         (local.local_skill_id.as_deref(), local.deleted),
         (Some("alpha"), false)
     );
     let pending_here = by_id(&beta);
+    let json = serde_json::to_value(&pending_here).unwrap();
+    assert!(json["authorSkillId"].is_null());
+    assert_eq!(json["serverSkillId"], source_id);
     assert_eq!(
         (pending_here.local_skill_id, pending_here.deleted),
         (None, false)

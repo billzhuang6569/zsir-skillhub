@@ -131,7 +131,7 @@ test('only the owner of a Skill that may generate an avatar can change it: never
   assert.equal(avatars.canChangeSkillAvatar(cloud, 'owner'), true)
   assert.equal(avatars.canChangeSkillAvatar({ ...cloud, serverOwnerId: 'someone-else' }, 'owner'), false)
   const sheet = source('src/components/SkillDetailSheet.tsx')
-  assert.match(sheet, /if \(!capabilities\.avatarUpload \|\| !currentUser \|\| !canChangeSkillAvatar\(skill, currentUser\.id\)\) return statusOnly \? null : icon/)
+  assert.match(sheet, /if \(!currentUser \|\| \(!queued && !legacy\)\) return statusOnly \? null : icon/)
   assert.match(sheet, /aria-label="Change avatar"/)
   assert.match(sheet, /<Icon name="camera" size=\{10\} \/>/)
   assert.match(sheet, /function SkillAvatarControl\(/)
@@ -165,12 +165,13 @@ test('the inspector mounts the owner avatar control in its header and connects t
   let index = 0
   let mounted = false
   let avatarUpload = true
+  let avatarSelection = false
   const picked = { mimeType: 'image/png', dataBase64: 'image' }
   const bindings = {
     require: () => jsxRuntime,
     exports: {},
     useI18n: () => undefined,
-    useSpaceCapabilities: () => ({ avatarUpload }),
+    useSpaceCapabilities: () => ({ avatarUpload, avatarSelection }),
     useStore: Object.assign((selector: (value: typeof account) => unknown) => selector(account), { getState: () => account }),
     readAuthSpace: () => space,
     useMotionPresence: () => true,
@@ -186,9 +187,18 @@ test('the inspector mounts the owner avatar control in its header and connects t
       return state[position]
     },
     useLayoutEffect: (effect: () => void) => { if (!mounted) { mounted = true; effect() } },
+    useEffect: () => undefined,
     SkillAvatarIcon: 'skill-avatar', Icon: 'svg', MotionPresence: 'presence',
     FocusTrapDialog: 'avatar-dialog', AvatarCropDialog: 'crop-dialog', ConfirmModal: 'confirm-dialog',
     canChangeSkillAvatar: avatars.canChangeSkillAvatar,
+    avatarSelectionTarget: () => avatarSelection ? { type: 'author', skillId: 'cloud-id' } : null,
+    useSkillAvatarDisplay: () => ({}),
+    usePendingAvatarJob: () => undefined,
+    useOperationJobsReady: () => true,
+    useSessionEpoch: () => 0,
+    isTeamDetailSkill: () => false,
+    avatarPreviewUrl: () => 'data:image/png;base64,fixture',
+    saveAvatarSelection: async (_skill: LocalSkill, image?: unknown) => { calls.push(image ? 'queued-upload' : 'queued-restore') },
     pickAvatarSource: async () => { calls.push('pick'); return picked },
     uploadCustomSkillAvatar: async () => { calls.push('upload'); return { status: 'applied' } },
     restoreGeneratedSkillAvatar: async () => { calls.push('restore'); return { status: 'applied' } },
@@ -233,6 +243,21 @@ test('the inspector mounts the owner avatar control in its header and connects t
   assert.equal(confirm?.props.title, 'Restore default avatar?')
   await invoke(confirm, 'onConfirm')
   assert.deepEqual(calls, ['pick', 'upload', 'Avatar updated', 'restore', 'Restored default avatar'])
+
+  avatarSelection = true
+  calls.length = 0
+  await invoke(find(render(), 'button', props => props['aria-label'] === 'Change avatar'), 'onClick')
+  await invoke(find(render(), 'button', props => Children.toArray(props.children).includes('Upload Image')), 'onClick')
+  await invoke(find(render(), 'crop-dialog'), 'onConfirm', image)
+  assert.deepEqual(calls, ['pick'])
+  assert.equal(find(render(), 'skill-avatar', props => props.size === 84)?.props.previewUrl, 'data:image/png;base64,fixture')
+  await invoke(find(render(), 'button', props => props.children === 'Save'), 'onClick')
+  assert.deepEqual(calls, ['pick', 'queued-upload'])
+  assert.equal(find(render(), 'avatar-dialog'), undefined)
+  await invoke(find(render(true), 'button', props => props.children === 'Restore default'), 'onClick')
+  assert.equal(find(render(true), 'skill-avatar', props => props.size === 84)?.props.avatarUrl, null)
+  await invoke(find(render(true), 'button', props => props.children === 'Save'), 'onClick')
+  assert.deepEqual(calls, ['pick', 'queued-upload', 'queued-restore'])
 })
 
 type Sent = { url: string; method: string; body: Record<string, unknown> | null }

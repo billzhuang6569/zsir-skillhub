@@ -265,6 +265,7 @@ function SkillsPage() {
   const [selectedLocalIds, setSelectedLocalIds] = useState<Set<string>>(() => new Set())
   const [managedScope, setManagedScope] = useState<ManagedScope>('all')
   const [cloudBatch, setCloudBatch] = useState<{ skills: LocalSkill[]; action: 'share' | 'delete' } | null>(null)
+  const [shareSelectionRevision, setShareSelectionRevision] = useState(0)
   // Stable identity: an inline arrow here defeated memo(SkillLibraryList) on every page render.
   const startCloudBatch = useCallback((batch: LocalSkill[], action: 'share' | 'delete'): void => setCloudBatch(current => current ?? { skills: batch, action }), [])
   const [agentFilter, setAgentFilter] = useState<string[]>([])
@@ -1224,8 +1225,8 @@ function SkillsPage() {
             ? loadError ? null : cloudLoading && !libraryEntries ? <SkeletonBlock layout="rows" label={LOADING_COPY.skills} /> : <EmptyManagedSkills onImport={startImport} />
             : filtered.length > 0 || (skillTab === 'tags' && !managedFiltering)
               ? skillTab === 'tags'
-                ? <SkillTagGroups allSkills={managedSkills} skills={filtered} filtering={managedFiltering} batchBarTarget={batchBarTarget} selectionResetKey={JSON.stringify([searchQuery, categoryFilter, managedScope, agentFilter, skillSortPreference])} onBatch={startCloudBatch} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />
-                : <SkillLibraryList skills={filtered} batchBarTarget={batchBarTarget} onSelectionChange={setBatchCount} selectionResetKey={JSON.stringify([searchQuery, categoryFilter, managedScope, agentFilter, skillSortPreference])} onBatch={startCloudBatch} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />
+                ? <SkillTagGroups allSkills={managedSkills} skills={filtered} filtering={managedFiltering} batchBarTarget={batchBarTarget} selectionResetKey={JSON.stringify([searchQuery, categoryFilter, managedScope, agentFilter, skillSortPreference, shareSelectionRevision])} onBatch={startCloudBatch} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />
+                : <SkillLibraryList skills={filtered} batchBarTarget={batchBarTarget} onSelectionChange={setBatchCount} selectionResetKey={JSON.stringify([searchQuery, categoryFilter, managedScope, agentFilter, skillSortPreference, shareSelectionRevision])} onBatch={startCloudBatch} envKeysBySkill={envKeysBySkill} envPolicyErrorBySkill={envPolicyErrorBySkill} />
               : <EmptyState copy={agentFilter.length > 0 && !agentHasSkills ? EMPTY_COPY.skillsAgentScope : managedScope === 'team' && agentFilter.length === 0 ? EMPTY_COPY.skillsTeamScope : EMPTY_COPY.skillsNoMatch}><button type="button" className="btn btn-white btn-sm" onClick={clearManagedFilters}><Icon name="rotate-ccw" size={12} />{CLEAR_FILTERS_LABEL}</button></EmptyState>
         )}
       </MotionPanel>
@@ -1297,7 +1298,7 @@ function SkillsPage() {
         </div>
       )}
 
-      <MotionPresence>{cloudBatch && <SkillBatchDialog skills={cloudBatch.skills} action={cloudBatch.action} onClose={() => setCloudBatch(null)} />}</MotionPresence>
+      <MotionPresence>{cloudBatch && <SkillBatchDialog skills={cloudBatch.skills} action={cloudBatch.action} onClose={() => setCloudBatch(null)} onShared={() => setShareSelectionRevision(value => value + 1)} />}</MotionPresence>
       <MotionPresence>{showImport && (
         <FocusTrapDialog className="modal-layer" label={t("Import Skill")} onEscape={closeImport}>
           <div className="modal-card">

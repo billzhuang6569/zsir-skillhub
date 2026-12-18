@@ -66,6 +66,8 @@ Object.assign(fake, {
     count: async (args: { where: Where }): Promise<number> => [...state.rows.values()].filter(row => matches(row, args.where)).length,
   },
   skill: { findFirst: async (): Promise<{ id: string }> => ({ id: 'skill' }), updateMany: async (): Promise<{ count: number }> => ({ count: 1 }) },
+  skillAvatarChoice: { findFirst: async (): Promise<null> => null },
+  $queryRaw: async (): Promise<unknown[]> => [],
   $transaction: async (fn: (tx: unknown) => Promise<unknown>): Promise<unknown> => fn(fake),
 })
 vi.mock('../db.js', () => ({ db: fake }))

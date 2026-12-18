@@ -35,6 +35,17 @@ function fixture(): AvatarModelSnapshot {
 
 afterEach(() => vi.unstubAllGlobals())
 describe('avatar model verification', () => {
+  it('accepts a pinned blank with a ready task still retained in both read modes', async () => {
+    const data = fixture()
+    data.anchors[0].skillId = 'skill'
+    data.skills = [{ id: 'skill', authorId: 'owner', deletedAt: null, avatarUrl: null, avatarStatus: 'none' }]
+    data.choices = [{ id: 'choice', ownerId: 'owner', skillId: 'skill', entryId: null, revision: 2,
+      customUrl: null, customAssetId: null, customUpdatedAt: null, restoreJobId: null, historyOverride: true }]
+    expect(inspectAvatarModel(data, 'legacy').differences).toEqual([])
+    expect(inspectAvatarModel(data, 'variants').differences).toEqual([])
+    database.$transaction.mockResolvedValue(data)
+    await expect(assertAvatarReadModeAvailable('variants')).resolves.toBeUndefined()
+  })
   it('variants permits active jobs in distinct styles but rejects duplicate active versions of one style at startup', async () => {
     const data = fixture()
     const style = { ...classicAvatarStyle, styleId: 'other-style' }

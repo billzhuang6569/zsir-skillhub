@@ -7,8 +7,9 @@ import { lockUserMutation } from './mutation-lock.js'
 import { avatarPromptHash } from './avatar-model.js'
 import { latestAvatarStyle } from './avatar-styles.js'
 import type { AvatarStyle } from './avatar-style-catalog.js'
-import { fillEmptyListingAvatar, selectionDisplaySelect, type SelectionDisplay } from './avatar-selection.js'
+import { fillEmptyListingAvatar, finishAvatarChoiceRestore, selectionDisplaySelect, type SelectionDisplay } from './avatar-selection.js'
 import { AvatarError, retryTarget, secondsUntilNextUtcMidnight, utcDay, type AvatarAttemptKind } from './skill-avatars.js'
+import { rememberReadyTaskAvatar } from './skill-avatar-choice-write.js'
 
 type Tx = Prisma.TransactionClient
 export type AvatarTask = SkillAvatar & { selection?: SelectionDisplay | null; job?: AvatarGenerationJob }
@@ -194,6 +195,7 @@ export async function persistAvatarJob(task: AvatarTask, data: Prisma.AvatarGene
     }, data: { ...data, ...(typeof data.prompt === 'string' ? { promptSha256: avatarPromptHash(data.prompt) } : {}) } })
     if (updated.count !== 1) return false
     const job = await tx.avatarGenerationJob.findUniqueOrThrow({ where: { id } })
+    let restoredVariantId: string | undefined
     if (job.status === 'ready') {
       if (!job.url || !job.assetId || !job.path) throw new Error('AVATAR_READY_INCOMPLETE')
       const result = {
@@ -205,13 +207,21 @@ export async function persistAvatarJob(task: AvatarTask, data: Prisma.AvatarGene
       const existing = await tx.avatarVariant.findUnique({ where: { jobId: id } })
       if (existing && Object.entries(result).some(([key, value]) => existing[key as keyof typeof result] !== value)) throw new Error('AVATAR_VARIANT_CONFLICT')
       const variant = existing ?? await tx.avatarVariant.create({ data: result })
+      restoredVariantId = variant.id
       await tx.avatarSelection.updateMany({ where: { ownerId: job.ownerId, logicalSkillId: job.logicalSkillId,
         currentJobId: id, revision: job.selectionRevision, source: 'generated' }, data: { variantId: variant.id } })
     }
     await mirrorAvatarJob(tx, job.logicalSkillId)
-    if (job.status === 'ready') {
-      const identity = await tx.skillAvatar.findUniqueOrThrow({ where: { id: job.logicalSkillId }, select: { skillId: true } })
-      await fillEmptyListingAvatar(tx, job.ownerId, identity.skillId)
+    if (job.status === 'ready' || job.status === 'failed') {
+      const identity = await tx.skillAvatar.findUniqueOrThrow({ where: { id: job.logicalSkillId },
+        select: { id: true, ownerId: true, skillId: true, localSkillId: true, currentJobId: true } })
+      if (identity.currentJobId === job.id) {
+        await finishAvatarChoiceRestore(tx, job.id, identity, job.status === 'ready' ? job.url : null, restoredVariantId)
+      }
+      if (job.status === 'ready') {
+        await fillEmptyListingAvatar(tx, job.ownerId, identity.skillId)
+        await rememberReadyTaskAvatar(tx, identity)
+      }
     }
     return true
   })

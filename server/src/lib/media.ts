@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { config } from '../config.js'
 import * as builtin from '../providers/builtin-media.js'
 import * as picem from '../providers/picem-media.js'
@@ -11,6 +12,11 @@ export type MediaUploadOptions = {
   visibility: 'public' | 'private'
   ownerRef: string
   userId?: string
+  stageAvatarChoice?: true
+}
+
+export function mediaUploadKey(bytes: Buffer, options: MediaUploadOptions): string {
+  return createHash('sha256').update(JSON.stringify(options)).update(bytes).digest('hex')
 }
 
 export type MediaService = {

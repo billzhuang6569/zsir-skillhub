@@ -3,7 +3,7 @@ import { useStore, type LocalSkill } from '../store/index.js'
 import { readAuthSpace } from '../store/index.js'
 import {
   ApiError, apiEnsureCloudSkillAvatar, apiEnsureSkillAvatar, apiGetSkillAvatars, apiRestoreCloudSkillAvatar, apiRestoreSkillAvatar,
-  apiUploadCloudSkillAvatar, apiUploadSkillAvatar, sameSpace, type ApiSkillAvatar, type CustomAvatarImage, type SkillAvatarRegistration,
+  apiUploadCloudSkillAvatar, apiUploadSkillAvatar, sameSpace, type ApiAvatarSelection, type ApiSkillAvatar, type CustomAvatarImage, type SkillAvatarRegistration,
 } from './api.js'
 import { cacheSkillAvatar, ensureSkillAvatarIdentity, readAvatarParking, writeAvatarParking } from './tauri.js'
 import { mayGenerateSkillAvatar } from './skills.js'
@@ -13,6 +13,7 @@ import {
   releaseAvatarParking, type AvatarRetryState,
 } from './avatar-retry.js'
 import { AVATAR_STATUS_CONFLICT, avatarIdentityFor, parkingResolvedByReadBack, parseParkedAvatars, type AvatarIdentity } from './avatar-identity.js'
+import { avatarDisplayKey, isPersonalAvatarSource, readAvatarSelection } from './avatar-selection.js'
 
 /**
  * The identity and sanitized-on-Server introduction a local Skill registers its avatar
@@ -70,10 +71,42 @@ export type CustomAvatarOutcome ={ status: 'applied'; avatar: ApiSkillAvatar } |
 const displayRevisions = new Map<string, number>()
 const displayRevision = (skillId: string): number => displayRevisions.get(skillId) ?? 0
 
-async function applyCustomAvatarResult(skill: LocalSkill, userId: string, result: ApiSkillAvatar, current: () => boolean): Promise<CustomAvatarOutcome> {
+/** The outbox projects verified results only. Local sidecars never receive preview bytes. */
+export function cacheConfirmedAvatarSelection(key: string, selection: ApiAvatarSelection, userId: string, space: SpaceHandle): void {
+  const state = useStore.getState()
+  if (state.currentUser?.id !== userId || !sameSpace(readAuthSpace(), space)) return
+  const matches = (skill: LocalSkill): boolean => avatarDisplayKey(skill, userId, state.libraryEntries) === key
+  const isEligible = (skill: LocalSkill): boolean => matches(skill)
+    && (skill.avatarSelectionRevision === undefined || skill.avatarSelectionRevision < selection.selectionRevision
+      || (skill.avatarSelectionRevision === selection.selectionRevision && skill.avatarRestorePending === true))
+  const apply = (skill: LocalSkill): LocalSkill => isEligible(skill) ? {
+    ...skill, avatarUrl: selection.avatarUrl, avatarStatus: selection.avatarStatus, avatarSource: selection.avatarSource,
+    avatarSelectionRevision: selection.selectionRevision, avatarRestorePending: selection.restorePending, avatarAccountUserId: userId,
+  } : skill
+  const local = state.skills.filter(isEligible)
+  for (const skill of local) {
+    displayRevisions.set(skill.id, displayRevision(skill.id) + 1)
+    session?.settled.delete(skill.id)
+  }
+  for (const skill of state.skills) {
+    if (!skill.localPath) continue
+    const alreadyDisplayed = skill.avatarAccountUserId === userId && skill.avatarSelectionRevision === selection.selectionRevision
+      && skill.avatarUrl === selection.avatarUrl && skill.avatarStatus === selection.avatarStatus && matches(skill)
+    if (isEligible(skill) || alreadyDisplayed) {
+      void cacheSkillAvatar(skill.id, userId, selection.avatarUrl, selection.avatarStatus, space, isPersonalAvatarSource(skill)).catch(() => undefined)
+    }
+  }
+  const teams = Object.entries(state.teamSkills).filter(([, skills]) => skills.some(isEligible))
+  if (local.length || teams.length) useStore.setState({
+    ...(local.length ? { skills: state.skills.map(apply) } : {}),
+    ...(teams.length ? { teamSkills: { ...state.teamSkills, ...Object.fromEntries(teams.map(([teamId, skills]) => [teamId, skills.map(apply)])) } } : {}),
+  })
+}
+
+async function applyCustomAvatarResult(skill: LocalSkill, userId: string, result: ApiSkillAvatar, space: SpaceHandle, current: () => boolean): Promise<CustomAvatarOutcome> {
   if (!current()) return { status: 'stale' }
   displayRevisions.set(skill.id, displayRevision(skill.id) + 1)
-  if (skill.localPath) await cacheSkillAvatar(skill.id, userId, result.avatarUrl, result.avatarStatus)
+  if (skill.localPath) await cacheSkillAvatar(skill.id, userId, result.avatarUrl, result.avatarStatus, space, isPersonalAvatarSource(skill))
   if (!current()) return { status: 'stale' }
   useStore.setState(state => ({ skills: state.skills.map(item => item.id === skill.id && item.serverId === skill.serverId
     ? { ...item, avatarUrl: result.avatarUrl, avatarStatus: result.avatarStatus, avatarSource: result.avatarSource ?? 'generated', avatarAccountUserId: userId }
@@ -98,7 +131,7 @@ export async function uploadCustomSkillAvatar(skill: LocalSkill, image: CustomAv
   } else if (skill.serverId) {
     result = await apiUploadCloudSkillAvatar(skill.serverId, image, space)
   } else throw new Error('Cannot identify this Skill’s avatar')
-  return applyCustomAvatarResult(skill, userId, result, current)
+  return applyCustomAvatarResult(skill, userId, result, space, current)
 }
 
 /** 恢复自动生成; a 429 / 503 leaves the custom image untouched on the Server and here. */
@@ -114,7 +147,7 @@ export async function restoreGeneratedSkillAvatar(skill: LocalSkill, userId: str
   } else if (skill.serverId) {
     result = await apiRestoreCloudSkillAvatar(skill.serverId, space)
   } else throw new Error('Cannot identify this Skill’s avatar')
-  return applyCustomAvatarResult(skill, userId, result, current)
+  return applyCustomAvatarResult(skill, userId, result, space, current)
 }
 
 /** When the caller should run the next pass; null means only an inventory change or focus needs one. */
@@ -150,12 +183,13 @@ export async function refreshSkillAvatarSelections(userId: string, space: SpaceH
     const avatar = identity ? items.find(item => item.localSkillId === identity.stableId)
       ?? items.find(item => typeof item.localSkillId === 'string' && identity.aliasLocalIds.includes(item.localSkillId))
       : skill.serverId ? items.find(item => item.skillId === skill.serverId) : undefined
-    if (!avatar) continue
-    pending ||= avatar.avatarStatus === 'pending'
-    if (skill.localPath) await cacheSkillAvatar(skill.id, userId, avatar.avatarUrl, avatar.avatarStatus, space)
+    if (!avatar || !canApplyAvatarRead(skill, avatar)) continue
+    pending ||= avatar.avatarStatus === 'pending' || avatar.restorePending === true
+    if (skill.localPath) await cacheSkillAvatar(skill.id, userId, avatar.avatarUrl, avatar.avatarStatus, space, isPersonalAvatarSource(skill))
     if (!fresh()) continue
     useStore.setState(state => ({ skills: state.skills.map(item => item.id === skill.id && item.serverId === skill.serverId
-      ? { ...item, avatarUrl: avatar.avatarUrl, avatarStatus: avatar.avatarStatus, avatarSource: avatar.avatarSource ?? 'generated', avatarAccountUserId: userId }
+      ? { ...item, avatarUrl: avatar.avatarUrl, avatarStatus: avatar.avatarStatus, avatarSource: avatar.avatarSource ?? 'generated',
+        avatarSelectionRevision: avatar.selectionRevision, avatarRestorePending: avatar.restorePending, avatarAccountUserId: userId }
       : item) }))
   }
   return pending
@@ -211,6 +245,12 @@ function markConflict(skillId: string, serverId: string | null | undefined, conf
   useStore.setState(state => ({ skills: state.skills.map(item => item.id === skillId && item.serverId === serverId
     ? (conflict ? { ...item, avatarStatus: AVATAR_STATUS_CONFLICT } : (item.avatarStatus === AVATAR_STATUS_CONFLICT ? { ...item, avatarStatus: 'pending' } : item))
     : item) }))
+}
+
+function canApplyAvatarRead(skill: LocalSkill, avatar: ApiSkillAvatar): boolean {
+  if (skill.avatarSelectionRevision === undefined) return true
+  if ((avatar.selectionRevision ?? -1) < skill.avatarSelectionRevision) return false
+  return avatar.selectionRevision !== skill.avatarSelectionRevision || skill.avatarRestorePending !== false || !avatar.restorePending
 }
 
 /**
@@ -326,12 +366,13 @@ export async function syncSkillAvatars(userId: string, space: SpaceHandle, signa
       let avatar = identity ? items.find(item => item.localSkillId === identity.stableId)
         ?? items.find(item => identity.aliasLocalIds.length > 0 && typeof item.localSkillId === 'string' && identity.aliasLocalIds.includes(item.localSkillId))
         : skill.serverId ? items.find(item => item.skillId === skill.serverId) : undefined
-      if (generate && identity && (!avatar || (skill.serverId && avatar.skillId !== skill.serverId) || avatar.localSkillId !== identity.stableId)) {
+      const explicitSelection = readAvatarSelection(avatar)
+      if (generate && !explicitSelection && identity && (!avatar || (skill.serverId && avatar.skillId !== skill.serverId) || avatar.localSkillId !== identity.stableId)) {
         // Registering a new (or continuing an) avatar may start paid generation.
         const attemptAt = avatarAttemptAt(retry, skill.id, true)
         if (attemptAt > Date.now()) { deferAvatar(retry, skill.id, attemptAt); continue }
         avatar = await apiEnsureSkillAvatar(avatarRegistration(skill, identity), space, signal)
-      } else if (generate && !localId && skill.serverId && skill.avatarStatus !== 'ready') {
+      } else if (generate && !explicitSelection && !localId && skill.serverId && skill.avatarStatus !== 'ready') {
         // A pending cloud avatar is only being read back; anything else may generate.
         const attemptAt = avatarAttemptAt(retry, skill.id, skill.avatarStatus !== 'pending')
         if (attemptAt > Date.now()) { deferAvatar(retry, skill.id, attemptAt); continue }
@@ -340,25 +381,31 @@ export async function syncSkillAvatars(userId: string, space: SpaceHandle, signa
       if (!current()) return { wakeAt: null }
       recordAvatarSuccess(retry, skill.id)
       // The user changed this avatar while the pass was reading: its snapshot is stale.
-      if (!fresh()) continue
-      const result = avatar ?? { avatarUrl: skill.avatarUrl ?? null, avatarStatus: skill.avatarStatus ?? 'none' }
+      if (!fresh() || (avatar && !canApplyAvatarRead(skill, avatar))) continue
+      // A missing account response cannot claim a relative URL from an old or unowned snapshot.
+      const fallbackUrl = skill.avatarUrl?.startsWith('/media/') && skill.avatarAccountUserId !== userId ? null : skill.avatarUrl
+      const result = avatar ?? { avatarUrl: fallbackUrl ?? null, avatarStatus: skill.avatarStatus ?? 'none' }
       if (skill.localPath && (skill.avatarAccountUserId !== userId || skill.avatarUrl !== result.avatarUrl
         || skill.avatarStatus !== result.avatarStatus || !skill.avatarLocalId)) {
-        await cacheSkillAvatar(skill.id, userId, result.avatarUrl, result.avatarStatus)
+        await cacheSkillAvatar(skill.id, userId, result.avatarUrl, result.avatarStatus, space,
+          isPersonalAvatarSource(skill) && Boolean(avatar || skill.avatarAccountUserId === userId))
       }
       if (!current()) return { wakeAt: null }
       if (!fresh()) continue
       const source = avatar?.avatarSource ?? skill.avatarSource
-      const next = { avatarLocalId: deviceId, avatarUrl: result.avatarUrl, avatarStatus: result.avatarStatus, avatarAccountUserId: userId, avatarSource: source }
+      const next = { avatarLocalId: deviceId, avatarUrl: result.avatarUrl, avatarStatus: result.avatarStatus, avatarAccountUserId: userId, avatarSource: source,
+        avatarSelectionRevision: avatar?.selectionRevision ?? skill.avatarSelectionRevision,
+        avatarRestorePending: avatar?.restorePending ?? skill.avatarRestorePending }
       // Writing an unchanged result would hand every list consumer a new array.
       if (skill.avatarLocalId !== next.avatarLocalId || skill.avatarUrl !== next.avatarUrl
-        || skill.avatarStatus !== next.avatarStatus || skill.avatarAccountUserId !== userId || skill.avatarSource !== source) {
+        || skill.avatarStatus !== next.avatarStatus || skill.avatarAccountUserId !== userId || skill.avatarSource !== source
+        || skill.avatarSelectionRevision !== next.avatarSelectionRevision || skill.avatarRestorePending !== next.avatarRestorePending) {
         useStore.setState(state => ({ skills: state.skills.map(item => item.id === skill.id && item.serverId === skill.serverId
           ? { ...item, ...next }
           : item) }))
       }
       // Only a running Server task needs another look; anything else waits for new inputs.
-      if (generate && result.avatarStatus === 'pending') polling = true
+      if (generate && (result.avatarStatus === 'pending' || next.avatarRestorePending)) polling = true
       else settled.set(skill.id, avatarSignature({ ...skill, ...next }))
     } catch (error: unknown) {
       if (!current()) return { wakeAt: null }

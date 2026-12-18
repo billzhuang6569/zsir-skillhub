@@ -39,12 +39,16 @@ describePostgres('avatar model expand/backfill and legacy transactions (PostgreS
       throw new Error(`Avatar fixture migration rejected${summary ? `: ${summary}` : ''}`)
     }
   }
-  const applyLaterMigrations = (): void => {
+  const avatarChoicesMigration = '20261218040000_skill_avatar_choices'
+  const avatarHistoryMigration = '20261218060000_skill_avatar_history'
+  const applyLaterMigrations = (stopBeforeChoices = false): void => {
     if (upgraded) return
-    for (const name of readdirSync(migrations).filter(name => /^\d{14}_/.test(name) && name > backfill).sort()) {
-      execute(join(migrations, name, 'migration.sql'))
-    }
-    upgraded = true
+    const later = readdirSync(migrations).filter(name => /^\d{14}_/.test(name) && name > backfill
+      && (!stopBeforeChoices || name < avatarChoicesMigration)).sort()
+    const file = join(directory, 'later.sql')
+    writeFileSync(file, later.map(name => readFileSync(join(migrations, name, 'migration.sql'), 'utf8')).join('\n'))
+    execute(file)
+    upgraded = !stopBeforeChoices
   }
   const runBackfill = (upgrade = true): void => {
     // Re-run/no-op checks belong to the historical schema, never to a schema
@@ -159,6 +163,65 @@ describePostgres('avatar model expand/backfill and legacy transactions (PostgreS
     applyLaterMigrations()
     expect((await verifier.verifyAvatarModel()).counts.mismatches).toBe(0)
   }, 20_000)
+
+  it('seeds only unambiguous live choices without rewriting anchors, aliases or the ledger', async () => {
+    runBackfill(false)
+    applyLaterMigrations(true)
+    const owned = randomUUID(), deleted = randomUUID(), shadowed = randomUUID()
+    const deletedEntry = randomUUID(), shadowEntry = randomUUID()
+    const card = randomUUID()
+    await prisma.skillCard.create({ data: { sha256: card, contentHash: card, size: 1, storageKey: 'fixture/card' } })
+    // Use the historical columns so future Prisma defaults cannot enter this fixture.
+    for (const id of [owned, deleted, shadowed]) {
+      await prisma.$executeRaw`INSERT INTO skills
+        (id,"authorId",name,"displayName","avatarUrl","avatarStatus","updatedAt")
+        VALUES (${id},${ownerId},${id},'Choice fixture','https://example.invalid/old.png','ready',${now})`
+    }
+    await prisma.libraryEntry.createMany({ data: [
+      { id: deletedEntry, userId: ownerId, name: 'Deleted', cardSha256: card, requestDigest: deletedEntry, authorSkillId: deleted, deletedAt: now },
+      { id: shadowEntry, userId: ownerId, name: 'Shadow', cardSha256: card, requestDigest: shadowEntry },
+    ] })
+    for (const [id, skillId, localSkillId] of [
+      ['choice-author', owned, null], ['choice-deleted', deleted, deletedEntry], ['choice-shadow-cloud', shadowed, 'shadow-device'],
+      ['choice-shadow-entry', null, shadowEntry], ['choice-device-only', null, 'detached-device'],
+    ] as const) {
+      await prisma.skillAvatar.create({ data: { id, ownerId, skillId, localSkillId, input, inputFingerprint: id,
+        promptVersion: 'fixture', status: 'cancelled', source: 'custom', customAssetId: id,
+        customUrl: 'https://example.invalid/custom.png', customUpdatedAt: now } })
+      await prisma.avatarSelection.create({ data: { ownerId, logicalSkillId: id, revision: 4, source: 'custom',
+        customAssetId: id, customUrl: 'https://example.invalid/custom.png', customUpdatedAt: now } })
+    }
+    await prisma.skillAvatarAlias.create({ data: { ownerId, aliasLocalId: shadowEntry, avatarId: 'choice-shadow-cloud' } })
+    const before = await historicalAvatars()
+    const aliases = await prisma.skillAvatarAlias.findMany({ orderBy: { aliasLocalId: 'asc' } })
+    const ledger = await prisma.skillAvatarGenerationAttempt.findMany({ orderBy: { id: 'asc' } })
+    execute(join(migrations, avatarChoicesMigration, 'migration.sql'))
+    expect(await prisma.skillAvatarChoice.findMany({ where: { ownerId },
+      select: { skillId: true, entryId: true, revision: true, customUrl: true } })).toMatchObject([
+      { skillId: owned, entryId: null, revision: 4, customUrl: 'https://example.invalid/custom.png' },
+    ])
+    expect(await prisma.skill.findMany({ where: { id: { in: [deleted, shadowed] } }, select: { avatarUrl: true } })).toEqual(
+      [{ avatarUrl: 'https://example.invalid/old.png' }, { avatarUrl: 'https://example.invalid/old.png' }])
+    expect(await historicalAvatars()).toEqual(before)
+    expect(await prisma.skillAvatarAlias.findMany({ orderBy: { aliasLocalId: 'asc' } })).toEqual(aliases)
+    expect(await prisma.skillAvatarGenerationAttempt.findMany({ orderBy: { id: 'asc' } })).toEqual(ledger)
+
+    for (const name of readdirSync(migrations).filter(name => name > avatarChoicesMigration && name <= avatarHistoryMigration).sort()) {
+      execute(join(migrations, name, 'migration.sql'))
+    }
+    const ready = await prisma.skillAvatar.findUniqueOrThrow({ where: { id: ids.get('ready')! } })
+    const history = await prisma.skillAvatarHistory.findMany({ where: { ownerId },
+      select: { skillId: true, entryId: true, url: true, source: true } })
+    expect(history).toHaveLength(2)
+    expect(history).toEqual(expect.arrayContaining([
+      { skillId: owned, entryId: null, url: 'https://example.invalid/custom.png', source: 'custom' },
+      { skillId: ready.skillId, entryId: null, url: ready.url, source: 'generated' },
+    ]))
+    expect(await prisma.skillAvatarChoice.findFirst({ where: { ownerId, skillId: owned } })).toMatchObject({
+      historyOverride: false, revision: 4, customUrl: 'https://example.invalid/custom.png',
+    })
+    expect(await historicalAvatars()).toEqual(before)
+  }, 90_000)
 
   it('rejects ambiguous queued attempts and rolls back the entire backfill', async () => {
     runBackfill(false)

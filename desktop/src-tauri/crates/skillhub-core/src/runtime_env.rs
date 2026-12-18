@@ -1560,6 +1560,14 @@ pub fn write_private_json_outcome<T: Serialize>(
     path: &Path,
     value: &T,
 ) -> Result<(), PrivateWriteError> {
+    let contents = serde_json::to_vec(value).map_err(|error| error.to_string())?;
+    write_private_bytes_outcome(path, &contents)
+}
+
+pub(crate) fn write_private_bytes_outcome(
+    path: &Path,
+    contents: &[u8],
+) -> Result<(), PrivateWriteError> {
     if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(format!("拒绝向符号链接写入私有配置: {}", path.display()).into());
     }
@@ -1572,7 +1580,6 @@ pub fn write_private_json_outcome<T: Serialize>(
             .unwrap_or("runtime"),
         uuid::Uuid::new_v4()
     ));
-    let contents = serde_json::to_vec(value).map_err(|error| error.to_string())?;
     let result = (|| -> Result<(), PrivateWriteError> {
         let mut file = OpenOptions::new()
             .write(true)
@@ -1581,7 +1588,7 @@ pub fn write_private_json_outcome<T: Serialize>(
             .open(&temporary)
             .map_err(crate::io_context::io_ctx("create_temp_file", &temporary))?;
         crate::platform_fs::set_private_acl(&temporary)?;
-        file.write_all(&contents)
+        file.write_all(contents)
             .map_err(crate::io_context::io_ctx("write_temp_file", &temporary))?;
         file.sync_all()
             .map_err(crate::io_context::io_ctx("sync_temp_file", &temporary))?;
@@ -1597,7 +1604,7 @@ pub fn write_private_json_outcome<T: Serialize>(
         }
         #[cfg(test)]
         if path.file_name().is_some_and(|name| name == "instance.json")
-            && serde_json::from_slice::<serde_json::Value>(&contents).unwrap()["pendingRebind"]
+            && serde_json::from_slice::<serde_json::Value>(contents).unwrap()["pendingRebind"]
                 .is_null()
             && TEST_FINAL_PIN_POST_REPLACE_ERROR.with(|fail| fail.replace(false))
         {

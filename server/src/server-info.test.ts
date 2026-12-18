@@ -28,10 +28,10 @@ const originalConfig = {
 afterEach(() => { Object.assign(config, originalConfig) })
 
 describe('public server information', () => {
-  it.each(['selfhost', 'yitan-official'] as const)('advertises opt-in version and paging contracts on %s', profile => {
+  it.each(['selfhost', 'yitan-official'] as const)('advertises version and receipt contracts on %s', profile => {
     config.SKILLHUB_PROFILE = profile
     const capabilities = publicServiceInfo('ok').capabilities
-    expect(capabilities).toEqual(expect.arrayContaining(['skills.formal-version-limits.v1', 'library.receipt-pages.v1']))
+    expect(capabilities).toEqual(expect.arrayContaining(['skills.formal-version-limits.v1', 'library.receipt-pages.v1', 'operations.receipts.v1']))
     expect(capabilities.includes('marketplace.presence-delta.v1')).toBe(profile === 'yitan-official')
   })
   it('advertises device exchange only on an enabled official instance with explicit clients', () => {
@@ -138,7 +138,7 @@ describe('public server information', () => {
   it('uses the checked-in server package version in public status payloads', () => {
     const now = new Date('2026-08-03T00:00:00.000Z')
 
-    expect(SERVER_VERSION).toBe('0.36.4')
+    expect(SERVER_VERSION).toBe('0.36.5')
     expect(publicServiceInfo('ready', now, releaseMetadata)).toEqual({
       profile: 'yitan-official',
       auth: { password: true, yitanOidc: false, yitanDeviceFlow: false, registration: 'open' },
@@ -146,7 +146,7 @@ describe('public server information', () => {
       features: { marketplace: true, ai: false, avatars: false },
       minClientVersion: null,
       status: 'ready',
-      version: '0.36.4',
+      version: '0.36.5',
       buildId: releaseMetadata.buildId,
       migrationMarker: releaseMetadata.migrationMarker,
       capabilities: [
@@ -156,6 +156,7 @@ describe('public server information', () => {
         'teams.management.v1',
         'teams.owner-invites.v1',
         'teams.skill-links.v1',
+        'teams.skill-share-pinned.v1',
         'skills.packages.v1',
         'skills.source-url.v1',
         'skills.version-mutation-digest.v1',
@@ -175,6 +176,8 @@ describe('public server information', () => {
         'feedback.intake.v1',
         'media.picem.v1',
         'skills.avatars.v1',
+        'skills.avatar-selection.v1',
+        'skills.avatar-history.v1',
         'skills.library-sync.v1',
         'library.author-asset-inherit.v1',
         'skills.library-organizer.v1',
@@ -183,7 +186,9 @@ describe('public server information', () => {
         'skills.auto-revision.v1',
         'skills.formal-version-limits.v1',
         'library.receipt-pages.v1',
+        'operations.receipts.v1',
         'app-updates.manifest.v1',
+        'library.prepare-receipt-version.v1',
       ],
       timestamp: now.toISOString(),
     })
@@ -197,8 +202,8 @@ describe('public server information', () => {
     expect(SERVER_CAPABILITIES).not.toContain('credentials.native-consent.v1')
   })
 
-  it('uses the avatar recovery migration as the current readiness marker', () => {
-    expect(SERVER_MIGRATION_MARKER).toBe('20261212010000_avatar_antistale_recovery')
+  it('uses the avatar history migration as the current readiness marker', () => {
+    expect(SERVER_MIGRATION_MARKER).toBe('20261218060000_skill_avatar_history')
   })
 
   it('rejects malformed or unrelated package manifests', () => {

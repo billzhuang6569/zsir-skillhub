@@ -1,7 +1,9 @@
 import type { Prisma } from '@prisma/client'
 import { beforeEach, expect, it, vi } from 'vitest'
 const settings = vi.hoisted(() => ({ SKILL_AVATAR_MODEL_READS: 'variants' }))
-const database = vi.hoisted(() => ({ skillAvatar: { findMany: vi.fn(), findUnique: vi.fn() }, marketplaceListing: { updateMany: vi.fn() }, $queryRaw: vi.fn() }))
+const database = vi.hoisted(() => ({ skillAvatarChoice: { findMany: vi.fn().mockResolvedValue([]), findFirst: vi.fn().mockResolvedValue(null) },
+  skill: { findFirst: vi.fn().mockResolvedValue({ id: 'skill' }) },
+  skillAvatar: { findMany: vi.fn(), findUnique: vi.fn() }, marketplaceListing: { updateMany: vi.fn() }, $queryRaw: vi.fn() }))
 vi.mock('../config.js', () => ({ config: settings }))
 vi.mock('../db.js', () => ({ db: database }))
 import { fillEmptyListingAvatar, listingAvatar, projectSkillAvatars, selectionAvatar, type SelectionDisplay } from './avatar-selection.js'
@@ -17,15 +19,15 @@ it('uses custom, then immutable variant, then desired Job state; never the mirro
 })
 
 it('batch projects by the authored Skill identity, preserving other DTO fields', async () => {
-  database.skillAvatar.findMany.mockResolvedValue([{ skillId: 'shared', selection: selected() }])
+  database.skillAvatar.findMany.mockResolvedValue([{ skillId: 'shared', ownerId: 'owner', skill: { authorId: 'owner' }, selection: selected() }])
   const input = [{ id: 'shared', authorId: 'owner', avatarUrl: 'frozen', name: 'Shared' }, { id: 'missing', authorId: 'viewer', avatarUrl: 'stale', name: 'Own' }]
   const result = await projectSkillAvatars(input)
   expect(result[0]).toMatchObject({ name: 'Shared', avatarUrl: 'selected', avatarSource: 'generated' })
   expect(result[1]).toMatchObject({ avatarUrl: null, avatarStatus: 'none' })
   expect(database.skillAvatar.findMany).toHaveBeenCalledTimes(1)
-  expect(database.skillAvatar.findMany.mock.calls[0][0].where).toEqual({ skillId: { in: ['shared','missing'] } })
+  expect(database.skillAvatar.findMany.mock.calls[0][0].where).toMatchObject({ skillId: { in: ['shared','missing'] } })
   settings.SKILL_AVATAR_MODEL_READS = 'legacy'
-  expect(await projectSkillAvatars(input)).toBe(input)
+  expect(await projectSkillAvatars(input)).toEqual(input.map(skill => ({ ...skill, selectionRevision: 0 })))
   expect(database.skillAvatar.findMany).toHaveBeenCalledTimes(1)
 })
 
@@ -41,10 +43,16 @@ it('fills only null snapshots from a ready selection under the Skill lock', asyn
   database.skillAvatar.findUnique.mockResolvedValue({ selection: selected({ source: 'custom', customUrl: 'uploaded' }) })
   await fillEmptyListingAvatar(tx, 'author', 'skill')
   expect(database.$queryRaw).toHaveBeenCalledTimes(1)
-  expect(database.marketplaceListing.updateMany).toHaveBeenCalledWith({ where: { skillId: 'skill', avatarUrl: null }, data: {
+  expect(database.marketplaceListing.updateMany).toHaveBeenCalledWith({ where: {
+    skillId: 'skill', avatarUrl: null, skill: { authorId: 'author', deletedAt: null },
+  }, data: {
     avatarUrl: 'uploaded', avatarStatus: 'ready', avatarSource: 'custom', avatarUpdatedById: 'author', avatarSnapshotAt: expect.any(Date),
   } })
   database.skillAvatar.findUnique.mockResolvedValue({ selection: selected({ variant: null }) })
+  await fillEmptyListingAvatar(tx, 'author', 'skill')
+  expect(database.marketplaceListing.updateMany).toHaveBeenCalledTimes(1)
+  database.skillAvatarChoice.findFirst.mockResolvedValueOnce({ historyOverride: true, customUrl: null })
+  database.skillAvatar.findUnique.mockResolvedValue({ selection: selected() })
   await fillEmptyListingAvatar(tx, 'author', 'skill')
   expect(database.marketplaceListing.updateMany).toHaveBeenCalledTimes(1)
 })

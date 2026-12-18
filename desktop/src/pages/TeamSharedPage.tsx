@@ -347,6 +347,11 @@ function TeamSharedPage() {
       || skill.id === pendingCommentNavigation.serverSkillId
     ))
     if (target) {
+      if (pendingCommentNavigation.requireTeamVersion && pendingCommentNavigation.teamVersionId !== target.teamVersionId) {
+        toast(t("The team sharing status has changed."), 'warn')
+        setPendingCommentNavigation(null)
+        return
+      }
       if (pendingCommentNavigation.tab === 'environment' && target.localPath) {
         const localId = target.marketplaceLocalId ?? target.id
         const installed = useStore.getState().skills.find(s => s.localPath && (s.id === localId || s.marketplaceLocalId === localId))

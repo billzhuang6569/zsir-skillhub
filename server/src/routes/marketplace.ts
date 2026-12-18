@@ -23,7 +23,7 @@ import { configureAgentRoutes, requireAgentScope, auditAgentMutation, auditAdmin
 import { skillPackageContentDisposition, SkillProfileSchema, SkillNameSchema, EnvDependenciesSchema, decodePackageWithEnv, packageEnvOutcome, userStoredPackageBytes } from './skills.js'
 import { allocateVersion, skillHighWater, requireVersion } from '../lib/version-policy.js'
 import { queueCloudAvatar } from '../lib/skill-avatars.js'
-import { variantsMode, listingAvatar, readOwnerSelection, selectionAvatar, selectionDisplaySelect } from '../lib/avatar-selection.js'
+import { avatarChoiceDisplay, avatarChoiceOverride, readAvatarChoice, variantsMode, listingAvatar, readOwnerSelection, selectionAvatar, selectionDisplaySelect } from '../lib/avatar-selection.js'
 
 const MarketplaceAgentSchema = z.enum([
   'claude', 'codex', 'agent-skills', 'workbuddy', 'workbuddy-ai', 'doubao', 'cursor', 'opencode', 'openclaw', 'gemini', 'trae',
@@ -151,8 +151,10 @@ const adminSubmissionInclude = {
   // Reviewers also see the Server's package re-check (#251); the public select never carries it.
   version: { select: { ...versionPublicSelect, detectedUndeclared: true } },
   skill: { select: { id: true, avatarUrl: !variantsMode(), avatarStatus: !variantsMode(),
-    avatar: { select: { selection: { select: selectionDisplaySelect } } },
-    marketplaceListing: { select: { withdrawnAt: true, withdrawnBy: true, withdrawnReason: true, avatarUrl: true, avatarStatus: true, avatarSource: true } } } },
+    authorId: true,
+    avatar: { select: { ownerId: true, selection: { select: selectionDisplaySelect } } },
+    avatarChoices: { select: { customUrl: true, revision: true, restoreJobId: true, historyOverride: true } },
+    marketplaceListing: { select: { withdrawnAt: true, withdrawnBy: true, withdrawnReason: true, avatarUrl: true, avatarStatus: true, avatarSource: true, avatarSnapshotAt: true } } } },
   submittedBy: { select: { id: true, displayName: true, avatarUrl: true } },
 } satisfies Prisma.MarketplaceSubmissionInclude
 
@@ -258,11 +260,13 @@ function adminSubmissionDto(submission: AdminSubmissionRecord) {
       displayName: submission.displayName,
       description: submission.description,
       sourceUrl: submission.sourceUrl,
-      ...(variantsMode()
-        ? activeSubmissionStatuses.includes(submission.status as typeof activeSubmissionStatuses[number])
-          ? { ...selectionAvatar(submission.skill.avatar?.selection), avatarLivePreview: true }
-          : listingAvatar(listing ?? { avatarUrl: null, avatarStatus: 'none', avatarSource: 'generated' }, {})
-        : { avatarUrl: submission.skill?.avatarUrl ?? null, avatarStatus: submission.skill?.avatarStatus ?? 'none' }),
+      ...(activeSubmissionStatuses.includes(submission.status as typeof activeSubmissionStatuses[number])
+        ? variantsMode() ? { ...avatarChoiceDisplay({
+          selection: submission.skill.avatar?.ownerId === submission.skill.authorId ? submission.skill.avatar?.selection : null,
+          status: 'none', source: 'generated', url: null, customUrl: null,
+        }, submission.skill.avatarChoices?.[0]), avatarLivePreview: true }
+          : { avatarUrl: submission.skill?.avatarUrl ?? null, avatarStatus: submission.skill?.avatarStatus ?? 'none' }
+        : listingAvatar(listing ?? { avatarUrl: null, avatarStatus: 'none', avatarSource: 'generated' }, {})),
       category: submission.category,
       labels: submission.labels,
       compatibleAgents: submission.compatibleAgents,
@@ -356,7 +360,10 @@ export async function markListingWithdrawnByAuthor(transaction: Prisma.Transacti
 
 async function publishApprovedListing(transaction: Prisma.TransactionClient, submission: { id: string; skillId: string; versionId: string }, now: Date, preserveAvatar = false): Promise<void> {
   const skill = await transaction.skill.findUniqueOrThrow({ where: { id: submission.skillId }, select: { authorId: true, avatarUrl: !variantsMode(), avatarStatus: !variantsMode() } })
-  const display = variantsMode() ? selectionAvatar(await readOwnerSelection(transaction, submission.skillId)) : null
+  const choice = variantsMode() ? await readAvatarChoice(transaction, skill.authorId, { skillId: submission.skillId }) : null
+  const display = variantsMode()
+    ? avatarChoiceOverride(choice) ?? selectionAvatar(await readOwnerSelection(transaction, submission.skillId, skill.authorId), Boolean(choice))
+    : null
   const avatar = display
     ? { ...(display.avatarStatus === 'ready' ? display : { avatarUrl: null, avatarStatus: 'none', avatarSource: 'generated' }), avatarSnapshotAt: now, avatarUpdatedById: skill.authorId }
     : { avatarUrl: skill.avatarUrl, avatarStatus: skill.avatarStatus, avatarSource: 'legacy', avatarSnapshotAt: now }
@@ -437,7 +444,7 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
   ): Promise<FastifyReply> => {
     if (!variantsMode()) return reply.notFound()
     const id = z.string().uuid().safeParse(request.params.skillId)
-    const body = z.object({ expectedUpdatedAt: z.string().datetime(), expectedSelectionRevision: z.number().int().positive() }).strict().safeParse(request.body)
+    const body = z.object({ expectedUpdatedAt: z.string().datetime(), expectedSelectionRevision: z.number().int().nonnegative() }).strict().safeParse(request.body)
     if (!id.success || !body.success) return reply.badRequest('头像更新参数无效')
     const result = await db.$transaction(async tx => {
       await lockUserMutation(tx, request.user.id)
@@ -447,9 +454,11 @@ export const marketplaceRoutes: FastifyPluginAsync<{ agentAccess?: AdminAgentAcc
       if (skill.authorId !== request.user.id) throw fastify.httpErrors.forbidden('只有作者可更新商店头像')
       const listing = await tx.marketplaceListing.findUnique({ where: { skillId: id.data } })
       if (!listing) throw fastify.httpErrors.notFound('商店记录不存在')
-      const selection = await readOwnerSelection(tx, id.data)
-      if (listing.updatedAt.toISOString() !== body.data.expectedUpdatedAt || selection?.revision !== body.data.expectedSelectionRevision) throw fastify.httpErrors.conflict('头像或商店记录已变化，请刷新')
-      const display = selectionAvatar(selection)
+      const selection = await readOwnerSelection(tx, id.data, request.user.id)
+      const choice = await readAvatarChoice(tx, request.user.id, { skillId: id.data })
+      const revision = choice?.revision ?? selection?.revision ?? 0
+      if (listing.updatedAt.toISOString() !== body.data.expectedUpdatedAt || revision !== body.data.expectedSelectionRevision) throw fastify.httpErrors.conflict('头像或商店记录已变化，请刷新')
+      const display = avatarChoiceOverride(choice) ?? selectionAvatar(selection, Boolean(choice))
       if (display.avatarStatus !== 'ready' || !display.avatarUrl) throw fastify.httpErrors.conflict('当前头像尚未就绪')
       const now = new Date()
       const updated = await tx.marketplaceListing.updateMany({ where: { skillId: id.data, updatedAt: listing.updatedAt }, data: {

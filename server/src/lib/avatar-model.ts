@@ -82,7 +82,7 @@ export async function mirrorSkillAvatar(tx: Prisma.TransactionClient, avatarId: 
   return job.id
 }
 
-export function legacyAvatarDisplay(avatar: Pick<SkillAvatar, 'source' | 'customUrl' | 'status' | 'url'>): { avatarUrl: string | null; avatarStatus: string; avatarSource: string } {
+export function legacyAvatarDisplay(avatar: Pick<SkillAvatar, 'source' | 'customUrl' | 'status' | 'url'>): { avatarUrl: string | null; avatarStatus: string; avatarSource: 'generated' | 'custom' } {
   if (avatar.source === 'custom' && avatar.customUrl) return { avatarUrl: avatar.customUrl, avatarStatus: 'ready', avatarSource: 'custom' }
   return { avatarUrl: avatar.status === 'ready' ? avatar.url : null,
     avatarStatus: ['ready', 'failed', 'needs_review'].includes(avatar.status) ? avatar.status : 'pending', avatarSource: 'generated' }

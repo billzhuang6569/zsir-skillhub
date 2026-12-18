@@ -23,8 +23,10 @@ test('cloud batch dialog stays above the filtered list and selection resets do n
   assert.doesNotMatch(list, /SkillBatchDialog|setBatchAction/)
   assert.match(list, /focusOnly\s*\? focusCloudRow/)
   assert.match(list, /if \(!focusOnly\) openSkill/)
-  assert.match(batch, /previewAttempt\]/)
-  assert.match(batch, /setPreviewAttempt\(attempt => attempt \+ 1\)/)
+  const sharing = readFileSync(resolve(desktopRoot, 'src/components/TeamShareDialog.tsx'), 'utf8')
+  assert.match(batch, /<TeamShareDialog skills=\{skills\}/)
+  assert.match(sharing, /<FocusTrapDialog[\s\S]*?role="radiogroup"[\s\S]*?type="radio"/)
+  assert.match(sharing, /setAttempt\(value => value \+ 1\)/)
 })
 
 test('My Skills source and local preview keep batch selection keyboard-accessible without a view switcher', () => {

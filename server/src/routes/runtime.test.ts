@@ -184,7 +184,8 @@ describe('runtime environment routes', () => {
     const response = await app.inject({ method: 'GET', url: `/api/runtime/env/options?skillId=${SKILL_ID}&sourceVersionId=${versionId}`, headers: { authorization: 'Bearer valid-session' } })
     expect(response.statusCode).toBe(200)
     expect(response.json().dependencies).toEqual([{ key: ENV_KEY, required: true }])
-    expect(mockDb.skillVersion.findFirst).toHaveBeenCalledWith({ where: { id: versionId, skillId: SKILL_ID }, select: { cardSha256: true, envDependencies: true } })
+    expect(mockDb.skillVersion.findFirst).toHaveBeenCalledWith({ where: { id: versionId, skillId: SKILL_ID },
+      select: { cardSha256: true, envDependencies: true, teamDependencySnapshot: { select: { envDependencies: true } } } })
   })
 
   it('honors a legacy package receipt and rejects a forged unacquired version', async () => {

@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mockDb = vi.hoisted(() => ({
+  skillAvatarChoice: { findFirst: vi.fn().mockResolvedValue(null) },
   $transaction: vi.fn(),
   $queryRaw: vi.fn(),
   skill: {

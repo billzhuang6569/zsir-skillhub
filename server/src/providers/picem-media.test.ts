@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-const mediaAsset = vi.hoisted(() => ({ upsert: vi.fn(), update: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() }))
+const mediaAsset = vi.hoisted(() => ({ upsert: vi.fn(), update: vi.fn(), updateMany: vi.fn(), findUnique: vi.fn(), findMany: vi.fn() }))
 vi.mock('../db.js', () => ({ db: { mediaAsset } }))
 vi.mock('../config.js', () => ({ config: { PICEM_BASE_URL: 'https://picem.whatonearth.work', PICEM_API_KEY: 'test-key-never-shipped' } }))
 import { authorizeMediaUrl, isRetiredMedia, readPrivateMedia, removeMedia, uploadMedia } from './picem-media.js'
@@ -44,6 +44,42 @@ describe('Picem boundary', () => {
     await removeMedia('feedback:failed')
     expect(mediaAsset.update.mock.calls.at(-1)?.[0]).toEqual({ where: { id: 'operation' }, data: { status: 'deleted', url: null } })
     expect(response).toHaveBeenCalledTimes(2)
+  })
+
+  it('recovers an accepted staged POST using the same key and bytes after losing its response', async () => {
+    const upstream = new Map<string, string>()
+    const received: Array<{ key: string; bytes: string }> = []
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit): Promise<Response> => {
+      if (!(init.body instanceof FormData)) return Response.json({ url: 'https://picem-media.whatonearth.work/ast_once.png' })
+      const key = new Headers(init.headers).get('idempotency-key')!
+      const file = init.body.get('file') as Blob
+      received.push({ key, bytes: await file.text() })
+      if (!upstream.has(key)) {
+        upstream.set(key, 'ast_once')
+        throw new Error('response lost after upstream acceptance')
+      }
+      return Response.json({ id: upstream.get(key), status: 'ready' })
+    }))
+    const image = Buffer.from('fixture')
+    const options = { purpose: 'avatar', visibility: 'public', ownerRef: 'skill-avatar-operation:fixture:operation',
+      userId: 'fixture', stageAvatarChoice: true } as const
+    await expect(uploadMedia(image, 'image/png', 'photo.png', options)).resolves.toMatchObject({ assetId: 'ast_once' })
+    expect(received).toHaveLength(2)
+    expect(received[0]).toEqual(received[1])
+    expect(upstream.size).toBe(1)
+    expect(mediaAsset.updateMany).toHaveBeenCalledWith(expect.objectContaining({ data: { assetId: 'ast_once', status: 'staged' } }))
+  })
+
+  it('retains an unknown reservation without guessing an asset ID', async () => {
+    const sent = vi.fn(async (): Promise<Response> => { throw new Error('responses lost') })
+    vi.stubGlobal('fetch', sent)
+    await expect(uploadMedia(Buffer.from('fixture'), 'image/png', 'photo.png', {
+      purpose: 'avatar', visibility: 'public', ownerRef: 'skill-avatar-operation:fixture:unknown', userId: 'fixture', stageAvatarChoice: true,
+    })).rejects.toMatchObject({ statusCode: 503 })
+    expect(sent).toHaveBeenCalledTimes(2)
+    const key = mediaAsset.upsert.mock.calls[0][0].where.id
+    expect(mediaAsset.updateMany).toHaveBeenCalledWith({ where: { id: key, assetId: null, status: 'uploading' }, data: { status: 'upload_unknown' } })
+    expect(mediaAsset.update).not.toHaveBeenCalled()
   })
 
   it('does not request a private link without matching feedback ownership', async () => {

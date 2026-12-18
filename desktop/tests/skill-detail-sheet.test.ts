@@ -208,8 +208,9 @@ test('key rows write through the resolved policy: fill to the vault or 仅此 Sk
 })
 test('team sharing shares the Skill only; the old per-key share window is gone', () => {
   assert.doesNotMatch(component, /shareOffer|availablePersonalKeys|provideSelectedTeamValues|重试未完成项|勾选后，团队成员也能使用/)
-  assert.match(component, /const toggle = async \(teamId: string, shared: boolean\): Promise<void> =>/)
-  assert.match(component, /toast\(shared \? 'Stopped sharing' : 'Skill shared'\)/)
+  const sharing = readFileSync(new URL('../src/components/TeamShareDialog.tsx', import.meta.url), 'utf8')
+  assert.match(sharing, /Keys stay private\./)
+  assert.doesNotMatch(sharing, /grantKeyAccess|shareTeamKey|envValues|toast\(/)
 })
 test('a remote-only team Skill asks for installation before reading local key state', () => {
   assert.match(component, /if \(!skill\.localPath\) return <div className="key-empty" id="skill-detail-env">/)
@@ -286,21 +287,21 @@ test('a detached downloaded Skill can be copied and linked to the current accoun
   assert.match(component, /setConfirmation\(null\); void syncToServer\(\)/)
 })
 
-test('Team sharing automatically creates a current-account server asset when needed', () => {
-  assert.match(component, /shareSkillWithServerSync\(\{/)
-  assert.match(component, /sync: \(\) => onSync\(false\)/)
-  assert.match(component, /share: async \(serverId, targetTeamId\) => \{[\s\S]*?if \(!sessionStillMatches\(\)\)[\s\S]*?await apiShareSkillToTeam\(serverId, targetTeamId\)/)
-  assert.match(component, /currentOwnedServerSkillId\(skill, currentUser\.id\)/)
-  assert.doesNotMatch(component, /请先通过导入流程同步到服务端资产库/)
+test('Team sharing can prepare an author asset after explicit account library approval', () => {
+  const sharing = readFileSync(new URL('../src/components/TeamShareDialog.tsx', import.meta.url), 'utf8')
+  assert.match(sharing, /version.target.type === 'createLibraryEntry' && !allowEntryCreation/)
+  assert.match(sharing, /Add selected local Skills to my account library/)
+  assert.match(sharing, /createShareSubmission\(version, team.id, membershipId, baseline\?\.state\)/)
+  assert.doesNotMatch(sharing, /apiShareSkillToTeam|librarySyncRun/)
 })
 
 test('My Skills does not mount comments, and Team sharing tracks background work per Skill', () => {
   assert.match(component, /showDiscussion=\{view !== 'skills'\}/)
   assert.match(component, /showDiscussion && \(\s*<DiscussTab skill=\{skill\}/)
-  assert.match(component, /state\.teamShareJobs\[skill\.id\]/)
-  assert.match(component, /setTeamShareJob\(skill\.id, job\)/)
-  assert.match(component, /clearTeamShareJob\(skill\.id, job\.id\)/)
-  assert.doesNotMatch(component, /disabled=\{Boolean\(busyTeamId\)\}/)
+  const action = readFileSync(new URL('../src/components/TeamShareAction.tsx', import.meta.url), 'utf8')
+  assert.match(action, /useOperationJobs\(\)/)
+  assert.match(action, /isShareJobForSkill\(job, skill, preparationFor\(job, jobs\)\)/)
+  assert.match(action, /retryOperation\(space, retryable.clientOperationId\)/)
 })
 
 test('background Team sharing keeps independent jobs and ignores stale completion', () => {
@@ -422,19 +423,19 @@ test('Skill cards ignore hidden Agent roots and read the shared, focus-refreshed
 })
 
 test('Team sharing discards every stale result after an account switch', () => {
-  const start = component.indexOf('function TeamShareTab')
-  const end = component.indexOf('function DiscussTab', start)
-  const flow = component.slice(start, end)
-  assert.match(flow, /const accountUserId = currentUser\.id/)
-  assert.match(flow, /const accountSpace = readAuthSpace\(\)/)
-  assert.match(flow, /if \(!sessionStillMatches\(\)\) return[\s\S]*?replaceSkill/)
-  assert.match(flow, /const nextTeams = await apiGetTeams\(\)[\s\S]*?if \(!sessionStillMatches\(\)\) return[\s\S]*?setTeams\(nextTeams\)/)
+  const flow = readFileSync(new URL('../src/components/TeamShareDialog.tsx', import.meta.url), 'utf8')
+  const operations = readFileSync(new URL('../src/lib/use-operation-jobs.ts', import.meta.url), 'utf8')
+  assert.match(flow, /current.currentUser\?\.id === userId && sameSpace\(space, current.authSpace\)/)
+  assert.match(flow, /await submitShare\(submission, matchesScope/)
+  assert.match(flow, /if \(!matchesScope\(\)\) return\s+submitted\.current\.add/)
+  assert.match(operations, /read !== readSequence \|\| !current\(\)/)
+  assert.doesNotMatch(flow, /requestLibrarySync|apiShareSkillToTeam/)
 })
 
 test('Team share rows match the Marketplace row and 「共享钥匙给团队」 opens the share dialog', () => {
   const start = component.indexOf('function TeamShareTab')
   const flow = component.slice(start, component.indexOf('function MarketplaceDiscussTab', start))
-  assert.match(flow, /className="marketplace-share-card team-share-row"><span className="tava2"[^>]*>\{team\.name\[0\]\}<\/span><div className="marketplace-share-copy"><b>\{team\.name\}<\/b>/)
+  assert.match(flow, /className="marketplace-share-card team-share-row">\s*<span className="tava2"[^>]*>\{team\.name\[0\]\}<\/span>\s*<div className="marketplace-share-copy"><b>\{team\.name\}<\/b>/)
   assert.match(component, /setKeysPageIntent\(\{ tab: 'personal' \}\); setView\('keys'\)/)
   assert.doesNotMatch(component, /share-row compact|key-share-hint/)
 })

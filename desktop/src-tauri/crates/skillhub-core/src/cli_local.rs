@@ -1073,7 +1073,7 @@ pub(crate) fn skill_history(context: &LocalContext, skill_id: &str) -> CliComman
         Ok(false) => return skill_not_found(SKILL_HISTORY_COMMAND, skill_id),
         Err(message) => return internal_failure(SKILL_HISTORY_COMMAND, message),
     }
-    let repo = match Repository::open(&root) {
+    let repo = match crate::skill_repository::SkillRepository::open(&root) {
         Ok(repo) => repo,
         Err(_) => {
             return CliCommandOutput::success(
@@ -1191,7 +1191,7 @@ pub(crate) fn skill_diff(
         Ok(false) => return skill_not_found(SKILL_DIFF_COMMAND, skill_id),
         Err(message) => return internal_failure(SKILL_DIFF_COMMAND, message),
     }
-    let repo = match Repository::open(&root) {
+    let repo = match crate::skill_repository::SkillRepository::open(&root) {
         Ok(repo) => repo,
         Err(_) => {
             return CliCommandOutput::failure(

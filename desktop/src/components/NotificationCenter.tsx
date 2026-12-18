@@ -21,6 +21,10 @@ import {
   type NotificationEntry, type NotificationFilter, type RichSegment,
 } from '../lib/notification-center.js'
 import { EMPTY_COPY } from '../lib/state-copy.js'
+import { readOperationShareState, retryOperation } from '../lib/operation-runner.js'
+import { confirmedShare, shareJobSkillId } from '../lib/team-share-operation.js'
+import { refreshOperationJobs, useOperationJobs, useOperationOnline } from '../lib/use-operation-jobs.js'
+import { operationNotificationEntries } from '../lib/notification-center.js'
 
 /** `skillhub run` happens outside the APP; the bell re-reads failed runs on this cadence and on focus. */
 const RUN_FAILURE_POLL_MS = 30_000
@@ -63,6 +67,9 @@ export function useNotificationEntries(): NotificationEntry[] {
   const lastRunFailures = useStore((state) => state.lastRunFailures)
   const consentRequests = useStore((state) => state.keyConsentRequests)
   const skills = useStore((state) => state.skills)
+  const teams = useStore(state => state.teams)
+  const jobs = useOperationJobs()
+  const online = useOperationOnline()
   const currentUserId = useStore((state) => state.currentUser?.id ?? null)
   const space = useStore((state) => state.activeSpace)
   const pending = useStore((state) => state.spacePending)
@@ -82,9 +89,30 @@ export function useNotificationEntries(): NotificationEntry[] {
       skillName: (skillId) => names.get(skillId) ?? skillId,
       currentUserId,
       vaultKeys,
+      operations: operationNotificationEntries(jobs, online, (job, preparation) => {
+        const intent = job.intent
+        if (intent.type === 'shareVersion') {
+          const serverId = shareJobSkillId(job, preparation)
+          const localId = preparation?.intent.type === 'prepareVersion' ? preparation.intent.localSkillId : undefined
+          const skill = skills.find(item => (serverId && item.serverId === serverId)
+            || (localId && (item.id === localId || item.marketplaceLocalId === localId)))
+          const versionId = intent.source.type === 'formal' ? intent.source.versionId : undefined
+          const version = confirmedShare(job)?.version
+            ?? (preparation?.intent.type === 'prepareVersion' ? preparation.intent.versionLabel : undefined)
+            ?? (versionId && skill?.formalVersionId === versionId ? skill.formalLabel ?? skill.version : undefined)
+            ?? (versionId ? skill?.versions.find(item => item.formalVersionId === versionId)?.formalLabel : undefined)
+          return { skill: skill?.name ?? t('Skill'), team: teams.find(team => team.id === intent.teamId)?.name ?? t('Team'), version, localSkillId: skill?.id }
+        }
+        if (intent.type === 'setAvatar' || intent.type === 'restoreAvatar' || intent.type === 'selectAvatarHistory') {
+          const target = intent.target
+          const skill = skills.find(item => target.type === 'author' ? item.serverId === target.skillId : item.libraryEntryId === target.entryId)
+          return { skill: skill?.name ?? t('Skill'), localSkillId: skill?.id }
+        }
+        return { skill: t('Skill') }
+      }),
       localRead: space && currentUserId && !pending ? readLocalNotificationReads(space.spaceId, currentUserId) : null,
     })
-  }, [consentRequests, currentUserId, lastRunFailures, notifications, skills, vaultKeys, space, pending, readRevision, vault.context, currentLanguage()])
+  }, [consentRequests, currentUserId, lastRunFailures, notifications, skills, teams, jobs, online, vaultKeys, space, pending, readRevision, vault.context, currentLanguage()])
 }
 
 function Rich({ segments }: { segments: readonly RichSegment[] }) {
@@ -163,6 +191,52 @@ export default function NotificationCenter({ entries, filter = 'all', onClose }:
   const { markLocalRead } = useNotificationReadActions(entries)
   const visible = filterNotificationEntries(entries, filter)
   const [busyId, setBusyId] = useState<string | null>(null)
+
+  const actOnOperation = async (entry: NotificationEntry): Promise<void> => {
+    const operation = entry.operation
+    const state = useStore.getState()
+    const space = state.authSpace
+    const userId = state.currentUser?.id
+    if (!operation || !space || !userId || busyId || state.spacePending) return
+    const current = (): boolean => {
+      const next = useStore.getState()
+      return !next.spacePending && next.currentUser?.id === userId && sameSpace(space, next.authSpace)
+    }
+    const { job, preparation, retryId, reviewSkillId } = operation
+    if (reviewSkillId) {
+      markLocalRead([entry])
+      onClose()
+      state.setView('skills')
+      state.setSkillTab('skillhub')
+      state.openSkillSheet(reviewSkillId, 'profile', job.intent.type === 'shareVersion' ? 'share' : undefined)
+      return
+    }
+    setBusyId(entry.id)
+    try {
+      if (retryId) {
+        await retryOperation(space, retryId)
+        if (current()) markLocalRead([entry])
+        return
+      }
+      if (job.intent.type !== 'shareVersion') return
+      const confirmed = confirmedShare(job)
+      const serverId = shareJobSkillId(job, preparation)
+      if (!confirmed || !serverId) return
+      const { teamId } = job.intent
+      const live = await readOperationShareState(space, serverId, teamId)
+      if (!current()) return
+      if (!live.shared || live.membershipId !== confirmed.membershipId
+        || live.shareRevision !== confirmed.shareRevision || live.versionId !== confirmed.versionId) {
+        toast(t('The team sharing status has changed.'), 'warn')
+        return
+      }
+      markLocalRead([entry])
+      onClose()
+      useStore.getState().openTeamSkill(teamId, serverId, live.versionId ?? undefined)
+    } catch {
+      if (current()) toast(t(retryId ? 'Could not retry this task.' : 'Could not verify sharing status.'), 'error')
+    } finally { refreshOperationJobs(); setBusyId(null) }
+  }
 
   const markReadLocally = (notificationId: string): void => {
     setNotifications(useStore.getState().notifications.map((item) => item.id === notificationId ? { ...item, read: true } : item))
@@ -296,6 +370,12 @@ export default function NotificationCenter({ entries, filter = 'all', onClose }:
 
   const actionsFor = (entry: NotificationEntry): ReactNode => {
     const busy = busyId === entry.id
+    if (entry.operation && (entry.operation.retryId || entry.operation.reviewSkillId || confirmedShare(entry.operation.job))) {
+      return <button type="button" className="btn btn-white btn-sm" disabled={Boolean(busyId)} onClick={() => void actOnOperation(entry)}>
+        {t(busy ? 'Processing…' : entry.operation.retryId ? 'Retry' : entry.operation.reviewSkillId
+          ? entry.operation.job.intent.type === 'shareVersion' ? 'Review sharing' : 'Review avatar' : 'View in team')}
+      </button>
+    }
     if (entry.origin === 'run-failure' && entry.runFailure) {
       return <button type="button" className="btn btn-primary btn-sm" onClick={() => openRunFailure(entry)}>{runFailureActionLabel(entry.runFailure)}</button>
     }
@@ -333,7 +413,7 @@ export default function NotificationCenter({ entries, filter = 'all', onClose }:
               {actions && <span className="notification-actions">{actions}</span>}
             </>
             // Actionable rows hold their own buttons; plain server rows are one button (mark read / navigate).
-            if (actions && entry.origin !== 'server') return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`} onClick={(event) => { if (!(event.target instanceof Element && event.target.closest('button'))) markLocalRead([entry]) }}>{body}{entry.unread && <button type="button" className="notification-read-target" onClick={() => markLocalRead([entry])}>{t("Mark as read")}</button>}</article>
+            if ((actions || entry.origin === 'operation') && entry.origin !== 'server') return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`} onClick={(event) => { if (!(event.target instanceof Element && event.target.closest('button'))) markLocalRead([entry]) }}>{body}{entry.unread && <button type="button" className="notification-read-target" onClick={() => markLocalRead([entry])}>{t("Mark as read")}</button>}</article>
             if (actions) return <article key={entry.id} className={`notification-item${entry.unread ? ' unread' : ' read'}`}>{body}</article>
             const clickable = entry.origin === 'server' && (entry.type === 'comment_mention' || entry.type === 'team_key_scope_added' || entry.type === 'key_access_changed' || entry.unread)
             return clickable
