@@ -209,7 +209,7 @@ test('key rows write through the resolved policy: fill to the vault or 仅此 Sk
 test('team sharing shares the Skill only; the old per-key share window is gone', () => {
   assert.doesNotMatch(component, /shareOffer|availablePersonalKeys|provideSelectedTeamValues|重试未完成项|勾选后，团队成员也能使用/)
   const sharing = readFileSync(new URL('../src/components/TeamShareDialog.tsx', import.meta.url), 'utf8')
-  assert.match(sharing, /Keys stay private\./)
+  assert.match(sharing, /Keys are not shared automatically\./)
   assert.doesNotMatch(sharing, /grantKeyAccess|shareTeamKey|envValues|toast\(/)
 })
 test('a remote-only team Skill asks for installation before reading local key state', () => {
@@ -291,7 +291,7 @@ test('Team sharing can prepare an author asset after explicit account library ap
   const sharing = readFileSync(new URL('../src/components/TeamShareDialog.tsx', import.meta.url), 'utf8')
   assert.match(sharing, /version.target.type === 'createLibraryEntry' && !allowEntryCreation/)
   assert.match(sharing, /Add selected local Skills to my account library/)
-  assert.match(sharing, /createShareSubmission\(version, team.id, membershipId, baseline\?\.state\)/)
+  assert.match(sharing, /createShareSubmission\(version, team.id, team.membershipId, baseline\?\.state\)/)
   assert.doesNotMatch(sharing, /apiShareSkillToTeam|librarySyncRun/)
 })
 
@@ -301,7 +301,7 @@ test('My Skills does not mount comments, and Team sharing tracks background work
   const action = readFileSync(new URL('../src/components/TeamShareAction.tsx', import.meta.url), 'utf8')
   assert.match(action, /useOperationJobs\(\)/)
   assert.match(action, /isShareJobForSkill\(job, skill, preparationFor\(job, jobs\)\)/)
-  assert.match(action, /retryOperation\(space, retryable.clientOperationId\)/)
+  assert.match(action, /retryOperation\(space, job.clientOperationId\)/)
 })
 
 test('background Team sharing keeps independent jobs and ignores stale completion', () => {
@@ -426,26 +426,26 @@ test('Team sharing discards every stale result after an account switch', () => {
   const flow = readFileSync(new URL('../src/components/TeamShareDialog.tsx', import.meta.url), 'utf8')
   const operations = readFileSync(new URL('../src/lib/use-operation-jobs.ts', import.meta.url), 'utf8')
   assert.match(flow, /current.currentUser\?\.id === userId && sameSpace\(space, current.authSpace\)/)
-  assert.match(flow, /await submitShare\(submission, matchesScope/)
-  assert.match(flow, /if \(!matchesScope\(\)\) return\s+submitted\.current\.add/)
+  assert.match(flow, /await submitShare\(primary, additional, matchesScope/)
+  assert.match(flow, /if \(!matchesScope\(\)\) return\s+done\.add/)
   assert.match(operations, /read !== readSequence \|\| !current\(\)/)
   assert.doesNotMatch(flow, /requestLibrarySync|apiShareSkillToTeam/)
 })
 
-test('Team share rows match the Marketplace row and 「共享钥匙给团队」 opens the share dialog', () => {
+test('Team share rows link to the team, expose key metadata and switch the inspector to Keys', () => {
   const start = component.indexOf('function TeamShareTab')
   const flow = component.slice(start, component.indexOf('function MarketplaceDiscussTab', start))
-  assert.match(flow, /className="marketplace-share-card team-share-row">\s*<span className="tava2"[^>]*>\{team\.name\[0\]\}<\/span>\s*<div className="marketplace-share-copy"><b>\{team\.name\}<\/b>/)
-  assert.match(component, /setKeysPageIntent\(\{ tab: 'personal' \}\); setView\('keys'\)/)
-  assert.doesNotMatch(component, /share-row compact|key-share-hint/)
+  assert.match(flow, /className="team-share-link"[\s\S]*?navigateTeam\(team.id\)/)
+  assert.match(flow, /className="team-share-key-count"[\s\S]*?keys.join[\s\S]*?onOpenTeamKeys\(team.id\)/)
+  assert.match(component, /onOpenTeamKeys=\{teamId => \{ setTeamKeyFocus\(\{ skillId, teamId \}\); setSheetTab\('environment'\)/)
 })
 
-test('Sharing exposes Marketplace above Team sharing without requiring login for local use', () => {
-  assert.match(component, /<div className="insp-sec-title"><span>Sharing<\/span><\/div>/)
+test('Sharing shows team destinations and preserves Marketplace management', () => {
+  assert.match(component, /<div className="insp-sec-title team-share-heading"><span>Team sharing<\/span>/)
   const marketplace = component.indexOf('<MarketplaceShareBlock')
   const team = component.indexOf('<TeamShareTab')
   assert.ok(marketplace >= 0)
-  assert.ok(team > marketplace)
+  assert.ok(team >= 0 && team < marketplace)
   assert.match(component, /Sign in to submit to the public catalog\./)
   assert.match(component, /apiGetMarketplaceState\(ownedServerId, space\)/)
   assert.match(component, /ensureCurrentAccountServerSkill\(\{/)

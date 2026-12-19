@@ -110,6 +110,7 @@ pub fn run() {
             guest_import::reopen_guest_import,
             onboarding::onboarding_evidence,
             operation_runner::operation_enqueue,
+            operation_runner::operation_enqueue_share,
             operation_runner::operation_jobs,
             operation_runner::operation_cancel,
             operation_runner::operation_retry,

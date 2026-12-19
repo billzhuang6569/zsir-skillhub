@@ -6,6 +6,7 @@ import { isValidElement, type ReactElement } from 'react'
 import ts from 'typescript'
 import { buildReviewTree, diffRowsWithHunkSeparators } from '../src/lib/file-diff-review.ts'
 import { matchesPushContent, teamPushError, teamPushPlan, teamVersionLimitReached } from '../src/lib/team-push-plan.ts'
+import { skillVersionOrdinal } from '../src/lib/versioning.ts'
 import type { SkillPackageDiffLine, SkillPackageFileDiff } from '../src/lib/tauri.ts'
 
 test('review tree includes all local files and deleted paths with directory status', () => {
@@ -65,32 +66,44 @@ test('team push review uses the per-file Rust command and shares the existing pu
   assert.doesNotMatch(component, /<details>|<summary>/)
 })
 
-test('team push can confirm a large diff using the bounded per-file preview', async () => {
+for (const allTeams of [false, true]) test(`${allTeams ? 'push-all' : 'individual push'} previews an edited Skill with the same saved and shared label`, async () => {
   const source = readFileSync(new URL('../src/components/TeamSkillPushButton.tsx', import.meta.url), 'utf8')
   const compiled = ts.transpileModule(source, { compilerOptions: { jsx: ts.JsxEmit.ReactJSX, module: ts.ModuleKind.CommonJS } }).outputText
   const require = createRequire(import.meta.url)
   const states: unknown[] = []
+  const refs: Array<{ current: unknown }> = []
   let cursor = 0
+  let refCursor = 0
   let preload: (() => void) | undefined
   const space = { spaceId: 'test', generation: 1 }
-  const skill = { id: 'sample', serverId: 'remote', localPath: '/sample', version: '0.1.3' }
-  const info = { version: '0.1.0', versionId: 'old', recipientCount: 3, packageSha256: 'old', contentIdentity: { contentHash: 'old', executablePaths: [] } }
+  const skill = { id: 'sample', serverId: 'remote', localPath: '/sample', version: '0.1.3', hasWorkingCopy: true }
+  const info = { version: '0.1.3', versionId: 'old', recipientCount: 3, packageSha256: 'old', contentIdentity: { contentHash: 'old', executablePaths: [] } }
   const pack = { sha256: 'new', contentHash: 'new', executablePaths: [] }
   const files = Array.from({ length: 50 }, (_, i) => ({ path: `file-${i}.md`, status: 'deleted', tooLarge: i === 0, binary: false, lines: [] }))
+  const pushed: Array<{ team: string; version: string; expected: string }> = []
+  const notices: string[] = []
+  let published = 0
   const mocks: Record<string, unknown> = {
     react: {
       useEffect: (effect: () => void) => { preload = effect },
-      useRef: (current: unknown) => ({ current }),
+      useRef: (current: unknown) => {
+        const slot = refCursor++
+        return refs[slot] ?? (refs[slot] = { current })
+      },
       useState: (initial: unknown) => {
         const i = cursor++
         if (!(i in states)) states[i] = initial
         return [states[i], (value: unknown) => { states[i] = value }]
       },
     },
-    '../store/index.js': { useStore: { getState: () => ({ activeSpace: space, currentUser: { id: 'author' } }) } },
+    '../store/index.js': { useStore: { getState: () => ({ activeSpace: space, currentUser: { id: 'author' }, skills: [], setSkills: () => {} }) } },
     '../lib/api.js': {
-      apiTeamPushInfo: async () => info, apiGetSkillVersionLimits: async () => ({ versions: [] }),
+      apiTeamPushInfo: async (_skillId: string, teamId: string) => teamId === 'identical'
+        ? { ...info, packageSha256: pack.sha256 } : info,
+      apiGetSkillVersionLimits: async () => ({ versions: [] }),
       apiDownloadSkillPackage: async () => ({ ...info, base64: '', sha256: 'old' }),
+      apiCreateSkillVersion: async () => { published++; return { id: 'new-version' } },
+      apiPushTeamVersion: async (_skillId: string, team: string, version: string, expected: string) => { pushed.push({ team, version, expected }) },
       sameSpace: () => true,
     },
     '../lib/tauri.js': {
@@ -98,17 +111,27 @@ test('team push can confirm a large diff using the bounded per-file preview', as
       getSkillVersionState: async () => ({ highWater: 13, pending: false }),
       getSkillPackageFileDiffs: async () => files,
       getSkillPackageDiff: async () => { throw new Error('git_diff_print callback returned -7') },
+      readSkillMd: async () => '# Edited',
+      inspectSkillMarkdown: async () => ({ envDeclaration: { entries: [] } }),
+      recordSkillFormalVersion: async () => {},
     },
     '../lib/team-push-plan.js': { matchesPushContent, teamPushError, teamPushPlan, teamVersionLimitReached },
+    '../lib/versioning.js': { skillVersionOrdinal },
     './ConfirmModal.js': { default: () => null }, './FileDiffReview.js': { default: () => null },
     './MotionPresence.js': { default: 'motion-presence' },
     './VersionChange.js': { default: () => null }, './InfoRows.js': { default: () => null },
-    './TeamSkillPushButton.css': {}, './Toast.js': {},
+    './Icon.js': { Icon: () => null },
+    './TeamSkillPushButton.css': {}, './Toast.js': { toast: (message: string) => notices.push(message) },
   }
   type Element = ReactElement<Record<string, unknown>>
-  const exports: { default?: (props: { skill: typeof skill; team: { id: string } }) => Element } = {}
-  new Function('require', 'exports', compiled)((id: string) => id in mocks ? mocks[id] : require(id), exports)
-  function render(): Element { cursor = 0; return exports.default!({ skill, team: { id: 'team' } }) }
+  const exports: { default?: (props: { skill: typeof skill; team: { id: string; name: string }; additionalTeams?: { id: string; name: string }[]; allTeams: boolean; compact: boolean }) => Element } = {}
+  new Function('require', 'exports', 'window', compiled)((id: string) => id in mocks ? mocks[id] : require(id), exports, { dispatchEvent: () => {} })
+  function render(): Element {
+    cursor = 0
+    refCursor = 0
+    return exports.default!({ skill, team: { id: 'team', name: 'Team' }, allTeams, compact: true,
+      additionalTeams: allTeams ? [{ id: 'other', name: 'Other' }, { id: 'identical', name: 'Identical' }] : undefined })
+  }
   render()
   preload!()
   await new Promise(resolve => setImmediate(resolve))
@@ -121,7 +144,17 @@ test('team push can confirm a large diff using the bounded per-file preview', as
   assert.equal(dialog.props.confirmDisabled, false)
   const children = (dialog.props.children as Element).props.children as Element[]
   assert.equal(children[0].props.next, '0.1.4')
-  assert.deepEqual((children[1].props.rows as unknown[])[0], { label: 'Changed files', value: '50 files' })
+  const sets = children.filter(child => child && Array.isArray(child.props.rows)).map(child => child.props.rows as unknown[])
+  assert.deepEqual(sets.at(-1)?.[0], { label: 'Changed files', value: '50 files' })
+  if (allTeams) assert.deepEqual(sets[0], [
+    { label: 'Team', value: '0.1.3 → 0.1.4' },
+    { label: 'Other', value: '0.1.3 → 0.1.4' },
+  ])
+  ;(dialog.props.onConfirm as () => void)()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(published, 1)
+  assert.deepEqual(pushed, (allTeams ? ['team', 'other'] : ['team']).map(team => ({ team, version: 'new-version', expected: 'old' })))
+  assert.deepEqual(notices, [allTeams ? 'Updated' : 'Published and pushed to the current team'])
 })
 
 test('push preparation republishes older matching content and honors optional server quotas', async () => {
@@ -137,15 +170,19 @@ test('push preparation republishes older matching content and honors optional se
     let version: string | null = null, full = false
     const published = { current: null as string | null }
     const globals = {
-      useStore: { getState: () => ({ activeSpace: { spaceId: 'official', generation: 1 } }) }, skill, team: { id: 'team' }, busy: false,
+      useStore: { getState: () => ({ activeSpace: { spaceId: 'official', generation: 1 } }) }, skill, team: { id: 'team' }, busy: false, additionalTeams: [], allTeams: false,
       request: { current: null }, published, receiptId: { current: undefined }, session: { current: null }, sessionKey: () => 'A',
       setVersion: (value: string | null) => { version = value }, setFull: (value: boolean) => { full = value },
       setFileDiffs: () => {}, setTree: () => {}, setOpen: () => {}, setReviewOpen: () => {}, setBusy: () => {}, setError: () => {}, setPack: () => {}, setInfo: () => {}, setNote: () => {},
+      setDestinations: () => {}, setCompleted: () => {},
       apiGetSkillVersionLimits: async () => ({ versions, maxFormalVersions: limit }), getSkillVersionState: async () => ({ highWater: 30, pending: false }),
       createSkillPackage: async () => pack, apiTeamPushInfo: async () => ({ versionId: 'team-current', version: '0.3.0' }),
       getLocalSkills: async () => [skill], apiDownloadSkillPackage: async () => ({ version: '0.3.0', versionId: 'team-current' }),
       getSkillPackageFileDiffs: async () => [{ path: 'SKILL.md' }], getSkillTree: async () => [],
-      teamPushPlan, teamPushError, teamVersionLimitReached,
+      teamPushPlan, teamPushError, teamVersionLimitReached, skillVersionOrdinal,
+      inspectDestination: async (_skill: unknown, team: unknown) => ({
+        team, info: { versionId: 'team-current', version: '0.3.0' }, identical: false,
+      }),
     }
     await (new Function(...Object.keys(globals), code)(...Object.values(globals)) as () => Promise<void>)()
     assert.equal(full, expectedFull, `limit=${limit}, count=${count}, reused=${matchingNewer}`)

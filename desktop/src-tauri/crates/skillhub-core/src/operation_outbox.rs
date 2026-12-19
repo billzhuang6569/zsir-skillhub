@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 mod avatar_drafts;
+mod share_admission;
+pub use share_admission::{ShareAdmission, SharePreparation};
 
 const FORMAT: u8 = 1;
 const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024;
@@ -235,7 +237,7 @@ pub(crate) enum SavedSelection {
     PendingSave { id: Uuid, allocation: String },
 }
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 enum SavedRequest {
     Identity {
@@ -366,6 +368,8 @@ struct Record {
     retry_from: Option<Phase>,
     #[serde(default)]
     saved_request: Option<SavedRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    personal_batch_scope: Option<PersonalSharePreparation>,
 }
 
 pub struct Claim {
@@ -376,6 +380,7 @@ pub struct Claim {
     pub dependency_receipt: Option<Receipt>,
     pub(crate) preparation: Option<PreparationInput>,
     pub(crate) checkpoint: Option<PreparationCheckpoint>,
+    pub(crate) personal_batch_scope: Option<PersonalSharePreparation>,
     token: Uuid,
 }
 
@@ -418,6 +423,7 @@ pub struct Outbox {
     scope: String,
     session: RuntimeSession,
     cache_bytes: u64,
+    wait_for_lock: bool,
 }
 
 impl Outbox {
@@ -454,7 +460,16 @@ impl Outbox {
             scope,
             session: session.clone(),
             cache_bytes: DEFAULT_CACHE_BYTES,
+            wait_for_lock: false,
         })
+    }
+
+    /// For callers on a blocking thread, wait for transient queue contention
+    /// within the normal bounded file-lock admission window.
+    pub fn open_with_wait(home: &Path, session: &RuntimeSession) -> Result<Self, String> {
+        let mut outbox = Self::open(home, session)?;
+        outbox.wait_for_lock = true;
+        Ok(outbox)
     }
 
     pub fn enqueue(&self, id: Uuid, intent: Intent) -> Result<Job, String> {
@@ -544,35 +559,35 @@ impl Outbox {
         if let Some(existing) = self.locked(|| self.read_record(id))? {
             return self.confirm_existing(existing, &intent, &saved);
         }
-        let (package, preparation) = {
-            let _session = current_session(&self.home, &self.session)?;
-            let snapshot_hash;
-            let (receipt, git_hash) = match &saved {
-                SavedRequest::Identity { receipt, git_hash } => (*receipt, git_hash.as_deref()),
-                SavedRequest::Snapshot { token } => {
-                    snapshot_hash = frozen_version::outbox_snapshot_hash(
-                        &self.session,
-                        &intent,
-                        &token.to_string(),
-                    )?;
-                    (None, Some(snapshot_hash.as_str()))
-                }
-            };
-            frozen_version::saved_for_outbox(
-                &self.home,
-                &self.session,
-                &intent,
-                receipt,
-                git_hash,
-                id,
-            )?
-        };
+        let (package, preparation) = self.freeze_saved(id, &intent, &saved)?;
         self.enqueue_record(
             id,
             intent,
             Some(&encode(&package)?),
             Some((preparation, saved)),
         )
+    }
+
+    fn freeze_saved(
+        &self,
+        id: Uuid,
+        intent: &Intent,
+        saved: &SavedRequest,
+    ) -> Result<(FrozenPackage, PreparationInput), String> {
+        let _session = current_session(&self.home, &self.session)?;
+        let snapshot_hash;
+        let (receipt, git_hash) = match saved {
+            SavedRequest::Identity { receipt, git_hash } => (*receipt, git_hash.as_deref()),
+            SavedRequest::Snapshot { token } => {
+                snapshot_hash = frozen_version::outbox_snapshot_hash(
+                    &self.session,
+                    intent,
+                    &token.to_string(),
+                )?;
+                (None, Some(snapshot_hash.as_str()))
+            }
+        };
+        frozen_version::saved_for_outbox(&self.home, &self.session, intent, receipt, git_hash, id)
     }
 
     fn confirm_existing(
@@ -623,11 +638,7 @@ impl Outbox {
                 }
             }
             let sequence = self
-                .readable_records()?
-                .iter()
-                .map(|record| record.job.sequence)
-                .max()
-                .unwrap_or_default()
+                .last_sequence()?
                 .checked_add(1)
                 .ok_or("本机操作队列序号已耗尽")?;
             let (preparation, saved_request) = preparation.unzip();
@@ -692,45 +703,64 @@ impl Outbox {
                 checkpoint: None,
                 retry_from: None,
                 saved_request,
+                personal_batch_scope: None,
             };
-            let mut added_bytes = 0;
-            let mut new_input = None;
-            if let (Some(digest), Some(bytes)) = (&record.input_sha256, input) {
-                if bytes.len() as u64 > MAX_INPUT_BYTES {
-                    return Err("操作快照超过本机大小限制".into());
-                }
-                let path = self.blob_path(digest);
-                if let Some(stored) = read_file(&path, MAX_INPUT_BYTES)? {
-                    if sha256(&stored) != *digest {
-                        return Err(CORRUPT.into());
-                    }
-                } else {
-                    added_bytes = bytes.len() as u64;
-                    new_input = Some((path, bytes));
-                }
-            }
-            let needed = added_bytes + MAX_RECORD_BYTES + FREE_SPACE_RESERVE;
-            let fits = || -> Result<bool, String> {
-                Ok((added_bytes == 0
-                    || self.cache_usage()?.saturating_add(added_bytes) <= self.cache_bytes)
-                    && crate::workspace_migration::available_bytes(&self.root)? >= needed)
-            };
-            if !fits()? {
-                // Keep the input we're referencing if it is already on disk.
-                self.collect_inputs(record.input_sha256.as_deref())?;
-                if !fits()? {
-                    return Err("本机操作缓存或磁盘空间不足，未接受此任务".into());
-                }
-            }
-            if let Some((path, bytes)) = new_input {
-                write_file(&path, bytes)?;
-            }
-            // Also sync reused input after an interrupted publish, before making
-            // a new durable reference visible.
-            runtime_env::sync_directory(&self.blobs())?;
+            self.persist_input(record.input_sha256.as_deref(), input, MAX_RECORD_BYTES)?;
             self.write_record(&record)?;
             Ok(record.job)
         })
+    }
+
+    fn last_sequence(&self) -> Result<u64, String> {
+        Ok(self
+            .readable_records()?
+            .iter()
+            .map(|record| record.job.sequence)
+            .max()
+            .unwrap_or_default())
+    }
+
+    fn persist_input(
+        &self,
+        digest: Option<&str>,
+        input: Option<&[u8]>,
+        record_bytes: u64,
+    ) -> Result<(), String> {
+        let mut added_bytes = 0;
+        let mut new_input = None;
+        if let (Some(digest), Some(bytes)) = (digest, input) {
+            if bytes.len() as u64 > MAX_INPUT_BYTES {
+                return Err("操作快照超过本机大小限制".into());
+            }
+            let path = self.blob_path(digest);
+            if let Some(stored) = read_file(&path, MAX_INPUT_BYTES)? {
+                if sha256(&stored) != digest {
+                    return Err(CORRUPT.into());
+                }
+            } else {
+                added_bytes = bytes.len() as u64;
+                new_input = Some((path, bytes));
+            }
+        }
+        let needed = added_bytes + record_bytes + FREE_SPACE_RESERVE;
+        let fits = || -> Result<bool, String> {
+            Ok((added_bytes == 0
+                || self.cache_usage()?.saturating_add(added_bytes) <= self.cache_bytes)
+                && crate::workspace_migration::available_bytes(&self.root)? >= needed)
+        };
+        if !fits()? {
+            // Keep the input we're referencing if it is already on disk.
+            self.collect_inputs(digest)?;
+            if !fits()? {
+                return Err("本机操作缓存或磁盘空间不足，未接受此任务".into());
+            }
+        }
+        if let Some((path, bytes)) = new_input {
+            write_file(&path, bytes)?;
+        }
+        // Also sync reused input after an interrupted publish, before making
+        // a new durable reference visible.
+        runtime_env::sync_directory(&self.blobs())
     }
 
     pub fn jobs(&self) -> Result<Vec<Job>, String> {
@@ -905,6 +935,7 @@ impl Outbox {
                 dependency_receipt,
                 preparation: record.preparation,
                 checkpoint: record.checkpoint,
+                personal_batch_scope: record.personal_batch_scope,
                 token,
             }))
         })
@@ -1121,6 +1152,14 @@ impl Outbox {
     }
 
     fn locked<T>(&self, operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.with_lock(!self.wait_for_lock, operation)
+    }
+
+    fn with_lock<T>(
+        &self,
+        nonblocking: bool,
+        operation: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
         let _session = current_session(&self.home, &self.session)?;
         WorkspacePaths::validate_components(&self.home, &self.root)?;
         let operations = self.workspace.join("operations");
@@ -1128,8 +1167,9 @@ impl Outbox {
         ensure_directory(&self.root)?;
         let lock = self.root.join("queue.lock");
         regular_metadata(&lock)?;
-        let _queue = crate::skill_lock::acquire_file(&lock, true)?.ok_or(BUSY)?;
+        let _queue = crate::skill_lock::acquire_file(&lock, nonblocking)?.ok_or(BUSY)?;
         ensure_directory(&self.blobs())?;
+        self.recover_share_admission()?;
         operation()
     }
 
@@ -1151,13 +1191,7 @@ impl Outbox {
         let Some(bytes) = read_file(&directory.join(RECORD_FILE), MAX_RECORD_BYTES)? else {
             return Ok(None);
         };
-        // Verify the exact persisted bytes, independent of JSON map ordering
-        // across the app and standalone CLI builds.
-        let (header, body) = bytes.split_at_checked(65).ok_or(CORRUPT)?;
-        if header[64] != b'\n' || &header[..64] != sha256(body).as_bytes() {
-            return Err(CORRUPT.into());
-        }
-        let record: Record = serde_json::from_slice(body).map_err(|_| CORRUPT)?;
+        let record: Record = checked_decode(&bytes)?;
         let needs_input = matches!(
             record.job.intent,
             Intent::SetAvatar { .. } | Intent::PrepareVersion { .. }
@@ -1194,10 +1228,7 @@ impl Outbox {
 
     fn write_record(&self, record: &Record) -> Result<(), String> {
         let dir = self.record_dir(record.job.client_operation_id);
-        let body = encode(record)?;
-        let mut bytes = sha256(&body).into_bytes();
-        bytes.push(b'\n');
-        bytes.extend(body);
+        let bytes = checked_encode(record)?;
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             return Err("本机操作记录超过大小限制".into());
         }
@@ -1344,6 +1375,23 @@ fn ensure_directory(path: &Path) -> Result<(), String> {
 
 fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
     serde_json::to_vec(value).map_err(|_| CORRUPT.into())
+}
+
+fn checked_encode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+    let body = encode(value)?;
+    let mut bytes = sha256(&body).into_bytes();
+    bytes.push(b'\n');
+    bytes.extend(body);
+    Ok(bytes)
+}
+
+fn checked_decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
+    // Verify the exact persisted bytes, independent of JSON map ordering.
+    let (header, body) = bytes.split_at_checked(65).ok_or(CORRUPT)?;
+    if header[64] != b'\n' || &header[..64] != sha256(body).as_bytes() {
+        return Err(CORRUPT.into());
+    }
+    serde_json::from_slice(body).map_err(|_| CORRUPT.into())
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {

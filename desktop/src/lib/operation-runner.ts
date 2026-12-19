@@ -58,6 +58,15 @@ export async function enqueueOperation(space: SpaceHandle, clientOperationId: st
   return invoke('operation_enqueue', { space, clientOperationId, intent, ...(payload ? { payload } : {}) })
 }
 
+export type ShareOperationRequest = { id: string; intent: Extract<OperationIntent, { type: 'shareVersion' }> }
+export type SharePreparationRequest = { id: string; intent: Extract<OperationIntent, { type: 'prepareVersion' }>; payload: Extract<OperationPayload, { type: 'savedVersion' }> }
+
+export async function enqueueShareOperation(space: SpaceHandle, share: ShareOperationRequest & { prepare?: SharePreparationRequest }, additionalShares: ShareOperationRequest[]): Promise<OperationJob> {
+  return invoke('operation_enqueue_share', {
+    space, clientOperationId: share.id, intent: share.intent, preparation: share.prepare ?? null, additionalShares,
+  })
+}
+
 export async function listOperationJobs(space: SpaceHandle): Promise<OperationJob[]> {
   return invoke('operation_jobs', { space })
 }

@@ -10,6 +10,8 @@ import { KeyProvider, KeySelectionDialog } from './UnifiedKeys.js'
 import FocusTrapDialog from './FocusTrapDialog.js'
 import { Icon } from './Icon.js'
 import { SkillAvatarIcon } from './SkillAvatarIcon.js'
+import { CATEGORY_DRAG_PX, HOLD_REVEAL_MS, HOLD_TOTAL_MS } from '../lib/category-order.js'
+import KeyTeamShare from './KeyTeamShare.js'
 import './KeyValuePanel.css'
 import { createPortal } from 'react-dom'
 
@@ -207,7 +209,71 @@ export function useGraphConnections(targets: KeyGraphTarget[], keys: UnifiedKey[
   const signature = graphConnectionSignature(targets, keys)
   return useMemo(() => graphConnections(latest.current.targets, latest.current.keys), [signature])
 }
-export type ValueProps = { context: UnifiedKeyContext; item?: UnifiedKey; envName: string; active: boolean; missing: boolean; awaitingConsent: boolean; disabled: boolean; chooseDisabled: boolean; draft: boolean; skillId?: string; picked?: boolean; handleLabel?: string; domId?: string; onCreated?: (key: UnifiedKey) => Promise<void>; onEditingChange?: (editing: boolean) => void; onAllow?: () => void; onConsent: (row: KeyResolution, keyId: string) => void; onDone: () => void; onRefresh: () => void; onCancel: () => void; onAction: (action: 'share' | 'delete', key: UnifiedKey) => void; onSelect: (keyboard?: boolean) => void; onDrag: (event: PointerEvent<HTMLButtonElement>) => void; onHint: (point: HintPoint | null) => void }
+export type ValueProps = { context: UnifiedKeyContext; item?: UnifiedKey; envName: string; active: boolean; missing: boolean; awaitingConsent: boolean; disabled: boolean; chooseDisabled: boolean; draft: boolean; skillId?: string; picked?: boolean; handleLabel?: string; domId?: string; inspector?: { organizing: boolean; startOrganizing: () => void; focusTeamId?: string }; onCreated?: (key: UnifiedKey) => Promise<void>; onEditingChange?: (editing: boolean) => void; onAllow?: () => void; onConsent: (row: KeyResolution, keyId: string) => void; onDone: () => void; onRefresh: () => void; onCancel: () => void; onAction: (action: 'share' | 'delete', key: UnifiedKey) => void; onSelect: (keyboard?: boolean) => void; onDrag: (event: PointerEvent<HTMLButtonElement>) => void; onHint: (point: HintPoint | null) => void }
+
+function InspectorValueButton({ item, active, permission, disabled, canOrganize, organizing, label, onOrganize, onActivate, children }: {
+  item: UnifiedKey; active: boolean; permission: boolean; disabled: boolean; canOrganize: boolean; organizing: boolean
+  label: string; onOrganize: () => void; onActivate: (keyboard: boolean) => void; children: ReactNode
+}) {
+  const [holding, setHolding] = useState(false)
+  const timers = useRef<number[]>([])
+  const press = useRef<{ id: number; x: number; y: number } | null>(null)
+  const suppressClick = useRef(false)
+  const cancel = (): void => {
+    timers.current.forEach(timer => window.clearTimeout(timer))
+    timers.current = []
+    press.current = null
+    setHolding(false)
+  }
+  useEffect(() => {
+    window.addEventListener('blur', cancel)
+    window.addEventListener('scroll', cancel, true)
+    return () => {
+      timers.current.forEach(timer => window.clearTimeout(timer))
+      window.removeEventListener('blur', cancel)
+      window.removeEventListener('scroll', cancel, true)
+    }
+  }, [])
+  useEffect(() => { if (disabled) cancel() }, [disabled])
+  return <button type="button" className={`key-value-pill inspector-value-button${holding ? ' holding' : ''}${organizing ? ' organizing' : ''}`}
+    aria-pressed={active} aria-label={label} aria-keyshortcuts={canOrganize ? 'F2' : undefined}
+    title={permission ? t('Permission needed') : organizing ? t('Edit this value') : canOrganize ? t('Click to use. Hold to organize.') : t('Switch to this value')}
+    disabled={disabled}
+    onPointerDown={event => {
+      if (event.button !== 0 || !event.isPrimary) { cancel(); return }
+      suppressClick.current = false
+      if (!canOrganize || organizing) return
+      event.currentTarget.focus({ preventScroll: true })
+      press.current = { id: event.pointerId, x: event.clientX, y: event.clientY }
+      timers.current = [
+        window.setTimeout(() => { suppressClick.current = true; setHolding(true) }, HOLD_REVEAL_MS),
+        window.setTimeout(() => { cancel(); onOrganize(); window.navigator?.vibrate?.(8) }, HOLD_TOTAL_MS),
+      ]
+    }}
+    onPointerMove={event => {
+      const down = press.current
+      if (down?.id === event.pointerId && Math.hypot(event.clientX - down.x, event.clientY - down.y) > CATEGORY_DRAG_PX) {
+        suppressClick.current = true
+        cancel()
+      }
+    }}
+    onPointerUp={cancel} onPointerLeave={cancel} onPointerCancel={cancel} onLostPointerCapture={cancel} onBlur={cancel}
+    onContextMenu={event => {
+      event.preventDefault()
+      if (canOrganize && !press.current) onOrganize()
+    }}
+    onKeyDown={event => {
+      if (event.key === 'F2' && canOrganize) { event.preventDefault(); event.stopPropagation(); onOrganize() }
+    }}
+    onClick={event => {
+      if (event.detail && suppressClick.current) { suppressClick.current = false; return }
+      onActivate(event.detail === 0)
+    }}>
+    <span className="key-value-mask" aria-hidden="true">{maskedValueLabel(item)}</span>{children}
+    <svg className="inspector-value-hold" aria-hidden="true"><rect x="1" y="1" width="calc(100% - 2px)" height="calc(100% - 2px)" rx="10" pathLength="100" /></svg>
+  </button>
+}
+
 export function KeyValueRow(props: ValueProps) {
   useI18n()
   const { item, context, disabled } = props
@@ -232,6 +298,8 @@ export function KeyValueRow(props: ValueProps) {
   const flight = useRef(false)
   const composing = useRef(false), ended = useRef(false), pointerLeave = useRef(false)
   const rowRef = useRef<HTMLDivElement>(null)
+  const shareAnchor = useRef<HTMLButtonElement>(null)
+  const [sharing, setSharing] = useState(false)
   const owner = canEditKey(item)
   const copyableAll = useMemo(() => (!item && props.missing && props.skillId ? copyableExistingKeyChoices(context.keys) : []), [item, props.missing, props.skillId, context.keys])
   const copyableFiltered = useMemo(() => (reuseOpen ? copyableExistingKeyChoices(context.keys, reuseQuery) : []), [reuseOpen, context.keys, reuseQuery])
@@ -324,25 +392,68 @@ export function KeyValueRow(props: ValueProps) {
   }
   const startEditing = (): void => { if (owner && !disabled && !busy && !editing && !tagFlight.current) { setRevision(item!.revision); setError(null); setEditing(true) } }
   const tagInput = <input className="key-tag-input" aria-label={t("Tags")} autoFocus value={tagText} readOnly={tagBusy} onClick={event => event.stopPropagation()} onChange={event => setTagText(event.target.value)} onBlur={cancelTag} onKeyDown={event => { if (event.key === 'Enter' && isComposing(event)) return; if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); void saveTag() } if (event.key === 'Escape') { event.stopPropagation(); cancelTag() } }} />
+  const renderTagControls = (): ReactNode => <>
+    {tagIndex === null && <button type="button" className="key-add-tag" disabled={disabled || busy || tagBusy || tags.length >= 3} onClick={event => { event.stopPropagation(); startTag(tags.length) }}>{t("+ Tag")}</button>}
+    {tags.map((tag, index) => tagIndex === index ? <span key={index}>{tagInput}</span> : <button type="button" className="chip chip-ok key-custom-tag" key={index} disabled={disabled || busy || tagBusy} aria-label={t("Edit tag {tag}", { tag: tag })} onClick={event => { event.stopPropagation(); startTag(index) }}>{tag}</button>)}
+    {tagIndex === tags.length && tagInput}
+  </>
+  const valueEditor = <input type="password" aria-label={t("{envName} new value", { envName: props.envName })} autoFocus={Boolean(item || props.draft)} autoComplete="new-password" value={value} disabled={disabled || busy && !item} readOnly={busy} onChange={event => { if (!busy) setValue(event.target.value) }} onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }} onKeyDown={event => {
+    if (event.key === 'Enter' && isComposing(event)) return
+    if (event.key === 'Enter') { event.preventDefault(); void save() }
+    if (event.key === 'Escape' && !busy && !props.inspector) { event.stopPropagation(); cancel() }
+  }} placeholder={item ? t("Enter a new value to replace the old one, or discard your input to keep it") : t("Paste a value and press Enter to save")} />
+  const inspector = props.inspector && item ? props.inspector : undefined
+  const teamSources = item?.sources.filter(source => source.kind === 'team') ?? []
+  const teamGrants = item?.grants.flatMap(grant => grant.team ? [grant.team] : []) ?? []
+  const focusedTeam = Boolean(inspector?.focusTeamId && (teamSources.some(source => source.teamId === inspector.focusTeamId) || teamGrants.some(team => team.id === inspector.focusTeamId)))
+  const sourceLabel = owner ? t('Personal') : teamSources.length ? [...new Set(teamSources.map(source => source.teamName))].join(' · ') : item?.owner.displayName || t('Shared with me')
+  const origin = <span className="inspector-value-source" title={sourceLabel}>
+    <Icon name={owner || !teamSources.length ? 'user' : 'users'} size={13} />
+    <span>{sourceLabel}</span>
+  </span>
+  const shareLabel = !teamGrants.length ? t('Share this value') : `${teamGrants.length === 1 ? t('Shared with 1 team') : t('Shared with {count} teams', { count: teamGrants.length })} · ${teamGrants.map(team => team.name).join(' · ')}`
+  const canShare = owner && !context.local && item?.syncState === 'synced'
+  useEffect(() => { if (inspector && !inspector.organizing) { setEditing(false); setValue(''); setTagIndex(null) } }, [inspector?.organizing])
+  useEffect(() => { if (!canShare) setSharing(false) }, [canShare])
+  useEffect(() => { setSharing(false) }, [context.space.generation])
   const shared = Boolean(item && !item.isOwner && item.sources.some(source => source.kind === 'team'))
-  return <div ref={rowRef} id={props.domId} tabIndex={props.domId ? -1 : undefined} data-new-key-row={!item ? props.envName : undefined} className={`key-value-row${props.picked ? ' picked' : ''}${props.active ? ' active' : ''}${!item && props.missing ? ' new-value' : ''}`} role="group" aria-label={`${props.envName}, ${props.awaitingConsent ? t("Permission needed") : props.active ? t("In use") : t("Not in use")}`} onFocusCapture={() => { pointerLeave.current = false }} onBlur={event => {
+  return <div ref={rowRef} id={props.domId} tabIndex={props.domId ? -1 : undefined} data-new-key-row={!item ? props.envName : undefined} data-key-team-focus={focusedTeam || undefined} data-awaiting-consent={props.awaitingConsent || undefined} className={`key-value-row${props.picked ? ' picked' : ''}${props.active ? ' active' : ''}${inspector ? ' inspector-value-row' : ''}${!item && props.missing ? ' new-value' : ''}`} role="group" aria-label={`${props.envName}, ${props.awaitingConsent ? t("Permission needed") : props.active ? t("In use") : t("Not in use")}`} onFocusCapture={() => { pointerLeave.current = false }} onBlur={event => {
     if (!existing && pointerLeave.current) { pointerLeave.current = false; return }
     if (document.hasFocus() && editing && !event.currentTarget.contains(event.relatedTarget) && (existing || event.relatedTarget instanceof Node && document.contains(event.relatedTarget))) leaveRef.current()
   }}>
     <div className="key-value-controls">
-      <div className={`key-value-pill${shared ? ' team-shared' : ''}${owner ? ' editable' : ''}${editing ? ' editing' : ''}`} onClick={owner ? startEditing : undefined}>
+      {inspector && item ? <>
+        {inspector.organizing && owner && <button type="button" className="inspector-value-delete" aria-label={t("Delete {envName} value", { envName: props.envName })} disabled={disabled || busy} onClick={() => props.onAction('delete', item)}><Icon name="x" size={9} /></button>}
+        {editing ? <div className="key-value-pill inspector-value-editor">{valueEditor}{origin}</div> :
+          <InspectorValueButton item={item} active={props.active && !props.awaitingConsent} permission={props.awaitingConsent}
+            label={`${props.awaitingConsent ? t('Allow use of this value') : owner && inspector.organizing ? t('Edit this value') : props.active ? t('Using this value') : t('Switch to this value')} · ${sourceLabel}${tags.length ? ' · ' + tags.join(' · ') : ''}`}
+            canOrganize={owner && !disabled} organizing={owner && inspector.organizing} disabled={busy || (owner && inspector.organizing ? disabled : props.chooseDisabled)}
+            onOrganize={inspector.startOrganizing} onActivate={keyboard => {
+              if (owner && inspector.organizing) startEditing()
+              else props.onSelect(keyboard)
+            }}>
+            {tags.length > 0 && <span className="inspector-value-tags" title={tags.join(' · ')}>{tags.join(' · ')}</span>}
+            {props.awaitingConsent ? <span className="inspector-value-status">{t("Permission needed")}</span> :
+              item.uploadError ? <span className="inspector-value-status" title={keyError(item.uploadError)}>{t("Upload failed")}</span> :
+              owner && item.syncState !== 'synced' && <span className="inspector-value-status">{t("Local only")}</span>}
+            {origin}
+          </InspectorValueButton>}
+        <div className="inspector-value-action">
+          {!owner ? <span title={t('Read only')} aria-label={t('Read only')} role="img"><Icon name="lock" size={13} /></span> :
+            canShare && <button type="button" className="ico-btn inspector-value-share" ref={shareAnchor} aria-label={shareLabel} title={shareLabel} aria-haspopup="dialog" aria-expanded={sharing} disabled={disabled || busy} onClick={() => setSharing(open => !open)}>
+              <Icon name="share" size={14} />{teamGrants.length > 0 && <b aria-hidden="true">{teamGrants.length > 99 ? '99+' : teamGrants.length}</b>}
+            </button>}
+        </div>
+        {sharing && canShare && <KeyTeamShare anchor={shareAnchor} item={item}
+          isCurrent={() => keyContextCurrent(context)} saveContext={context} onClose={() => setSharing(false)} onRefresh={props.onRefresh}
+          onManagePeople={() => { setSharing(false); props.onAction('share', item) }} />}
+      </> : <><div className={`key-value-pill${shared ? ' team-shared' : ''}${owner ? ' editable' : ''}${editing ? ' editing' : ''}`} onClick={owner ? startEditing : undefined}>
         {/* Read-only keeps focus during an update. */}
-        {editing ? <input type="password" aria-label={t("{envName} new value", { envName: props.envName })} autoFocus={Boolean(item || props.draft)} autoComplete="new-password" value={value} disabled={disabled || busy && !item} readOnly={busy} onChange={event => { if (!busy) setValue(event.target.value) }} onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }} onKeyDown={event => {
-          if (event.key === 'Enter' && isComposing(event)) return
-          if (event.key === 'Enter') { event.preventDefault(); void save() }
-          if (event.key === 'Escape' && !busy) { event.stopPropagation(); cancel() }
-        }} placeholder={item ? t("Enter a new value to replace the old one, or discard your input to keep it") : t("Paste a value and press Enter to save")} /> : <>
+        {editing ? valueEditor : <>
           {owner ? <button type="button" className="key-value-mask" disabled={disabled || busy} aria-label={t("Edit {envName} value", { envName: props.envName })} onClick={startEditing}>{maskedValueLabel(item!)}</button> : <span className="key-value-mask" role="img" aria-label={t("{envName} masked value", { envName: props.envName })}>{maskedValueLabel(item!)}</span>}
           <div className="key-value-meta">
             {owner ? <>{item && item.syncState !== 'synced' && <span className="chip">{t("Local only")}</span>}{item?.uploadError && <span className="chip chip-warn" title={keyError(item.uploadError)}>{t("Upload failed")}</span>}
-              {tagIndex === null && <button type="button" className="key-add-tag" disabled={disabled || busy || tagBusy || tags.length >= 3} onClick={event => { event.stopPropagation(); startTag(tags.length) }}>{t("+ Tag")}</button>}
-              {tags.map((tag, index) => tagIndex === index ? <span key={index}>{tagInput}</span> : <button type="button" className="chip chip-ok key-custom-tag" key={index} disabled={disabled || busy || tagBusy} aria-label={t("Edit tag {tag}", { tag: tag })} onClick={event => { event.stopPropagation(); startTag(index) }}>{tag}</button>)}
-              {tagIndex === tags.length && tagInput}
+              {renderTagControls()}
             </> : item && <KeyProvider item={item} />}
           </div>
         </>}
@@ -353,7 +464,7 @@ export function KeyValueRow(props: ValueProps) {
           {!context.local && item.syncState === 'synced' && <button type="button" className="ico-btn" disabled={disabled || busy} title={t("Share this value")} aria-label={t("Share {envName} value", { envName: props.envName })} onClick={() => props.onAction('share', item)}><Icon name="share" size={14} /></button>}
           <button type="button" className="ico-btn key-row-delete" disabled={disabled || busy} title={t("Delete this value")} aria-label={t("Delete {envName} value", { envName: props.envName })} onClick={() => props.onAction('delete', item)}><Icon name="circle-minus" size={14} /></button>
         </>}
-      </div>
+      </div></>}
       <button type="button" className={`key-row-handle${props.picked ? ' picked' : ''}${props.active ? ' active' : ''}${!item && props.missing ? ' missing' : ''}`} data-key-id={item?.keyId} data-env-name={props.envName} data-line-env={props.active || !item && props.missing ? props.envName : undefined} data-missing-env={!item && props.missing ? props.envName : undefined} data-line-state={props.awaitingConsent ? 'consent' : item ? 'flow' : 'warning'} disabled={!item || busy || props.chooseDisabled} aria-pressed={props.picked} aria-label={props.handleLabel ?? (item && !props.active ? t("Switch to this value") : `${props.envName}, ${props.awaitingConsent ? t("Permission needed") : props.active ? t("Using this value") : t("New value connection")}`)} onClick={event => props.onSelect(event.detail === 0)} onPointerDown={props.onDrag}
         onMouseMove={event => props.onHint(event.buttons === 0 ? { x: event.clientX, y: event.clientY } : null)} onMouseLeave={() => props.onHint(null)} onBlur={() => props.onHint(null)} onFocus={event => {
           if (!event.currentTarget.matches(':focus-visible')) return
@@ -361,6 +472,7 @@ export function KeyValueRow(props: ValueProps) {
           props.onHint({ x: box.left + box.width / 2 + 8, y: box.top + box.height / 2 })
         }}><span className="key-row-dot" aria-hidden="true" /></button>
     </div>
+    {inspector && owner && editing && <div className="inspector-value-tag-editor">{renderTagControls()}</div>}
     {!item && props.missing && props.skillId && <div className="key-reuse-bar">
       <button type="button" className="key-reuse-trigger" disabled={disabled || busy || reuseBusy} aria-expanded={reuseOpen} onClick={() => { setReuseOpen(open => !open); setReuseQuery(''); setError(null) }}><Icon name="copy" size={12} />{t("Use existing key value")}</button>
       {reuseOpen && <div className="key-reuse-picker" role="region" aria-label={t("Copy existing key value for {envName}", { envName: props.envName })}>

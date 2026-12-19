@@ -48,7 +48,9 @@ pub async fn run_lane_pass(
     let home_owned = home.to_owned();
     let session_owned = session.clone();
     let (outbox, jobs) = blocking(move || {
-        let queue = Outbox::open(&home_owned, &session_owned)?;
+        // All lanes wake together. A transient writer must not send every
+        // losing lane back to its periodic poll or strand a completed lease.
+        let queue = Outbox::open_with_wait(&home_owned, &session_owned)?;
         let jobs = queue.jobs()?;
         Ok((Arc::new(queue), jobs))
     })
@@ -101,8 +103,9 @@ async fn resume_avatar_draft(
 ) -> Result<bool, String> {
     let queue = Arc::clone(outbox);
     let Some(binding) = blocking(move || queue.avatar_draft_binding(id)).await? else {
-        return Ok(outbox
-            .jobs()?
+        let queue = Arc::clone(outbox);
+        return Ok(blocking(move || queue.jobs())
+            .await?
             .iter()
             .find(|job| job.client_operation_id == id)
             .is_some_and(|job| {
@@ -113,7 +116,10 @@ async fn resume_avatar_draft(
     let transport = Transport::new(home, session).map_err(|_| "无法核对头像归属")?;
     let target = match super::protocol::read_draft_target(&transport, &binding).await {
         Ok(target) => target,
-        Err(Failure::Stop) => return outbox.reject_avatar_draft(id, &binding),
+        Err(Failure::Stop) => {
+            let queue = Arc::clone(outbox);
+            return blocking(move || queue.reject_avatar_draft(id, &binding)).await;
+        }
         Err(_) => return Ok(false),
     };
     let revision = match super::protocol::read_avatar_revision(
@@ -123,7 +129,10 @@ async fn resume_avatar_draft(
     .await
     {
         Ok(revision) => revision,
-        Err(Failure::Stop) => return outbox.reject_avatar_draft(id, &binding),
+        Err(Failure::Stop) => {
+            let queue = Arc::clone(outbox);
+            return blocking(move || queue.reject_avatar_draft(id, &binding)).await;
+        }
         Err(_) => return Ok(false),
     };
     let queue = Arc::clone(outbox);
@@ -158,11 +167,13 @@ async fn advance(
         let queue = Arc::clone(outbox);
         match blocking(move || queue.claim(id)).await {
             Ok(Some(claim)) => {
-                return run_claim(outbox, &claim, execute(home, session, &claim)).await
+                let claim = Arc::new(claim);
+                return run_claim(outbox, &claim, execute(home, session, &claim)).await;
             }
             Ok(None) => {
-                if outbox
-                    .job_phase(id)
+                let queue = Arc::clone(outbox);
+                if blocking(move || queue.job_phase(id))
+                    .await
                     .ok()
                     .flatten()
                     .is_some_and(|phase| phase != job.phase)
@@ -189,15 +200,19 @@ async fn blocking<T: Send + 'static>(
 }
 
 async fn run_claim(
-    outbox: &Outbox,
-    claim: &Claim,
+    outbox: &Arc<Outbox>,
+    claim: &Arc<Claim>,
     step: impl std::future::Future<Output = Result<Outcome, Failure>>,
 ) -> Result<bool, String> {
     tokio::pin!(step);
     let outcome = loop {
         tokio::select! {
             outcome = &mut step => break outcome,
-            _ = tokio::time::sleep(RENEW_LEASE) => { outbox.renew(claim)?; }
+            _ = tokio::time::sleep(RENEW_LEASE) => {
+                let queue = Arc::clone(outbox);
+                let claim = Arc::clone(claim);
+                blocking(move || queue.renew(&claim)).await?;
+            }
         }
     };
     let outcome = match outcome {
@@ -212,7 +227,9 @@ async fn run_claim(
         Err(Failure::Uncertain(retry_after)) => Outcome::Retry { retry_after },
         Err(Failure::Stop) => Outcome::NeedsAttention,
     };
-    outbox.settle(claim, outcome)?;
+    let queue = Arc::clone(outbox);
+    let claim = Arc::clone(claim);
+    blocking(move || queue.settle(&claim, outcome)).await?;
     Ok(true)
 }
 
@@ -334,10 +351,15 @@ fn mutation(claim: &Claim) -> Result<Mutation, Failure> {
                             .map_err(|_| Failure::Stop)
                         })
                         .transpose()?;
-                    if personal.as_ref().is_some_and(|scope| {
-                        scope.team_id != *team_id || scope.membership_id != *membership_id
-                    }) || personal.and_then(|scope| scope.previous_skill_id)
-                        != previous_share.as_ref().map(|previous| previous.skill_id)
+                    let scope_matches = match &claim.personal_batch_scope {
+                        Some(confirmed) => personal.as_ref() == Some(confirmed),
+                        None => personal.as_ref().is_none_or(|scope| {
+                            scope.team_id == *team_id && scope.membership_id == *membership_id
+                        }),
+                    };
+                    if !scope_matches
+                        || personal.and_then(|scope| scope.previous_skill_id)
+                            != previous_share.as_ref().map(|previous| previous.skill_id)
                     {
                         return Err(Failure::Stop);
                     }

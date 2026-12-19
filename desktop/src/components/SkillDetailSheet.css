@@ -346,6 +346,7 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
 }
+.insp-foot-row-with-store { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
 
 /* Source Edits Banner */
 .source-edits-banner {
@@ -914,3 +915,47 @@
 .mention-menu-state { padding: 8px; font-size: 11.5px; color: var(--color-ink-muted); }
 .mention-menu-state.error { color: var(--color-danger); }
 .mention-avatar { width: 20px; height: 20px; border-radius: 50%; display: grid; place-items: center; background: var(--color-shell); font-size: 10.5px; font-weight: 650; flex: none; }
+.team-share-heading,
+.team-share-row,
+.team-share-pending {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.team-share-heading { justify-content: space-between; }
+.team-share-list {
+  display: grid;
+  gap: 0;
+  border: 1px solid var(--color-line-whisper);
+  border-radius: 12px;
+  background: var(--color-surface);
+}
+.team-share-list .team-share-row,
+.team-share-pending { padding: 7px 8px; }
+.team-share-list .team-share-row + .team-share-row { border-top: 1px solid var(--color-line-whisper); }
+.team-share-link,
+.team-share-key-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+.team-share-link { flex: 1; min-width: 0; text-align: start; font-weight: 600; }
+.team-share-link > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team-share-key-count { flex: none; color: var(--color-ink-secondary); min-height: 26px; }
+@media (hover: hover) and (pointer: fine) {
+  .team-share-key-count:hover,
+  .team-share-link:hover { color: var(--color-iris); }
+}
+.team-share-version { flex: none; color: var(--color-ink-secondary); font-size: 11px; }
+.team-share-options { position: relative; flex: none; }
+.team-share-control-space { flex: 0 0 26px; }
+.team-share-menu { position: absolute; top: calc(100% + 3px); right: 0; min-width: max-content; }
+.team-share-push { color: var(--color-iris); }
+.team-share-pending { justify-content: space-between; }
+.team-share-pending p { margin: 2px 0 0; color: var(--color-ink-secondary); font-size: 12px; }

@@ -25,7 +25,7 @@ test('cloud batch dialog stays above the filtered list and selection resets do n
   assert.match(list, /if \(!focusOnly\) openSkill/)
   const sharing = readFileSync(resolve(desktopRoot, 'src/components/TeamShareDialog.tsx'), 'utf8')
   assert.match(batch, /<TeamShareDialog skills=\{skills\}/)
-  assert.match(sharing, /<FocusTrapDialog[\s\S]*?role="radiogroup"[\s\S]*?type="radio"/)
+  assert.match(sharing, /<FocusTrapDialog[\s\S]*?type="search"[\s\S]*?role="group"[\s\S]*?type="checkbox"/)
   assert.match(sharing, /setAttempt\(value => value \+ 1\)/)
 })
 

@@ -13,12 +13,23 @@ import { Icon } from './Icon.js'
 import AnchoredPopover from './AnchoredPopover.js'
 
 
-export function SkillKeyGraph({ context, skill, rows: loadedRows, snapshot, declarationStale, canManage, loading, error, reload, replaceSkill, focusEnvName }: { context: UnifiedKeyContext; skill: LocalSkill; rows: KeyResolution[]; snapshot: EnvDeclarationSnapshot | null; declarationStale: boolean; canManage: boolean; loading: boolean; error: string | null; reload: () => Promise<boolean>; replaceSkill: (skill: LocalSkill) => void; focusEnvName?: string }) {
+export function SkillKeyGraph({ context, skill, rows: loadedRows, snapshot, declarationStale, canManage, loading, error, reload, replaceSkill, focusEnvName, focusTeamId }: { context: UnifiedKeyContext; skill: LocalSkill; rows: KeyResolution[]; snapshot: EnvDeclarationSnapshot | null; declarationStale: boolean; canManage: boolean; loading: boolean; error: string | null; reload: () => Promise<boolean>; replaceSkill: (skill: LocalSkill) => void; focusEnvName?: string; focusTeamId?: string }) {
   useI18n()
   const [drafts, setDrafts] = useState<string[]>([])
   const [newVariables, setNewVariables] = useState<string[]>([])
   const [failure, setFailure] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
+  const [organizing, setOrganizing] = useState(false)
+  const organizeOrigin = useRef<HTMLElement | null>(null)
+  useEffect(() => { setOrganizing(false) }, [context.space.generation])
+  const startOrganizing = (): void => {
+    organizeOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setOrganizing(true)
+  }
+  const finishOrganizing = (): void => {
+    setOrganizing(false)
+    organizeOrigin.current?.focus({ preventScroll: true })
+  }
   const [purposeSaving, setPurposeSaving] = useState(false)
   const flight = useRef(false)
   const [dialog, setDialog] = useState<{ action: 'share' | 'delete'; key: UnifiedKey } | null>(null)
@@ -63,7 +74,7 @@ export function SkillKeyGraph({ context, skill, rows: loadedRows, snapshot, decl
   useEffect(() => { setRemovedEnvs(current => { const next = current.filter(env => declaredEnvs.includes(env)); return next.length === current.length ? current : next }) }, [declaredSignature])
   const shown = withRemovals(withPlacements([{ skill, envNames: [...new Set([...declaredEnvs, ...pendingEnvs])], rows: loadedRows, loading }], placements), removedEnvs.map(envName => ({ targetId: skillId, envName })))[0]
   const envs = shown.envNames, rows = shown.rows
-  const keys = useMemo(() => graphKeys(context.keys, rows), [context.keys, rows])
+  const keys = useMemo(() => graphKeys(context.keys, loadedRows), [context.keys, loadedRows])
   const signature = JSON.stringify([envs.map(env => [env, graphHasMissing([env], rows, keys)]), keys.map(key => key.keyId), drafts, newVariables])
   const disabled = !skill.localPath || busy
   const targets = [{ skill, envNames: envs, rows, loading }]
@@ -89,6 +100,10 @@ export function SkillKeyGraph({ context, skill, rows: loadedRows, snapshot, decl
   const rowDisabled = disabled || connection.busy
   const { hint, showHint, hideHint } = useKeyHandleHint(area)
   useEffect(() => { pendingNewKeyCard.current = focusEnvName ?? null }, [focusEnvName])
+  useEffect(() => {
+    if (!focusTeamId || focusEnvName || loading) return
+    column.current?.querySelector('[data-key-team-focus]')?.scrollIntoView({ block: 'nearest' })
+  }, [focusTeamId, focusEnvName, loading])
   useEffect(() => {
     const envName = pendingNewKeyCard.current
     if (!envName) return
@@ -157,10 +172,12 @@ export function SkillKeyGraph({ context, skill, rows: loadedRows, snapshot, decl
   useEffect(() => { if (chooseLocked) { setMenuOpen(false); setQuery('') } }, [chooseLocked])
   const current = dialog ? context.keys.find(key => key.keyId === dialog.key.keyId) ?? dialog.key : null
   const missing = graphHasMissing(envs, rows, keys)
-  return <section className="skill-key-graph" id="skill-detail-env" aria-label={t("Keys for {name}", { name: skill.name })} aria-busy={loading || busy || connection.busy}>
+  return <section className="skill-key-graph" id="skill-detail-env" aria-label={t("Keys for {name}", { name: skill.name })} aria-busy={loading || busy || connection.busy} onKeyDown={event => {
+    if (organizing && event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); finishOrganizing() }
+  }}>
     {(error || failure) && <div className="banner banner-error" role="alert">{error || failure}<button type="button" className="btn btn-soft" onClick={reload}>{t("Reload")}</button></div>}
     <div className="key-graph-columns" ref={area}>
-      <div className="key-column-heading">{t("Key values")}</div><div className="key-column-heading">{t("Skill")}</div>
+      <div className="key-column-heading inspector-key-heading">{t("Key values")}{organizing && <button type="button" className="btn btn-soft btn-sm" onClick={finishOrganizing}>{t("Done")}</button>}</div><div className="key-column-heading">{t("Skill")}</div>
       <KeyLines area={area} column={column} skillColumn={skillColumn} connections={connections} signature={signature} drag={connection.drag} selectedLine={selectedLine} onSelectLine={rowDisabled || loading ? undefined : selectLine} />
       {hint && !connection.drag && !rowDisabled && !loading && keys.some(key => key.keyId === hint.keyId) && graphConnectionKeyId(rows.find(row => row.envName === hint.envName)) !== hint.keyId && <KeyHandleHint point={hint}>{t("Switch to this value")}</KeyHandleHint>}
       <div className="key-value-column" ref={column} onScroll={hideHint}>
@@ -172,7 +189,7 @@ export function SkillKeyGraph({ context, skill, rows: loadedRows, snapshot, decl
           const purpose = snapshot?.entries.find(entry => entry.key === envName)?.description ?? skill.envDeps.find(dep => dep.key === envName)?.description ?? ''
           const chooseDisabled = rowDisabled || loading || row?.state === 'syncing'
           return <KeyVariableCard key={envName} envName={envName} missing={!hasActive} disabled={rowDisabled} ariaLabel={`${envName}, ${RESOLUTION_LABELS[row?.state ?? 'missing']}`} onAdd={() => addDraft(envName)} purpose={<KeyPurpose envName={envName} purpose={purpose} disabled={!canManage || rowDisabled || !snapshot || declarationStale || purposeSaving} title={!canManage ? t("Maintained by the author") : !skill.localPath ? t("Install locally to edit") : !snapshot || declarationStale ? t("Loading purpose…") : busy || connection.busy || purposeSaving ? t("Processing…") : t("Double-click to edit purpose")} onSave={description => savePurpose(envName, description)} />}>
-            {[...candidates, ...(!hasActive || drafts.includes(envName) ? [undefined] : [])].map(item => <KeyValueRow key={item?.keyId ?? 'draft'} context={context} item={item} envName={envName} active={Boolean(item && item.keyId === activeId)} missing={!hasActive} awaitingConsent={Boolean(item && row?.state === 'needs_consent' && row.keyId === item.keyId)} disabled={rowDisabled} chooseDisabled={chooseDisabled} draft={drafts.includes(envName) && !item} skillId={skillId} onConsent={(row, keyId) => setConsent({ row, keyId })} onDone={() => { setDrafts(d => d.filter(env => env !== envName)); reload() }} onRefresh={reload} onCancel={() => setDrafts(d => d.filter(env => env !== envName))} onAction={(action, key) => setDialog({ action, key })} onSelect={keyboard => { if (item) connection.choose(item.keyId, keyboard) }} onHint={point => { if (item && !connection.drag && item.keyId !== activeId && !chooseDisabled) showHint(point, item); else hideHint() }} onDrag={event => { hideHint(); if (item) connection.startDrag(event, item.keyId) }} />)}
+            {[...candidates, ...(!hasActive || drafts.includes(envName) ? [undefined] : [])].map(item => <KeyValueRow key={item?.keyId ?? 'draft'} context={context} item={item} envName={envName} active={Boolean(item && item.keyId === activeId)} missing={!hasActive} awaitingConsent={Boolean(item && row?.state === 'needs_consent' && row.keyId === item.keyId)} disabled={rowDisabled} chooseDisabled={chooseDisabled} draft={drafts.includes(envName) && !item} skillId={skillId} inspector={{ organizing, startOrganizing, focusTeamId }} onConsent={(row, keyId) => setConsent({ row, keyId })} onDone={() => { setDrafts(d => d.filter(env => env !== envName)); reload() }} onRefresh={reload} onCancel={() => setDrafts(d => d.filter(env => env !== envName))} onAction={(action, key) => setDialog({ action, key })} onSelect={keyboard => { if (item) connection.choose(item.keyId, keyboard) }} onHint={point => { if (item && !connection.drag && item.keyId !== activeId && !chooseDisabled) showHint(point, item); else hideHint() }} onDrag={event => { hideHint(); if (item) connection.startDrag(event, item.keyId) }} />)}
           </KeyVariableCard>
         })}
         {newVariables.map(id => <KeyNewVariableCard key={id} context={context} skill={skill} canManage={canManage} disabled={rowDisabled} onCancel={() => setNewVariables(current => current.filter(item => item !== id))} onDone={(key, updated) => { if (!updated || updated.id === skill.id) pendingNewKeyCard.current = key.envName; if (updated && updated.id === skill.id) replaceSkill(updated); setNewVariables(current => current.filter(item => item !== id)); void reload() }} />)}

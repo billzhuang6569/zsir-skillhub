@@ -128,5 +128,26 @@
 .team-share-versions small { color: var(--color-ink-secondary); }
 .team-share-destinations input { flex-shrink: 0; }
 .team-share-destinations input:focus-visible { outline: 2px solid var(--color-iris); outline-offset: 2px; }
+.skill-dialog > .team-share-search {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 0 11px;
+  color: var(--color-ink-secondary);
+  background: var(--color-shell);
+  border: 1px solid var(--color-line-whisper);
+  border-radius: 999px;
+}
+.team-share-search:focus-within { outline: 2px solid var(--color-iris); outline-offset: 2px; }
+.team-share-search input {
+  min-width: 0;
+  width: 100%;
+  height: 32px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+}
 .skill-dialog > .team-share-entry-consent { flex-direction: row; align-items: center; gap: 8px; }
 .team-share-dialog .modal-actions { flex-wrap: wrap; }

@@ -1,6 +1,6 @@
 import type { LocalSkill } from '../store/index.js'
 import type { LibraryEntryList } from './library-sync.js'
-import type { OperationIntent, OperationJob, OperationPayload, OperationShareState, OperationVersionTarget } from './operation-runner.js'
+import type { OperationIntent, OperationJob, OperationPayload, OperationShareState, OperationVersionTarget, ShareOperationRequest, SharePreparationRequest } from './operation-runner.js'
 
 export const PINNED_SHARE_CAPABILITY = 'teams.skill-share-pinned.v1'
 export const PERSONAL_SHARE_PREPARATION = 'library.prepare-personal-share.v1'
@@ -14,11 +14,7 @@ export type ShareVersionChoice = { label: string; localSkillId: string; skillId?
   | { versionId?: undefined; payload: SavedPayload; target: OperationVersionTarget }
 )
 
-export type ShareSubmission = {
-  id: string
-  intent: Extract<OperationIntent, { type: 'shareVersion' }>
-  prepare?: { id: string; intent: Extract<OperationIntent, { type: 'prepareVersion' }>; payload: SavedPayload }
-}
+export type ShareSubmission = ShareOperationRequest & { prepare?: SharePreparationRequest }
 
 export function createShareSubmission(version: ShareVersionChoice, teamId: string, membershipId: string,
   baseline: OperationShareState | undefined, newId: () => string = () => crypto.randomUUID()): ShareSubmission | null {
@@ -43,24 +39,58 @@ export function createShareSubmission(version: ShareVersionChoice, teamId: strin
   }
 }
 
-export async function submitShare(submission: ShareSubmission, sessionMatches: () => boolean,
-  enqueue: (id: string, intent: OperationIntent, payload?: OperationPayload) => Promise<void>,
+export async function submitShare(submission: ShareSubmission, additionalShares: ShareOperationRequest[], sessionMatches: () => boolean,
+  enqueue: (share: ShareSubmission, additional: ShareOperationRequest[]) => Promise<unknown>,
   readJobs: () => Promise<readonly OperationJob[]>): Promise<void> {
-  const accept = async (id: string, intent: OperationIntent, payload?: OperationPayload): Promise<void> => {
-    if (!sessionMatches()) throw new Error('Account changed')
-    try { await enqueue(id, intent, payload) }
-    catch (error: unknown) {
-      if (!sessionMatches()) throw error
-      // A lost IPC reply can follow durable enqueue. IDs belong only to these confirmed inputs.
-      const jobs = await readJobs().catch(() => [])
-      if (!jobs.some(job => job.clientOperationId === id)) throw error
-    }
+  if (!sessionMatches()) throw new Error('Account changed')
+  try { await enqueue(submission, additionalShares) }
+  catch (error: unknown) {
+    if (!sessionMatches()) throw error
+    // A lost IPC reply can follow durable enqueue. Check every confirmed destination.
+    const jobs = await readJobs().catch(() => [])
+    if (!sessionMatches() || ![submission, ...additionalShares].every(share => jobs.some(job =>
+      job.clientOperationId === share.id && job.intent.type === 'shareVersion'
+      && job.intent.teamId === share.intent.teamId && job.intent.membershipId === share.intent.membershipId))) throw error
   }
-  if (submission.prepare) {
-    const { id, intent, payload } = submission.prepare
-    await accept(id, intent, payload)
-  }
-  await accept(submission.id, submission.intent)
+}
+
+export function shareBatch(submissions: ShareSubmission[]): [ShareSubmission, ShareOperationRequest[]] | undefined {
+  const [primary, ...additional] = submissions
+  if (!primary) return undefined
+  const operationId = primary.intent.source.type === 'prepared' ? primary.intent.source.operationId : undefined
+  return [primary, additional.map(({ id, intent }) => ({ id, intent: operationId && intent.source.type === 'prepared'
+    ? { ...intent, source: { ...intent.source, operationId } } : intent }))]
+}
+
+export function orphanedSharePreparations(skill: LocalSkill, jobs: readonly OperationJob[]): OperationJob[] {
+  const referenced = new Set(jobs.flatMap(job => job.intent.type === 'shareVersion' && job.intent.source.type === 'prepared'
+    ? [job.intent.source.operationId] : []))
+  return jobs.filter(job => job.intent.type === 'prepareVersion' && job.phase === 'complete'
+    && job.intent.localSkillId === (skill.marketplaceLocalId ?? skill.id)
+    && job.receipt?.clientOperationId === job.clientOperationId && !referenced.has(job.clientOperationId))
+    .sort((left, right) => right.sequence - left.sequence)
+}
+
+export function resumeSharePreparation(job: OperationJob, version: ShareVersionChoice, teamId: string,
+  membershipId: string, baseline: OperationShareState | undefined, previousBaseline?: OperationShareState, newId?: () => string): ShareSubmission | null {
+  if (job.intent.type !== 'prepareVersion' || job.phase !== 'complete' || job.intent.versionLabel !== version.label) return null
+  const target = job.intent.target
+  const scope = target.type === 'libraryEntry' ? target.sharePreparation : undefined
+  if (scope && (scope.teamId !== teamId || scope.membershipId !== membershipId)) return null
+  const result = record(job.receipt?.result)
+  if (typeof result?.skillId !== 'string' || typeof result.versionId !== 'string'
+    || (version.skillId && result.skillId !== version.skillId)
+    || (version.versionId !== undefined ? result.versionId !== version.versionId
+      : !version.payload.expectedReceiptId || result.versionReceiptId !== version.payload.expectedReceiptId)) return null
+  const submission = createShareSubmission(version, teamId, membershipId, baseline, newId)
+  if (!submission) return null
+  if (scope?.previousSkillId && (!previousBaseline || previousBaseline.shared || previousBaseline.membershipId !== membershipId)) return null
+  const previousShare = scope?.previousSkillId && previousBaseline ? {
+    skillId: scope.previousSkillId, expectedShareRevision: previousBaseline.shareRevision,
+  } : undefined
+  return { id: submission.id, intent: { ...submission.intent, source: {
+    type: 'prepared', operationId: job.clientOperationId, expectedSkillId: version.skillId, previousShare,
+  } } }
 }
 
 function ownEntry(skill: LocalSkill, userId: string, inventory: LibraryEntryList | null) {
@@ -164,10 +194,34 @@ export function retryableOperation(job: OperationJob, preparation?: OperationJob
   return undefined
 }
 
+export function shareAttentionMessage(job: OperationJob, preparation?: OperationJob) {
+  switch (preparation?.phase === 'needsAttention' ? preparation.attentionReason : job.attentionReason) {
+    case 'formalVersionRequired': return 'This server needs an update to publish the selected version.'
+    case 'conflict': return 'Team sharing or the saved version changed. Review before sharing again.'
+    case 'inputUnavailable':
+    case 'dependencyUnavailable': return 'The originally selected version is unavailable. Review the saved version.'
+    case 'retryLimit': return 'Connection interrupted. Retry this share.'
+    default: return 'Share needs attention. Review the version and team.'
+  }
+}
+
+export function shareAdmissionFailure(error: unknown, online: boolean) {
+  const message = error instanceof Error ? error.message : typeof error === 'string' ? error : ''
+  if (/确认不一致|操作编号已用于|保存的版本.*(变化|不一致|不存在)|stale/i.test(message)) return {
+    message: 'The saved version or team access changed. Review the current version before sharing.' as const, retry: false,
+  }
+  if (/磁盘空间|缓存|写入|disk|storage/i.test(message)) return { message: 'Could not save the share to this device. Try again.' as const, retry: true }
+  if (/队列正忙|queue busy/i.test(message)) return { message: 'The local sharing queue is busy. Try again.' as const, retry: true }
+  return {
+    message: online ? 'Could not queue this share. Try again or reopen sharing.' as const : 'Connection interrupted. Retry this share.' as const,
+    retry: true,
+  }
+}
+
 export function operationDisplayState(job: OperationJob, preparation: OperationJob | undefined, online: boolean):
   'working' | 'waiting' | 'offline' | 'verify' | 'failed' | 'complete' | 'changed' {
   if (job.phase === 'complete') return job.intent.type !== 'shareVersion' || confirmedShare(job) ? 'complete' : 'changed'
-  if (job.phase === 'needsAttention' || retryableOperation(job, preparation)) return 'failed'
+  if (job.phase === 'needsAttention' || preparation?.phase === 'needsAttention') return 'failed'
   if (!online) return 'offline'
   if (job.phase === 'verify') return 'verify'
   if (job.phase === 'pending' && preparation && !preparation.receipt) return 'waiting'

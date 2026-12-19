@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use skillhub_core::operation_outbox::{Intent, Job, Outbox};
+use skillhub_core::operation_outbox::{Intent, Job, Outbox, ShareAdmission, SharePreparation};
 use skillhub_core::operation_runner::{run_lane_pass, Lane};
 use skillhub_core::runtime_env::RuntimeSession;
 use skillhub_core::server_request::{SpaceHandle, SpaceRegistry};
@@ -81,6 +81,14 @@ pub enum Payload {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SharePreparationInput {
+    id: Uuid,
+    intent: Intent,
+    payload: Payload,
+}
+
 async fn with_queue<T: Send + 'static>(
     registry: &SpaceRegistry,
     space: SpaceHandle,
@@ -90,7 +98,10 @@ async fn with_queue<T: Send + 'static>(
     skillhub_core::spaces::require_handle(&session, &space)?;
     let captured: RuntimeSession = session.clone();
     let result = tokio::task::spawn_blocking(move || {
-        execute(&Outbox::open(&skillhub_core::skillhub_dir(), &captured)?)
+        execute(&Outbox::open_with_wait(
+            &skillhub_core::skillhub_dir(),
+            &captured,
+        )?)
     })
     .await
     .map_err(|_| "无法访问本机后台任务")??;
@@ -138,6 +149,48 @@ pub async fn operation_enqueue(
     })
     .await?;
     driver.changed(&app, space);
+    Ok(job)
+}
+
+#[tauri::command]
+pub async fn operation_enqueue_share(
+    app: AppHandle,
+    registry: State<'_, Arc<SpaceRegistry>>,
+    space: SpaceHandle,
+    client_operation_id: Uuid,
+    intent: Intent,
+    preparation: Option<SharePreparationInput>,
+    additional_shares: Option<Vec<ShareAdmission>>,
+) -> Result<Job, String> {
+    let preparation = preparation
+        .map(|input| {
+            let Payload::SavedVersion {
+                expected_receipt_id,
+                expected_git_hash,
+            } = input.payload
+            else {
+                return Err("团队共享需要已保存的版本快照");
+            };
+            Ok(SharePreparation {
+                id: input.id,
+                intent: input.intent,
+                receipt: expected_receipt_id,
+                git_hash: expected_git_hash,
+            })
+        })
+        .transpose()?;
+    let job = with_queue(&registry, space.clone(), move |outbox| {
+        outbox.enqueue_share(
+            ShareAdmission {
+                id: client_operation_id,
+                intent,
+            },
+            additional_shares.unwrap_or_default(),
+            preparation,
+        )
+    })
+    .await?;
+    app.state::<Driver>().changed(&app, space);
     Ok(job)
 }
 

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import type { LocalSkill } from '../src/store/index.ts'
 import type { LibraryEntryList } from '../src/lib/library-sync.ts'
 import type { OperationIntent, OperationJob, OperationShareState } from '../src/lib/operation-runner.ts'
-import { canShareSkill, confirmedShare, createShareSubmission, operationDisplayState, retryableOperation, shareVersionChoice, submitShare, supportsPinnedShare } from '../src/lib/team-share-operation.ts'
+import { canShareSkill, confirmedShare, createShareSubmission, operationDisplayState, orphanedSharePreparations, resumeSharePreparation, retryableOperation, shareBatch, shareVersionChoice, submitShare, supportsPinnedShare, type ShareSubmission } from '../src/lib/team-share-operation.ts'
 import { operationNotificationEntries } from '../src/lib/notification-center.ts'
 
 const userId = 'owner'
@@ -78,7 +78,7 @@ test('100 unrelated pending jobs do not gate direct pinned enqueue', async () =>
   const otherJobs = Array.from({ length: 100 }, (_, i) => job(String(i), {
     type: 'prepareVersion', localSkillId: String(i), target: { type: 'createLibraryEntry' }, versionLabel: '1.0.0',
   }))
-  await submitShare(submission, () => true, async (_id, intent) => { requests.push(intent) }, async () => otherJobs)
+  await submitShare(submission, [], () => true, async share => { requests.push(share.intent) }, async () => otherJobs)
   assert.deepEqual(requests, [submission.intent])
 })
 
@@ -90,7 +90,7 @@ test('20 confirmed rows preserve per-item IDs through lost replies and retry onl
     const version = { label: '1.0.0', localSkillId: `local-${i}`, skillId: `skill-${i}`, versionId: `version-${i}` }
     return createShareSubmission(version, 'team', 'member', known, () => `op-${i}`)!
   })
-  const enqueue = async (id: string, intent: OperationIntent): Promise<void> => {
+  const enqueue = async ({ id, intent }: ShareSubmission): Promise<void> => {
     attempts.push(id)
     if (id === 'op-4' && attempts.filter(item => item === id).length === 1) throw new Error('Queue busy')
     durable.set(id, job(id, intent))
@@ -99,17 +99,17 @@ test('20 confirmed rows preserve per-item IDs through lost replies and retry onl
   }
   const failed = []
   for (const item of submissions) {
-    try { await submitShare(item, () => true, enqueue, async () => [...durable.values()]) }
+    try { await submitShare(item, [], () => true, enqueue, async () => [...durable.values()]) }
     catch { failed.push(item) }
   }
   assert.deepEqual(failed.map(item => item.id), ['op-4'])
-  await submitShare(failed[0], () => true, enqueue, async () => [...durable.values()])
+  await submitShare(failed[0], [], () => true, enqueue, async () => [...durable.values()])
   assert.equal(writes.length, 20)
   assert.equal(durable.size, 20)
   assert.equal(attempts.length, 21)
 })
 
-test('prepared share waits for one exact dependency and fences a switch between acknowledgements', async () => {
+test('prepared sharing admits all destinations with one exact dependency and one IPC', async () => {
   const choice = shareVersionChoice(saved({
     version: '1.1.0', versions: [{ version: '1.1.0', date: '', receiptId: 'new-receipt', gitHash: 'new', isCurrent: true }],
   }), userId, inventory())!
@@ -122,10 +122,39 @@ test('prepared share waits for one exact dependency and fences a switch between 
   assert.equal(retryableOperation(share, { ...prepare, phase: 'needsAttention', retryable: true })?.clientOperationId, 'prepare')
   assert.equal(share.intent.type === 'shareVersion' && share.intent.expectedShareRevision, 4)
   assert.deepEqual(submission.prepare?.payload, { type: 'savedVersion', expectedReceiptId: 'new-receipt', expectedGitHash: 'new' })
-  let current = true
-  const accepted: string[] = []
-  await assert.rejects(submitShare(submission, () => current, async id => { accepted.push(id); current = false }, async () => []), /Account changed/)
-  assert.deepEqual(accepted, ['prepare'])
+  const second = createShareSubmission(choice, 'another-team', 'other-member', { ...known, membershipId: 'other-member', shareRevision: 6 })!
+  const [primary, additional] = shareBatch([submission, second])!
+  assert.equal(additional[0].intent.source.type === 'prepared' && additional[0].intent.source.operationId, 'prepare')
+  assert.equal(additional[0].intent.expectedShareRevision, 6)
+  let calls = 0
+  await submitShare(primary, additional, () => true, async (request, rest) => {
+    calls++
+    assert.equal(request.prepare?.id, 'prepare')
+    assert.equal(rest.length, 1)
+    throw new Error('Interrupted')
+  }, async () => [share, job(second.id, additional[0].intent)])
+  assert.equal(calls, 1)
+  await assert.rejects(submitShare(primary, additional, () => true, async () => { throw new Error('Interrupted') },
+    async () => [share]), /Interrupted/)
+  await assert.rejects(submitShare(primary, additional, () => false, async () => { assert.fail('must not enqueue after switching accounts') },
+    async () => []), /Account changed/)
+})
+
+test('completed orphan can continue only after the exact saved version and destination are confirmed', () => {
+  const choice = shareVersionChoice(saved(), userId, inventory())!
+  const prepare = job('orphan', { type: 'prepareVersion', localSkillId: 'local', versionLabel: choice.label, target: {
+    type: 'libraryEntry', entryId: 'entry', expectedRevision: 7, expectedAuthorSkillId: null,
+    sharePreparation: { teamId: 'team', membershipId: 'member', previousSkillId: 'previous' },
+  } }, { phase: 'complete', receipt: { clientOperationId: 'orphan', result: { skillId: 'skill', versionId: 'formal-old' } } })
+  assert.deepEqual(orphanedSharePreparations(saved(), [prepare]), [prepare])
+  assert.equal(resumeSharePreparation(prepare, choice, 'wrong-team', 'member', known, known), null)
+  assert.equal(resumeSharePreparation(prepare, { ...choice, versionId: 'new' }, 'team', 'member', known, known), null)
+  assert.equal(resumeSharePreparation(prepare, choice, 'team', 'member', known), null)
+  const resumed = resumeSharePreparation(prepare, choice, 'team', 'member', known, { ...known, shareRevision: 9 }, () => 'resume')!
+  assert.deepEqual(resumed.intent.source, { type: 'prepared', operationId: 'orphan', expectedSkillId: 'skill',
+    previousShare: { skillId: 'previous', expectedShareRevision: 9 } })
+  assert.equal(resumed.prepare, undefined)
+  assert.deepEqual(orphanedSharePreparations(saved(), [prepare, job(resumed.id, resumed.intent)]), [])
 })
 
 test('notifications require live proof alongside the historical receipt, and include avatar drafts', () => {

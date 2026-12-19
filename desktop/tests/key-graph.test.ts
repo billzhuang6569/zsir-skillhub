@@ -6,6 +6,7 @@ import { Children, isValidElement, type ReactElement, type ReactNode } from 'rea
 import ts from 'typescript'
 import { canConnectKey, canEditKey, graphConnectionKeyId, graphKeys, graphHasMissing, maskedValueLabel } from '../src/lib/key-graph.ts'
 import * as graphHelpers from '../src/lib/key-graph.ts'
+import * as holdTiming from '../src/lib/category-order.ts'
 import { canReadKeyRelations, declaredGraphVariables, emptyKeyRelationError, eligibleKeyTarget, graphConnections, groupKeyValues, keySkillSlotHeight, keySkillLayout, graphSkillRef, missingKeyTargets, graphPurpose, canManageKeyPurpose } from '../src/lib/key-graph.ts'
 import { matchesKeyFilter } from '../src/lib/unified-keys.ts'
 import * as keyHelpers from '../src/lib/unified-keys.ts'
@@ -210,16 +211,19 @@ function harness() {
       }, useMemo: (fn: () => unknown, deps: unknown[]) => { const i = cursor++; const previous = states[i] as { deps: unknown[]; value: unknown } | undefined; if (!previous || deps.some((value, index) => !Object.is(value, previous.deps[index]))) states[i] = { deps, value: fn() }; return (states[i] as { value: unknown }).value },
     },
     '../lib/key-graph.js': graphHelpers,
+    '../lib/category-order.js': holdTiming,
     '../lib/unified-keys.js': { ...keyHelpers, keyError: (e: unknown) => String(e), RESOLUTION_LABELS: { missing: '未配置', configured: '已配置', needs_consent: '待允许' } },
     '../lib/env-readiness.js': { notifyEnvReadinessChanged: () => undefined, envReadinessSignature: () => '' },
     '../store/index.js': { useStore: Object.assign((selector?: (state: typeof store) => unknown) => selector ? selector(store) : store, { getState: () => store }) },
     'zustand/react/shallow': { useShallow: (selector: unknown) => selector },
     './Icon.js': { Icon: 'icon' }, './SkillAvatarIcon.js': { SkillAvatarIcon: 'skill-avatar' },
+    './AnchoredPopover.js': { default: 'anchored-popover' }, './TeamSwitcher.js': { TeamAvatar: 'team-avatar' },
     './FocusTrapDialog.js': { default: ({ children, ...rest }: { children?: unknown }) => ({ type: 'focus-trap-dialog', props: { ...rest, children } }) },
     './Toast.js': { toast: (...args: unknown[]): void => { calls.push({ method: 'toast', args }) } },
     './UnifiedKeys.js': { KeyProvider: 'key-provider', KeyDialog: 'key-dialog', KeySelectionDialog: 'key-selection-dialog', KeyTagsDialog: 'key-tags-dialog', KeyShareDialog: 'key-share-dialog', KeyDeleteDialog: 'key-delete-dialog', KeyValueDialog: 'key-value-dialog', openKeySkill: (ref: unknown): void => { calls.push({ method: 'openKeySkill', args: [ref] }) } },
-    '../lib/tauri.js': Object.fromEntries(['createUnifiedKey', 'createUnifiedKeyFromExisting', 'updateUnifiedKey', 'selectSkillKey', 'syncUnifiedKeys', 'setUnifiedKeyTags', 'readSkillEnvDeclaration', 'getSkillEnvSourcePolicy', 'detectEnvVarSuggestions', 'declareSkillEnv'].map(method => [method, async (...args: unknown[]): Promise<unknown> => {
+    '../lib/tauri.js': Object.fromEntries(['createUnifiedKey', 'createUnifiedKeyFromExisting', 'updateUnifiedKey', 'selectSkillKey', 'syncUnifiedKeys', 'setUnifiedKeyTags', 'readSkillEnvDeclaration', 'getSkillEnvSourcePolicy', 'detectEnvVarSuggestions', 'declareSkillEnv', 'shareUnifiedKey', 'unshareUnifiedKey'].map(method => [method, async (...args: unknown[]): Promise<unknown> => {
       calls.push({ method, args })
+      if (method === 'shareUnifiedKey') return { id: 'new-grant' }
       if (method === 'getSkillEnvSourcePolicy') { if (policyError) throw new Error('fake policy failure'); return policyRows.map(resolution => ({ resolution })) }
       if (method === 'selectSkillKey' && failedSelections.has(String(args[2]))) throw new Error('KEY_REVISION_CONFLICT')
       if (method === 'readSkillEnvDeclaration') { if (declarationReads.length) return await declarationReads.shift(); if (declarationGate) await declarationGate; if (declarationError) throw new Error('fake declaration read failure'); return declarationsById.get(String(args[0])) ?? declarationReply }
@@ -249,6 +253,8 @@ function harness() {
       (cb: () => void) => { frames.set(++frameId, cb); return frameId }, (id: number) => frames.delete(id))
     return exports
   }
+  const share = load('components/KeyTeamShare.tsx')
+  mocks['./KeyTeamShare.js'] = share
   mocks['./KeyValuePanel.js'] = load('components/KeyValuePanel.tsx')
   const exports = load('components/SkillKeyGraph.tsx')
   const page = load('components/KeysGraph.tsx')
@@ -278,7 +284,7 @@ function harness() {
     return result.EnvironmentTab!
   }
   return {
-    calls, store, FakeNode, Graph: exports.SkillKeyGraph!, Page: page.KeysGraph!, Parent: parent.UnifiedKeysPage!, environment,
+    calls, store, FakeNode, Graph: exports.SkillKeyGraph!, Page: page.KeysGraph!, Parent: parent.UnifiedKeysPage!, Share: share.default, environment,
     render: (component: Component, input: Record<string, unknown>): Element[] => { cursor = 0; pending.length = 0; const context = input.context as UnifiedKeyContext | undefined; if (context) { store.activeSpace ??= context.space; store.unifiedKeys.context ??= context }; return elements(component(input)) },
     flush: () => pending.splice(0).forEach(effect => effect()),
     reset: () => { effects.forEach(effect => effect.cleanup?.()); effects.clear(); states.length = 0 },
@@ -301,7 +307,7 @@ function harness() {
 }
 function valueComponent(h: ReturnType<typeof harness>, overrides: Record<string, unknown> = {}): { component: Component; data: Record<string, unknown> } {
   const node = named(h.render(h.Graph, props()), 'KeyValueRow')
-  const data = { ...node.props, onDone: () => undefined, onRefresh: () => undefined, ...overrides }
+  const data = { ...node.props, inspector: undefined, onDone: () => undefined, onRefresh: () => undefined, ...overrides }
   h.reset()
   return { component: node.type as Component, data }
 }
@@ -865,6 +871,80 @@ test('inactive handle uses a separate dot and routes mouse and keyboard hint pos
   assert.deepEqual(hints, [{ x: 120, y: 80 }, null, null, { x: 126, y: 78 }, null])
   assert.notEqual(h.render(component, { ...data, active: true }).find(node => String(node.props.className).startsWith('key-row-handle'))!.props['aria-label'], 'Switch to this value')
 })
+test('Inspector value click selects, partial hold does not select, and a full hold organizes', () => {
+  const h = harness()
+  let selections = 0
+  let organizes = 0
+  const inspector = { organizing: false, startOrganizing: () => organizes++ }
+  const { component, data } = valueComponent(h, { inspector, onSelect: () => selections++ })
+  const value = named(h.render(component, data), 'InspectorValueButton')
+  h.reset()
+  const read = (): Element => h.render(value.type as Component, value.props)[0]
+  let button = read(); h.flush()
+  const pointer = { button: 0, isPrimary: true, pointerId: 1, clientX: 10, clientY: 10, currentTarget: { focus: () => undefined } }
+  invoke(button, 'onPointerDown', pointer)
+  h.advance(299)
+  assert.doesNotMatch(String(read().props.className), /holding/)
+  invoke(button, 'onPointerUp')
+  invoke(button, 'onClick', { detail: 1 })
+  assert.equal(selections, 1)
+  invoke(button, 'onPointerDown', pointer)
+  h.advance(300)
+  button = read()
+  assert.match(String(button.props.className), /holding/)
+  invoke(button, 'onPointerUp')
+  invoke(button, 'onClick', { detail: 1 })
+  h.advance(500)
+  assert.equal(selections, 1)
+  assert.equal(organizes, 0)
+  invoke(button, 'onPointerDown', pointer)
+  h.advance(800)
+  button = read()
+  invoke(button, 'onClick', { detail: 1 })
+  assert.equal(selections, 1)
+  assert.equal(organizes, 1)
+  invoke(button, 'onKeyDown', { ...enter, key: 'F2' })
+  assert.equal(organizes, 2)
+})
+
+test('Inspector team sharing stages additions and revocations without touching direct grants', async () => {
+  const h = harness()
+  const teamA = { id: 'a', name: 'Startup' }, teamB = { id: 'b', name: 'Editorial' }, teamC = { id: 'c', name: 'Studio' }
+  const teams = h.store.teams as Array<typeof teamA>
+  teams.push(teamA, teamB, teamC)
+  const item = { ...key('mine'), grants: [{ id: 'old-grant', team: teamA, user: null }, { id: 'direct-grant', team: null, user: { id: 'direct', displayName: 'Direct' } }] }
+  let current = true
+  let closed = 0
+  let refreshed = 0
+  const input = { anchor: { current: null }, item, isCurrent: () => current, saveContext: context(), onClose: () => closed++, onRefresh: () => refreshed++, onManagePeople: () => undefined }
+  const read = (): Element[] => h.render(h.Share, input)
+  let tree = read()
+  const checkbox = (index: number): Element => tree.filter(node => node.props.type === 'checkbox')[index]
+  invoke(checkbox(0), 'onChange', { currentTarget: { checked: false } })
+  invoke(tree.find(node => node.props.type === 'search')!, 'onChange', { target: { value: 'editorial' } })
+  tree = read()
+  assert.equal(tree.filter(node => node.props.type === 'checkbox').length, 1)
+  invoke(checkbox(0), 'onChange', { currentTarget: { checked: true } })
+  invoke(tree.find(node => node.props.type === 'search')!, 'onChange', { target: { value: 'studio' } })
+  tree = read()
+  invoke(checkbox(0), 'onChange', { currentTarget: { checked: true } })
+  tree = read()
+  const save = tree.find(node => node.props.children === 'Save')!
+  assert.equal(h.calls.length, 0)
+  current = false
+  invoke(save, 'onClick'); await tick()
+  assert.equal(h.calls.length, 0)
+  current = true
+  invoke(save, 'onClick'); await tick()
+  assert.deepEqual(h.calls.map(({ method, args }) => [method, ...args.slice(2)]), [
+    ['unshareUnifiedKey', 'mine', 'old-grant'],
+    ['shareUnifiedKey', 'mine', { teamId: 'b' }],
+    ['shareUnifiedKey', 'mine', { teamId: 'c' }],
+  ])
+  assert.equal(refreshed, 1)
+  assert.equal(closed, 1)
+})
+
 test('hint follows the cursor with the confirmed offset and hides on leave, active selection, scroll and drag', () => {
   const h = harness(), input = props()
   const read = (): Element[] => h.render(h.Graph, input)

@@ -1,4 +1,5 @@
 use super::*;
+use crate::skill_repository::SkillRepository;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use std::io::{Cursor, Read};
 use std::process::{Child, Command};
@@ -873,7 +874,7 @@ fn killed_workers_recover_exact_frozen_bytes_and_only_one_process_claims() {
     // Seed executable mode in Git so the fixture represents it on NTFS too.
     crate::source_edits::snapshot(&source, "baseline").unwrap();
     {
-        let repo = git2::Repository::open(&source).unwrap();
+        let repo = SkillRepository::open(&source).unwrap();
         let mut index = repo.index().unwrap();
         let mut entry = index.get_path(Path::new("run.sh"), 0).unwrap();
         entry.mode = 0o100755;
@@ -1062,7 +1063,7 @@ fn idempotent_saved_admission_reads_the_original_before_a_changed_worktree() {
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("SKILL.md"), "# First saved content\n").unwrap();
     crate::source_edits::snapshot(&root, "saved").unwrap();
-    let repo = git2::Repository::open(&root).unwrap();
+    let repo = SkillRepository::open(&root).unwrap();
     let commit = repo.head().unwrap().peel_to_commit().unwrap();
     let hash = commit.id().to_string();
     let content = crate::version_policy::commit_content(&repo, &commit).unwrap();
@@ -1101,14 +1102,38 @@ fn idempotent_saved_admission_reads_the_original_before_a_changed_worktree() {
             share_preparation: None,
         },
     };
-    let original = queue
-        .enqueue_saved(id, intent.clone(), Some(request), Some(&hash))
-        .unwrap();
+    let share_id = Uuid::new_v4();
+    let share_intent = Intent::ShareVersion {
+        source: ShareSource::Prepared {
+            operation_id: id,
+            expected_skill_id: None,
+            previous_share: None,
+        },
+        team_id: Uuid::new_v4(),
+        membership_id: Uuid::new_v4(),
+        expected_share_revision: 0,
+    };
+    let admit = |queue: &Outbox| {
+        queue.enqueue_share(
+            ShareAdmission {
+                id: share_id,
+                intent: share_intent.clone(),
+            },
+            Vec::new(),
+            Some(SharePreparation {
+                id,
+                intent: intent.clone(),
+                receipt: Some(request),
+                git_hash: Some(hash.clone()),
+            }),
+        )
+    };
+    let original = admit(&queue).unwrap();
+    assert_eq!(queue.jobs().unwrap().len(), 2);
+    assert!(queue.claim(share_id).unwrap().is_none());
     fs::write(root.join("SKILL.md"), "# Later working copy\n").unwrap();
     let reopened = Outbox::open(&fixture.0, &queue.session).unwrap();
-    let retry = reopened
-        .enqueue_saved(id, intent.clone(), Some(request), Some(&hash))
-        .unwrap();
+    let retry = admit(&reopened).unwrap();
     assert_eq!(original.sequence, retry.sequence);
     assert!(reopened
         .enqueue_saved(id, intent, Some(Uuid::new_v4()), Some(&hash))
@@ -1119,10 +1144,19 @@ fn idempotent_saved_admission_reads_the_original_before_a_changed_worktree() {
     assert_eq!(snapshot.skill_md, "# First saved content\n");
 }
 
-#[test]
-fn targeted_personal_share_admission_requires_saved_head_and_retains_the_previous_author() {
+#[tokio::test]
+async fn targeted_personal_share_admission_requires_saved_head_and_retains_the_previous_author() {
+    use crate::operation_runner::{run_lane_pass, Lane};
+    use serde_json::{json, Value};
     let fixture = Fixture::new();
-    let queue = fixture.official();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (deployment, mut health) = history_test_server(&listener);
+    health["capabilities"] = json!([
+        "operations.receipts.v1",
+        "teams.skill-share-pinned.v1",
+        "library.prepare-personal-share.v1"
+    ]);
+    let queue = fixture.sign_in(deployment, &Uuid::new_v4().to_string(), 1);
     let root = queue.workspace.join("skills/demo");
     fs::create_dir_all(&root).unwrap();
     fs::write(root.join("SKILL.md"), "# Legacy saved content\n").unwrap();
@@ -1141,7 +1175,7 @@ fn targeted_personal_share_admission_requires_saved_head_and_retains_the_previou
     let (hash, _) =
         frozen_version::capture_at(&root, "legacy save", "0.1.0", &profile.version_metadata)
             .unwrap();
-    let repo = git2::Repository::open(&root).unwrap();
+    let repo = SkillRepository::open(&root).unwrap();
     repo.head()
         .unwrap()
         .set_target(git2::Oid::from_str(&hash).unwrap(), "save fixture HEAD")
@@ -1179,17 +1213,66 @@ fn targeted_personal_share_admission_requires_saved_head_and_retains_the_previou
         .enqueue_saved(id, intent(Some(share.clone())), None, Some(&hash))
         .is_err());
     fs::write(root.join("SKILL.md"), "# Legacy saved content\n").unwrap();
+    let [primary, secondary, second_team, second_membership] =
+        std::array::from_fn(|_| Uuid::new_v4());
+    let shares = |prep, team_id, membership_id, share_id, revision| ShareAdmission {
+        id: share_id,
+        intent: Intent::ShareVersion {
+            source: ShareSource::Prepared {
+                operation_id: prep,
+                expected_skill_id: None,
+                previous_share: Some(PreviousShare {
+                    skill_id: previous,
+                    expected_share_revision: revision,
+                }),
+            },
+            team_id,
+            membership_id,
+            expected_share_revision: 0,
+        },
+    };
+    let admit = |queue: &Outbox, git_hash, prep| {
+        queue.enqueue_share(
+            shares(prep, share.team_id, share.membership_id, primary, 2),
+            vec![shares(prep, second_team, second_membership, secondary, 4)],
+            Some(SharePreparation {
+                id: prep,
+                intent: intent(Some(share.clone())),
+                receipt: None,
+                git_hash: Some(git_hash),
+            }),
+        )
+    };
+    assert!(admit(&queue, "0".repeat(40), id).is_err());
+    let mut insufficient = Outbox::open(&fixture.0, &queue.session).unwrap();
+    insufficient.cache_bytes = 0;
+    assert!(admit(&insufficient, hash.clone(), id).is_err());
+    assert!(queue.jobs().unwrap().is_empty());
+    // A legacy enqueue could stop after preparation. It must never share by
+    // itself, and the new confirmation can reuse its exact saved selection.
     queue
-        .enqueue_saved(id, intent(Some(share)), None, Some(&hash))
+        .enqueue_saved(id, intent(Some(share.clone())), None, Some(&hash))
         .unwrap();
+    assert_eq!(queue.jobs().unwrap().len(), 1);
+    let new_prep = Uuid::new_v4();
+    let job = admit(&queue, hash.clone(), new_prep).unwrap();
+    assert_eq!(job.intent.dependency(), Some(id));
+    assert_eq!(
+        admit(&queue, hash.clone(), new_prep).unwrap().sequence,
+        job.sequence
+    );
+    assert!(admit(&queue, "0".repeat(40), new_prep).is_err());
+    assert_eq!(queue.jobs().unwrap().len(), 3);
+    assert!(queue.claim(primary).unwrap().is_none());
+    assert!(queue.claim(secondary).unwrap().is_none());
     let claim = queue.claim(id).unwrap().unwrap();
-    let saved = claim.preparation.unwrap();
+    let saved = claim.preparation.as_ref().unwrap();
     assert_eq!(saved.author_skill_id, None);
     assert!(
         matches!(saved.selection, SavedSelection::PendingSave { id: request, ref allocation }
         if request == id && allocation == "manual")
     );
-    let Some(Input::Frozen(package)) = claim.input else {
+    let Some(Input::Frozen(package)) = &claim.input else {
         panic!("missing frozen package")
     };
     assert_eq!(package.skill_md, "# Legacy saved content\n");
@@ -1197,6 +1280,151 @@ fn targeted_personal_share_admission_requires_saved_head_and_retains_the_previou
         crate::version_policy::head(&root).as_deref(),
         Some(hash.as_str())
     );
+    let [author, version] = std::array::from_fn(|_| Uuid::new_v4());
+    queue
+        .settle(
+            &claim,
+            Outcome::Committed(Receipt {
+                client_operation_id: id,
+                result: json!({"skillId":author, "versionId":version, "personalShare":share}),
+            }),
+        )
+        .unwrap();
+    let server = tokio::spawn(async move {
+        for (share_id, team_id, membership_id, previous_revision) in [
+            (primary, share.team_id, share.membership_id, 2),
+            (secondary, second_team, second_membership, 4),
+        ] {
+            let state = json!({"shared":true,"versionId":version,"version":"0.1.0","shareRevision":1,"membershipId":membership_id});
+            for _ in 0..2 {
+                history_request(
+                    &listener,
+                    "GET",
+                    "/health",
+                    Value::Null,
+                    Some(("200 OK", health.clone())),
+                )
+                .await;
+            }
+            history_request(&listener, "POST", &format!("/api/skills/{author}/shares/pinned"),
+                json!({"clientOperationId":share_id,"teamId":team_id,"versionId":version,
+                    "expectedShareRevision":0,"membershipId":membership_id,
+                    "previousShare":{"skillId":previous,"expectedShareRevision":previous_revision}}),
+                Some(("200 OK", json!({"receipt":{"kind":"share.pin","clientOperationId":share_id,
+                    "status":"completed","resultRef":{"targetId":author,"outcome":"applied","versionId":version,"revision":1}}}))),
+            ).await;
+            for _ in 0..2 {
+                history_request(
+                    &listener,
+                    "GET",
+                    "/health",
+                    Value::Null,
+                    Some(("200 OK", health.clone())),
+                )
+                .await;
+            }
+            history_request(
+                &listener,
+                "GET",
+                &format!("/api/skills/{author}/share-state/{team_id}"),
+                Value::Null,
+                Some(("200 OK", state)),
+            )
+            .await;
+        }
+    });
+    for share_id in [primary, secondary] {
+        for phase in [Phase::Project, Phase::Complete] {
+            assert!(
+                run_lane_pass(&fixture.0, &queue.session, Lane::Share)
+                    .await
+                    .unwrap()
+                    .changed
+            );
+            assert_eq!(queue.job_phase(share_id).unwrap(), Some(phase));
+        }
+    }
+    server.await.unwrap();
+}
+
+#[test]
+fn share_admission_recovers_a_batch_after_only_one_record_reached_disk() {
+    let fixture = Fixture::new();
+    let queue = fixture.official();
+    let [first, second, skill_id, version_id] = std::array::from_fn(|_| Uuid::new_v4());
+    let share = |id| ShareAdmission {
+        id,
+        intent: Intent::ShareVersion {
+            source: ShareSource::Formal {
+                skill_id,
+                version_id,
+            },
+            team_id: Uuid::new_v4(),
+            membership_id: Uuid::new_v4(),
+            expected_share_revision: 6,
+        },
+    };
+    queue
+        .enqueue_share(share(first), vec![share(second)], None)
+        .unwrap();
+    let journal = queue.root.join("share-admission.record");
+    let secondary = queue.record_dir(second).join(RECORD_FILE);
+    queue
+        .locked(|| {
+            let records = vec![
+                queue.required_record(first)?,
+                queue.required_record(second)?,
+            ];
+            write_file(&journal, &checked_encode(&records)?)?;
+            remove_file(&secondary)?;
+            runtime_env::sync_directory(secondary.parent().unwrap())
+        })
+        .unwrap();
+    assert!(!secondary.exists());
+    let reopened = Outbox::open(&fixture.0, &queue.session).unwrap();
+    assert!(reopened.claim(first).unwrap().is_some());
+    let claim = reopened.claim(second).unwrap().unwrap();
+    assert!(matches!(claim.job.intent, Intent::ShareVersion {
+        source: ShareSource::Formal { skill_id: saved_skill, version_id: saved_version },
+        expected_share_revision: 6, ..
+    } if saved_skill == skill_id && saved_version == version_id));
+    assert!(!journal.exists());
+}
+
+#[test]
+fn confirmed_share_waits_for_queue_writers() {
+    let fixture = Fixture::new();
+    let queue = fixture.official();
+    assert!(queue.jobs().unwrap().is_empty());
+    let held = crate::skill_lock::acquire_file(&queue.root.join("queue.lock"), true)
+        .unwrap()
+        .unwrap();
+    let (start, entered) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let id = Uuid::new_v4();
+        start.send(()).unwrap();
+        queue.enqueue_share(
+            ShareAdmission {
+                id,
+                intent: Intent::ShareVersion {
+                    source: ShareSource::Formal {
+                        skill_id: Uuid::new_v4(),
+                        version_id: Uuid::new_v4(),
+                    },
+                    team_id: Uuid::new_v4(),
+                    membership_id: Uuid::new_v4(),
+                    expected_share_revision: 0,
+                },
+            },
+            Vec::new(),
+            None,
+        )
+    });
+    entered.recv().unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!worker.is_finished());
+    drop(held);
+    assert!(worker.join().unwrap().is_ok());
 }
 
 #[tokio::test]
@@ -1219,17 +1447,21 @@ async fn restarted_executor_reads_historical_share_and_preserves_later_revocatio
     let queue = fixture.sign_in(deployment.clone(), &user, 1);
     let [id, skill, version, team, membership] = std::array::from_fn(|_| Uuid::new_v4());
     queue
-        .enqueue(
-            id,
-            Intent::ShareVersion {
-                source: ShareSource::Formal {
-                    skill_id: skill,
-                    version_id: version,
+        .enqueue_share(
+            ShareAdmission {
+                id,
+                intent: Intent::ShareVersion {
+                    source: ShareSource::Formal {
+                        skill_id: skill,
+                        version_id: version,
+                    },
+                    team_id: team,
+                    expected_share_revision: 0,
+                    membership_id: membership,
                 },
-                team_id: team,
-                expected_share_revision: 0,
-                membership_id: membership,
             },
+            Vec::new(),
+            None,
         )
         .unwrap();
     let original = queue.claim(id).unwrap().unwrap();
@@ -1278,13 +1510,29 @@ async fn restarted_executor_reads_historical_share_and_preserves_later_revocatio
             socket.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         }
     });
-    for phase in [Phase::Project, Phase::Complete] {
-        let pass = run_lane_pass(&fixture.0, &recovered.session, Lane::Share)
+    let held = crate::skill_lock::acquire_file(&recovered.root.join("queue.lock"), true)
+        .unwrap()
+        .unwrap();
+    let (share, avatar, preparation, _) = tokio::join!(
+        run_lane_pass(&fixture.0, &recovered.session, Lane::Share),
+        run_lane_pass(&fixture.0, &recovered.session, Lane::Avatar),
+        run_lane_pass(&fixture.0, &recovered.session, Lane::Preparation),
+        async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            drop(held);
+        },
+    );
+    assert!(share.unwrap().changed);
+    assert!(!avatar.unwrap().changed);
+    assert!(!preparation.unwrap().changed);
+    assert_eq!(recovered.job_phase(id).unwrap(), Some(Phase::Project));
+    assert!(
+        run_lane_pass(&fixture.0, &recovered.session, Lane::Share)
             .await
-            .unwrap();
-        assert!(pass.changed);
-        assert_eq!(recovered.job_phase(id).unwrap(), Some(phase));
-    }
+            .unwrap()
+            .changed
+    );
+    assert_eq!(recovered.job_phase(id).unwrap(), Some(Phase::Complete));
     server.await.unwrap();
     let result = recovered
         .jobs()

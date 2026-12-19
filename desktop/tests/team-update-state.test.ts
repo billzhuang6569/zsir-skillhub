@@ -32,8 +32,8 @@ test('push reuses only the latest formal version with the same package', () => {
 
 test('push binds the displayed team version and refreshes a stale confirmation', () => {
   const push = readFileSync(new URL('../src/components/TeamSkillPushButton.tsx', import.meta.url), 'utf8')
-  assert.match(push, /apiPushTeamVersion\(skill.serverId, team.id, published.current, info.versionId, activeSpace\)/)
-  assert.match(push, /useEffect\(\(\) => \{\s*if \(open\) return/)
+  assert.match(push, /apiPushTeamVersion\(skill.serverId, teamId, published.current, destination.info.versionId, activeSpace\)/)
+  assert.match(push, /useEffect\(\(\) => \{\s*if \(open \|\| compact\) return/)
   assert.match(push, /if \(!published.current\) published.current = \(await apiCreateSkillVersion/)
   assert.match(push, /reason.code === 'TEAM_VERSION_CHANGED'[\s\S]*await prepare\(true\)[\s\S]*The team version has changed\. Please review it again\./)
   const update = readFileSync(new URL('../src/components/TeamSkillUpdateButton.tsx', import.meta.url), 'utf8')

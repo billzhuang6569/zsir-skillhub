@@ -845,6 +845,9 @@
 .ignored-paths > div { display: flex; align-items: center; gap: 10px; }
 .ignored-paths .mono { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
 @keyframes taxonomyBatchIn { from { opacity: 0; transform: scale(.975); } to { opacity: 1; transform: scale(1); } }
+@media (prefers-reduced-motion: no-preference) {
+  .inspector-value-button.holding rect { animation: catHoldRingGrow 500ms linear forwards; }
+}
 @media (prefers-reduced-motion: reduce) {
   .cat-pill.holding-reveal, .cat-pill.is-wiggling, .cat-del-badge, .cat-inline-add-pill { animation: none !important; border-color: var(--color-iris); }
   .cat-pill.holding-reveal .cat-hold-rect { animation: catHoldRingGrow 500ms linear forwards; }

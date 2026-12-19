@@ -8,7 +8,7 @@ import AgentEnablementModal from './AgentEnablementModal.js'
 import CatalogPublish from './CatalogPublish.js'
 import StoreSubmissionDialog from './StoreSubmissionDialog.js'
 import TeamSkillUpdateButton from './TeamSkillUpdateButton.js'
-import TeamSkillPushButton from './TeamSkillPushButton.js'
+import TeamSkillPushButton, { useTeamPushDestinations } from './TeamSkillPushButton.js'
 import FileDiffReview from './FileDiffReview.js'
 import InfoRows from './InfoRows.js'
 import VersionChange from './VersionChange.js'
@@ -17,7 +17,8 @@ import { notificationTimeLabel } from '../lib/notification-center.js'
 import { versionCreateTasks, versionIdentity, useVersionCreateTask } from '../lib/version-create-runtime.js'
 import { versionTaskBlocks, versionTaskKey } from '../lib/version-create-task.js'
 import UnshareSkillDialog from './UnshareSkillDialog.js'
-import TeamShareAction from './TeamShareAction.js'
+import TeamShareAction, { PendingTeamShares } from './TeamShareAction.js'
+import { TeamAvatar } from './TeamSwitcher.js'
 import { canShareSkill } from '../lib/team-share-operation.js'
 import { catalogPublishMode } from '../lib/catalog-login.js'
 import { catalogOfflineAt, catalogOfflineMessage, CATALOG_INSTALL_OFFLINE } from '../lib/catalog-cache.js'
@@ -495,6 +496,7 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
   } = useStore(useShallow(selectSkillDetailSheetState))
   const skill = resolveSkillFromSources(skillId, view === 'team-skills' ? teamSkills ?? [] : skills, marketplaceSkills)
   const sourceSpace = useStore(state => state.authSpace)
+  const libraryEntries = useStore(state => state.libraryEntries)
   const versionSpace = useStore(state => state.authSpace ?? state.activeSpace)
   const [expandedDescriptions, setExpandedDescriptions] = useState<Set<string>>(new Set())
   const descriptionExpanded = expandedDescriptions.has(skillId)
@@ -509,6 +511,10 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
   const [installOpen, setInstallOpen] = useState(false)
   const [marketUpdateOpen, setMarketUpdateOpen] = useState(false)
   const [marketBusy, setMarketBusy] = useState(false)
+  const [teamKeyFocus, setTeamKeyFocus] = useState<{ skillId: string; teamId: string } | null>(null)
+  const [storeSubmitRequest, setStoreSubmitRequest] = useState<string | null>(null)
+  const [selfhostStoreSkill, setSelfhostStoreSkill] = useState<string | null>(null)
+  const consumeStoreRequest = useCallback(() => setStoreSubmitRequest(null), [])
   const [sourceCheck, setSourceCheck] = useState<{ id: string; space: SpaceHandle | null; pending: boolean; error: string | null } | null>(null)
   const [installStep, setInstallStep] = useState<InstallStep>('agents')
   const [agents, setAgents] = useState<AgentInfo[]>([])
@@ -1142,6 +1148,9 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
   const isPinned = isInQuickAccess(organizer, { kind: 'skill', ref: skillOrganizerKey(skill, currentUser?.id ?? null) })
   const pinnable = skillInLibrary && !isMarketplaceCatalogSource(skill) && !isTeamDetailSkill(skill)
   const isStoreDrawer = isMarketplaceCatalogSource(skill)
+  const ownerShareFooter = !skill.isSystem && !isStoreDrawer && view === 'skills' && skill.localPath && capabilities.teams
+    && Boolean(currentUser && canShareSkill(skill, currentUser.id, libraryEntries))
+  const officialStoreFooter = catalogPublishMode(capabilities.profile) === 'official' && capabilities.marketplace
   const heroTitle = skill.displayName || skill.name
   const heroOrigin = detailTeamName ?? (isStoreDrawer ? (skill.authorName ?? t("Store")) : skill.acquisitionSource === 'team' ? t("Team") : t("Personal"))
   const heroLongDesc = Boolean(skill.description && skill.description.length > 78)
@@ -1240,7 +1249,11 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
             installedAgents={agents}
             agentsLoading={agentsLoading}
             keyAttention={keyAttention}
-            onOpenKeys={() => setSheetTab('environment')}
+            onOpenKeys={() => { setTeamKeyFocus(null); setSheetTab('environment') }}
+            onOpenTeamKeys={teamId => { setTeamKeyFocus({ skillId, teamId }); setSheetTab('environment') }}
+            storeSubmitRequested={storeSubmitRequest === skillId}
+            showSelfhostStore={selfhostStoreSkill === skillId}
+            consumeStoreRequest={consumeStoreRequest}
             replaceSkill={replaceSkill}
             onRefresh={() => refreshLocal()}
             onRepairAgent={(agent) => void openInstall([agent])}
@@ -1253,7 +1266,8 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
           />
         )}
         {tab === 'details' && <DetailsTab skill={skill} />}
-        {tab === 'environment' && <EnvironmentTab key={JSON.stringify([versionSpace?.spaceId, currentUser?.id, managedSkillId])} skill={skill} replaceSkill={replaceSkill} focusEnvName={focus?.startsWith('env:') ? focus.slice(4) : undefined} />}
+        {tab === 'environment' && <EnvironmentTab key={JSON.stringify([versionSpace?.spaceId, currentUser?.id, managedSkillId])} skill={skill} replaceSkill={replaceSkill} focusEnvName={focus?.startsWith('env:') ? focus.slice(4) : undefined}
+          focusTeamId={teamKeyFocus?.skillId === skillId ? teamKeyFocus.teamId : undefined} />}
         {tab === 'versions' && <VersionsTab key={`${versionSpace?.spaceId}:${versionSpace?.generation}:${currentUser?.id ?? 'guest'}:${managedSkillId}`} skill={skill} replaceSkill={replaceSkill} snapshotRequest={snapshotRequest} consumeSnapshotIntent={consumeSnapshotIntent} requestSnapshot={requestSnapshot} onBusyChange={setVersionBusy} />}
         {tab === 'logs' && detailTabs.some((item) => item.key === 'logs') && <RunLogTab key={`${currentUser?.id}:${managedSkillId}`} skillId={managedSkillId} accountUserId={currentUser?.id ?? null} focus={focus?.startsWith('run:') ? Number(focus.slice(4)) : undefined} onFillKeys={() => setSheetTab('environment')} />}
       </div>
@@ -1282,7 +1296,8 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
         </button>
       ) : (
         <>
-          {skill.acquisitionSource === 'team' && updateVisual ? <TeamSkillUpdateButton skill={skill} full /> : <>
+          {ownerShareFooter ? <TeamShareAction key={`${skill.id}:${currentUser?.id}`} skill={skill} />
+            : skill.acquisitionSource === 'team' && updateVisual ? <TeamSkillUpdateButton skill={skill} full /> : <>
           {hasVersionChanges ? (
             <button
               type="button"
@@ -1301,19 +1316,25 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
             </button>
           )}
           </>}
-          <div className="insp-foot-row">
-            <button type="button" className="btn btn-white btn-sm" onClick={() => void openSkillDir(managedSkillId).catch((error: unknown) => toast(messageOf(error), 'error'))}>
-              <Icon name="folder" size={12} />{t("Folder")}
+          <div className={`insp-foot-row${ownerShareFooter && officialStoreFooter ? ' insp-foot-row-with-store' : ''}`}>
+            <button type="button" className={`btn btn-white btn-sm${ownerShareFooter ? ' full' : ''}`} onClick={() => void openSkillDir(managedSkillId).catch((error: unknown) => toast(messageOf(error), 'error'))}>
+              <Icon name="folder" size={12} />{t(ownerShareFooter ? "Open Folder" : "Folder")}
             </button>
+            {ownerShareFooter && officialStoreFooter && <button type="button" className="btn btn-white btn-sm full" aria-haspopup="dialog"
+              onClick={() => { setStoreSubmitRequest(skillId); setSheetTab('profile') }}>
+              <Icon name="market" size={12} />{t('Submit to Store')}
+            </button>}
             <button
               ref={manageBtnRef}
               type="button"
-              className="btn btn-white btn-sm full"
+              className={`btn btn-white btn-sm${ownerShareFooter ? '' : ' full'}`}
               aria-haspopup="menu"
+              aria-label={t("Manage skill")}
+              title={t("Manage skill")}
               aria-expanded={manageMenuOpen}
               onClick={() => setManageMenuOpen((value) => !value)}
             >
-              <Icon name="more-horizontal" size={12} />{t("Manage")}
+              <Icon name="more-horizontal" size={12} />{!ownerShareFooter && t("Manage")}
             </button>
             <MotionPresence>{manageMenuOpen && inspectorActive && createPortal(
               <MotionSurface><div
@@ -1324,6 +1345,20 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
                 data-nested-popover
                 style={manageMenuCoords ? { left: manageMenuCoords.left, top: manageMenuCoords.top } : { left: -9999, top: -9999, visibility: 'hidden' }}
               >
+                {ownerShareFooter && <button type="button" role="menuitem" onClick={() => { setManageMenuOpen(false); void openInstall() }}>
+                  <Icon name="layers" size={13} /><span>{t("Manage Agents")}</span>
+                </button>}
+                {ownerShareFooter && profile === 'selfhost' && currentUser && currentOwnedServerSkillId(skill, currentUser.id) &&
+                  <button type="button" role="menuitem" onClick={() => {
+                    setManageMenuOpen(false); setSelfhostStoreSkill(skillId); setSheetTab('profile')
+                    requestAnimationFrame(() => document.getElementById('skill-detail-store')?.scrollIntoView({ block: 'nearest' }))
+                  }}>
+                    <Icon name="market" size={13} /><span>{t("Publish to the official store")}</span>
+                  </button>}
+                {ownerShareFooter && hasVersionChanges && <button type="button" role="menuitem" disabled={versionBusy && headerVersionTask?.phase !== 'failed'}
+                  onClick={() => { setManageMenuOpen(false); requestSnapshot() }}>
+                  <Icon name="send" size={13} /><span>{headerVersionTask?.phase === 'failed' ? t("View Save Status") : t("Save & Push Update")}</span>
+                </button>}
                 <button type="button" role="menuitem" onClick={() => { setManageMenuOpen(false); setConfirmation('uninstall') }}>
                   <Icon name="x" size={13} /><span>{t("Disable in all agents")}</span>
                 </button>
@@ -1375,7 +1410,7 @@ function SkillDetailSheet({ skillId, tab, focus, mode = 'overlay' }: { skillId: 
   </>
 }
 
-function ProfileTab({ skill, installedAgents, agentsLoading, keyAttention, onOpenKeys, replaceSkill, onRefresh, onRepairAgent, onSync, onRequestSync, syncBusy, onDelete, showDiscussion, discussionTargetId }: { skill: LocalSkill; installedAgents: AgentInfo[]; agentsLoading: boolean; keyAttention: number; onOpenKeys: () => void; replaceSkill: (skill: LocalSkill) => void; onRefresh: () => Promise<void>; onRepairAgent: (agent: string) => void; onSync: (announce?: boolean) => Promise<LocalSkill | null>; onRequestSync: () => void; syncBusy: boolean; onDelete: () => void; showDiscussion: boolean; discussionTargetId?: string }) {
+function ProfileTab({ skill, installedAgents, agentsLoading, keyAttention, onOpenKeys, onOpenTeamKeys, storeSubmitRequested, showSelfhostStore, consumeStoreRequest, replaceSkill, onRefresh, onRepairAgent, onSync, onRequestSync, syncBusy, onDelete, showDiscussion, discussionTargetId }: { skill: LocalSkill; installedAgents: AgentInfo[]; agentsLoading: boolean; keyAttention: number; onOpenKeys: () => void; onOpenTeamKeys?: (teamId: string) => void; storeSubmitRequested?: boolean; showSelfhostStore?: boolean; consumeStoreRequest?: () => void; replaceSkill: (skill: LocalSkill) => void; onRefresh: () => Promise<void>; onRepairAgent: (agent: string) => void; onSync: (announce?: boolean) => Promise<LocalSkill | null>; onRequestSync: () => void; syncBusy: boolean; onDelete: () => void; showDiscussion: boolean; discussionTargetId?: string }) {
   useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const managedSkillId = localManagedSkillId(skill)
@@ -1474,7 +1509,8 @@ function ProfileTab({ skill, installedAgents, agentsLoading, keyAttention, onOpe
       />
 
       {!skill.isSystem && !isMarketplaceCatalogSource(skill) && (
-        <SharingSection skill={skill} canManage={canManage} onSync={onSync} />
+        <SharingSection skill={skill} canManage={canManage} onSync={onSync} onOpenTeamKeys={onOpenTeamKeys ?? onOpenKeys}
+          storeSubmitRequested={storeSubmitRequested} showSelfhostStore={showSelfhostStore} consumeStoreRequest={consumeStoreRequest} />
       )}
       {capabilities.account && !skill.isSystem && showDiscussion && (
         <DiscussTab skill={skill} targetCommentId={discussionTargetId} />
@@ -2194,7 +2230,7 @@ function DiffPreview({ lines, loading }: { lines: SkillDiffLine[]; loading: bool
   return <div className="diff-preview"><div className="diff-summary"><span className="diff-add">+{additions}</span><span className="diff-del">-{deletions}</span><span>{lines.length} {t("context lines")}</span></div><pre>{lines.map((line, index) => <span key={`${index}-${line.content.slice(0, 16)}`} className={`diff-${line.kind}`}>{line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}{line.content}</span>)}</pre></div>
 }
 
-function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; focusEnvName?: string }) {
+function EnvironmentTab({ skill, replaceSkill, focusEnvName, focusTeamId }: { skill: LocalSkill; replaceSkill: (skill: LocalSkill) => void; focusEnvName?: string; focusTeamId?: string }) {
   useI18n()
   const vault = useUnifiedKeys()
   const canManage = !skill.isSystem && (canManageSkillAsset(skill) || skill.acquisitionSource === 'local')
@@ -2243,7 +2279,7 @@ function EnvironmentTab({ skill, replaceSkill, focusEnvName }: { skill: LocalSki
   const requirementSkill = { ...skill, envDeps: snapshot ? envDependenciesForSnapshot(snapshot, skill.envDeps) : [] }
   const targetDeclarations = envDeclarationsFromDependencies(requirementSkill.envDeps, true)
   const declarationsChanged = snapshot !== null && snapshot.state !== 'invalid' && (snapshot.state === 'undeclared' || envDeclarationsChanged(snapshot.entries, targetDeclarations))
-  if (vault.context?.enabled) return <SkillKeyGraph key={JSON.stringify([vault.context.space.spaceId, vault.context.accountUserId, managedSkillId])} context={vault.context} skill={skill} rows={policy.rows.flatMap(row => row.resolution ? [row.resolution] : [])} snapshot={snapshot} declarationStale={declarationStale} canManage={canManage} loading={policy.loading || vault.loading} error={declarationError || policy.error || vault.error} reload={async (): Promise<boolean> => {
+  if (vault.context?.enabled) return <SkillKeyGraph key={JSON.stringify([vault.context.space.spaceId, vault.context.accountUserId, managedSkillId])} {...{ focusTeamId }} context={vault.context} skill={skill} rows={policy.rows.flatMap(row => row.resolution ? [row.resolution] : [])} snapshot={snapshot} declarationStale={declarationStale} canManage={canManage} loading={policy.loading || vault.loading} error={declarationError || policy.error || vault.error} reload={async (): Promise<boolean> => {
     vault.reload(); policy.reload()
     let pending = startDeclarationRead()
     let result = await pending
@@ -2445,7 +2481,7 @@ function marketplaceStatusLabel(status: MarketplaceSubmissionStatus): string {
   return 'Withdrawn'
 }
 
-function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill; canManage: boolean; onSync: (announce?: boolean) => Promise<LocalSkill | null> }) {
+function MarketplaceShareBlock({ skill, canManage, onSync, storeSubmitRequested, consumeStoreRequest }: { skill: LocalSkill; canManage: boolean; onSync: (announce?: boolean) => Promise<LocalSkill | null>; storeSubmitRequested?: boolean; consumeStoreRequest?: () => void }) {
   useI18n()
   const currentUser = useStore((state) => state.currentUser)
   const promptForAuth = useStore((state) => state.promptForAuth)
@@ -2461,6 +2497,7 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
   const [actionError, setActionError] = useState<string | null>(null)
   const [confirmAction, setConfirmAction] = useState<'withdraw' | 'unpublish' | null>(null)
   const [actionServerId, setActionServerId] = useState<string | null>(null)
+  const processedStoreRequest = useRef(false)
   const accountId = currentUser?.id
   const ownedServerId = accountId ? currentOwnedServerSkillId(skill, accountId) : undefined
 
@@ -2537,6 +2574,17 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
       if (await sessionSpaceMatches(scope)) setBusy(false)
     }
   }
+  useEffect(() => {
+    if (!storeSubmitRequested) { processedStoreRequest.current = false; return }
+    if (processedStoreRequest.current || (ownedServerId && !marketplace && !error) || loading || busy) return
+    processedStoreRequest.current = true
+    consumeStoreRequest?.()
+    if (submissionPending || error) {
+      document.getElementById('skill-detail-store')?.scrollIntoView({ block: 'nearest' })
+      return
+    }
+    void openSubmit()
+  }, [storeSubmitRequested, consumeStoreRequest, ownedServerId, marketplace, error, loading, busy, submissionPending, openSubmit])
   const submit = async (): Promise<boolean> => {
     if (!actionServerId || !selectedVersionId || !submitterNote.trim()) return false
     const scope = captureSessionScope()
@@ -2643,10 +2691,10 @@ function MarketplaceShareBlock({ skill, canManage, onSync }: { skill: LocalSkill
   </>
 }
 
-function SharingSection({ skill, canManage, onSync }: { skill: LocalSkill; canManage: boolean; onSync: (announce?: boolean) => Promise<LocalSkill | null> }) {
+function SharingSection({ skill, canManage, onSync, onOpenTeamKeys, storeSubmitRequested, showSelfhostStore, consumeStoreRequest }: { skill: LocalSkill; canManage: boolean; onSync: (announce?: boolean) => Promise<LocalSkill | null>; onOpenTeamKeys: (teamId: string) => void; storeSubmitRequested?: boolean; showSelfhostStore?: boolean; consumeStoreRequest?: () => void }) {
   useI18n()
-  const { teams, currentUser, libraryEntries } = useStore(useShallow(state => ({
-    teams: state.teams, currentUser: state.currentUser, libraryEntries: state.libraryEntries,
+  const { teams, currentUser, libraryEntries, view } = useStore(useShallow(state => ({
+    teams: state.teams, currentUser: state.currentUser, libraryEntries: state.libraryEntries, view: state.view,
   })))
   const sourceTeam = teams.find((team) => team.id === skill.teamSharedFrom)
   const capabilities = useSpaceCapabilities()
@@ -2656,56 +2704,97 @@ function SharingSection({ skill, canManage, onSync }: { skill: LocalSkill; canMa
   if (!capabilities.account) return null
   const hasPublicListing = Boolean(skill.marketplacePublishedAt)
   const showOfficialMarketplace = publishMode === 'official' && capabilities.marketplace && (canManage || hasPublicListing)
-  const showSelfhostCatalog = publishMode === 'selfhost' && canManage
+  const showSelfhostCatalog = publishMode === 'selfhost' && canManage && (showSelfhostStore || view !== 'skills' || !showTeamChannel)
   const showConnectHint = publishMode !== 'official' && publishMode !== 'selfhost'
   const showPublishBlock = showOfficialMarketplace || showSelfhostCatalog || showConnectHint
   if (!showPublishBlock && !showTeamChannel) return null
   return <div className="insp-sec" id="skill-detail-share">
-    <div className="insp-sec-title"><span>{t("Sharing")}</span></div>
     <div className="sh-panel">
-      {showOfficialMarketplace
-        ? <MarketplaceShareBlock skill={skill} canManage={canManage} onSync={onSync} />
-        : showSelfhostCatalog
-          ? <CatalogPublish categories={PROFILE_CATEGORIES} key={`${skill.id}:${currentUser?.id}:${useStore.getState().activeSpace?.spaceId}`} skill={skill} />
-          : showConnectHint
-            ? <p className="compact-empty">{t("Connect to Yitan Cloud or Self-Hosted to publish.")}</p>
-            : null}
       {showTeamChannel && (canShare
         ? currentUser
-          ? <TeamShareTab skill={skill} />
+          ? <TeamShareTab skill={skill} onOpenTeamKeys={onOpenTeamKeys} />
           : <div className="compact-empty">{t("Sign in to share with teams.")}</div>
         : <div className="marketplace-share-card">
             <span className="tava2" style={{ background: sourceTeam?.color ?? 'var(--color-iris)' }}>{(sourceTeam?.name ?? 'T')[0]}</span>
             <div className="marketplace-share-copy"><b>{sourceTeam?.name ?? t("Team")}</b><span>{t("Shared v")}{skill.version}</span></div>
             <span className="chip chip-ok">{t("Shared")}</span>
           </div>)}
+      {showPublishBlock && <div id="skill-detail-store">
+        {showOfficialMarketplace
+          ? <MarketplaceShareBlock skill={skill} canManage={canManage} onSync={onSync}
+            storeSubmitRequested={storeSubmitRequested} consumeStoreRequest={consumeStoreRequest} />
+          : showSelfhostCatalog
+            ? <CatalogPublish categories={PROFILE_CATEGORIES} key={`${skill.id}:${currentUser?.id}:${useStore.getState().activeSpace?.spaceId}`} skill={skill} />
+            : <p className="compact-empty">{t("Connect to Yitan Cloud or Self-Hosted to publish.")}</p>}
+      </div>}
     </div>
   </div>
 }
 
-function TeamShareTab({ skill }: { skill: LocalSkill }) {
+function TeamShareTab({ skill, onOpenTeamKeys }: { skill: LocalSkill; onOpenTeamKeys: (teamId: string) => void }) {
   useI18n()
   const [unshareTeam, setUnshareTeam] = useState<string | null>(null)
+  const [menuTeam, setMenuTeam] = useState<string | null>(null)
   const teams = useStore(state => state.teams)
-  const setView = useStore(state => state.setView)
-  const setKeysPageIntent = useStore(state => state.setKeysPageIntent)
+  const showShareAction = useStore(state => state.view !== 'skills') || !skill.localPath
+  const vault = useUnifiedKeys()
   const capabilities = useSpaceCapabilities()
   const sharedTeams = teams.filter(team => Boolean(skill.sharedTo?.[team.id]))
+  const currentVersion = skill.versionStatus === 'confirmed' ? skill.formalLabel ?? skill.version : skill.version
+  const candidates = sharedTeams.filter(team => skill.hasWorkingCopy || skill.sharedTo[team.id].version !== currentVersion)
+  const different = useTeamPushDestinations(skill, candidates)
+  const outdated = candidates.filter(team => different.has(team.id))
+  const requirements = new Set(skill.envDeps.map(dependency => dependency.key.toUpperCase()))
+  const availableKeys = vault.context?.keys.filter(key => key.valueReady && requirements.has(key.envName.toUpperCase())) ?? []
+  const navigateTeam = (teamId: string): void => {
+    const state = useStore.getState()
+    state.closeSheet()
+    state.setActiveTeam(teamId)
+    state.setView('teams')
+  }
 
   return <>
-    {teams.length ? <TeamShareAction key={skill.id} skill={skill} /> : <EmptyState variant="inline" copy={EMPTY_COPY.sheetShareNoTeams} />}
-    {sharedTeams.length > 0 && <div className="share-list">{sharedTeams.map(team =>
-      <div key={team.id} className="marketplace-share-card team-share-row">
-        <span className="tava2" style={{ background: team.color }}>{team.name[0]}</span>
-        <div className="marketplace-share-copy"><b>{team.name}</b><span>{t("Shared v{version}", { version: skill.sharedTo[team.id].version })}</span></div>
-        <div className="marketplace-share-actions">
-          <TeamSkillPushButton skill={skill} team={team} />
-          <button type="button" className="btn btn-soft btn-sm" onClick={() => setUnshareTeam(team.id)}>{t("Unshare")}</button>
-        </div>
+    {showShareAction && (teams.length ? <TeamShareAction key={skill.id} skill={skill} /> : <EmptyState variant="inline" copy={EMPTY_COPY.sheetShareNoTeams} />)}
+    {sharedTeams.length > 0 && <>
+      <div className="insp-sec-title team-share-heading"><span>{t("Team sharing")}</span>
+        <TeamSkillPushButton skill={skill} team={outdated[0] ?? sharedTeams[0]} additionalTeams={outdated.slice(1)} allTeams compact visible={outdated.length > 0} />
       </div>
-    )}</div>}
-    <MotionPresence>{unshareTeam && teams.find(team => team.id === unshareTeam) && <UnshareSkillDialog skill={skill} team={teams.find(team => team.id === unshareTeam)!} onClose={() => setUnshareTeam(null)} />}</MotionPresence>
-    {capabilities.teamKeys && teams.length > 0 && skill.envDeps.length > 0 && <button type="button" className="btn btn-white btn-sm team-share-keys" onClick={() => { setKeysPageIntent({ tab: 'personal' }); setView('keys') }}><Icon name="key-round" size={12} />{t("Share Keys to Team")}</button>}
+      <div className="share-list team-share-list">{sharedTeams.map(team => {
+        const keys = availableKeys.flatMap(key => key.isOwner && key.grants.some(grant => grant.team?.id === team.id)
+          ? [`↗ ${key.envName}`] : !key.isOwner && key.sources.some(source => source.kind === 'team' && source.teamId === team.id) ? [`↙ ${key.envName}`] : [])
+        const { version } = skill.sharedTo[team.id]
+        return <div key={team.id} className="team-share-row">
+          <button type="button" className="team-share-link" title={t('Open team · {name}', { name: team.name })} onClick={() => navigateTeam(team.id)}>
+            <TeamAvatar team={team} /><span>{team.name}</span>
+          </button>
+          {capabilities.teamKeys && <button type="button" className="team-share-key-count" aria-label={t('Active keys · {count}', { count: keys.length })}
+            title={keys.length ? keys.join(' · ') : t('No active keys')} onClick={() => onOpenTeamKeys(team.id)}>
+            <Icon name="key-round" size={12} />{keys.length}
+          </button>}
+          <span className="mono team-share-version" title={t('Current Skill version for this team · v{version}', { version })}>v{version}</span>
+          <TeamSkillPushButton skill={skill} team={team} compact visible={different.has(team.id)} />
+          <div className="team-share-options" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setMenuTeam(null) }}
+            onKeyDown={event => { if (event.key === 'Escape' && menuTeam === team.id) {
+              event.stopPropagation(); setMenuTeam(null); event.currentTarget.querySelector('button')?.focus()
+            } }}>
+            <button type="button" className="ico-btn sm" aria-expanded={menuTeam === team.id}
+              aria-label={t('{name} options', { name: team.name })} onClick={() => setMenuTeam(menuTeam === team.id ? null : team.id)}>
+              <Icon name="more-horizontal" size={14} />
+            </button>
+            {menuTeam === team.id && <div className="skill-manage-popover team-share-menu" data-nested-popover>
+              {capabilities.teamKeys && <button type="button" onClick={() => { setMenuTeam(null); onOpenTeamKeys(team.id) }}>
+                <Icon name="key-round" size={13} />{t('Share keys')}
+              </button>}
+              <button type="button" className="danger" onClick={() => { setMenuTeam(null); setUnshareTeam(team.id) }}>
+                <Icon name="x" size={13} />{t('Stop sharing')}
+              </button>
+            </div>}
+          </div>
+        </div>
+      })}</div>
+    </>}
+    <PendingTeamShares skill={skill} heading={!sharedTeams.length} />
+    <MotionPresence>{unshareTeam && teams.find(team => team.id === unshareTeam) && <UnshareSkillDialog skill={skill} team={teams.find(team => team.id === unshareTeam)!} keepInspector onClose={() => setUnshareTeam(null)} />}</MotionPresence>
   </>
 }
 

@@ -6,7 +6,7 @@ import { userMessage } from '../lib/user-message.js'
 import ConfirmModal from './ConfirmModal.js'
 import { toast } from './Toast.js'
 
-export default function UnshareSkillDialog({ skill, team, onClose }: { skill: LocalSkill; team: Team; onClose: () => void }) {
+export default function UnshareSkillDialog({ skill, team, onClose, keepInspector = false }: { skill: LocalSkill; team: Team; onClose: () => void; keepInspector?: boolean }) {
   useI18n()
   const [busy, setBusy] = useState(false)
   const confirm = async (): Promise<void> => {
@@ -27,7 +27,7 @@ export default function UnshareSkillDialog({ skill, team, onClose }: { skill: Lo
         return { ...item, sharedTo }
       }))
       state.setTeamSkills(team.id, (state.teamSkills[team.id] ?? []).filter(item => item.serverId !== skill.serverId), null)
-      if (state.sheet?.kind === 'skill' && state.sheet.skillId === skill.id) state.closeSheet()
+      if (!keepInspector && state.sheet?.kind === 'skill' && state.sheet.skillId === skill.id) state.closeSheet()
       window.dispatchEvent(new CustomEvent('skillhub:refresh-team-shares', { detail: { unsharedTeamId: team.id, unsharedSkillId: skill.serverId } }))
       toast(t("Unshared from “{name}”", { name: team.name }))
       onClose()
@@ -42,6 +42,6 @@ export default function UnshareSkillDialog({ skill, team, onClose }: { skill: Lo
     }
   }
   return <ConfirmModal title={t("Unshare “{name}” from “{name2}”?", { name: skill.name, name2: team.name })}
-    description={t("Team members can no longer install or receive updates. Existing copies remain, but the Skill will no longer use team keys at runtime. Your own Skill is unaffected and can be shared again.")}
-    confirmLabel={t("Unshare")} destructive busy={busy} onCancel={onClose} onConfirm={() => void confirm()} />
+    description={t("This stops Skill sharing only. Manage key access separately in Keys.")}
+    confirmLabel={t("Stop sharing")} destructive busy={busy} onCancel={onClose} onConfirm={() => void confirm()} />
 }

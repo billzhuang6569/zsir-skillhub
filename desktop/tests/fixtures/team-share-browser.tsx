@@ -11,6 +11,7 @@ import '../../src/styles/app.css'
 const id = (suffix: string) => `00000000-0000-4000-8000-0000000000${suffix}`
 const space = { spaceId: 'fixture', generation: 1 }
 const owner = id('01'), entryId = id('02'), previous = id('03'), team = id('04'), membership = id('05')
+const secondTeam = id('09'), secondMembership = id('10')
 const params = new URLSearchParams(location.search)
 const gitHash = 'a'.repeat(40)
 const personal = { id: 'fixture', name: 'same-name', displayName: 'Original title', version: '0.1.0',
@@ -31,6 +32,7 @@ const entry: LibraryEntrySummary = { entryId, name: personal.name, displayName: 
 let inventoryReads = 0
 let releaseRead: (() => void) | undefined
 const enqueues: Record<string, unknown>[] = []
+const durable: Record<string, unknown>[] = []
 async function invoke(command: string, args: Record<string, unknown>): Promise<unknown> {
   if (command === 'current_space') return space
   if (command === 'library_list_entries') {
@@ -41,14 +43,24 @@ async function invoke(command: string, args: Record<string, unknown>): Promise<u
   }
   if (command === 'operation_share_state') {
     if (args.skillId !== previous) throw new Error('Unexpected author asset preflight')
-    return { shared: params.has('shared'), shareRevision: 9, membershipId: membership }
+    return { shared: params.has('shared'), shareRevision: args.teamId === secondTeam ? 13 : 9,
+      membershipId: args.teamId === secondTeam ? secondMembership : membership }
   }
   if (command === 'server_request') {
     return { space, status: 200, headers: {}, body: { kind: 'json', value: params.has('unpublished') ? []
       : [{ id: id('07'), version: '0.1.0', packageSha256: 'a'.repeat(64) }] } }
   }
-  if (command === 'operation_enqueue') { enqueues.push(structuredClone(args)); return {} }
-  if (command === 'operation_jobs') return []
+  if (command === 'operation_enqueue_share') {
+    enqueues.push(structuredClone(args))
+    if (params.has('refused') && enqueues.length === 1) throw Error('本机操作队列正忙，请稍后重试')
+    const extras = args.additionalShares as Array<{ id: string; intent: unknown }>
+    for (const { id, intent } of [{ id: args.clientOperationId, intent: args.intent }, ...extras]) {
+      durable.push({ clientOperationId: id, intent, phase: 'pending', receipt: null })
+    }
+    if (params.has('lost')) throw Error('IPC reply lost')
+    return {}
+  }
+  if (command === 'operation_jobs') return durable
   if (command === 'plugin:event|listen') return 1
   return undefined
 }
@@ -69,7 +81,9 @@ useStore.setState({
   currentUser: { id: owner, displayName: 'Owner', email: 'owner@example.test' },
   authStatus: 'authenticated', authSpace: space, activeSpace: space, spacePending: false, language: 'en', skills,
   teams: [{ id: team, name: 'Fixture team', membershipId: membership, color: 'iris', memberCount: 2,
-    sharedCount: 0, credentialCount: 0, role: 'owner' }],
+    sharedCount: 0, credentialCount: 0, role: 'owner' },
+    { id: secondTeam, name: 'Other team', membershipId: secondMembership, color: 'iris', memberCount: 2,
+      sharedCount: 0, credentialCount: 0, role: 'owner' }],
   serverInfo: { status: 'ok', version: 'fixture', capabilities: [
     'teams.skill-share-pinned.v1', 'operations.receipts.v1', ...(params.has('old') ? [] : ['library.prepare-personal-share.v1']),
   ] },
