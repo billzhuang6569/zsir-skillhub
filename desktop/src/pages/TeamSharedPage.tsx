@@ -220,6 +220,7 @@ function TeamSharedPage() {
         state.setSkills(state.skills.map(known => {
           const authoritative = merged.find(skill => skill.id === known.id && skill.localPath)
           return authoritative ? { ...known, isOwn: authoritative.isOwn, serverId: authoritative.serverId,
+            serverOwnerId: authoritative.serverOwnerId,
             serverAccessValidatedForUserId: authoritative.serverAccessValidatedForUserId, teamSharedFrom: authoritative.teamSharedFrom,
             sharedTo: authoritative.sharedTo, teamUnshared: authoritative.teamUnshared, teamUpdateStatus: authoritative.teamUpdateStatus,
             accountSyncRequired: authoritative.accountSyncRequired } : known

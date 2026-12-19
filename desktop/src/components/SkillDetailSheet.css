@@ -346,7 +346,7 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
 }
-.insp-foot-row-with-store { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; }
+.insp-foot-row-single { grid-template-columns: minmax(0, 1fr); }
 
 /* Source Edits Banner */
 .source-edits-banner {
@@ -922,15 +922,18 @@
   align-items: center;
   gap: 7px;
 }
+#skill-detail-share:empty,
+#skill-detail-store:empty { display: none; }
 .team-share-heading { justify-content: space-between; }
 .team-share-list {
   display: grid;
   gap: 0;
-  border: 1px solid var(--color-line-whisper);
-  border-radius: 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 16px;
   background: var(--color-surface);
+  padding: 0 9px;
 }
-.team-share-list .team-share-row,
+.team-share-list .team-share-row { height: 48px; gap: 4px; }
 .team-share-pending { padding: 7px 8px; }
 .team-share-list .team-share-row + .team-share-row { border-top: 1px solid var(--color-line-whisper); }
 .team-share-link,
@@ -946,16 +949,53 @@
   padding: 0;
 }
 .team-share-link { flex: 1; min-width: 0; text-align: start; font-weight: 600; }
+.team-share-link .team-shared-team-mark { border-radius: 8px; }
 .team-share-link > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.team-share-key-count { flex: none; color: var(--color-ink-secondary); min-height: 26px; }
+.team-share-key-count {
+  flex: none;
+  gap: 3px;
+  padding: 5px 4px;
+  border-radius: 8px;
+  color: var(--color-ink-secondary);
+  font-size: 11px;
+  min-height: 26px;
+}
 @media (hover: hover) and (pointer: fine) {
-  .team-share-key-count:hover,
+  .team-share-key-count:hover { background: var(--color-shell); color: var(--color-iris); }
   .team-share-link:hover { color: var(--color-iris); }
 }
-.team-share-version { flex: none; color: var(--color-ink-secondary); font-size: 11px; }
+.team-share-version {
+  flex: none;
+  max-width: 69px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 3px 7px;
+  border-radius: 8px;
+  background: var(--color-shell);
+  color: var(--color-ink-secondary);
+  font-size: 10.5px;
+}
 .team-share-options { position: relative; flex: none; }
 .team-share-control-space { flex: 0 0 26px; }
 .team-share-menu { position: absolute; top: calc(100% + 3px); right: 0; min-width: max-content; }
-.team-share-push { color: var(--color-iris); }
+#skill-detail-share .ico-btn {
+  width: 26px;
+  height: 26px;
+  flex: none;
+  border: 0;
+  box-shadow: none;
+  background: transparent;
+}
+#skill-detail-share .team-share-options .ico-btn { width: 24px; }
+#skill-detail-share .team-share-push {
+  background: var(--color-shell);
+  color: var(--color-ink);
+}
+@media (hover: hover) and (pointer: fine) {
+  #skill-detail-share .ico-btn:hover { background: var(--color-shell); color: var(--color-ink); }
+  #skill-detail-share .team-share-push:hover { background: var(--color-ink); color: var(--color-surface); }
+}
+#skill-detail-share button:focus-visible { outline: 2px solid var(--color-iris); }
 .team-share-pending { justify-content: space-between; }
 .team-share-pending p { margin: 2px 0 0; color: var(--color-ink-secondary); font-size: 12px; }

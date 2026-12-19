@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "skillhub"
-version = "0.36.7"
+version = "0.36.8"
 edition = "2021"
 
 [lib]
